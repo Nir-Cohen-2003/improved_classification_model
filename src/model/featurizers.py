@@ -35,9 +35,21 @@ DEFAULT_NORM_VEC_EDGE_ANTIDIRECTED = torch.cat((
 class BaseFeaturizer(nn.Module):
     """
     Base class for featurizing graph nodes or edges.
-    It processes a multi-component feature tensor by applying specific embedding
-    strategies to each component (e.g., formula, DBE, intensity, direction).
-    Subclasses define the actual embedding logic for these components.
+
+    Args:
+        formula_length (int): Number of formula elements per node/edge.
+        norm_vec_formula_elements (torch.Tensor): 1D tensor of max values for each formula element.
+        max_dbe_val (torch.Tensor): Scalar tensor of max DBE value.
+
+    Usage:
+        - Input tensor layout for nodes: [formula_0, ..., formula_L-1, dbe, ...passthrough features]
+        - Input tensor layout for undirected edges: [formula_0, ..., formula_L-1, ...passthrough features]
+        - Input tensor layout for anti-directed edges: [direction, formula_0, ..., formula_L-1, ...passthrough features]
+
+    Methods to implement:
+        - embed_formula_component
+        - embed_dbe_component
+        - get_output_dim
     """
     def __init__(self,
                  formula_length: int,
@@ -102,14 +114,14 @@ class BaseFeaturizer(nn.Module):
     # --- Main forward pass ---
     def forward(self, features: torch.Tensor, feature_kind: Literal["node", "edge_undirected", "edge_antidirected"]) -> torch.Tensor:
         """
-        Processes the raw feature tensor and returns the concatenated embedded features.
-        Any features beyond those explicitly processed by 'feature_kind' will be appended raw at the end.
+        Featurizes input features for graph neural networks.
+
         Args:
-            features: Raw feature tensor of shape (num_items, num_raw_features).
-            feature_kind: Specifies the type of features being processed.
+            features (torch.Tensor): Raw feature tensor of shape (num_items, num_raw_features).
+            feature_kind (str): Type of features ("node", "edge_undirected", "edge_antidirected").
+
         Returns:
-            Concatenated embedded features tensor. The dimension of this tensor might be larger
-            than what `get_output_dim` reports if there are passthrough features.
+            torch.Tensor: Embedded features suitable for GNN input.
         """
         if features.ndim != 2:
             raise ValueError(f"Input features must be 2D (num_items, num_raw_features), got shape {features.shape}")
@@ -173,8 +185,13 @@ class BaseFeaturizer(nn.Module):
 
     def get_output_dim(self, feature_kind: Literal["node", "edge_undirected", "edge_antidirected"]) -> int:
         """
-        Calculates the total dimension of the concatenated embedded features.
-        This must be implemented by subclasses based on their specific embedding strategies.
+        Returns the output dimension of the featurized tensor for the given feature kind.
+
+        Args:
+            feature_kind: "node", "edge_undirected", or "edge_antidirected".
+
+        Returns:
+            int: Output dimension.
         """
         raise NotImplementedError
 
@@ -437,20 +454,39 @@ class RBFFeaturizer(BaseFeaturizer):
 
 
 def get_graph_featurizer(
-    featurizer_type: str,
+    featurizer_type: Literal[
+        "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos"
+    ],
     formula_length: int,
     norm_vec_formula_elements: torch.Tensor,
     max_dbe_val: torch.Tensor,
-    # Specific params for different featurizers
     component_embedding_dim: Optional[int] = 32, 
-    direction_embedding_dim: Optional[int] = 2, # Renamed
+    direction_embedding_dim: Optional[int] = 2,
     num_fourier_frequencies: Optional[int] = 4,    
-    fourier_variant: Optional[str] = "concat_cos_sin", 
+    fourier_variant: Optional[Literal[
+        "concat_cos_sin", "sines", "cos", "abs_sines", "pos_cos"
+    ]] = "concat_cos_sin", 
     num_rbf_kernels: Optional[int] = 16,           
     **kwargs 
 ) -> BaseFeaturizer:
     """
-    Factory function to create graph featurizers.
+    Factory function to create a graph featurizer.
+
+    Args:
+        featurizer_type: Type of featurizer. Options:
+            "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos".
+        formula_length: Number of formula elements.
+        norm_vec_formula_elements: Max values for each formula element.
+        max_dbe_val: Max DBE value.
+        component_embedding_dim: Embedding dim for learned featurizer.
+        direction_embedding_dim: Embedding dim for direction.
+        num_fourier_frequencies: Number of Fourier frequencies.
+        fourier_variant: Fourier variant. Options:
+            "concat_cos_sin", "sines", "cos", "abs_sines", "pos_cos".
+        num_rbf_kernels: Number of RBF kernels.
+
+    Returns:
+        BaseFeaturizer: Instantiated featurizer.
     """
     featurizer_map = {
         "onehot": OneHotFeaturizer,
@@ -504,27 +540,21 @@ def embed_features_for_pyg(
     feature_kind: Literal["node", "edge_undirected", "edge_antidirected"]
 ) -> Optional[torch.Tensor]:
     """
-    Helper to apply a featurizer to raw features.
-    Returns raw_features if featurizer is None, or if raw_features is None.
+    Applies a featurizer to raw features for PyTorch Geometric.
+
+    Args:
+        raw_features: Raw input features.
+        featurizer: Featurizer instance.
+        feature_kind: Feature kind. Options: "node", "edge_undirected", "edge_antidirected".
+
+    Returns:
+        torch.Tensor: Embedded features.
     """
     if featurizer is None or raw_features is None:
         return raw_features
     return featurizer(raw_features, feature_kind=feature_kind)
 
-# Example of how create_embedded_data might look (highly conceptual)
-# def create_embedded_pyg_data(
-#     data: Union[Data, Batch],
-#     node_featurizer_instance: Optional[BaseFeaturizer] = None,
-#     edge_featurizer_instance: Optional[BaseFeaturizer] = None,
-#     # Assuming edge_feature_kind is known or can be derived (e.g. from config.graph_type)
-#     edge_feature_kind: Literal["edge_undirected", "edge_antidirected"] = "edge_antidirected" 
-# ) -> Union[Data, Batch]:
-#     new_data = data.clone()
-    
-#     if node_featurizer_instance is not None and hasattr(data, 'x') and data.x is not None:
-#         new_data.x = node_featurizer_instance(data.x, feature_kind="node")
-    
-#     if edge_featurizer_instance is not None and hasattr(data, 'edge_attr') and data.edge_attr is not None:
-#         new_data.edge_attr = edge_featurizer_instance(data.edge_attr, feature_kind=edge_feature_kind)
-    
-#     return new_data
+# Usage Example:
+# node_featurizer = get_graph_featurizer("onehot", formula_length, norm_vec, max_dbe)
+# embedded_x = node_featurizer(data.x, feature_kind="node")
+# input_dim = node_featurizer.get_output_dim("node")
