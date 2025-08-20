@@ -11,6 +11,7 @@ preview = ["pixi-build"]
 [dependencies]
 python = "3.12.*"
 polars = ">=1.32.0,<2"
+python-lmdb = ">=1.7.3,<2"
 # rdkit = ">=2024.0.0"
 # ms_utils = { path = "../MS_utils" }
 

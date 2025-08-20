@@ -7,8 +7,8 @@ from torch_geometric.transforms import AddLaplacianEigenvectorPE, AddRandomWalkP
 from time import time
 from numba import jit
 from typing import List, Iterable
-from ms_utils.rdkit.fingerprint import get_fp_polars, FingerprintParams
-from ms_utils.rdkit.mol import sanitize_smiles_polars
+from hrms_utils.rdkit.fingerprint import get_fp_polars, FingerprintParams
+from hrms_utils.rdkit.mol import sanitize_smiles_polars
 from MSEncoderConfig import MSEncoderConfig
 ####################################### graph creation ############################
 def get_graphs(
