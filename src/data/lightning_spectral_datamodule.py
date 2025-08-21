@@ -20,7 +20,7 @@ import uuid
 import torch
 
 
-DEBUG = True
+DEBUG = False
 if DEBUG:
     print("[SpectralLightningDataModule] Debug mode is ON, and we will run a shortened version, so DON'T use this in production. Verbose logging enabled.")
 class SpectralLightningDataModule(pl_lightning.LightningDataModule):
@@ -322,9 +322,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             self.datasets["train"],
             batch_size=batch_size or self.batch_size,
             shuffle=True,
-            num_workers=0,  # use >0 after confirming worker-safety
+            num_workers=4,  # use >0 after confirming worker-safety
+            prefetch_factor=4,  # prefetch batches to speed up training
             collate_fn=Batch.from_data_list,
-            persistent_workers=False,
+            persistent_workers=True,
         )
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] train_dataloader: returning dataloader — took {elapsed:.3f}s")
@@ -338,9 +339,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             self.datasets["val"],
             batch_size=batch_size or self.batch_size,
             shuffle=False,
-            num_workers=0,
+            num_workers=2,
+            prefetch_factor=4,
             collate_fn=Batch.from_data_list,
-            persistent_workers=False,
+            persistent_workers=True,
         )
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] val_dataloader: returning dataloader — took {elapsed:.3f}s")
@@ -354,9 +356,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             self.datasets["test"],
             batch_size=batch_size or self.batch_size,
             shuffle=False,
-            num_workers=0,
+            num_workers=2,
+            prefetch_factor=4,
             collate_fn=Batch.from_data_list,
-            persistent_workers=False,
+            persistent_workers=True,
         )
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] test_dataloader: returning dataloader — took {elapsed:.3f}s")
