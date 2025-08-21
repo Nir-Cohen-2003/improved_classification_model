@@ -5,10 +5,8 @@
   "depth": 2,
   "pooling": "TopK",
   "formula_length": 6,
-  "node_feature_dim": 8,
-  "edge_feature_dim": 7,
-  "use_node_featurizer": true,
+  "use_node_featurizer": false,
   "use_edge_featurizer": false,
   "graph_type": "undirected_tree",
-  "dropout": 0.1
+  "dropout": 0
 }

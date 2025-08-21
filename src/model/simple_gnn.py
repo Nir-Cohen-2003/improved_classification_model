@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch_geometric.nn as gnn
 from torch_geometric.data import Batch
 from .featurizers import get_graph_featurizer, NORM_VEC_FORMULA_ELEMENTS, MAX_DBE_VAL
-
+from ..config import ModelConfig
 class TransformerPool(nn.Module):
     def __init__(self, in_channels, num_heads=4, dim_feedforward=128, dropout_rate=0.1):
         super().__init__()
@@ -45,7 +45,7 @@ class TopKPool(nn.Module):
         return gnn.global_add_pool(x, batch)
 
 class SimpleGNNClassifier(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config:ModelConfig):
         super().__init__()
         node_feature_dim = config.node_feature_dim
         edge_feature_dim = config.edge_feature_dim
@@ -69,13 +69,11 @@ class SimpleGNNClassifier(nn.Module):
             processed_by_featurizer = formula_length + 1
             # If user provided a node_feature_dim in config, we will sanity-check it but
             # prefer the graph_builder convention of 4 passthrough dims.
-            raw_node_dim = getattr(config, "node_feature_dim", None)
-            if raw_node_dim is not None:
-                inferred_passthrough = max(0, raw_node_dim - processed_by_featurizer)
-                # Use the larger of inferred and expected to avoid undercounting passthroughs
-                passthrough_node = max(inferred_passthrough, expected_node_passthrough)
-            else:
-                passthrough_node = expected_node_passthrough
+            raw_node_dim = config.node_feature_dim
+            inferred_passthrough = max(0, raw_node_dim - processed_by_featurizer)
+            # Use the larger of inferred and expected to avoid undercounting passthroughs
+            passthrough_node = max(inferred_passthrough, expected_node_passthrough)
+
             node_feature_dim = self.node_featurizer.get_output_dim("node") + passthrough_node
         else:
              self.node_featurizer = None
@@ -111,7 +109,7 @@ class SimpleGNNClassifier(nn.Module):
             self.edge_kind = None
 
         # remember expected input dim to assert at runtime
-        self.expected_input_dim = node_feature_dim if config.use_node_featurizer else node_feature_dim
+        self.expected_input_dim = node_feature_dim
 
         # Convolution layers
         convs = []

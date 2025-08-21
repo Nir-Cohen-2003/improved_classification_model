@@ -30,17 +30,32 @@ class DataConfig:
 @dataclass
 class ModelConfig:
     conv_type: Literal["GCN", "GAT", "GIN", "Transformer"] = "GCN"
-    featurizer_type: str = "onehot"
-    hidden_dim: int = 128
-    depth: int = 3
+    featurizer_type: Literal["onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos"] = "pos-cos"
+    hidden_dim: int = 16
+    depth: int = 2
     pooling: Literal["TopK", "SAG", "Transformer"] = "TopK"
-    formula_length: int = 11
-    node_feature_dim: int = 13
-    edge_feature_dim: int = 12
-    use_node_featurizer: bool = True
+    formula_length: int = 6
+    node_feature_dim: int = -1
+    edge_feature_dim: int = -1
+    use_node_featurizer: bool = False
     use_edge_featurizer: bool = False
     graph_type: Literal["undirected_tree", "anti_directed_tree"] = "undirected_tree"
     dropout: float = 0.1
+    def __post_init__(self):
+        # Set node and edge feature dimensions based on formula_length and graph_type
+        self.node_feature_dim = self.formula_length + 5
+
+        if self.edge_feature_dim == -1:
+            if self.graph_type == "undirected_tree":
+                self.edge_feature_dim = self.formula_length   # Default for undirected_tree
+            elif self.graph_type == "anti_directed_tree":
+                self.edge_feature_dim = self.formula_length + 1 # Example for anti_directed_tree
+            else:
+                raise ValueError(f"Unknown graph_type: {self.graph_type}")
+
+        # Check for feature dimension mismatch
+        if self.node_feature_dim <= 0 or self.edge_feature_dim <= 0:
+            raise ValueError("Feature dimension mismatch before GNN layers: node_feature_dim and edge_feature_dim must be positive integers.")
 
 @dataclass
 class TrainingConfig:

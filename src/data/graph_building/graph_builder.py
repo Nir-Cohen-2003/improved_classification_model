@@ -130,9 +130,9 @@ def get_graphs(
 
         # determine expected per-edge length
         if graph_type == "undirected_tree":
-            per_edge_len = 2 + data_config.formula_length
+            per_edge_len = 2 + data_config.formula_length # 2 for indexes
         elif graph_type == "anti_directed_tree":
-            per_edge_len = 3 + data_config.formula_length
+            per_edge_len = 3 + data_config.formula_length # 2 for indexes, 1 for direction flag
         else:
             raise ValueError(f"Unknown graph_type: {graph_type}")
 
