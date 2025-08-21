@@ -34,6 +34,7 @@ class ModelConfig:
     hidden_dim: int = 128
     depth: int = 3
     pooling: Literal["TopK", "SAG", "Transformer"] = "TopK"
+    formula_length: int = 11
     node_feature_dim: int = 13
     edge_feature_dim: int = 12
     use_node_featurizer: bool = True
