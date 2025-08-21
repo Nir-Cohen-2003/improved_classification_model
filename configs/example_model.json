@@ -1,8 +1,8 @@
 {
-  "conv_type": "GCN",
+  "conv_type": "GraphSAGE",
   "featurizer_type": "pos-cos",
   "hidden_dim": 8,
-  "depth": 3,
+  "depth": 2,
   "pooling": "TopK",
   "formula_length": 6,
   "node_feature_dim": 8,

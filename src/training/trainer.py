@@ -279,8 +279,8 @@ def train_from_configs(
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
     """
     # ensure model has fields expected by model builder: copy necessary data fields
-    model_cfg.formula_length = getattr(data_cfg, "formula_length", getattr(model_cfg, "formula_length", None))
-    model_cfg.graph_type = getattr(data_cfg, "graph_type", getattr(model_cfg, "graph_type", None))
+    model_cfg.formula_length = data_cfg.formula_length
+    model_cfg.graph_type = data_cfg.graph_type
 
     dm = SpectralLightningDataModule(
         spectral_library_path=spectral_library,
@@ -294,7 +294,7 @@ def train_from_configs(
     dm.setup()
 
     # Read false-negative penalty from the training config (moved from model config).
-    penalty = getattr(training_cfg, "false_negative_penalty_factor", 1.0)
+    penalty = training_cfg.false_negative_penalty_factor
     class_weight = compute_class_weight_from_dataset(dm.datasets["train"], false_negative_penalty=penalty)
 
     model = build_gnn_from_config(model_cfg)
