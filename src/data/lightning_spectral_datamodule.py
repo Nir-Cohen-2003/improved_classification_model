@@ -12,6 +12,7 @@ from .dataset_splitting import split_by_given_column
 from .graph_building.graph_builder import get_graphs
 from time import perf_counter
 import os
+import gc
 from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 
 
@@ -93,57 +94,43 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' is empty, skipping.")
                 return
 
-            # auto compute workers and batch size
-            cpu_count = os.cpu_count() or 2
-            num_workers = max(1, cpu_count - 1)
-
-            # desired batch size = total_graphs / (num_workers * 3)
-            # enforce minimum batch size of 1000 (unless total rows < 1000)
-            computed_batch = max(1000, num_rows // (num_workers * 3)) if num_rows >= 1000 else num_rows
-            # never exceed n
-            batch_size = min(computed_batch, num_rows)
-
+            # fixed large batch size as requested
+            batch_size = min(200_000, num_rows)
             print(f"[SpectralLightningDataModule] prepare_data: Building graphs for split='{split_name}' (rows={num_rows}) "
-                  f"auto_batch_size={batch_size} workers={num_workers}")
+                  f"seq_batch_size={batch_size}")
 
             path_str = str(self.lmdb_paths[split_name])
             first_write = True
 
-            with ProcessPoolExecutor(max_workers=num_workers) as ex:
-                # submit a sliding window of tasks so we don't queue all batches at once
-                futures = {}
-                start_idx = 0
+            start_idx = 0
+            while start_idx < num_rows:
+                end = min(start_idx + batch_size, num_rows)
+                batch = split_df.slice(start_idx, end - start_idx)
+                try:
+                    graphs = get_graphs(batch, self.data_config, False)
+                except Exception as exc:
+                    print(f"[SpectralLightningDataModule] prepare_data: Error building graphs for "
+                          f"split={split_name} batch_start={start_idx}: {exc}")
+                    raise
 
-                # initial fill
-                while start_idx < num_rows and len(futures) < num_workers:
-                    batch = split_df.slice(start_idx, min(batch_size, num_rows - start_idx))
-                    fut = ex.submit(get_graphs, batch, self.data_config, False)
-                    futures[fut] = start_idx
-                    start_idx += batch_size
+                # write this batch to LMDB (append after the first write)
+                LMDBGraphDataset.from_graphs(graphs, path_str, append=not first_write)
+                print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
+                      f"wrote {len(graphs)} graphs (batch_start={start_idx}) to {path_str}")
+                first_write = False
 
-                while futures:
-                    done, _ = wait(futures.keys(), return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        batch_start = futures.pop(fut)
-                        try:
-                            graphs = fut.result()
-                        except Exception as exc:
-                            print(f"[SpectralLightningDataModule] prepare_data: Error building graphs for "
-                                  f"split={split_name} batch_start={batch_start}: {exc}")
-                            raise
+                # free memory for graphs and batch
+                try:
+                    del graphs
+                except Exception:
+                    pass
+                try:
+                    del batch
+                except Exception:
+                    pass
+                gc.collect()
 
-                        # write this batch to LMDB (append after the first write)
-                        LMDBGraphDataset.from_graphs(graphs, path_str, append=not first_write)
-                        print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
-                              f"wrote {len(graphs)} graphs (batch_start={batch_start}) to {path_str}")
-                        first_write = False
-
-                        # submit next batch to keep the window full
-                        if start_idx < num_rows:
-                            batch = split_df.slice(start_idx, min(batch_size, num_rows - start_idx))
-                            fut2 = ex.submit(get_graphs, batch, self.data_config, False)
-                            futures[fut2] = start_idx
-                            start_idx += batch_size
+                start_idx = end
 
             print(f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'")
 
