@@ -45,19 +45,36 @@ class TopKPool(nn.Module):
         return gnn.global_add_pool(x, batch)
 
 class SimpleGNNClassifier(nn.Module):
-    def __init__(self, config:ModelConfig):
+    def __init__(self, config: ModelConfig, norm_vec_formula_elements: torch.Tensor = None, max_dbe_val: torch.Tensor = None):
         super().__init__()
         node_feature_dim = config.node_feature_dim
         edge_feature_dim = config.edge_feature_dim
         formula_length = config.formula_length
+
+        # Use dataset-provided normalization vectors when available, otherwise fallback to hardcoded defaults
+        if norm_vec_formula_elements is None:
+            norm_vec_formula_elements = NORM_VEC_FORMULA_ELEMENTS[:formula_length]
+        else:
+            # accept list/np/torch -> torch tensor
+            if not isinstance(norm_vec_formula_elements, torch.Tensor):
+                norm_vec_formula_elements = torch.tensor(norm_vec_formula_elements, dtype=torch.float32)
+            norm_vec_formula_elements = norm_vec_formula_elements[:formula_length].float()
+
+        if max_dbe_val is None:
+            max_dbe_val = MAX_DBE_VAL
+        else:
+            if not isinstance(max_dbe_val, torch.Tensor):
+                max_dbe_val = torch.tensor([float(max_dbe_val)], dtype=torch.float32)
+            else:
+                max_dbe_val = max_dbe_val.clone().float().reshape(-1)[:1]
 
         # Featurizers
         if config.use_node_featurizer:
             self.node_featurizer = get_graph_featurizer(
                 featurizer_type=config.featurizer_type,
                 formula_length=formula_length,
-                norm_vec_formula_elements=NORM_VEC_FORMULA_ELEMENTS[:formula_length],
-                max_dbe_val=MAX_DBE_VAL
+                norm_vec_formula_elements=norm_vec_formula_elements,
+                max_dbe_val=max_dbe_val
             )
             # The graphs created by graph_builder append these passthrough node features:
             #  - intensity (1)
@@ -88,8 +105,8 @@ class SimpleGNNClassifier(nn.Module):
             self.edge_featurizer = get_graph_featurizer(
                 featurizer_type=config.featurizer_type,
                 formula_length=edge_formula_length,
-                norm_vec_formula_elements=NORM_VEC_FORMULA_ELEMENTS[:edge_formula_length],
-                max_dbe_val=MAX_DBE_VAL
+                norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_length],
+                max_dbe_val=max_dbe_val
             )
             # Edges produced by graph_builder include only formula components (undirected)
             # or direction + formula (anti-directed). There are no extra passthroughs in current builder.
@@ -193,5 +210,5 @@ class SimpleGNNClassifier(nn.Module):
         logits = self.classifier(x)
         return logits
 
-def build_gnn_from_config(config):
-    return SimpleGNNClassifier(config)
+def build_gnn_from_config(config, norm_vec_formula_elements: list | None = None, max_dbe_val: float | None = None):
+    return SimpleGNNClassifier(config, norm_vec_formula_elements=norm_vec_formula_elements, max_dbe_val=max_dbe_val)

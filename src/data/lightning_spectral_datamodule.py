@@ -139,7 +139,66 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         prep_elapsed = perf_counter() - t_prep
         print(f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s")
 
+        # --- NEW: compute featurizer metadata from prepared dataframe ---
+        try:
+            def compute_featurizer_meta(df: pl.DataFrame, formula_length: int):
+                """
+                Compute featurizer metadata using only the precursor 'Formula_array' (no fragment explosion).
+                Returns dict with formula_length, norm_vec_formula_elements, max_dbe_val, max_intensity.
+                """
+                # precursor max across Formula_array (no fragment usage)
+                prec_max = [0] * formula_length
+                try:
+                    # prefer vectorized polars max per position
+                    for i in range(formula_length):
+                        m = df.select(pl.col("Formula_array").arr.get(i).max()).to_series()[0]
+                        prec_max[i] = int(m) if m is not None else 0
+                except Exception:
+                    # fallback python-side
+                    for row in df["Formula_array"]:
+                        for i in range(min(len(row), formula_length)):
+                            prec_max[i] = max(prec_max[i], int(row[i]))
+
+                norm_vec = prec_max
+
+                # max DBE from precursor DBE only (no fragment DBE)
+                max_dbe = 0.0
+                try:
+                    m1 = df.select(pl.col("DBE").max()).to_series()[0]
+                    if m1 is not None:
+                        max_dbe = float(m1)
+                except Exception:
+                    for v in df["DBE"]:
+                        try:
+                            max_dbe = max(max_dbe, float(v))
+                        except Exception:
+                            continue
+
+                # intensities are normalized in pipeline; keep diagnostic default 1.0
+                max_intensity = 1.0
+
+                return {
+                    "formula_length": formula_length,
+                    "norm_vec_formula_elements": norm_vec,
+                    "max_dbe_val": float(max_dbe),
+                    "max_intensity": float(max_intensity)
+                }
+
+            featurizer_meta = compute_featurizer_meta(df, self.data_config.formula_length)
+            # save global featurizer metadata
+            with open(self.lmdb_dir / "featurizer_meta.json", "w") as fh:
+                json.dump(featurizer_meta, fh)
+            print(f"[SpectralLightningDataModule] prepare_data: Wrote featurizer metadata to {self.lmdb_dir / 'featurizer_meta.json'}")
+        except Exception as exc:
+            print(f"[SpectralLightningDataModule] prepare_data: Warning computing featurizer metadata: {exc}")
+            featurizer_meta = None
+        # --- END NEW ---
+
         df = self.add_annotation(df)
+        # Restrict negative-class examples to the numeric bounds observed in positive-class examples.
+        # This keeps negatives only if their precursor formula vectors and DBE lie within the min/max
+        # ranges computed from positive-class rows.
+        df = self.restrict_negatives_to_positive_bounds(df)
         #here save the dataframe as parquet
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
@@ -245,6 +304,18 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def setup(self, stage=None):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] setup: START (stage={stage})")
+        # load featurizer metadata if present
+        self.featurizer_meta = None
+        meta_path = self.lmdb_dir / "featurizer_meta.json"
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r") as fh:
+                    self.featurizer_meta = json.load(fh)
+                print(f"[SpectralLightningDataModule] setup: Loaded featurizer metadata from {meta_path}")
+            except Exception as exc:
+                print(f"[SpectralLightningDataModule] setup: Warning reading featurizer metadata: {exc}")
+                self.featurizer_meta = None
+
         for split in ["train", "val", "test"]:
             print(f"[SpectralLightningDataModule] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}")
             self.datasets[split] = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
@@ -384,3 +455,80 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] add_annotation: END — took {elapsed:.3f}s")
         return df
+
+    def restrict_negatives_to_positive_bounds(self, df: pl.DataFrame) -> pl.DataFrame:
+        """
+        Compute per-position min/max of 'Formula_array' and min/max 'DBE' across positive-class rows,
+        then filter the negative-class rows to only those whose Formula_array (per-position) and DBE
+        fall within those positive-class bounds. Returns a new dataframe containing all positive rows
+        plus the filtered negative rows.
+        """
+        t0 = perf_counter()
+        print("[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: START")
+
+        # create class_idx column using the same helper used elsewhere
+        def _get_class_idx(y):
+            try:
+                return self._class_idx_from_y(y)
+            except Exception:
+                return None
+
+        df = df.with_columns(pl.col("mol_annotation").apply(_get_class_idx).alias("class_idx"))
+
+        # determine number of classes and negative index (assume negatives are highest index: num_classes-1)
+        max_idx = df.select(pl.col("class_idx").max()).to_series()[0]
+        if max_idx is None:
+            print("[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: No class information found, skipping restriction.")
+            return df.drop("class_idx")
+
+        num_classes = int(max_idx) + 1
+        neg_idx = num_classes - 1
+
+        pos_df = df.filter(pl.col("class_idx") != neg_idx)
+        if pos_df.height == 0:
+            print("[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: No positive examples found, skipping restriction.")
+            return df.drop("class_idx")
+
+        formula_length = int(self.data_config.formula_length)
+
+        # compute per-position mins and maxes from positives
+        mins = []
+        maxs = []
+        for i in range(formula_length):
+            mi = pos_df.select(pl.col("Formula_array").arr.get(i).min()).to_series()[0]
+            ma = pos_df.select(pl.col("Formula_array").arr.get(i).max()).to_series()[0]
+            mins.append(float(mi) if mi is not None else 0.0)
+            maxs.append(float(ma) if ma is not None else 0.0)
+
+        # DBE bounds from positives
+        min_dbe = pos_df.select(pl.col("DBE").min()).to_series()[0]
+        max_dbe = pos_df.select(pl.col("DBE").max()).to_series()[0]
+        min_dbe = float(min_dbe) if min_dbe is not None else float("-inf")
+        max_dbe = float(max_dbe) if max_dbe is not None else float("inf")
+
+        print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: positive bounds formula_pos_min={mins} formula_pos_max={maxs} dbe_min={min_dbe} dbe_max={max_dbe}")
+
+        # function to test if a formula_array falls within per-position bounds
+        def _formula_within_bounds(arr):
+            try:
+                if arr is None:
+                    return False
+                for i in range(formula_length):
+                    v = float(arr[i]) if i < len(arr) else 0.0
+                    if v < mins[i] or v > maxs[i]:
+                        return False
+                return True
+            except Exception:
+                return False
+
+        # filter negatives: keep only negatives within bounds
+        neg_df = df.filter(pl.col("class_idx") == neg_idx)
+        neg_within = neg_df.filter(
+            pl.col("Formula_array").apply(_formula_within_bounds)
+            & pl.col("DBE").apply(lambda v: v is not None and (min_dbe <= float(v) <= max_dbe))
+        )
+
+        kept = pos_df.vstack(neg_within).drop("class_idx")
+        elapsed = perf_counter() - t0
+        print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END — kept rows={kept.height}, took {elapsed:.3f}s")
+        return kept
