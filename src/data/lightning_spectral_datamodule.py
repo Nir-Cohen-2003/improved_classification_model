@@ -1,14 +1,15 @@
 import polars as pl
 import lightning as pl_lightning
-from torch_geometric.data import Dataset
+from torch_geometric.data import Dataset, Batch
+from torch_geometric.loader import DataLoader as PyGDataLoader
 from pathlib import Path
 import rdkit.Chem as Chem
 import numpy as np
 from typing import Optional, Callable, Literal
-from .graph_dataloader import LMDBGraphDataset, LMDBGraphDataLoader
+from .graph_dataloader import LMDBGraphDataset
 from .data_preprocessing import prepare_spectral_library
 from .mol_annotation import is_amphetamine_polars
-from .dataset_splitting import split_by_given_column
+from .dataset_splitting import split_by_given_column_balanced_positives
 from .graph_building.graph_builder import get_graphs
 from time import perf_counter
 import os
@@ -33,8 +34,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         lmdb_dir: str = "data/lmdb_splits",
         classification_method: Literal["amphetamine"] = "amphetamine",
         force_rebuild: bool = False,
-        # graph_batch_size: int = 10000,          # REMOVED: now auto-computed
-        # num_workers: Optional[int] = None,      # REMOVED: now auto-computed
     ):
         super().__init__()
         self.spectral_library_path = Path(spectral_library_path)
@@ -118,7 +117,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         #here save the dataframe as parquet
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
-        train_df, val_df, test_df = split_by_given_column(
+        train_df, val_df, test_df = split_by_given_column_balanced_positives(
             df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
         )
         #here save the dataframes as parquet
@@ -194,7 +193,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] train_dataloader: requested batch_size={batch_size or self.batch_size}")
         # enable shuffling for training
-        dl = LMDBGraphDataLoader(self.datasets["train"], batch_size=batch_size or self.batch_size, shuffle=True)
+        dl = PyGDataLoader(
+            self.datasets["train"],
+            batch_size=batch_size or self.batch_size,
+            shuffle=True,
+            num_workers=0,  # use >0 after confirming worker-safety
+            collate_fn=Batch.from_data_list,
+            persistent_workers=False,
+        )
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] train_dataloader: returning dataloader — took {elapsed:.3f}s")
         return dl
@@ -203,7 +209,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] val_dataloader: requested batch_size={batch_size or self.batch_size}")
         # do NOT shuffle validation dataloader (recommended)
-        dl = LMDBGraphDataLoader(self.datasets["val"], batch_size=batch_size or self.batch_size, shuffle=False)
+        dl = PyGDataLoader(
+            self.datasets["val"],
+            batch_size=batch_size or self.batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=Batch.from_data_list,
+            persistent_workers=False,
+        )
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] val_dataloader: returning dataloader — took {elapsed:.3f}s")
         return dl
@@ -212,7 +225,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] test_dataloader: requested batch_size={batch_size or self.batch_size}")
         # do NOT shuffle test dataloader (recommended)
-        dl = LMDBGraphDataLoader(self.datasets["test"], batch_size=batch_size or self.batch_size, shuffle=False)
+        dl = PyGDataLoader(
+            self.datasets["test"],
+            batch_size=batch_size or self.batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=Batch.from_data_list,
+            persistent_workers=False,
+        )
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] test_dataloader: returning dataloader — took {elapsed:.3f}s")
         return dl

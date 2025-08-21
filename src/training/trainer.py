@@ -1,5 +1,12 @@
 import argparse
 import torch
+# Enable Tensor Core mixed-precision matmul for better throughput.
+# Choose "medium" (safer) or "high" (faster, less precise).
+try:
+    torch.set_float32_matmul_precision("medium")  # or "high"
+except Exception:
+    # older PyTorch / unsupported backends will raise — ignore safely
+    pass
 import torch.nn as nn
 import numpy as np
 from pathlib import Path

@@ -6,23 +6,52 @@ from torch_geometric.loader import DataLoader
 
 class LMDBGraphDataset(Dataset):
     """
-    Stores PyG graphs in LMDB. Supports appending and reading.
+    Stores PyG graphs in LMDB. Opens LMDB environment lazily per process to avoid
+    inheriting C-level handles across multiprocessing forks (common cause of segfaults).
     """
     def __init__(self, lmdb_path, readonly=True):
         super().__init__()
-        self.env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, readonly=readonly, lock=not readonly)
-        with self.env.begin() as txn:
+        # keep path/flags for lazy open; do NOT keep env handle across process boundaries
+        self.lmdb_path = lmdb_path
+        self.readonly = readonly
+        self.env = None  # will be opened lazily in the current process
+        # read length once (open temporary env and close immediately)
+        tmp_env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, readonly=readonly, lock=not readonly)
+        with tmp_env.begin() as txn:
             length_bytes = txn.get(b'__len__')
             self.length = pickle.loads(length_bytes) if length_bytes else 0
+        tmp_env.close()
+
+    def _ensure_env(self):
+        if self.env is None:
+            # open env for the current process / worker
+            self.env = lmdb.open(self.lmdb_path, map_size=2**40, subdir=False, readonly=self.readonly, lock=not self.readonly)
 
     def __len__(self):
         return self.length
 
     def __getitem__(self, idx):
+        # ensure env is opened in this process (worker or main)
+        self._ensure_env()
         with self.env.begin() as txn:
             graph_bytes = txn.get(str(idx).encode())
+            if graph_bytes is None:
+                raise IndexError(f"Index {idx} out of range")
             graph = pickle.loads(graph_bytes)
             return graph
+
+    def __getstate__(self):
+        """
+        Remove non-picklable / process-local handles when the dataset is pickled
+        (e.g. when DataLoader spawns worker processes). Workers will reopen env.
+        """
+        state = self.__dict__.copy()
+        state["env"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.env = None
 
     @staticmethod
     def from_graphs(graphs, lmdb_path, append=False):
@@ -44,7 +73,7 @@ class LMDBGraphDataLoader(DataLoader):
     """
     PyG DataLoader for LMDBGraphDataset.
     """
-    def __init__(self, dataset, batch_size=32, shuffle=True, num_workers=4, prefetch_factor=2, persistent_workers=True):
+    def __init__(self, dataset, batch_size=32, shuffle=True, num_workers=1, prefetch_factor=2, persistent_workers=False):
         super().__init__(
             dataset,
             batch_size=batch_size,
@@ -52,13 +81,8 @@ class LMDBGraphDataLoader(DataLoader):
             num_workers=num_workers,
             prefetch_factor=prefetch_factor,
             persistent_workers=persistent_workers,
-            collate_fn=self.collate_graphs
+            # no collate_fn needed — PyG DataLoader defaults to Batch.from_data_list
         )
-
-    @staticmethod
-    def collate_graphs(batch):
-        # Use PyG's Batch.from_data_list for batching
-        return Batch.from_data_list(batch)
 
 if __name__ == "__main__":
     # Example usage
