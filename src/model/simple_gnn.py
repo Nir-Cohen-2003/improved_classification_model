@@ -57,10 +57,27 @@ class SimpleGNNClassifier(nn.Module):
                 norm_vec_formula_elements=NORM_VEC_FORMULA_ELEMENTS[:formula_length],
                 max_dbe_val=MAX_DBE_VAL
             )
-            node_feature_dim = self.node_featurizer.get_output_dim("node")
+            # The graphs created by graph_builder append these passthrough node features:
+            #  - intensity (1)
+            #  - energy (1)
+            #  - ion_mode one-hot (2)
+            # So expect 4 passthrough dims beyond formula_length + DBE.
+            expected_node_passthrough = 4
+            # Featurizer explicitly processes formula_length (formula) + 1 (DBE).
+            processed_by_featurizer = formula_length + 1
+            # If user provided a node_feature_dim in config, we will sanity-check it but
+            # prefer the graph_builder convention of 4 passthrough dims.
+            raw_node_dim = getattr(config, "node_feature_dim", None)
+            if raw_node_dim is not None:
+                inferred_passthrough = max(0, raw_node_dim - processed_by_featurizer)
+                # Use the larger of inferred and expected to avoid undercounting passthroughs
+                passthrough_node = max(inferred_passthrough, expected_node_passthrough)
+            else:
+                passthrough_node = expected_node_passthrough
+            node_feature_dim = self.node_featurizer.get_output_dim("node") + passthrough_node
         else:
-            self.node_featurizer = None
-
+             self.node_featurizer = None
+ 
         if config.use_edge_featurizer and edge_feature_dim > 0:
             if config.graph_type == "undirected_tree":
                 edge_formula_length = edge_feature_dim
@@ -74,11 +91,25 @@ class SimpleGNNClassifier(nn.Module):
                 norm_vec_formula_elements=NORM_VEC_FORMULA_ELEMENTS[:edge_formula_length],
                 max_dbe_val=MAX_DBE_VAL
             )
-            edge_feature_dim = self.edge_featurizer.get_output_dim(edge_kind)
+            # Edges produced by graph_builder include only formula components (undirected)
+            # or direction + formula (anti-directed). There are no extra passthroughs in current builder.
+            raw_edge_dim = getattr(config, "edge_feature_dim", None)
+            if raw_edge_dim is not None:
+                if edge_kind == "edge_undirected":
+                    processed_by_edge_featurizer = edge_formula_length
+                else:
+                    processed_by_edge_featurizer = 1 + edge_formula_length
+                passthrough_edge = max(0, raw_edge_dim - processed_by_edge_featurizer)
+            else:
+                passthrough_edge = 0
+            edge_feature_dim = self.edge_featurizer.get_output_dim(edge_kind) + passthrough_edge
             self.edge_kind = edge_kind
         else:
             self.edge_featurizer = None
             self.edge_kind = None
+
+        # remember expected input dim to assert at runtime
+        self.expected_input_dim = node_feature_dim if config.use_node_featurizer else node_feature_dim
 
         # Convolution layers
         convs = []
@@ -134,6 +165,17 @@ class SimpleGNNClassifier(nn.Module):
             x = self.node_featurizer(x, feature_kind="node")
         if self.edge_featurizer is not None and edge_attr is not None:
             edge_attr = self.edge_featurizer(edge_attr, feature_kind=self.edge_kind)
+
+        # Runtime sanity check: surface any remaining dim mismatches early with a helpful message
+        if x.ndim == 2 and hasattr(self, "expected_input_dim"):
+            if x.shape[1] != self.expected_input_dim:
+                raise RuntimeError(
+                    f"Feature dimension mismatch before GNN layers: featurized node dim = {x.shape[1]}, "
+                    f"but model expected {self.expected_input_dim}. "
+                    f"Check that graph_builder node feature layout (formula, DBE, intensity, energy, ion-mode) "
+                    f"matches the featurizer/config. If your dataset uses different passthroughs, set "
+                    f"config.node_feature_dim accordingly."
+                )
 
         # GNN layers
         for conv, norm in zip(self.convs, self.norms):

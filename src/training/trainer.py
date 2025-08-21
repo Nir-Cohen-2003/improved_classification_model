@@ -1,6 +1,7 @@
 import argparse
 import torch
 import torch.nn as nn
+import numpy as np
 from pathlib import Path
 import lightning as pl
 from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor
@@ -32,9 +33,35 @@ class GNNLitModule(pl.LightningModule):
     def forward(self, batch):
         return self.model(batch)
 
+    def _prepare_target_indices(self, y):
+        """
+        Accept y that may be:
+         - scalar class indices (shape (N,) or (,))
+         - one-hot / probability vectors (shape (N, C) or (C,))
+        Return a 1D LongTensor of class indices.
+        Assumes the last index corresponds to the "negative" class when vectors are used.
+        """
+        if isinstance(y, torch.Tensor):
+            if y.dim() == 0:
+                return y.view(-1).long()
+            if y.dim() == 1:
+                return y.view(-1).long()
+            # multi-dim: treat last dimension as class probabilities / one-hot
+            return torch.argmax(y, dim=-1).view(-1).long()
+        else:
+            # numpy array / list / other
+            arr = np.array(y)
+            if arr.ndim == 0:
+                return torch.tensor([int(arr)], dtype=torch.long)
+            if arr.ndim == 1:
+                return torch.tensor(arr, dtype=torch.long).view(-1)
+            # multi-dim: argmax along last axis
+            idxs = np.argmax(arr, axis=-1)
+            return torch.tensor(idxs, dtype=torch.long).view(-1)
+
     def training_step(self, batch, batch_idx):
         logits = self(batch)
-        y = batch.y.view(-1).long()
+        y = self._prepare_target_indices(batch.y)
         loss = self._get_loss()(logits, y)
         preds = torch.argmax(logits, dim=1)
         acc = (preds == y).float().mean()
@@ -44,7 +71,7 @@ class GNNLitModule(pl.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         logits = self(batch)
-        y = batch.y.view(-1).long()
+        y = self._prepare_target_indices(batch.y)
         loss = self._get_loss()(logits, y)
         preds = torch.argmax(logits, dim=1)
         acc = (preds == y).float().mean()
@@ -53,7 +80,7 @@ class GNNLitModule(pl.LightningModule):
 
     def test_step(self, batch, batch_idx):
         logits = self(batch)
-        y = batch.y.view(-1).long()
+        y = self._prepare_target_indices(batch.y)
         loss = self._get_loss()(logits, y)
         preds = torch.argmax(logits, dim=1)
         acc = (preds == y).float().mean()
@@ -78,11 +105,14 @@ class GNNLitModule(pl.LightningModule):
 def compute_class_weight_from_dataset(dataset, false_negative_penalty: float = 1.0):
     """
     Compute class weights suitable for nn.CrossEntropyLoss.
-    Assumes label values are integers 0 (negative / non-amphetamine) and 1 (positive / amphetamine).
-    Returns tensor [weight_for_class_0, weight_for_class_1].
+    Handles scalar labels (class indices) and vector labels (one-hot/probabilities).
+    Assumes that when labels are vectors the last index corresponds to the "negative" class.
+    Returns a tensor of shape (num_classes,) with dtype float32.
     """
-    pos = 0
-    neg = 0
+    counts = {}
+    max_idx = -1
+    total = 0
+
     for i in range(len(dataset)):
         data = dataset[i]
         y = None
@@ -92,31 +122,80 @@ def compute_class_weight_from_dataset(dataset, false_negative_penalty: float = 1
                 break
         if y is None:
             raise RuntimeError("Could not find label attribute in dataset items.")
+
+        # determine class index for this item
         try:
-            yi = int(y.item()) if hasattr(y, "item") else int(y)
+            if hasattr(y, "dim") and getattr(y, "dim")() > 0:
+                # tensor with dimension > 0
+                if y.dim() == 1:
+                    # 1D: could be scalar-per-sample list, treat as index per element
+                    # but here treat as a vector -> argmax over classes
+                    class_idx = int(torch.argmax(y).item()) if y.numel() > 1 else int(y.view(-1).long().item())
+                else:
+                    class_idx = int(torch.argmax(y, dim=-1).item())
+            else:
+                # numpy array / scalar-like or 0-dim tensor
+                arr = np.array(y)
+                if arr.ndim == 0:
+                    class_idx = int(arr)
+                elif arr.ndim == 1:
+                    if arr.size == 1:
+                        class_idx = int(arr.item())
+                    else:
+                        class_idx = int(np.argmax(arr))
+                else:
+                    class_idx = int(np.argmax(arr, axis=-1))
         except Exception:
-            yi = int(y)
-        if yi == 1:
-            pos += 1
-        else:
-            neg += 1
+            # fallback: try to coerce to int
+            try:
+                class_idx = int(y.item()) if hasattr(y, "item") else int(y)
+            except Exception:
+                # can't interpret label -> skip
+                continue
 
-    pos = max(pos, 0)
-    neg = max(neg, 0)
+        counts[class_idx] = counts.get(class_idx, 0) + 1
+        max_idx = max(max_idx, class_idx)
+        total += 1
 
-    # safe fallbacks
-    if pos == 0 and neg == 0:
+    if total == 0:
         return torch.tensor([1.0, 1.0], dtype=torch.float32)
-    if pos == 0:
-        # no positives: avoid zero division — penalize positives heavily
-        return torch.tensor([1.0, float(10.0 * false_negative_penalty)], dtype=torch.float32)
-    if neg == 0:
-        return torch.tensor([float(10.0), 1.0], dtype=torch.float32)
 
-    # inverse frequency for positive class, scaled by false_negative_penalty
-    w_pos = (neg / pos) * float(false_negative_penalty)
-    w_neg = 1.0
-    return torch.tensor([w_neg, float(w_pos)], dtype=torch.float32)
+    num_classes = max_idx + 1
+
+    # build counts array
+    count_arr = np.zeros(num_classes, dtype=np.float64)
+    for idx, c in counts.items():
+        if 0 <= idx < num_classes:
+            count_arr[idx] = c
+
+    # if only one class seen, provide a safe default
+    if num_classes == 1:
+        return torch.tensor([1.0], dtype=torch.float32)
+
+    # assume last index is the negative class
+    neg_idx = num_classes - 1
+    neg_count = count_arr[neg_idx]
+
+    weights = np.ones(num_classes, dtype=np.float32)
+
+    eps = 1e-6
+    if neg_count <= 0:
+        # no negatives observed: penalize positives heavily
+        for c in range(num_classes - 1):
+            weights[c] = float(10.0 * false_negative_penalty)
+        weights[neg_idx] = 1.0
+        return torch.tensor(weights, dtype=torch.float32)
+
+    # for positive classes (all except last) use inverse-frequency scaled by false_negative_penalty
+    for c in range(num_classes - 1):
+        if count_arr[c] <= 0:
+            weights[c] = float(10.0 * false_negative_penalty)
+        else:
+            weights[c] = float((neg_count / (count_arr[c] + eps)) * false_negative_penalty)
+
+    # keep negative class weight as 1.0 (baseline)
+    weights[neg_idx] = 1.0
+    return torch.tensor(weights, dtype=torch.float32)
 
 def train_from_configs(
     data_cfg: DataConfig,
