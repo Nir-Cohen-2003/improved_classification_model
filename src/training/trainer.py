@@ -267,6 +267,72 @@ def compute_class_weight_from_dataset(dataset, false_negative_penalty: float = 1
     weights[neg_idx] = 1.0
     return torch.tensor(weights, dtype=torch.float32)
 
+def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1.0):
+    """
+    Compute class weights from metadata written by the datamodule (meta contains 'counts' or explicit fields).
+    """
+    if not meta:
+        return torch.tensor([1.0, 1.0], dtype=torch.float32)
+
+    counts = meta.get("counts", {})
+    # counts keys might be strings; normalize to ints
+    norm_counts = {}
+    max_idx = -1
+    total = meta.get("total", None)
+    if isinstance(counts, dict) and counts:
+        for k, v in counts.items():
+            try:
+                ik = int(k)
+            except Exception:
+                continue
+            norm_counts[ik] = int(v)
+            max_idx = max(max_idx, ik)
+    # If meta provides num_classes or neg_count directly, use those
+    if max_idx == -1:
+        num_classes = meta.get("num_classes")
+        if num_classes is None:
+            # fallback: assume binary with last index = 1
+            num_classes = 2
+        max_idx = num_classes - 1
+
+    num_classes = meta.get("num_classes", max_idx + 1)
+    neg_idx = num_classes - 1
+
+    # build count array
+    count_arr = np.zeros(num_classes, dtype=np.float64)
+    for idx, c in norm_counts.items():
+        if 0 <= idx < num_classes:
+            count_arr[idx] = c
+
+    # if total not provided, sum counts
+    if total is None:
+        total = int(count_arr.sum())
+
+    # safe defaults
+    if total == 0:
+        return torch.tensor([1.0] * max(2, num_classes), dtype=torch.float32)
+
+    neg_count = meta.get("neg_count", None)
+    if neg_count is None:
+        neg_count = int(count_arr[neg_idx]) if 0 <= neg_idx < len(count_arr) else 0
+
+    weights = np.ones(num_classes, dtype=np.float32)
+    eps = 1e-6
+
+    if neg_count <= 0:
+        for c in range(num_classes - 1):
+            weights[c] = float(10.0 * false_negative_penalty)
+        weights[neg_idx] = 1.0
+        return torch.tensor(weights, dtype=torch.float32)
+
+    for c in range(num_classes - 1):
+        if count_arr[c] <= 0:
+            weights[c] = float(10.0 * false_negative_penalty)
+        else:
+            weights[c] = float((neg_count / (count_arr[c] + eps)) * false_negative_penalty)
+
+    weights[neg_idx] = 1.0
+    return torch.tensor(weights, dtype=torch.float32)
 def train_from_configs(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
@@ -295,7 +361,23 @@ def train_from_configs(
 
     # Read false-negative penalty from the training config (moved from model config).
     penalty = training_cfg.false_negative_penalty_factor
-    class_weight = compute_class_weight_from_dataset(dm.datasets["train"], false_negative_penalty=penalty)
+
+    # Prefer using datamodule-provided metadata to avoid rescanning the LMDB dataset.
+    class_weight = None
+    try:
+        train_meta = getattr(dm, "split_meta", {}).get("train")
+        if train_meta:
+            class_weight = compute_class_weight_from_meta(train_meta, false_negative_penalty=penalty)
+            print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
+        else:
+            # fallback to scanning dataset (slow)
+            class_weight = compute_class_weight_from_dataset(dm.datasets["train"], false_negative_penalty=penalty)
+            print("[train_from_configs] Datamodule metadata not available for train split; computed class weights by scanning dataset.")
+    except Exception as exc:
+        print(f"[train_from_configs] Warning computing class weights from metadata: {exc}; falling back to scanning dataset.")
+        class_weight = compute_class_weight_from_dataset(dm.datasets["train"], false_negative_penalty=penalty)
+    except Exception:
+        class_weight = None
 
     # attempt to get featurizer metadata from datamodule and pass to model builder
     norm_vec = None

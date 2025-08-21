@@ -49,6 +49,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.classification_method = classification_method
         self.force_rebuild = force_rebuild
 
+        # store per-split metadata loaded during setup (so trainers can reuse without rescanning)
+        self.split_meta: dict = {}
+
         # choose or create run directory (uuid'd) based on args fingerprint
         self._select_or_create_run_dir()
 
@@ -344,6 +347,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         print(f"[SpectralLightningDataModule] setup: split='{split}' - no labeled examples found (metadata).")
                     else:
                         print(f"[SpectralLightningDataModule] setup: split='{split}' total={total} positives={pos} negatives={neg} (loaded from metadata)")
+                    # store loaded metadata for external consumers (trainer, etc.)
+                    self.split_meta[split] = meta
                     meta_loaded = True
                 except Exception as exc:
                     print(f"[SpectralLightningDataModule] setup: Warning reading metadata for split='{split}': {exc} — falling back to scanning dataset.")
@@ -380,6 +385,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         neg_count = counts.get(neg_idx, 0)
                         pos_count = total - neg_count
                         print(f"[SpectralLightningDataModule] setup: split='{split}' total={total} positives={pos_count} negatives={neg_count} (neg_idx={neg_idx})")
+                    # store scanned metadata for external consumers
+                    self.split_meta[split] = {"counts": {str(k): v for k, v in counts.items()}, "total": total, "num_classes": (max_idx + 1) if max_idx >= 0 else 0, "neg_count": counts.get(neg_idx, 0) if max_idx >= 0 else 0, "pos_count": (total - counts.get(neg_idx, 0)) if max_idx >= 0 else total}
                 except Exception as exc:
                     print(f"[SpectralLightningDataModule] setup: Warning counting labels for split='{split}': {exc}")
         elapsed = perf_counter() - t0
