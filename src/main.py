@@ -1,0 +1,38 @@
+from pathlib import Path
+from .config import DataConfig, ModelConfig
+from .data.lightning_spectral_datamodule import SpectralLightningDataModule
+
+def main():
+    spectral_path = "/home/analytit_admin/dev/tidy_amphetamines/data/raw_data/NIST_hr_msms.parquet"
+    lmdb_dir = "/home/analytit_admin/dev/tidy_amphetamines/data/lmdb_splits"
+
+    data_config = DataConfig(batch_size=64)
+    model_config = ModelConfig()
+
+    dm = SpectralLightningDataModule(
+        spectral_library_path=spectral_path,
+        data_config=data_config,
+        graph_config=model_config,
+        batch_size=64,
+        lmdb_dir=lmdb_dir,
+        force_rebuild=False,  # set True to re-generate LMDBs
+    )
+
+    # Create LMDBs (if needed) and load datasets
+    dm.prepare_data()
+    dm.setup()
+
+    # Get a dataloader and inspect one batch
+    train_loader = dm.train_dataloader()
+    for i, batch in enumerate(train_loader):
+        print("Got batch:", type(batch))
+        # if batch supports len(), show number of graphs in the batch
+        try:
+            print("Batch size (len):", len(batch))
+        except Exception:
+            pass
+        if i >= 0:
+            break
+
+if __name__ == "__main__":
+    main()
