@@ -27,37 +27,38 @@ def is_amphetamine(smiles: str) -> np.typing.NDArray[np.float32]:
         return np.array([0.0, 1.0], dtype=np.float32)  # Not Amphetamine
 
 
-def is_amphetamine_polars(smiles_series: pl.Series, batch_size: int = 10000) -> pl.Series:
+def _is_amphetamine_batch(smiles_batch: List[str]) -> List[List[float]]:
+    RDLogger.DisableLog('rdApp.*')
+    amphetamine = Chem.MolFromSmarts('[NH,NH2][CH1]([CH3,CH2CH3])[CH2]c1ccccc1')
+    results: List[List[float]] = []
+    for s in smiles_batch:
+        try:
+            if s is None:
+                # preserve previous behavior of raising on None when called per-item;
+                # for batch processing treat None as not-amphetamine
+                results.append([0.0, 1.0])
+                continue
+            mol = Chem.MolFromSmiles(s)
+            if mol is None:
+                # invalid SMILES -> treat as not-amphetamine
+                results.append([0.0, 1.0])
+                continue
+            has_amphetamine = mol.HasSubstructMatch(amphetamine)
+            if has_amphetamine:
+                results.append([1.0, 0.0])
+            else:
+                results.append([0.0, 1.0])
+        except Exception as e:
+            # don't crash the whole pool for a single bad SMILES; log and mark as not-amphetamine
+            print(f"Error checking SMILES {s}: {e}")
+            results.append([0.0, 1.0])
+    return results
+
+def is_amphetamine_polars(smiles_series: pl.Series, batch_size: int = 1000) -> pl.Series:
     """
     Parallelized check for amphetamine substructure over a polars Series of SMILES.
     Returns a polars Series of lists [is_amphetamine, not_amphetamine] as float32.
     """
-    def _is_amphetamine_batch(smiles_batch: List[str]) -> List[List[float]]:
-        RDLogger.DisableLog('rdApp.*')
-        amphetamine = Chem.MolFromSmarts('[NH,NH2][CH1]([CH3,CH2CH3])[CH2]c1ccccc1')
-        results: List[List[float]] = []
-        for s in smiles_batch:
-            try:
-                if s is None:
-                    # preserve previous behavior of raising on None when called per-item;
-                    # for batch processing treat None as not-amphetamine
-                    results.append([0.0, 1.0])
-                    continue
-                mol = Chem.MolFromSmiles(s)
-                if mol is None:
-                    # invalid SMILES -> treat as not-amphetamine
-                    results.append([0.0, 1.0])
-                    continue
-                has_amphetamine = mol.HasSubstructMatch(amphetamine)
-                if has_amphetamine:
-                    results.append([1.0, 0.0])
-                else:
-                    results.append([0.0, 1.0])
-            except Exception as e:
-                # don't crash the whole pool for a single bad SMILES; log and mark as not-amphetamine
-                print(f"Error checking SMILES {s}: {e}")
-                results.append([0.0, 1.0])
-        return results
 
     # Ensure we iterate native Python values (polars Series is iterable)
     smiles_iterable = (x for x in smiles_series)

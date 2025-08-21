@@ -10,27 +10,34 @@ from .data_preprocessing import prepare_spectral_library
 from .mol_annotation import is_amphetamine_polars
 from .dataset_splitting import split_by_given_column
 from .graph_building.graph_builder import get_graphs
+from time import perf_counter
+import os
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+
+
+DEBUG = True
+if DEBUG:
+    print("[SpectralLightningDataModule] Debug mode is ON, and we will run a shortened version, so DON'T use this in production. Verbose logging enabled.")
 class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def __init__(
         self,
         spectral_library_path: str|Path,
         pubchem_path: str|Path,
         data_config,
-        graph_config,
-        split_column: str = "base_inchikey",
         test_fraction: float = 0.1,
         val_fraction: float = 0.1,
         batch_size: int = 32,
         lmdb_dir: str = "data/lmdb_splits",
         classification_method: Literal["amphetamine"] = "amphetamine",
         force_rebuild: bool = False,
+        # graph_batch_size: int = 10000,          # REMOVED: now auto-computed
+        # num_workers: Optional[int] = None,      # REMOVED: now auto-computed
     ):
         super().__init__()
         self.spectral_library_path = Path(spectral_library_path)
         self.pubchem_path = Path(pubchem_path)
         self.data_config = data_config
-        self.graph_config = graph_config
-        self.split_column = split_column
+        self.split_column = "base_inchikey"
         self.test_fraction = test_fraction
         self.val_fraction = val_fraction
         self.batch_size = batch_size
@@ -38,6 +45,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.classification_method = classification_method
         self.force_rebuild = force_rebuild
 
+        # worker / batch sizing will be computed automatically at runtime based on data size and CPUs
+        # (do not rely on fixed settings in constructor)
         self.lmdb_paths = {
             "train": self.lmdb_dir / "train.lmdb",
             "val": self.lmdb_dir / "val.lmdb",
@@ -45,45 +54,154 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         }
         self.datasets = {}
 
+        print(f"[SpectralLightningDataModule] __init__ completed — split_column={self.split_column}, "
+              f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}, force_rebuild={self.force_rebuild}")
+
     def prepare_data(self):
+        t0 = perf_counter()
+        print("[SpectralLightningDataModule] prepare_data: START")
         self.lmdb_dir.mkdir(exist_ok=True, parents=True)
         if all(p.exists() and not self.force_rebuild for p in self.lmdb_paths.values()):
-            print("LMDB files already exist, skipping graph generation.")
+            print("[SpectralLightningDataModule] prepare_data: LMDB files already exist, skipping graph generation.")
+            elapsed = perf_counter() - t0
+            print(f"[SpectralLightningDataModule] prepare_data: END (skipped) — took {elapsed:.3f}s")
             return
 
-        print("Loading and preparing spectral library...")
+        print("[SpectralLightningDataModule] prepare_data: Loading and preparing spectral library...")
+        t_prep = perf_counter()
         df = pl.read_parquet(self.spectral_library_path)
+
+        if DEBUG:
+            df = df.head(100000)  # Limit to 1000 rows for debugging
+            print(f"[SpectralLightningDataModule] prepare_data: Debug mode ON, using only {df.height} rows for testing.")
         df = prepare_spectral_library(spectral_library=df,pubchem=pl.scan_parquet(self.pubchem_path))
+        prep_elapsed = perf_counter() - t_prep
+        print(f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s")
+
         df = self.add_annotation(df)
-        print("Splitting data...")
+        print("[SpectralLightningDataModule] prepare_data: Splitting data...")
         train_df, val_df, test_df = split_by_given_column(
             df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
         )
 
-        print("Building graphs and saving to LMDB...")
+        print("[SpectralLightningDataModule] prepare_data: Building graphs and saving to LMDB (batched)...")
+
+        # Helper to submit get_graphs tasks in a controlled window and write results as they complete.
+        def process_split_batched(split_name: str, split_df: pl.DataFrame):
+            num_rows = len(split_df)
+            if num_rows == 0:
+                print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' is empty, skipping.")
+                return
+
+            # auto compute workers and batch size
+            cpu_count = os.cpu_count() or 2
+            num_workers = max(1, cpu_count - 1)
+
+            # desired batch size = total_graphs / (num_workers * 3)
+            # enforce minimum batch size of 1000 (unless total rows < 1000)
+            computed_batch = max(1000, num_rows // (num_workers * 3)) if num_rows >= 1000 else num_rows
+            # never exceed n
+            batch_size = min(computed_batch, num_rows)
+
+            print(f"[SpectralLightningDataModule] prepare_data: Building graphs for split='{split_name}' (rows={num_rows}) "
+                  f"auto_batch_size={batch_size} workers={num_workers}")
+
+            path_str = str(self.lmdb_paths[split_name])
+            first_write = True
+
+            with ProcessPoolExecutor(max_workers=num_workers) as ex:
+                # submit a sliding window of tasks so we don't queue all batches at once
+                futures = {}
+                start_idx = 0
+
+                # initial fill
+                while start_idx < num_rows and len(futures) < num_workers:
+                    batch = split_df.slice(start_idx, min(batch_size, num_rows - start_idx))
+                    fut = ex.submit(get_graphs, batch, self.data_config, False)
+                    futures[fut] = start_idx
+                    start_idx += batch_size
+
+                while futures:
+                    done, _ = wait(futures.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        batch_start = futures.pop(fut)
+                        try:
+                            graphs = fut.result()
+                        except Exception as exc:
+                            print(f"[SpectralLightningDataModule] prepare_data: Error building graphs for "
+                                  f"split={split_name} batch_start={batch_start}: {exc}")
+                            raise
+
+                        # write this batch to LMDB (append after the first write)
+                        LMDBGraphDataset.from_graphs(graphs, path_str, append=not first_write)
+                        print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
+                              f"wrote {len(graphs)} graphs (batch_start={batch_start}) to {path_str}")
+                        first_write = False
+
+                        # submit next batch to keep the window full
+                        if start_idx < num_rows:
+                            batch = split_df.slice(start_idx, min(batch_size, num_rows - start_idx))
+                            fut2 = ex.submit(get_graphs, batch, self.data_config, False)
+                            futures[fut2] = start_idx
+                            start_idx += batch_size
+
+            print(f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'")
+
         for split, split_df in zip(["train", "val", "test"], [train_df, val_df, test_df]):
-            graphs = get_graphs(split_df, self.graph_config, inference=False)
-            LMDBGraphDataset.from_graphs(graphs, str(self.lmdb_paths[split]), append=False)
-            print(f"Saved {len(graphs)} graphs to {self.lmdb_paths[split]}")
+            process_split_batched(split, split_df)
+
+        elapsed = perf_counter() - t0
+        print(f"[SpectralLightningDataModule] prepare_data: END — took {elapsed:.3f}s")
 
     def setup(self, stage=None):
+        t0 = perf_counter()
+        print(f"[SpectralLightningDataModule] setup: START (stage={stage})")
         for split in ["train", "val", "test"]:
+            print(f"[SpectralLightningDataModule] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}")
             self.datasets[split] = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
+        elapsed = perf_counter() - t0
+        print(f"[SpectralLightningDataModule] setup: END — took {elapsed:.3f}s")
 
     def train_dataloader(self, batch_size=None):
-        return LMDBGraphDataLoader(self.datasets["train"], batch_size=batch_size or self.batch_size)
+        t0 = perf_counter()
+        print(f"[SpectralLightningDataModule] train_dataloader: requested batch_size={batch_size or self.batch_size}")
+        dl = LMDBGraphDataLoader(self.datasets["train"], batch_size=batch_size or self.batch_size)
+        elapsed = perf_counter() - t0
+        print(f"[SpectralLightningDataModule] train_dataloader: returning dataloader — took {elapsed:.3f}s")
+        return dl
 
     def val_dataloader(self, batch_size=None):
-        return LMDBGraphDataLoader(self.datasets["val"], batch_size=batch_size or self.batch_size)
+        t0 = perf_counter()
+        print(f"[SpectralLightningDataModule] val_dataloader: requested batch_size={batch_size or self.batch_size}")
+        dl = LMDBGraphDataLoader(self.datasets["val"], batch_size=batch_size or self.batch_size)
+        elapsed = perf_counter() - t0
+        print(f"[SpectralLightningDataModule] val_dataloader: returning dataloader — took {elapsed:.3f}s")
+        return dl
 
     def test_dataloader(self, batch_size=None):
-        return LMDBGraphDataLoader(self.datasets["test"], batch_size=batch_size or self.batch_size)
+        t0 = perf_counter()
+        print(f"[SpectralLightningDataModule] test_dataloader: requested batch_size={batch_size or self.batch_size}")
+        dl = LMDBGraphDataLoader(self.datasets["test"], batch_size=batch_size or self.batch_size)
+        elapsed = perf_counter() - t0
+        print(f"[SpectralLightningDataModule] test_dataloader: returning dataloader — took {elapsed:.3f}s")
+        return dl
 
     def add_annotation(self, df: pl.DataFrame) -> pl.DataFrame:
+        t0 = perf_counter()
+        print(f"[SpectralLightningDataModule] add_annotation: START (method={self.classification_method})")
         match self.classification_method:
             case "amphetamine":
-                df = df.with_columns(pl.col('SMILES').map_batches(function=is_amphetamine_polars, return_dtype=pl.Array(inner=pl.Float32, shape=(2,)), is_elementwise=True).alias('mol_annotation'))
+                df = df.with_columns(
+                    pl.col('SMILES').map_batches(
+                        function=is_amphetamine_polars,
+                        return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
+                        is_elementwise=True
+                    ).over(pl.col('SMILES')).alias('mol_annotation')
+                )
+                print("[SpectralLightningDataModule] add_annotation: Applied 'amphetamine' annotation")
             case _:
                 raise ValueError(f"Unknown classification method: {self.classification_method}")
 
+        elapsed = perf_counter() - t0
+        print(f"[SpectralLightningDataModule] add_annotation: END — took {elapsed:.3f}s")
         return df

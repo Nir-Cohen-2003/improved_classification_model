@@ -9,15 +9,13 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     '''formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens'''
     print('preparing spectral_library data')
     print(f'initially {spectral_library.height=} rows')
-    spectral_library = label_mols(spectral_library,pubchem) # this is the CID from pubchem, and the base InChIKey
-    print(f'after adding cid, {spectral_library.unique(subset=['mol_label']).height=} unique labels') 
     spectral_library = filter_to_specs(spectral_library) # here you control the data you want to keep
     print(f'after filtering {spectral_library.height=} rows')
+    spectral_library = label_mols(spectral_library,pubchem) # this is the CID from pubchem, and the base InChIKey
+    print(f'after adding cid, {spectral_library.unique(subset=['mol_label']).height=} unique labels') 
     spectral_library = reduce_formula(spectral_library) # same here, making all halogens together is non trivial
     spectral_library = compute_DBE(spectral_library)
     spectral_library = normalize_intensity(spectral_library)
-    spectral_library = add_spectrum_entropy(spectral_library) # not really necessary, but fast enough.
-
 
     return spectral_library
 
@@ -26,8 +24,9 @@ def filter_to_specs(spectral_library: pl.DataFrame) -> pl.DataFrame:
         pl.col('num_clean_peaks').ge(3), #this ensures that there is the minimal information needed, maybe
         pl.col('Collision_energy_NCE').is_not_null(),
         pl.col('Instrument_type').eq('HCD') | pl.col('Instrument_type').str.contains('FT'),
-        pl.col('Precursor_type').eq('[M+H]+') | pl.col('Precursor_type').eq('[M+Na]+') | pl.col('Precursor_type').eq('[M-H]-'),
-        pl.col('SMILES').is_not_null(),
+        pl.col('Precursor_type').eq('[M+H]+'),
+        #| pl.col('Precursor_type').eq('[M+Na]+') | 
+        #| pl.col('Precursor_type').eq('[M-H]-'),
         pl.col('PrecursorMZ').cast(dtype=pl.Float64).le(900.0),
         # we focus on those with protonated precursors, and very few have Si, B or As, so we filter them out. as to Na and K, they don't appear as this is a protonated dataset.
         pl.col('Formula_array').arr.get(1).eq(0) & #B
