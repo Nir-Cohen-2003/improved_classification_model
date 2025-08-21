@@ -93,34 +93,44 @@ class GNNLitModule(pl.LightningModule):
 
     def training_step(self, batch, batch_idx):
         logits = self(batch)
-        y = self._prepare_target_indices(batch.y)
+        y = self._prepare_target_indices(batch.y).to(logits.device)
         loss = self._get_loss()(logits, y)
-        preds = torch.argmax(logits, dim=1)
-        acc = (preds == y).float().mean()
+
+        # compute binary-style precision/recall/F1/F3 treating last class as "negative"
+        precision, recall, f1, f3 = self._binary_metrics(logits, y)
+
         bs = self.batch_size
         self.log("train/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
-        self.log("train/acc", acc, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("train/precision", precision, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("train/recall", recall, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("train/f1", f1, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("train/f3", f3, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
         return loss
 
     def validation_step(self, batch, batch_idx):
         logits = self(batch)
-        y = self._prepare_target_indices(batch.y)
+        y = self._prepare_target_indices(batch.y).to(logits.device)
         loss = self._get_loss()(logits, y)
-        preds = torch.argmax(logits, dim=1)
-        acc = (preds == y).float().mean()
+        precision, recall, f1, f3 = self._binary_metrics(logits, y)
         bs = self.batch_size
         self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
-        self.log("val/acc", acc, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("val/precision", precision, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("val/recall", recall, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("val/f1", f1, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("val/f3", f3, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
 
     def test_step(self, batch, batch_idx):
         logits = self(batch)
-        y = self._prepare_target_indices(batch.y)
+        y = self._prepare_target_indices(batch.y).to(logits.device)
         loss = self._get_loss()(logits, y)
-        preds = torch.argmax(logits, dim=1)
-        acc = (preds == y).float().mean()
+        precision, recall, f1, f3 = self._binary_metrics(logits, y)
         bs = self.batch_size
         self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
-        self.log("test/acc", acc, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("test/precision", precision, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("test/recall", recall, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("test/f1", f1, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("test/f3", f3, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
+
 
     def configure_optimizers(self):
         cfg = self.training_config
@@ -136,7 +146,32 @@ class GNNLitModule(pl.LightningModule):
             scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=5, factor=0.5)
             return {"optimizer": opt, "lr_scheduler": {"scheduler": scheduler, "monitor": "val/loss"}}
         return opt
+    def _binary_metrics(self, logits: torch.Tensor, y: torch.Tensor):
+        """
+        Treat last class (num_classes-1) as the negative class.
+        Compute precision, recall, F1 and F3 for the binary task 'positive' vs 'negative'
+        where positive = (pred != neg_idx) and true positive = (y != neg_idx).
+        Returns plain Python floats (suitable for logging).
+        """
+        eps = 1e-8
+        num_classes = int(logits.size(1))
+        neg_idx = num_classes - 1
+        preds = torch.argmax(logits, dim=1)
 
+        preds_pos = (preds != neg_idx)
+        true_pos = (y != neg_idx)
+
+        TP = int(((preds_pos) & (true_pos)).sum().item())
+        FP = int(((preds_pos) & (~true_pos)).sum().item())
+        FN = int(((~preds_pos) & (true_pos)).sum().item())
+
+        precision = float(TP / (TP + FP + eps))
+        recall = float(TP / (TP + FN + eps))
+        f1 = float((2 * precision * recall) / (precision + recall + eps))
+        beta = 3.0
+        f3 = float(((1 + beta ** 2) * precision * recall) / ((beta ** 2) * precision + recall + eps))
+
+        return precision, recall, f1, f3
 def compute_class_weight_from_dataset(dataset, false_negative_penalty: float = 1.0):
     """
     Compute class weights suitable for nn.CrossEntropyLoss.

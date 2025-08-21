@@ -17,9 +17,10 @@ import gc
 import hashlib
 import json
 import uuid
+import torch
 
 
-DEBUG = True
+DEBUG = False
 if DEBUG:
     print("[SpectralLightningDataModule] Debug mode is ON, and we will run a shortened version, so DON'T use this in production. Verbose logging enabled.")
 class SpectralLightningDataModule(pl_lightning.LightningDataModule):
@@ -186,6 +187,57 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         for split in ["train", "val", "test"]:
             print(f"[SpectralLightningDataModule] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}")
             self.datasets[split] = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
+
+            # --- new: count positive / negative graphs in the loaded split ---
+            try:
+                counts = {}
+                max_idx = -1
+                total = 0
+                ds = self.datasets[split]
+                for i in range(len(ds)):
+                    item = ds[i]
+                    y = None
+                    for attr in ("y", "label", "labels", "target"):
+                        if hasattr(item, attr):
+                            y = getattr(item, attr)
+                            break
+                    if y is None:
+                        continue
+                    # determine class index (robust to tensors / numpy / lists)
+                    try:
+                        if hasattr(y, "dim") and getattr(y, "dim")() > 0:
+                            if y.dim() == 1:
+                                class_idx = int(torch.argmax(y).item()) if y.numel() > 1 else int(y.view(-1).long().item())
+                            else:
+                                class_idx = int(torch.argmax(y, dim=-1).item())
+                        else:
+                            arr = np.array(y)
+                            if arr.ndim == 0:
+                                class_idx = int(arr)
+                            elif arr.ndim == 1:
+                                class_idx = int(np.argmax(arr))
+                            else:
+                                class_idx = int(np.argmax(arr, axis=-1))
+                    except Exception:
+                        try:
+                            class_idx = int(y.item()) if hasattr(y, "item") else int(y)
+                        except Exception:
+                            continue
+
+                    counts[class_idx] = counts.get(class_idx, 0) + 1
+                    max_idx = max(max_idx, class_idx)
+                    total += 1
+
+                if total == 0:
+                    print(f"[SpectralLightningDataModule] setup: split='{split}' - no labeled examples found.")
+                else:
+                    num_classes = max_idx + 1
+                    neg_idx = num_classes - 1
+                    neg_count = counts.get(neg_idx, 0)
+                    pos_count = total - neg_count
+                    print(f"[SpectralLightningDataModule] setup: split='{split}' total={total} positives={pos_count} negatives={neg_count} (neg_idx={neg_idx})")
+            except Exception as exc:
+                print(f"[SpectralLightningDataModule] setup: Warning counting labels for split='{split}': {exc}")
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] setup: END — took {elapsed:.3f}s")
 
