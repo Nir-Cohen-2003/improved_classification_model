@@ -20,7 +20,7 @@ import uuid
 import torch
 
 
-DEBUG = False
+DEBUG = True
 if DEBUG:
     print("[SpectralLightningDataModule] Debug mode is ON, and we will run a shortened version, so DON'T use this in production. Verbose logging enabled.")
 class SpectralLightningDataModule(pl_lightning.LightningDataModule):
@@ -93,6 +93,31 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.lmdb_dir = new_dir
         print(f"[SpectralLightningDataModule] Created new run directory: {self.lmdb_dir}")
 
+    # helper to robustly extract class index from a label-like object
+    def _class_idx_from_y(self, y) -> Optional[int]:
+        try:
+            # torch tensors
+            if hasattr(y, "dim") and getattr(y, "dim")() > 0:
+                if y.dim() == 1:
+                    if y.numel() > 1:
+                        return int(torch.argmax(y).item())
+                    return int(y.view(-1).long().item())
+                else:
+                    return int(torch.argmax(y, dim=-1).item())
+
+            # numpy / lists / scalars
+            arr = np.array(y)
+            if arr.ndim == 0:
+                return int(arr)
+            if arr.ndim == 1:
+                return int(np.argmax(arr))
+            return int(np.argmax(arr, axis=-1))
+        except Exception:
+            try:
+                return int(y.item()) if hasattr(y, "item") else int(y)
+            except Exception:
+                return None
+
     def prepare_data(self):
         t0 = perf_counter()
         print("[SpectralLightningDataModule] prepare_data: START")
@@ -143,6 +168,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             path_str = str(self.lmdb_paths[split_name])
             first_write = True
 
+            # accumulate label counts across batches so we can save metadata and avoid rescanning LMDB
+            counts = {}
+            total = 0
+
             start_idx = 0
             while start_idx < num_rows:
                 end = min(start_idx + batch_size, num_rows)
@@ -153,6 +182,21 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     print(f"[SpectralLightningDataModule] prepare_data: Error building graphs for "
                           f"split={split_name} batch_start={start_idx}: {exc}")
                     raise
+
+                # update counts from returned graphs
+                for g in graphs:
+                    y = None
+                    for attr in ("y", "label", "labels", "target"):
+                        if hasattr(g, attr):
+                            y = getattr(g, attr)
+                            break
+                    if y is None:
+                        continue
+                    class_idx = self._class_idx_from_y(y)
+                    if class_idx is None:
+                        continue
+                    counts[class_idx] = counts.get(class_idx, 0) + 1
+                    total += 1
 
                 # write this batch to LMDB (append after the first write)
                 LMDBGraphDataset.from_graphs(graphs, path_str, append=not first_write)
@@ -175,6 +219,23 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
             print(f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'")
 
+            # write metadata for this split (counts, totals, computed positive/negative)
+            meta = {"counts": counts, "total": total}
+            if total > 0:
+                max_idx = max(counts.keys())
+                num_classes = max_idx + 1
+                neg_idx = num_classes - 1
+                neg_count = counts.get(neg_idx, 0)
+                pos_count = total - neg_count
+                meta.update({"num_classes": num_classes, "neg_idx": neg_idx, "neg_count": neg_count, "pos_count": pos_count})
+            meta_path = self.lmdb_dir / f"{split_name}_meta.json"
+            try:
+                with open(meta_path, "w") as fh:
+                    json.dump(meta, fh)
+                print(f"[SpectralLightningDataModule] prepare_data: Wrote metadata for split='{split_name}' to {meta_path}")
+            except Exception as exc:
+                print(f"[SpectralLightningDataModule] prepare_data: Warning writing metadata for split='{split_name}': {exc}")
+
         for split, split_df in zip(["train", "val", "test"], [train_df, val_df, test_df]):
             process_split_batched(split, split_df)
 
@@ -188,56 +249,68 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(f"[SpectralLightningDataModule] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}")
             self.datasets[split] = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
 
-            # --- new: count positive / negative graphs in the loaded split ---
-            try:
-                counts = {}
-                max_idx = -1
-                total = 0
-                ds = self.datasets[split]
-                for i in range(len(ds)):
-                    item = ds[i]
-                    y = None
-                    for attr in ("y", "label", "labels", "target"):
-                        if hasattr(item, attr):
-                            y = getattr(item, attr)
-                            break
-                    if y is None:
-                        continue
-                    # determine class index (robust to tensors / numpy / lists)
-                    try:
-                        if hasattr(y, "dim") and getattr(y, "dim")() > 0:
-                            if y.dim() == 1:
-                                class_idx = int(torch.argmax(y).item()) if y.numel() > 1 else int(y.view(-1).long().item())
-                            else:
-                                class_idx = int(torch.argmax(y, dim=-1).item())
-                        else:
-                            arr = np.array(y)
-                            if arr.ndim == 0:
-                                class_idx = int(arr)
-                            elif arr.ndim == 1:
-                                class_idx = int(np.argmax(arr))
-                            else:
-                                class_idx = int(np.argmax(arr, axis=-1))
-                    except Exception:
-                        try:
-                            class_idx = int(y.item()) if hasattr(y, "item") else int(y)
-                        except Exception:
+            # try to load precomputed metadata (written during prepare_data) to avoid scanning LMDB
+            meta_path = self.lmdb_dir / f"{split}_meta.json"
+            meta_loaded = False
+            if meta_path.exists():
+                try:
+                    with open(meta_path, "r") as fh:
+                        meta = json.load(fh)
+                    total = meta.get("total", 0)
+                    pos = meta.get("pos_count")
+                    neg = meta.get("neg_count")
+                    if pos is None or neg is None:
+                        # fallback to compute pos/neg from counts if available
+                        counts = meta.get("counts", {})
+                        if counts:
+                            max_idx = max(int(k) for k in counts.keys())
+                            num_classes = max_idx + 1
+                            neg_idx = num_classes - 1
+                            # counts keys might be strings or ints
+                            neg = counts.get(str(neg_idx), counts.get(neg_idx, 0))
+                            pos = total - neg
+                    if total == 0:
+                        print(f"[SpectralLightningDataModule] setup: split='{split}' - no labeled examples found (metadata).")
+                    else:
+                        print(f"[SpectralLightningDataModule] setup: split='{split}' total={total} positives={pos} negatives={neg} (loaded from metadata)")
+                    meta_loaded = True
+                except Exception as exc:
+                    print(f"[SpectralLightningDataModule] setup: Warning reading metadata for split='{split}': {exc} — falling back to scanning dataset.")
+                    meta_loaded = False
+
+            # fallback: if metadata is absent or failed to load, scan dataset (slow)
+            if not meta_loaded:
+                try:
+                    counts = {}
+                    max_idx = -1
+                    total = 0
+                    ds = self.datasets[split]
+                    for i in range(len(ds)):
+                        item = ds[i]
+                        y = None
+                        for attr in ("y", "label", "labels", "target"):
+                            if hasattr(item, attr):
+                                y = getattr(item, attr)
+                                break
+                        if y is None:
                             continue
+                        class_idx = self._class_idx_from_y(y)
+                        if class_idx is None:
+                            continue
+                        counts[class_idx] = counts.get(class_idx, 0) + 1
+                        max_idx = max(max_idx, class_idx)
+                        total += 1
 
-                    counts[class_idx] = counts.get(class_idx, 0) + 1
-                    max_idx = max(max_idx, class_idx)
-                    total += 1
-
-                if total == 0:
-                    print(f"[SpectralLightningDataModule] setup: split='{split}' - no labeled examples found.")
-                else:
-                    num_classes = max_idx + 1
-                    neg_idx = num_classes - 1
-                    neg_count = counts.get(neg_idx, 0)
-                    pos_count = total - neg_count
-                    print(f"[SpectralLightningDataModule] setup: split='{split}' total={total} positives={pos_count} negatives={neg_count} (neg_idx={neg_idx})")
-            except Exception as exc:
-                print(f"[SpectralLightningDataModule] setup: Warning counting labels for split='{split}': {exc}")
+                    if total == 0:
+                        print(f"[SpectralLightningDataModule] setup: split='{split}' - no labeled examples found.")
+                    else:
+                        num_classes = max_idx + 1
+                        neg_idx = num_classes - 1
+                        neg_count = counts.get(neg_idx, 0)
+                        pos_count = total - neg_count
+                        print(f"[SpectralLightningDataModule] setup: split='{split}' total={total} positives={pos_count} negatives={neg_count} (neg_idx={neg_idx})")
+                except Exception as exc:
+                    print(f"[SpectralLightningDataModule] setup: Warning counting labels for split='{split}': {exc}")
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] setup: END — took {elapsed:.3f}s")
 

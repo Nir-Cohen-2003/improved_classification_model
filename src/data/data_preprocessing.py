@@ -16,8 +16,8 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     # assure there are no rows missing the mol_label
     spectral_library = spectral_library.filter(pl.col('mol_label').is_not_null())
     print(f'after removing missing mol_label, {spectral_library.height=} rows, should remain the sames')
-    spectral_library = reduce_formula(spectral_library) # same here, making all halogens together is non trivial
     spectral_library = compute_DBE(spectral_library)
+    spectral_library = reduce_formula_and_combine_halogens(spectral_library) # same here, making all halogens together is non trivial
     spectral_library = normalize_intensity(spectral_library)
 
     return spectral_library
@@ -44,16 +44,44 @@ def filter_to_specs(spectral_library: pl.DataFrame) -> pl.DataFrame:
 
 
 
-def reduce_formula(spectral_library:pl.DataFrame) ->  pl.DataFrame:
-    '''reduces the formula to a list of 11 elements, for H,C,N,O,F,Na,P,S,Cl,Br,I'''
+def reduce_formula_and_combine_halogens(spectral_library: pl.LazyFrame | pl.DataFrame) -> pl.LazyFrame| pl.DataFrame:
+    '''combines all halogens to x, in index 5, and keeps only H,C,N,O,S in the formula arrays, in postions 0-5.'''
+    spectral_library = spectral_library.filter( # note that this is in the formula, not the precursor formula. so removing Na doesn't remove sodiated spectra
+        pl.col('Formula_array').arr.get(1).eq(0) & #B
+        pl.col('Formula_array').arr.get(6).eq(0) & #Na
+        pl.col('Formula_array').arr.get(7).eq(0) & #Si
+        pl.col('Formula_array').arr.get(8).eq(0) & #P
+        pl.col('Formula_array').arr.get(11).eq(0) & # K
+        pl.col('Formula_array').arr.get(12).eq(0) # As
+    )
 
     spectral_library = spectral_library.with_columns(
-        pl.col('Formula_array').arr.to_list().list.gather([0,2,3,4,5,6,8,9,10,13,14]).list.to_array(width=11).alias('Formula_array'))
+        pl.col('Formula_array').arr.to_list().list.gather([5,10,13,14]).list.to_array(width=4).arr.sum().alias('Halogen_sum'),
+        pl.col('Formula_array').arr.to_list().list.gather([0,2,3,4,9]).alias('non_halogens'))
+    spectral_library = spectral_library.with_columns(
+        pl.col('non_halogens').list.concat(pl.col('Halogen_sum')).list.to_array(width=6).alias('new_formula_array'))
+    
+    spectral_library = spectral_library.drop('Formula_array','Halogen_sum','non_halogens')  
+    spectral_library = spectral_library.with_columns(pl.col('new_formula_array').alias('Formula_array'))
+    spectral_library = spectral_library.drop('new_formula_array')
 
     #this is for the fragments' formula arrays
     spectral_library = spectral_library.with_columns(
-        pl.col('clean_spectrum_formula_array').list.eval(pl.element().arr.to_list().list.gather([0,2,3,4,5,6,8,9,10,13,14]).list.to_array(width=11)).alias('clean_spectrum_formula_array') # H,C,N,O,F,Na,P,S,Cl,Br,I
+        pl.col('clean_spectrum_formula_array').list.eval(pl.element().arr.to_list().list.gather([5,10,13,14]).list.sum().cast(pl.List(pl.Int64))).alias('Halogen_sum'), # F,Cl,Br,I
+        pl.col('clean_spectrum_formula_array').list.eval(pl.element().arr.to_list().list.gather([0,2,3,4,9])).alias('non_halogens') # H,C,N,O,S
     )
+    spectral_library2 = spectral_library.select(['NIST_ID','non_halogens','Halogen_sum'])
+    spectral_library2 = (
+        spectral_library2.explode('non_halogens', 'Halogen_sum')
+        .with_columns(
+            new_clean_spectrum_formula_array=pl.concat_list([pl.col('non_halogens'), pl.col('Halogen_sum')])
+            ).group_by('NIST_ID').agg(
+                pl.col('new_clean_spectrum_formula_array').list.to_array(width=6).alias('new_clean_spectrum_formula_array')
+        ))
+
+    spectral_library = spectral_library.join(spectral_library2, on='NIST_ID', how='inner').drop('non_halogens','Halogen_sum','clean_spectrum_formula_array')
+    spectral_library = spectral_library.with_columns(pl.col('new_clean_spectrum_formula_array').alias('clean_spectrum_formula_array'))
+    spectral_library = spectral_library.drop('new_clean_spectrum_formula_array')
     return spectral_library
 
 def compute_DBE(spectral_library: pl.DataFrame) -> pl.DataFrame:

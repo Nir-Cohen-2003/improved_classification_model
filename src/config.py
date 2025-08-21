@@ -3,12 +3,12 @@ from typing import Literal, Optional
 from hrms_utils.rdkit import FingerprintParams
 @dataclass
 class DataConfig:
-    formula_length: int = 11
+    formula_length: int = 6
     graph_type: Literal["undirected_tree", "anti_directed_tree"] = "undirected_tree"
     positional_encoding_type: Optional[str] = None
     positional_encoding_dim: Optional[int] = None
     batch_size: int = 32
-    num_edge_features: int = 12  # Added for graph builder
+    num_edge_features: int = 7  # Added for graph builder
     mol_annotation: Literal["fingerprint", "amphetamine"] = "amphetamine"
     # Optional fingerprint params; can be provided as a FingerprintParams instance or as a dict
     fingerprint_params: Optional[FingerprintParams] = None
