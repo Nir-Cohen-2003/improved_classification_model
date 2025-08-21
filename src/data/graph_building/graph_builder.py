@@ -6,8 +6,6 @@ from torch_geometric import EdgeIndex
 from torch_geometric.transforms import AddLaplacianEigenvectorPE, AddRandomWalkPE, VirtualNode, Compose, virtual_node
 from time import time
 from typing import List, Iterable
-from hrms_utils.rdkit import get_fp_polars, sanitize_smiles_polars
-from .mol_annotation import is_amphetamine_polars
 from .edge_generation import get_edges_undirected_tree, get_edges_antidirected_tree, get_edges_all_to_all
 from ...config import DataConfig
 ####################################### graph creation ############################
@@ -36,8 +34,9 @@ def get_graphs(
             'clean_spectrum_intensity', 'spectrum_DBE', 'num_clean_peaks',
             'Collision_energy_NCE', 'mol_label','Ion_mode']
     if not inference:
-        required_columns.extend(['CanonicalSMILES', 'NIST_ID'])
-    
+        # mol_annotation is provided during data preparation now (instead of SMILES)
+        required_columns.extend(['mol_annotation', 'NIST_ID'])
+
     if isinstance(data, pl.LazyFrame):
         present_columns = data.collect_schema().names()
     elif isinstance(data, pl.DataFrame):
@@ -56,17 +55,6 @@ def get_graphs(
     start_data_prep = time()
     data = data.sort(pl.col('PrecursorMZ'))
     
-    # Only process SMILES and fingerprints if not doing inference
-    if not inference:
-        data = data.with_columns(pl.col('CanonicalSMILES').map_batches(function=sanitize_smiles_polars, return_dtype=pl.String, is_elementwise=True).alias('smiles'))
-        end_smiles_clean = time()
-        match data_config.mol_annotation:
-            case "fingerprint":
-                data = data.with_columns(pl.col('smiles').map_batches(function=lambda smiles: get_fp_polars(smiles, data_config.fingerprint_params), return_dtype=pl.Array(pl.Float32, data_config.fingerprint_params.fpSize), is_elementwise=True).alias('mol_annotation')) #type: ignore
-                end_fingerprint = time()
-            case "amphetamine":
-                data = data.with_columns(pl.col('smiles').map_batches(function=is_amphetamine_polars, return_dtype=pl.Array(inner=pl.Float32, shape=(2,)), is_elementwise=True).alias('mol_annotation'))
-
     data = data.with_columns(pl.col('PrecursorMZ').round(4))
     num_spectra = data.height
     if num_spectra == 0:
@@ -188,9 +176,6 @@ def get_graphs(
 
     if __name__ == '__main__':
         print(f"Data preparation time: {end_data_prep - start_data_prep:.2f}s")
-        if not inference:
-            print(f"SMILES cleaning time: {end_smiles_clean - start_data_prep:.2f}s")
-            print(f"Fingerprint generation time: {end_fingerprint - end_smiles_clean:.2f}s")
         print(f"Edge generation time: {end_edge_gen - start_edge_gen:.2f}s")
         print(f"Graph generation time: {end_graph_gen - start_graph_gen:.2f}s")
         print(f"Total processing time for {num_spectra} spectra: {end_graph_gen - start_data_prep:.2f}s")   

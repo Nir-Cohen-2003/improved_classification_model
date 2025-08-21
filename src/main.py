@@ -11,6 +11,7 @@ def main():
 
     dm = SpectralLightningDataModule(
         spectral_library_path=spectral_path,
+        pubchem_path="/home/analytit_admin/Data/pubchem/pubchem_reduced.parquet",
         data_config=data_config,
         graph_config=model_config,
         batch_size=64,

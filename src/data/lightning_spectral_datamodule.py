@@ -6,15 +6,18 @@ import rdkit.Chem as Chem
 import numpy as np
 from typing import Optional, Callable, Literal
 from .graph_dataloader import LMDBGraphDataset, LMDBGraphDataLoader
+from .data_preprocessing import prepare_spectral_library
+from .mol_annotation import is_amphetamine_polars
+from .dataset_splitting import split_by_given_column
 from .graph_building.graph_builder import get_graphs
-from .data_preprocessing import prepare_NIST, split_by_given_column
 class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def __init__(
         self,
-        spectral_library_path: str,
+        spectral_library_path: str|Path,
+        pubchem_path: str|Path,
         data_config,
         graph_config,
-        split_column: str = "base_InChIKey",
+        split_column: str = "base_inchikey",
         test_fraction: float = 0.1,
         val_fraction: float = 0.1,
         batch_size: int = 32,
@@ -24,6 +27,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     ):
         super().__init__()
         self.spectral_library_path = Path(spectral_library_path)
+        self.pubchem_path = Path(pubchem_path)
         self.data_config = data_config
         self.graph_config = graph_config
         self.split_column = split_column
@@ -49,9 +53,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         print("Loading and preparing spectral library...")
         df = pl.read_parquet(self.spectral_library_path)
-        df = prepare_NIST(df)
-        df = self.add_classification(df)
-
+        df = prepare_spectral_library(spectral_library=df,pubchem=pl.scan_parquet(self.pubchem_path))
+        df = self.add_annotation(df)
         print("Splitting data...")
         train_df, val_df, test_df = split_by_given_column(
             df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
@@ -76,12 +79,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def test_dataloader(self, batch_size=None):
         return LMDBGraphDataLoader(self.datasets["test"], batch_size=batch_size or self.batch_size)
 
-    def add_classification(self, df: pl.DataFrame) -> pl.DataFrame:
+    def add_annotation(self, df: pl.DataFrame) -> pl.DataFrame:
         match self.classification_method:
             case "amphetamine":
-                df = df.with_columns(
-                    is_amphetamine=pl.col("CanonicalSMILES").map_batches(function=self.is_amphetamine, return_dtype=pl.Boolean)
-                )
+                df = df.with_columns(pl.col('SMILES').map_batches(function=is_amphetamine_polars, return_dtype=pl.Array(inner=pl.Float32, shape=(2,)), is_elementwise=True).alias('mol_annotation'))
             case _:
                 raise ValueError(f"Unknown classification method: {self.classification_method}")
 
