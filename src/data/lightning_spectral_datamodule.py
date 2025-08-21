@@ -193,7 +193,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def train_dataloader(self, batch_size=None):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] train_dataloader: requested batch_size={batch_size or self.batch_size}")
-        dl = LMDBGraphDataLoader(self.datasets["train"], batch_size=batch_size or self.batch_size)
+        # enable shuffling for training
+        dl = LMDBGraphDataLoader(self.datasets["train"], batch_size=batch_size or self.batch_size, shuffle=True)
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] train_dataloader: returning dataloader — took {elapsed:.3f}s")
         return dl
@@ -201,7 +202,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def val_dataloader(self, batch_size=None):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] val_dataloader: requested batch_size={batch_size or self.batch_size}")
-        dl = LMDBGraphDataLoader(self.datasets["val"], batch_size=batch_size or self.batch_size)
+        # do NOT shuffle validation dataloader (recommended)
+        dl = LMDBGraphDataLoader(self.datasets["val"], batch_size=batch_size or self.batch_size, shuffle=False)
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] val_dataloader: returning dataloader — took {elapsed:.3f}s")
         return dl
@@ -209,7 +211,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def test_dataloader(self, batch_size=None):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] test_dataloader: requested batch_size={batch_size or self.batch_size}")
-        dl = LMDBGraphDataLoader(self.datasets["test"], batch_size=batch_size or self.batch_size)
+        # do NOT shuffle test dataloader (recommended)
+        dl = LMDBGraphDataLoader(self.datasets["test"], batch_size=batch_size or self.batch_size, shuffle=False)
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] test_dataloader: returning dataloader — took {elapsed:.3f}s")
         return dl

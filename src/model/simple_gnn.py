@@ -30,7 +30,8 @@ class SAGPool(nn.Module):
         self.pool = gnn.SAGPooling(in_channels, ratio)
 
     def forward(self, x, edge_index, batch, edge_attr=None):
-        x, edge_index, _, batch, _, _ = self.pool(x, edge_index, batch)
+        # pass edge_attr into the pool in the correct argument position
+        x, edge_index, edge_attr, batch, _, _ = self.pool(x, edge_index, edge_attr, batch)
         return gnn.global_add_pool(x, batch)
 
 class TopKPool(nn.Module):
@@ -39,7 +40,8 @@ class TopKPool(nn.Module):
         self.pool = gnn.TopKPooling(in_channels, ratio)
 
     def forward(self, x, edge_index, batch, edge_attr=None):
-        x, edge_index, _, batch, _, _ = self.pool(x, edge_index, batch)
+        # pass edge_attr into the pool in the correct argument position
+        x, edge_index, edge_attr, batch, _, _ = self.pool(x, edge_index, edge_attr, batch)
         return gnn.global_add_pool(x, batch)
 
 class SimpleGNNClassifier(nn.Module):
@@ -187,7 +189,7 @@ class SimpleGNNClassifier(nn.Module):
             x = self.dropout(x)
 
         # Pooling
-        x = self.pool(x, edge_index, batch_idx, edge_attr=edge_attr)
+        x = self.pool(x, edge_index, batch_idx) # , edge_attr=edge_attr
 
         # Classification head
         logits = self.classifier(x)

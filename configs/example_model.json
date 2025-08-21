@@ -1,0 +1,14 @@
+{
+  "conv_type": "GCN",
+  "featurizer_type": "pos-cos",
+  "hidden_dim": 8,
+  "depth": 3,
+  "pooling": "TopK",
+  "formula_length":11,
+  "node_feature_dim": 13,
+  "edge_feature_dim": 12,
+  "use_node_featurizer": true,
+  "use_edge_featurizer": false,
+  "graph_type": "undirected_tree",
+  "dropout": 0.1
+}

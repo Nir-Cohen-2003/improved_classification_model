@@ -1,0 +1,10 @@
+{
+  "formula_length": 11,
+  "graph_type": "undirected_tree",
+  "positional_encoding_type": null,
+  "positional_encoding_dim": null,
+  "batch_size": 64,
+  "num_edge_features": 12,
+  "mol_annotation": "amphetamine",
+  "fingerprint_params": null
+}

@@ -11,7 +11,7 @@ from ..model.simple_gnn import build_gnn_from_config
 from ..config import DataConfig, ModelConfig, TrainingConfig
 
 class GNNLitModule(pl.LightningModule):
-    def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None):
+    def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32):
         super().__init__()
         self.model = model
         self.training_config = training_config
@@ -21,6 +21,8 @@ class GNNLitModule(pl.LightningModule):
         else:
             self.class_weight = None
         self.loss_fn = None  # lazy init in forward/step to ensure device-correct weights
+        # use provided/defined batch size for logging to avoid ambiguous inference warnings
+        self.batch_size = int(batch_size)
 
     def _get_loss(self):
         if self.loss_fn is None:
@@ -32,6 +34,29 @@ class GNNLitModule(pl.LightningModule):
 
     def forward(self, batch):
         return self.model(batch)
+
+    def _get_batch_size(self, batch) -> int:
+        """Infer batch size for common batch types (PyG Batch, tensors, lists)."""
+        try:
+            # PyG Batch exposes num_graphs
+            if hasattr(batch, "num_graphs"):
+                return int(batch.num_graphs)
+            # PyG sometimes has a `batch` tensor mapping nodes->graph
+            if hasattr(batch, "batch"):
+                b = getattr(batch, "batch")
+                if hasattr(b, "max"):
+                    return int(b.max().item()) + 1
+                return int(len(b))
+            # Typical labelled batch with `y` tensor
+            if hasattr(batch, "y"):
+                y = batch.y
+                if isinstance(y, torch.Tensor):
+                    return int(y.size(0))
+                return int(len(y))
+            # Fallback to len()
+            return int(len(batch))
+        except Exception:
+            return 1
 
     def _prepare_target_indices(self, y):
         """
@@ -65,8 +90,9 @@ class GNNLitModule(pl.LightningModule):
         loss = self._get_loss()(logits, y)
         preds = torch.argmax(logits, dim=1)
         acc = (preds == y).float().mean()
-        self.log("train/loss", loss, prog_bar=True, on_step=False, on_epoch=True)
-        self.log("train/acc", acc, prog_bar=False, on_step=False, on_epoch=True)
+        bs = self.batch_size
+        self.log("train/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("train/acc", acc, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
         return loss
 
     def validation_step(self, batch, batch_idx):
@@ -75,8 +101,9 @@ class GNNLitModule(pl.LightningModule):
         loss = self._get_loss()(logits, y)
         preds = torch.argmax(logits, dim=1)
         acc = (preds == y).float().mean()
-        self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True)
-        self.log("val/acc", acc, prog_bar=False, on_step=False, on_epoch=True)
+        bs = self.batch_size
+        self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("val/acc", acc, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
 
     def test_step(self, batch, batch_idx):
         logits = self(batch)
@@ -84,8 +111,9 @@ class GNNLitModule(pl.LightningModule):
         loss = self._get_loss()(logits, y)
         preds = torch.argmax(logits, dim=1)
         acc = (preds == y).float().mean()
-        self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True)
-        self.log("test/acc", acc, prog_bar=False, on_step=False, on_epoch=True)
+        bs = self.batch_size
+        self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("test/acc", acc, prog_bar=False, on_step=False, on_epoch=True, batch_size=bs)
 
     def configure_optimizers(self):
         cfg = self.training_config
@@ -228,7 +256,7 @@ def train_from_configs(
     class_weight = compute_class_weight_from_dataset(dm.datasets["train"], false_negative_penalty=penalty)
 
     model = build_gnn_from_config(model_cfg)
-    lit = GNNLitModule(model, training_cfg, class_weight=class_weight)
+    lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=data_cfg.batch_size)
 
     ckpt_cb = ModelCheckpoint(monitor="val/loss", mode="min", save_top_k=1, filename="best-{epoch:02d}-{val/loss:.4f}")
     lr_cb = LearningRateMonitor(logging_interval="epoch")
