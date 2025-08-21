@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch_geometric.nn as gnn
 from torch_geometric.data import Batch
-from featurizers import get_graph_featurizer, NORM_VEC_FORMULA_ELEMENTS, MAX_DBE_VAL
+from .featurizers import get_graph_featurizer, NORM_VEC_FORMULA_ELEMENTS, MAX_DBE_VAL
 
 class TransformerPool(nn.Module):
     def __init__(self, in_channels, num_heads=4, dim_feedforward=128, dropout_rate=0.1):
@@ -97,6 +97,8 @@ class SimpleGNNClassifier(nn.Module):
                 convs.append(gnn.GINConv(nn_seq))
             elif config.conv_type == "Transformer":
                 convs.append(gnn.TransformerConv(in_dim, config.hidden_dim, heads=4, dropout=config.dropout, edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
+            elif config.conv_type == "GraphSAGE" or config.conv_type == "SAGE":
+                convs.append(gnn.SAGEConv(in_dim, config.hidden_dim))
             else:
                 raise ValueError(f"Unknown conv_type: {config.conv_type}")
         self.convs = nn.ModuleList(convs)

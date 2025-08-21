@@ -13,6 +13,9 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     print(f'after filtering {spectral_library.height=} rows')
     spectral_library = label_mols(spectral_library,pubchem) # this is the CID from pubchem, and the base InChIKey
     print(f'after adding cid, {spectral_library.unique(subset=['mol_label']).height=} unique labels') 
+    # assure there are no rows missing the mol_label
+    spectral_library = spectral_library.filter(pl.col('mol_label').is_not_null())
+    print(f'after removing missing mol_label, {spectral_library.height=} rows, should remain the sames')
     spectral_library = reduce_formula(spectral_library) # same here, making all halogens together is non trivial
     spectral_library = compute_DBE(spectral_library)
     spectral_library = normalize_intensity(spectral_library)

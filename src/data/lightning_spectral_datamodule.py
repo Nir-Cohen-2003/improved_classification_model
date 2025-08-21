@@ -13,7 +13,9 @@ from .graph_building.graph_builder import get_graphs
 from time import perf_counter
 import os
 import gc
-from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+import hashlib
+import json
+import uuid
 
 
 DEBUG = True
@@ -42,9 +44,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.test_fraction = test_fraction
         self.val_fraction = val_fraction
         self.batch_size = batch_size
-        self.lmdb_dir = Path(lmdb_dir)
+        # treat provided lmdb_dir as base runs directory
+        self._base_lmdb_dir = Path(lmdb_dir)
         self.classification_method = classification_method
         self.force_rebuild = force_rebuild
+
+        # choose or create run directory (uuid'd) based on args fingerprint
+        self._select_or_create_run_dir()
 
         # worker / batch sizing will be computed automatically at runtime based on data size and CPUs
         # (do not rely on fixed settings in constructor)
@@ -57,6 +63,35 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         print(f"[SpectralLightningDataModule] __init__ completed — split_column={self.split_column}, "
               f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}, force_rebuild={self.force_rebuild}")
+
+    # new helper: fingerprint args and pick/create a run directory
+    def _select_or_create_run_dir(self):
+        self._base_lmdb_dir.mkdir(parents=True, exist_ok=True)
+
+        payload = {
+            "spectral_library_path": str(self.spectral_library_path.resolve()),
+            "pubchem_path": str(self.pubchem_path.resolve()),
+            "data_config": self.data_config,
+            "test_fraction": self.test_fraction,
+            "val_fraction": self.val_fraction,
+            "batch_size": self.batch_size,
+            "classification_method": self.classification_method,
+        }
+        fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+        if not self.force_rebuild:
+            # search for an existing run directory that starts with the fingerprint
+            for child in self._base_lmdb_dir.iterdir():
+                if child.is_dir() and child.name.startswith(fingerprint + "_"):
+                    self.lmdb_dir = child
+                    print(f"[SpectralLightningDataModule] Reusing existing run directory: {self.lmdb_dir}")
+                    return
+
+        # create a new run directory with a uuid suffix
+        new_dir = self._base_lmdb_dir / f"{fingerprint}_{uuid.uuid4().hex[:8]}"
+        new_dir.mkdir(parents=True, exist_ok=True)
+        self.lmdb_dir = new_dir
+        print(f"[SpectralLightningDataModule] Created new run directory: {self.lmdb_dir}")
 
     def prepare_data(self):
         t0 = perf_counter()
@@ -80,10 +115,16 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s")
 
         df = self.add_annotation(df)
+        #here save the dataframe as parquet
+        df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
         train_df, val_df, test_df = split_by_given_column(
             df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
         )
+        #here save the dataframes as parquet
+        train_df.write_parquet(self.lmdb_dir / "train.parquet")
+        val_df.write_parquet(self.lmdb_dir / "val.parquet")
+        test_df.write_parquet(self.lmdb_dir / "test.parquet")
 
         print("[SpectralLightningDataModule] prepare_data: Building graphs and saving to LMDB (batched)...")
 

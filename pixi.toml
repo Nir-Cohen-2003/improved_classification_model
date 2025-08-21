@@ -8,7 +8,7 @@ preview = ["pixi-build"]
 
 [tasks]
 file = "python "
-main = "python -m src.main"
+data = "python -m src.data.main"
 [dependencies]
 python = "3.12.*"
 ipykernel = ">=6.30.1,<7"

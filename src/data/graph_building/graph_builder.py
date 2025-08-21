@@ -127,12 +127,30 @@ def get_graphs(
         
         # Convert edges to COO format
         edges_arr = np.array(row['edges'], dtype=np.int64)
-        edges_arr = edges_arr.reshape(-1, data_config.num_edge_features+2)
-        edge_index = edges_arr[:, :2].T
-        edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
 
-        edges_attr = edges_arr[:, 2:]
-        edge_attr = torch.tensor(edges_attr, dtype=torch.float32)
+        # determine expected per-edge length
+        if graph_type == "undirected_tree":
+            per_edge_len = 2 + data_config.formula_length
+        elif graph_type == "anti_directed_tree":
+            per_edge_len = 3 + data_config.formula_length
+        else:
+            raise ValueError(f"Unknown graph_type: {graph_type}")
+
+        # handle empty edge lists
+        if edges_arr.size == 0:
+            edge_index = torch.empty((2, 0), dtype=torch.long)
+            edge_attr = torch.empty((0, per_edge_len - 2), dtype=torch.float32)
+        else:
+            if edges_arr.size % per_edge_len != 0:
+                raise ValueError(
+                    f"Edge array length {edges_arr.size} is not divisible by expected per-edge length {per_edge_len}. "
+                    "This indicates a mismatch between edge generation and config (formula_length / graph_type)."
+                )
+            edges_arr = edges_arr.reshape(-1, per_edge_len)
+            edge_index = edges_arr[:, :2].T
+            edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
+            edges_attr = edges_arr[:, 2:]
+            edge_attr = torch.tensor(edges_attr, dtype=torch.float32)
 
         # Convert to PyTorch tensors
         x = torch.tensor(nodes_arr, dtype=torch.float32)
@@ -151,9 +169,9 @@ def get_graphs(
                 id=torch.tensor(label_val, dtype=torch.int64)
             )
         else:
-            # Training mode - include fingerprint and labels
-            fp_arr = np.array(row['mol_annotation'], dtype=np.float32).reshape(1, -1)
-            y = torch.tensor(fp_arr, dtype=torch.float32)
+            # Training mode - include annotation and labels
+            molecular_annotation = np.array(row['mol_annotation'], dtype=np.float32).reshape(1, -1)
+            y = torch.tensor(molecular_annotation, dtype=torch.float32)
             label_val = row['mol_label']
             id_val = row['NIST_ID']
             
