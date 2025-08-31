@@ -23,8 +23,10 @@ class GNNLitModule(pl.LightningModule):
         self.model = model
         self.training_config = training_config
         if class_weight is not None:
+            class_weight = class_weight.float()
             # register_buffer keeps the tensor on the module's device automatically
             self.register_buffer("class_weight", class_weight)
+            print(f"[GNNLitModule] Using provided class weights: {self.class_weight}")
         else:
             self.class_weight = None
         self.loss_fn = None  # lazy init in forward/step to ensure device-correct weights
@@ -93,7 +95,7 @@ class GNNLitModule(pl.LightningModule):
 
     def training_step(self, batch, batch_idx):
         logits = self(batch)
-        y = self._prepare_target_indices(batch.y).to(logits.device)
+        y = batch.y.to(logits.device)
         loss = self._get_loss()(logits, y)
 
         # compute binary-style precision/recall/F1/F3 treating last class as "negative"
@@ -167,7 +169,7 @@ class GNNLitModule(pl.LightningModule):
         # compute probabilities (softmax) and use index 0 as the positive class probability
         probs = torch.softmax(logits, dim=1)
         preds_pos = (probs[:, 0] >= threshold)
-
+        print(y.shape)
         true_pos = (y[:, 0] == 1)
 
         TP = int(((preds_pos) & (true_pos)).sum().item())
@@ -181,100 +183,6 @@ class GNNLitModule(pl.LightningModule):
         f3 = float(((1 + beta ** 2) * precision * recall) / ((beta ** 2) * precision + recall + eps))
 
         return precision, recall, f1, f3
-def compute_class_weight_from_dataset(dataset, false_negative_penalty: float = 1.0):
-    """
-    Compute class weights suitable for nn.CrossEntropyLoss.
-    Handles scalar labels (class indices) and vector labels (one-hot/probabilities).
-    Assumes that when labels are vectors the last index corresponds to the "negative" class.
-    Returns a tensor of shape (num_classes,) with dtype float32.
-    """
-    counts = {}
-    max_idx = -1
-    total = 0
-
-    for i in range(len(dataset)):
-        data = dataset[i]
-        y = None
-        for attr in ("y", "label", "labels", "target"):
-            if hasattr(data, attr):
-                y = getattr(data, attr)
-                break
-        if y is None:
-            raise RuntimeError("Could not find label attribute in dataset items.")
-
-        # determine class index for this item
-        try:
-            if hasattr(y, "dim") and getattr(y, "dim")() > 0:
-                # tensor with dimension > 0
-                if y.dim() == 1:
-                    # 1D: could be scalar-per-sample list, treat as index per element
-                    # but here treat as a vector -> argmax over classes
-                    class_idx = int(torch.argmax(y).item()) if y.numel() > 1 else int(y.view(-1).long().item())
-                else:
-                    class_idx = int(torch.argmax(y, dim=-1).item())
-            else:
-                # numpy array / scalar-like or 0-dim tensor
-                arr = np.array(y)
-                if arr.ndim == 0:
-                    class_idx = int(arr)
-                elif arr.ndim == 1:
-                    if arr.size == 1:
-                        class_idx = int(arr.item())
-                    else:
-                        class_idx = int(np.argmax(arr))
-                else:
-                    class_idx = int(np.argmax(arr, axis=-1))
-        except Exception:
-            # fallback: try to coerce to int
-            try:
-                class_idx = int(y.item()) if hasattr(y, "item") else int(y)
-            except Exception:
-                # can't interpret label -> skip
-                continue
-
-        counts[class_idx] = counts.get(class_idx, 0) + 1
-        max_idx = max(max_idx, class_idx)
-        total += 1
-
-    if total == 0:
-        return torch.tensor([1.0, 1.0], dtype=torch.float32)
-
-    num_classes = max_idx + 1
-
-    # build counts array
-    count_arr = np.zeros(num_classes, dtype=np.float64)
-    for idx, c in counts.items():
-        if 0 <= idx < num_classes:
-            count_arr[idx] = c
-
-    # if only one class seen, provide a safe default
-    if num_classes == 1:
-        return torch.tensor([1.0], dtype=torch.float32)
-
-    # assume last index is the negative class
-    neg_idx = num_classes - 1
-    neg_count = count_arr[neg_idx]
-
-    weights = np.ones(num_classes, dtype=np.float32)
-
-    eps = 1e-6
-    if neg_count <= 0:
-        # no negatives observed: penalize positives heavily
-        for c in range(num_classes - 1):
-            weights[c] = float(10.0 * false_negative_penalty)
-        weights[neg_idx] = 1.0
-        return torch.tensor(weights, dtype=torch.float32)
-
-    # for positive classes (all except last) use inverse-frequency scaled by false_negative_penalty
-    for c in range(num_classes - 1):
-        if count_arr[c] <= 0:
-            weights[c] = float(10.0 * false_negative_penalty)
-        else:
-            weights[c] = float((neg_count / (count_arr[c] + eps)) * false_negative_penalty)
-
-    # keep negative class weight as 1.0 (baseline)
-    weights[neg_idx] = 1.0
-    return torch.tensor(weights, dtype=torch.float32)
 
 def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1.0):
     """
@@ -342,6 +250,7 @@ def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1
 
     weights[neg_idx] = 1.0
     return torch.tensor(weights, dtype=torch.float32)
+
 def train_from_configs(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
@@ -371,22 +280,11 @@ def train_from_configs(
     # Read false-negative penalty from the training config (moved from model config).
     penalty = training_cfg.false_negative_penalty_factor
 
-    # Prefer using datamodule-provided metadata to avoid rescanning the LMDB dataset.
-    class_weight = None
-    try:
-        train_meta = getattr(dm, "split_meta", {}).get("train")
-        if train_meta:
-            class_weight = compute_class_weight_from_meta(train_meta, false_negative_penalty=penalty)
-            print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
-        else:
-            # fallback to scanning dataset (slow)
-            class_weight = compute_class_weight_from_dataset(dm.datasets["train"], false_negative_penalty=penalty)
-            print("[train_from_configs] Datamodule metadata not available for train split; computed class weights by scanning dataset.")
-    except Exception as exc:
-        print(f"[train_from_configs] Warning computing class weights from metadata: {exc}; falling back to scanning dataset.")
-        class_weight = compute_class_weight_from_dataset(dm.datasets["train"], false_negative_penalty=penalty)
-    except Exception:
-        class_weight = None
+
+    train_meta = dm.split_meta["train"]
+
+    class_weight = compute_class_weight_from_meta(train_meta, false_negative_penalty=penalty)
+    print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
 
     # attempt to get featurizer metadata from datamodule and pass to model builder
     norm_vec = None
