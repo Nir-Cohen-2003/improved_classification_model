@@ -66,3 +66,4 @@ class TrainingConfig:
         # Hyperparameter to amplify penalty for false negatives (positive class = amphetamine).
     # The true imbalance is based on the data imbalance times this values, so 1 is a reasonable starting place.
     false_negative_penalty_factor: float = 1.0
+    positive_threshold: float = 0.8

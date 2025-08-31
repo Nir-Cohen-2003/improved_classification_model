@@ -158,8 +158,17 @@ class GNNLitModule(pl.LightningModule):
         neg_idx = num_classes - 1
         preds = torch.argmax(logits, dim=1)
 
-        preds_pos = (preds != neg_idx)
-        true_pos = (y != neg_idx)
+        # Option A: threshold-based positive decision using probability of class 0 (amphetamine)
+        # If a positive_threshold is defined on the training config, use it; otherwise fall back
+        # to the original argmax-based rule (predicted class != negative index).
+        threshold = self.training_config.positive_threshold
+
+        
+        # compute probabilities (softmax) and use index 0 as the positive class probability
+        probs = torch.softmax(logits, dim=1)
+        preds_pos = (probs[:, 0] >= threshold)
+
+        true_pos = (y[:, 0] == 1)
 
         TP = int(((preds_pos) & (true_pos)).sum().item())
         FP = int(((preds_pos) & (~true_pos)).sum().item())

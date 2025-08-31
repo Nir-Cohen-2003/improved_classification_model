@@ -171,7 +171,8 @@ class SimpleGNNClassifier(nn.Module):
             nn.LayerNorm(config.hidden_dim),
             nn.ReLU(),
             nn.Dropout(config.dropout),
-            nn.Linear(config.hidden_dim, 2)  # 2 outputs: positive/negative class
+            nn.Linear(config.hidden_dim, 2),  # 2 outputs: positive/negative class
+            nn.Softmax(dim=1)
         )
 
     def forward(self, batch):
