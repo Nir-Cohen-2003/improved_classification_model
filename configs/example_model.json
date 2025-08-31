@@ -6,7 +6,7 @@
   "mlp_depth": 2,
   "pooling": "TopK",
   "formula_length": 6,
-  "use_node_featurizer": false,
+  "use_node_featurizer": true,
   "use_edge_featurizer": false,
   "graph_type": "all_to_all",
   "dropout": 0

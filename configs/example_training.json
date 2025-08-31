@@ -5,5 +5,5 @@
   "scheduler": null,
   "false_negative_penalty_factor": 1.0,
   "positive_threshold": 0.8,
-  "early_stop_patience": 5
+  "early_stop_patience": 10
 }
