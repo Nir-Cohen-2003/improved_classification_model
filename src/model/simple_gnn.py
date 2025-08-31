@@ -95,13 +95,14 @@ class SimpleGNNClassifier(nn.Module):
         else:
              self.node_featurizer = None
  
-        if config.use_edge_featurizer and edge_feature_dim > 0:
+        if config.use_edge_featurizer and edge_feature_dim > 0 and config.graph_type in ["undirected_tree", "anti_directed_tree"]:
             if config.graph_type == "undirected_tree":
                 edge_formula_length = edge_feature_dim
                 edge_kind = "edge_undirected"
-            else:
+            elif config.graph_type == "anti_directed_tree":
                 edge_formula_length = edge_feature_dim - 1
                 edge_kind = "edge_antidirected"
+            
             self.edge_featurizer = get_graph_featurizer(
                 featurizer_type=config.featurizer_type,
                 formula_length=edge_formula_length,

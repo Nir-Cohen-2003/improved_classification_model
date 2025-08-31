@@ -4,7 +4,7 @@ from hrms_utils.rdkit import FingerprintParams
 @dataclass
 class DataConfig:
     formula_length: int = 6
-    graph_type: Literal["undirected_tree", "anti_directed_tree"] = "undirected_tree"
+    graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = "undirected_tree"
     positional_encoding_type: Optional[str] = None
     positional_encoding_dim: Optional[int] = None
     batch_size: int = 32
@@ -39,7 +39,7 @@ class ModelConfig:
     edge_feature_dim: int = -1
     use_node_featurizer: bool = False
     use_edge_featurizer: bool = False
-    graph_type: Literal["undirected_tree", "anti_directed_tree"] = "undirected_tree"
+    graph_type: Literal["undirected_tree", "anti_directed_tree","all_to_all"] = "undirected_tree"
     dropout: float = 0.1
     def __post_init__(self):
         # Set node and edge feature dimensions based on formula_length and graph_type

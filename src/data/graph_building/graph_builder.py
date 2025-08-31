@@ -67,6 +67,8 @@ def get_graphs(
             data = data.with_columns(pl.col('clean_spectrum_formula_array').map_batches(lambda spec: get_edges_undirected_tree(spectra=spec,formula_length=data_config.formula_length), return_dtype=pl.List(pl.Int64),is_elementwise=True).alias('edges'))
         case "anti_directed_tree":
             data = data.with_columns(pl.col('clean_spectrum_formula_array').map_batches(lambda spec: get_edges_antidirected_tree(spectra=spec,formula_length=data_config.formula_length), return_dtype=pl.List(pl.Int64),is_elementwise=True).alias('edges'))
+        case "all_to_all":
+            data = data.with_columns(pl.col('num_clean_peaks').map_batches(function=get_edges_all_to_all, return_dtype=pl.List(pl.Int64),is_elementwise=True).alias('edges'))
         case _:
             raise ValueError(f"Invalid graph type: {graph_type}")
     end_edge_gen = time()
@@ -133,6 +135,8 @@ def get_graphs(
             per_edge_len = 2 + data_config.formula_length # 2 for indexes
         elif graph_type == "anti_directed_tree":
             per_edge_len = 3 + data_config.formula_length # 2 for indexes, 1 for direction flag
+        elif graph_type == "all_to_all":
+            per_edge_len = 2  # 2 for indexes and no additional features
         else:
             raise ValueError(f"Unknown graph_type: {graph_type}")
 
@@ -161,7 +165,7 @@ def get_graphs(
             g = Data(
                 x=x,
                 edge_index=edge_index, 
-                edge_attr=edge_attr,
+                edge_attr=edge_attr if edge_attr.size(0) > 0 else None,
                 energy=torch.tensor(energy_val, dtype=x.dtype),
                 mass=torch.tensor(mass_val, dtype=x.dtype),
                 label=torch.tensor(label_val, dtype=torch.int64),
@@ -179,7 +183,7 @@ def get_graphs(
                 x=x,
                 y=y,
                 edge_index=edge_index, 
-                edge_attr=edge_attr,
+                edge_attr=edge_attr if edge_attr.size(0) > 0 else None,
                 energy=torch.tensor(energy_val, dtype=x.dtype),
                 id=torch.tensor(id_val, dtype=torch.int64),
                 label=torch.tensor(label_val, dtype=torch.int64),
