@@ -1,6 +1,7 @@
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Literal, Optional, List
 from hrms_utils.rdkit import FingerprintParams
+
 @dataclass
 class DataConfig:
     formula_length: int = 6
@@ -8,28 +9,21 @@ class DataConfig:
     positional_encoding_type: Optional[str] = None
     positional_encoding_dim: Optional[int] = None
     batch_size: int = 32
-    num_edge_features: int = 7  # Added for graph builder
+    num_edge_features: int = 7
     mol_annotation: Literal["fingerprint", "amphetamine"] = "amphetamine"
-    # Optional fingerprint params; can be provided as a FingerprintParams instance or as a dict
     fingerprint_params: Optional[FingerprintParams] = None
-
     def __post_init__(self):
-        # Allow passing a dict for fingerprint_params
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = FingerprintParams(**self.fingerprint_params)
-
-        # Ensure fingerprint_params is defined when mol_annotation is "fingerprint"
         if self.mol_annotation == "fingerprint":
             if self.fingerprint_params is None:
                 self.fingerprint_params = FingerprintParams()
             elif not isinstance(self.fingerprint_params, FingerprintParams):
-                raise ValueError(
-                    "fingerprint_params must be a FingerprintParams instance or a dict when mol_annotation='fingerprint'"
-                )
+                raise ValueError("fingerprint_params must be a FingerprintParams instance or a dict when mol_annotation='fingerprint'")
 
 @dataclass
 class ModelConfig:
-    conv_type: Literal["GCN", "GAT", "GIN", "Transformer"] = "GCN"
+    conv_type: Literal["GCN", "GAT", "GIN", "Transformer", "GraphSAGE"] = "GCN"
     featurizer_type: Literal["onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos"] = "pos-cos"
     hidden_dim: int = 16
     depth: int = 2
@@ -43,18 +37,14 @@ class ModelConfig:
     graph_type: Literal["undirected_tree", "anti_directed_tree","all_to_all"] = "undirected_tree"
     dropout: float = 0.1
     def __post_init__(self):
-        # Set node and edge feature dimensions based on formula_length and graph_type
         self.node_feature_dim = self.formula_length + 5
-
         if self.edge_feature_dim == -1:
             if self.graph_type == "undirected_tree":
-                self.edge_feature_dim = self.formula_length   # Default for undirected_tree
+                self.edge_feature_dim = self.formula_length
             elif self.graph_type == "anti_directed_tree":
-                self.edge_feature_dim = self.formula_length + 1 # Example for anti_directed_tree
+                self.edge_feature_dim = self.formula_length + 1
             else:
                 raise ValueError(f"Unknown graph_type: {self.graph_type}")
-
-        # Check for feature dimension mismatch
         if self.node_feature_dim <= 0 or self.edge_feature_dim <= 0:
             raise ValueError("Feature dimension mismatch before GNN layers: node_feature_dim and edge_feature_dim must be positive integers.")
 
@@ -64,8 +54,37 @@ class TrainingConfig:
     lr: float = 1e-3
     optimizer: str = "adam"
     scheduler: Optional[str] = None
-        # Hyperparameter to amplify penalty for false negatives (positive class = amphetamine).
-    # The true imbalance is based on the data imbalance times this values, so 1 is a reasonable starting place.
     false_negative_penalty_factor: float = 1.0
     positive_threshold: float = 0.8
     early_stop_patience: int = 5
+
+@dataclass
+class TuningConfig:
+    # Optuna / study
+    trials: int = 20
+    direction: Literal["maximize", "minimize"] = "maximize"
+    study_name: str = "gnn_tuning"
+    storage: Optional[str] = None
+    n_jobs: int = 1
+    seed: Optional[int] = 42
+    epochs_per_trial: int = 30
+
+    # Search spaces
+    lr_min: float = 1e-5
+    lr_max: float = 1e-2
+    hidden_dim_choices: List[int] = [64, 128, 256]
+    depth_min: int = 2
+    depth_max: int = 5
+    dropout_min: float = 0.0
+    dropout_max: float = 0.5
+    optimizer_choices: List[str] = ["adam", "sgd"]
+    conv_type_choices: List[str] = ["GCN", "GAT", "GIN"]
+    pooling_choices: List[str] = ["TopK", "SAG"]
+    batch_size_choices: List[int] = [32, 64]
+    false_neg_penalty_min: float = 0.5
+    false_neg_penalty_max: float = 5.0
+    featurizer_type_choices: List[str] = ["onehot", "pos-cos"]
+    # Whether to search positive threshold
+    search_positive_threshold: bool = True
+    positive_threshold_min: float = 0.5
+    positive_threshold_max: float = 0.9
