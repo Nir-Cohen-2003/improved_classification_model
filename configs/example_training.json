@@ -1,7 +1,9 @@
 {
-  "epochs": 10,
+  "epochs": 50,
   "lr": 0.0014,
   "optimizer": "adam",
   "scheduler": null,
-  "false_negative_penalty_factor": 1.0
+  "false_negative_penalty_factor": 1.0,
+  "positive_threshold": 0.8,
+  "early_stop_patience": 5
 }
