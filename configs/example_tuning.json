@@ -1,0 +1,21 @@
+{
+  "trials": 25,
+  "direction": "maximize",
+  "study_name": "amphetamines_f3_tuning",
+  "n_jobs": 1,
+  "epochs_per_trial": 12,
+  "lr_min": 1e-5,
+  "lr_max": 0.005,
+  "hidden_dim_choices": [8,16,32],
+  "depth_min": 2,
+  "depth_max": 3,
+  "dropout_min": 0.0,
+  "dropout_max": 0.4,
+  "optimizer_choices": ["adam", "sgd"],
+  "conv_type_choices": ["GCN", "GAT", "GIN", "GraphSAGE", "Transformer"],
+  "pooling_choices": ["TopK", "SAG"],
+  "batch_size_choices": [256],
+  "false_neg_penalty_min": 0.5,
+  "false_neg_penalty_max": 4.0,
+  "featurizer_type_choices": ["pos-cos"]
+}

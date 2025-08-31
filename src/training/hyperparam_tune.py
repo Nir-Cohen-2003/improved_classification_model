@@ -1,126 +1,178 @@
 import argparse
 import json
-import sys
 from pathlib import Path
 import optuna
 import torch
-import numpy as np
-from ..config import DataConfig, ModelConfig, TrainingConfig
-from .trainer import train_from_configs
 import lightning as pl
+from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig
+from .trainer import compute_class_weight_from_meta, GNNLitModule
+from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
+from ..model.simple_gnn import build_gnn_from_config
 
-def objective(trial, args):
-    # sample hyperparameters
-    lr = trial.suggest_loguniform("lr", 1e-5, 1e-2)
-    batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
-    hidden_dim = trial.suggest_categorical("hidden_dim", [64, 128, 256])
-    depth = trial.suggest_int("depth", 2, 5)
-    dropout = trial.suggest_uniform("dropout", 0.0, 0.5)
-    optimizer = trial.suggest_categorical("optimizer", ["adam", "sgd"])
-    false_neg_penalty = trial.suggest_loguniform("false_negative_penalty_factor", 0.5, 5.0)
-    conv_type = trial.suggest_categorical("conv_type", ["GCN", "GAT", "GIN", "Transformer"])
-    pooling = trial.suggest_categorical("pooling", ["TopK", "SAG", "Transformer"])
-
-    # Build configs (override relevant fields)
-    data_cfg = DataConfig(batch_size=batch_size, formula_length=args.formula_length, graph_type=args.graph_type)
-    model_cfg = ModelConfig(
-        conv_type=conv_type,
-        featurizer_type="onehot",
-        hidden_dim=hidden_dim,
-        depth=depth,
-        pooling=pooling,
-        formula_length=data_cfg.formula_length,
-        node_feature_dim=getattr(model_cfg_defaults(), "node_feature_dim", 13),
-        edge_feature_dim=getattr(model_cfg_defaults(), "edge_feature_dim", 12),
-        dropout=dropout,
-        graph_type=data_cfg.graph_type,
-    )
-    training_cfg = TrainingConfig(
-        epochs=args.epochs,
-        lr=lr,
-        optimizer=optimizer,
-        scheduler=None,
-        false_negative_penalty_factor=false_neg_penalty,
-    )
-
-    # seed per trial for reproducibility
-    pl.seed_everything(trial.number, workers=True)
-    try:
-        trainer, lit, dm = train_from_configs(
-            data_cfg=data_cfg,
-            model_cfg=model_cfg,
-            training_cfg=training_cfg,
-            spectral_library=Path(args.spectral_library),
-            pubchem=Path(args.pubchem),
-            lmdb_dir=args.lmdb_dir,
-        )
-
-        # try to find ModelCheckpoint in trainer callbacks
-        best_val = None
-        for cb in trainer.callbacks:
-            if cb.__class__.__name__ == "ModelCheckpoint":
-                # best_model_score is None when checkpointing not yet set; handle safely
-                best_val = cb.best_model_score
-                break
-
-        if best_val is not None:
-            val_loss = float(best_val) if not isinstance(best_val, torch.Tensor) else float(best_val.item())
-            return val_loss
-
-        # fallback to trainer.callback_metrics
-        m = trainer.callback_metrics.get("val/loss")
-        if m is not None:
-            return float(m) if not isinstance(m, torch.Tensor) else float(m.item())
-
-    except Exception as e:
-        # crashing trial -> return large loss
-        print(f"Trial crashed: {e}", file=sys.stderr)
-        return float("inf")
-
-    # final fallback
-    return float("inf")
-
-def model_cfg_defaults():
-    # helper to provide defaults in case config signature changes
-    return ModelConfig()
+def load_json_to_dataclass(path: Path | None, cls):
+    if path is None:
+        return cls()
+    data = json.loads(Path(path).read_text())
+    inst = cls()
+    for k, v in data.items():
+        if hasattr(inst, k):
+            setattr(inst, k, v)
+    return inst
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Hyperparameter tuning for GNN training using Optuna")
-    p.add_argument("--spectral-library", required=True, help="Path to spectral library file")
-    p.add_argument("--pubchem", required=True, help="Path to pubchem data")
-    p.add_argument("--lmdb-dir", default="data/lmdb_splits", help="LMDB splits directory")
-    p.add_argument("--trials", type=int, default=20, help="Number of Optuna trials")
-    p.add_argument("--epochs", type=int, default=10, help="Epochs per trial (make small for tuning)")
-    p.add_argument("--n-jobs", type=int, default=1, help="Parallel jobs for Optuna (1 = sequential)")
-    p.add_argument("--study-name", default="gnn_tuning", help="Optuna study name")
-    p.add_argument("--storage", default=None, help="Optuna storage URL (e.g. sqlite:///example.db)")
-    p.add_argument("--direction", choices=["minimize", "maximize"], default="minimize")
-    p.add_argument("--formula-length", type=int, default=6)
-    p.add_argument("--graph-type", choices=["undirected_tree", "anti_directed_tree"], default="undirected_tree")
+    p = argparse.ArgumentParser(description="Hyperparameter tuning (maximize val f3)")
+    p.add_argument("--spectral-library", dest="spectral_library", type=Path, required=True)
+    p.add_argument("--pubchem", dest="pubchem", type=Path, required=True)
+    p.add_argument("--lmdb-dir", dest="lmdb_dir", type=Path, required=True)
+    p.add_argument("--data-config", type=Path, default=None)
+    p.add_argument("--model-config", type=Path, default=None)
+    p.add_argument("--training-config", type=Path, default=None)
+    p.add_argument("--tuning-config", type=Path, default=None)
     return p.parse_args()
+
+def build_objective(dm: SpectralLightningDataModule,
+                    base_data_cfg: DataConfig,
+                    base_model_cfg: ModelConfig,
+                    base_training_cfg: TrainingConfig,
+                    tuning_cfg: TuningConfig):
+
+    def objective(trial: optuna.Trial):
+        # Sample hyperparameters
+        lr = trial.suggest_float("lr", tuning_cfg.lr_min, tuning_cfg.lr_max, log=True)
+        hidden_dim = trial.suggest_categorical("hidden_dim", list(tuning_cfg.hidden_dim_choices))
+        depth = trial.suggest_int("depth", tuning_cfg.depth_min, tuning_cfg.depth_max)
+        dropout = trial.suggest_float("dropout", tuning_cfg.dropout_min, tuning_cfg.dropout_max)
+        optimizer = trial.suggest_categorical("optimizer", list(tuning_cfg.optimizer_choices))
+        conv_type = trial.suggest_categorical("conv_type", list(tuning_cfg.conv_type_choices))
+        pooling = trial.suggest_categorical("pooling", list(tuning_cfg.pooling_choices))
+        batch_size = trial.suggest_categorical("batch_size", list(tuning_cfg.batch_size_choices))
+        false_neg_penalty = trial.suggest_float("false_negative_penalty_factor",
+                                                tuning_cfg.false_neg_penalty_min,
+                                                tuning_cfg.false_neg_penalty_max, log=True)
+        featurizer_type = trial.suggest_categorical("featurizer_type", list(tuning_cfg.featurizer_type_choices))
+        # Never tune positive_threshold here; always use the value from the base training config.
+        positive_threshold = base_training_cfg.positive_threshold
+
+        # Clone configs
+        data_cfg = DataConfig(**{**base_data_cfg.__dict__, "batch_size": batch_size})
+        model_cfg = ModelConfig(
+            conv_type=conv_type,
+            featurizer_type=featurizer_type,
+            hidden_dim=hidden_dim,
+            depth=depth,
+            pooling=pooling,
+            formula_length=data_cfg.formula_length,
+            graph_type=data_cfg.graph_type,
+            dropout=dropout
+        )
+        training_cfg = TrainingConfig(
+            epochs=tuning_cfg.epochs_per_trial,
+            lr=lr,
+            optimizer=optimizer,
+            scheduler=None,
+            false_negative_penalty_factor=false_neg_penalty,
+            positive_threshold=positive_threshold,
+            early_stop_patience=base_training_cfg.early_stop_patience
+        )
+
+        # Ensure reproducibility per trial
+        if tuning_cfg.seed is not None:
+            pl.seed_everything(tuning_cfg.seed + trial.number, workers=True)
+
+        # Update datamodule batch size (reusing same underlying data)
+        dm.batch_size = data_cfg.batch_size
+        # If datamodule caches loaders, re-run setup
+        dm.setup()
+
+        # Build model + class weights
+        model_cfg.formula_length = data_cfg.formula_length
+        model_cfg.graph_type = data_cfg.graph_type
+
+        train_meta = dm.split_meta["train"]
+        class_weight = compute_class_weight_from_meta(
+            train_meta,
+            false_negative_penalty=training_cfg.false_negative_penalty_factor
+        )
+
+        norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
+        max_dbe = dm.featurizer_meta.get("max_dbe_val")
+        model = build_gnn_from_config(model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe)
+        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=data_cfg.batch_size)
+
+        # Trainer (no need for checkpointing during tuning; keeps speed)
+        trainer = pl.Trainer(
+            max_epochs=training_cfg.epochs,
+            accelerator="auto",
+            devices="auto",
+            enable_progress_bar=False,
+            logger=False
+        )
+        trainer.fit(lit, datamodule=dm)
+
+        # Ensure validation was run and get validation metrics (explicit validate is more reliable)
+        try:
+            val_results = trainer.validate(lit, datamodule=dm, verbose=False)
+            val_metrics = val_results[0] if isinstance(val_results, (list, tuple)) and len(val_results) > 0 else {}
+        except Exception:
+            val_metrics = {}
+
+        # Try common metric keys, then fall back to callback_metrics
+        metric = None
+        for k in ("val/f3", "val_f3", "f3"):
+            if k in val_metrics:
+                metric = val_metrics[k]
+                break
+        if metric is None:
+            metric = trainer.callback_metrics.get("val/f3") or trainer.callback_metrics.get("val_f3") or trainer.callback_metrics.get("f3")
+
+        if metric is None:
+            return float("-inf")
+        return float(metric.item()) if isinstance(metric, torch.Tensor) else float(metric)
+
+    return objective
 
 def main():
     args = parse_args()
 
-    if args.storage:
-        study = optuna.create_study(study_name=args.study_name, storage=args.storage, load_if_exists=True, direction=args.direction)
-    else:
-        study = optuna.create_study(study_name=args.study_name, direction=args.direction)
+    data_cfg = load_json_to_dataclass(args.data_config, DataConfig)
+    model_cfg = load_json_to_dataclass(args.model_config, ModelConfig)
+    training_cfg = load_json_to_dataclass(args.training_config, TrainingConfig)
+    tuning_cfg = load_json_to_dataclass(args.tuning_config, TuningConfig)
 
-    func = lambda trial: objective(trial, args)
-    study.optimize(func, n_trials=args.trials, n_jobs=args.n_jos if hasattr(args, "n_jos") else args.n_jobs)
+    # Build datamodule once
+    dm = SpectralLightningDataModule(
+        spectral_library_path=args.spectral_library,
+        pubchem_path=args.pubchem,
+        data_config=data_cfg,
+        batch_size=data_cfg.batch_size,
+        lmdb_dir=str(args.lmdb_dir),
+    )
+    dm.prepare_data()
+    dm.setup()
 
-    print("Best trial:")
-    print(study.best_trial.params)
-    print("Best value:", study.best_value)
+    if tuning_cfg.seed is not None:
+        pl.seed_everything(tuning_cfg.seed, workers=True)
+
+    study = optuna.create_study(
+        study_name=tuning_cfg.study_name,
+        direction=tuning_cfg.direction,
+        storage=tuning_cfg.storage,
+        load_if_exists=bool(tuning_cfg.storage)
+    )
+
+    obj = build_objective(dm, data_cfg, model_cfg, training_cfg, tuning_cfg)
+    study.optimize(obj, n_trials=tuning_cfg.trials, n_jobs=tuning_cfg.n_jobs)
+
+    print("Best trial params:", study.best_trial.params)
+    print("Best val f3:", study.best_value)
 
     out = {
         "best_params": study.best_trial.params,
-        "best_value": study.best_value,
+        "best_val_f3": study.best_value,
+        "study_name": tuning_cfg.study_name
     }
-    out_path = repo_root / "tuning_results.json"
-    with open(out_path, "w") as f:
-        json.dump(out, f, indent=2)
+    out_path = Path("tuning_results.json")
+    out_path.write_text(json.dumps(out, indent=2))
     print(f"Saved results to {out_path}")
 
 if __name__ == "__main__":

@@ -52,13 +52,13 @@ class SimpleGNNClassifier(nn.Module):
         formula_length = config.formula_length
 
         # Use dataset-provided normalization vectors when available, otherwise fallback to hardcoded defaults
-        if norm_vec_formula_elements is None:
-            norm_vec_formula_elements = NORM_VEC_FORMULA_ELEMENTS[:formula_length]
-        else:
-            # accept list/np/torch -> torch tensor
-            if not isinstance(norm_vec_formula_elements, torch.Tensor):
-                norm_vec_formula_elements = torch.tensor(norm_vec_formula_elements, dtype=torch.float32)
-            norm_vec_formula_elements = norm_vec_formula_elements[:formula_length].float()
+        # if norm_vec_formula_elements is None:
+        #     norm_vec_formula_elements = NORM_VEC_FORMULA_ELEMENTS[:formula_length]
+        # else:
+        # accept list/np/torch -> torch tensor
+        if not isinstance(norm_vec_formula_elements, torch.Tensor):
+            norm_vec_formula_elements = torch.tensor(norm_vec_formula_elements, dtype=torch.float32)
+        norm_vec_formula_elements = norm_vec_formula_elements[:formula_length].float()
 
         if max_dbe_val is None:
             max_dbe_val = MAX_DBE_VAL
