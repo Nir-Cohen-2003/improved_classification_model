@@ -33,6 +33,7 @@ class ModelConfig:
     featurizer_type: Literal["onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos"] = "pos-cos"
     hidden_dim: int = 16
     depth: int = 2
+    mlp_depth: int = 2
     pooling: Literal["TopK", "SAG", "Transformer"] = "TopK"
     formula_length: int = 6
     node_feature_dim: int = -1

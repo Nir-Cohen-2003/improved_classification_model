@@ -29,6 +29,7 @@ class GNNLitModule(pl.LightningModule):
             print(f"[GNNLitModule] Using provided class weights: {self.class_weight}")
         else:
             self.class_weight = None
+            print("[GNNLitModule] No class weights provided; using unweighted loss.")
         self.loss_fn = None  # lazy init in forward/step to ensure device-correct weights
         # use provided/defined batch size for logging to avoid ambiguous inference warnings
         self.batch_size = int(batch_size)
@@ -43,55 +44,6 @@ class GNNLitModule(pl.LightningModule):
 
     def forward(self, batch):
         return self.model(batch)
-
-    def _get_batch_size(self, batch) -> int:
-        """Infer batch size for common batch types (PyG Batch, tensors, lists)."""
-        try:
-            # PyG Batch exposes num_graphs
-            if hasattr(batch, "num_graphs"):
-                return int(batch.num_graphs)
-            # PyG sometimes has a `batch` tensor mapping nodes->graph
-            if hasattr(batch, "batch"):
-                b = getattr(batch, "batch")
-                if hasattr(b, "max"):
-                    return int(b.max().item()) + 1
-                return int(len(b))
-            # Typical labelled batch with `y` tensor
-            if hasattr(batch, "y"):
-                y = batch.y
-                if isinstance(y, torch.Tensor):
-                    return int(y.size(0))
-                return int(len(y))
-            # Fallback to len()
-            return int(len(batch))
-        except Exception:
-            return 1
-
-    def _prepare_target_indices(self, y):
-        """
-        Accept y that may be:
-         - scalar class indices (shape (N,) or (,))
-         - one-hot / probability vectors (shape (N, C) or (C,))
-        Return a 1D LongTensor of class indices.
-        Assumes the last index corresponds to the "negative" class when vectors are used.
-        """
-        if isinstance(y, torch.Tensor):
-            if y.dim() == 0:
-                return y.view(-1).long()
-            if y.dim() == 1:
-                return y.view(-1).long()
-            # multi-dim: treat last dimension as class probabilities / one-hot
-            return torch.argmax(y, dim=-1).view(-1).long()
-        else:
-            # numpy array / list / other
-            arr = np.array(y)
-            if arr.ndim == 0:
-                return torch.tensor([int(arr)], dtype=torch.long)
-            if arr.ndim == 1:
-                return torch.tensor(arr, dtype=torch.long).view(-1)
-            # multi-dim: argmax along last axis
-            idxs = np.argmax(arr, axis=-1)
-            return torch.tensor(idxs, dtype=torch.long).view(-1)
 
     def training_step(self, batch, batch_idx):
         logits = self(batch)
@@ -111,7 +63,7 @@ class GNNLitModule(pl.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         logits = self(batch)
-        y = self._prepare_target_indices(batch.y).to(logits.device)
+        y = batch.y.to(logits.device)
         loss = self._get_loss()(logits, y)
         precision, recall, f1, f3 = self._binary_metrics(logits, y)
         bs = self.batch_size
@@ -123,7 +75,7 @@ class GNNLitModule(pl.LightningModule):
 
     def test_step(self, batch, batch_idx):
         logits = self(batch)
-        y = self._prepare_target_indices(batch.y).to(logits.device)
+        y = batch.y.to(logits.device)
         loss = self._get_loss()(logits, y)
         precision, recall, f1, f3 = self._binary_metrics(logits, y)
         bs = self.batch_size
@@ -136,17 +88,12 @@ class GNNLitModule(pl.LightningModule):
 
     def configure_optimizers(self):
         cfg = self.training_config
-        if getattr(cfg, "optimizer", "adam").lower() == "adam":
-            opt = torch.optim.Adam(self.parameters(), lr=getattr(cfg, "lr", 1e-3))
+        if cfg.optimizer.lower() == "adam":
+            opt = torch.optim.Adam(self.parameters(), lr=cfg.lr)
         elif cfg.optimizer.lower() == "sgd":
-            opt = torch.optim.SGD(self.parameters(), lr=getattr(cfg, "lr", 1e-3), momentum=0.9)
+            opt = torch.optim.SGD(self.parameters(), lr=cfg.lr, momentum=0.9)
         else:
-            opt = torch.optim.Adam(self.parameters(), lr=getattr(cfg, "lr", 1e-3))
-
-        if getattr(cfg, "scheduler", None):
-            # simple ReduceLROnPlateau as a default example
-            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=5, factor=0.5)
-            return {"optimizer": opt, "lr_scheduler": {"scheduler": scheduler, "monitor": "val/loss"}}
+            opt = torch.optim.Adam(self.parameters(), lr=cfg.lr)
         return opt
     def _binary_metrics(self, logits: torch.Tensor, y: torch.Tensor):
         """
@@ -156,10 +103,6 @@ class GNNLitModule(pl.LightningModule):
         Returns plain Python floats (suitable for logging).
         """
         eps = 1e-8
-        num_classes = int(logits.size(1))
-        neg_idx = num_classes - 1
-        preds = torch.argmax(logits, dim=1)
-
         # Option A: threshold-based positive decision using probability of class 0 (amphetamine)
         # If a positive_threshold is defined on the training config, use it; otherwise fall back
         # to the original argmax-based rule (predicted class != negative index).
@@ -169,7 +112,7 @@ class GNNLitModule(pl.LightningModule):
         # compute probabilities (softmax) and use index 0 as the positive class probability
         probs = torch.softmax(logits, dim=1)
         preds_pos = (probs[:, 0] >= threshold)
-        print(y.shape)
+
         true_pos = (y[:, 0] == 1)
 
         TP = int(((preds_pos) & (true_pos)).sum().item())

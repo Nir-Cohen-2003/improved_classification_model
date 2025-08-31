@@ -32,7 +32,7 @@ class SAGPool(nn.Module):
     def forward(self, x, edge_index, batch, edge_attr=None):
         # pass edge_attr into the pool in the correct argument position
         x, edge_index, edge_attr, batch, _, _ = self.pool(x, edge_index, edge_attr, batch)
-        return gnn.global_add_pool(x, batch)
+        return gnn.global_mean_pool(x, batch)
 
 class TopKPool(nn.Module):
     def __init__(self, in_channels, ratio=0.5):
@@ -42,7 +42,7 @@ class TopKPool(nn.Module):
     def forward(self, x, edge_index, batch, edge_attr=None):
         # pass edge_attr into the pool in the correct argument position
         x, edge_index, edge_attr, batch, _, _ = self.pool(x, edge_index, edge_attr, batch)
-        return gnn.global_add_pool(x, batch)
+        return gnn.global_mean_pool(x, batch)
 
 class SimpleGNNClassifier(nn.Module):
     def __init__(self, config: ModelConfig, norm_vec_formula_elements: torch.Tensor = None, max_dbe_val: torch.Tensor = None):
@@ -166,14 +166,11 @@ class SimpleGNNClassifier(nn.Module):
             raise ValueError(f"Unknown pooling: {config.pooling}")
 
         self.dropout = nn.Dropout(config.dropout)
-        self.classifier = nn.Sequential(
-            nn.Linear(config.hidden_dim, config.hidden_dim),
-            nn.LayerNorm(config.hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(config.dropout),
-            nn.Linear(config.hidden_dim, 2),  # 2 outputs: positive/negative class
-            nn.Softmax(dim=1)
-        )
+        self.classifier = gnn.models.MLP(
+            in_channels=config.hidden_dim,
+            hidden_channels=config.hidden_dim,
+            out_channels=2,
+            num_layers=config.mlp_depth)
 
     def forward(self, batch):
         x, edge_index, batch_idx = batch.x, batch.edge_index, batch.batch
@@ -202,7 +199,7 @@ class SimpleGNNClassifier(nn.Module):
                 x = conv(x, edge_index, edge_attr=edge_attr)
             else:
                 x = conv(x, edge_index)
-            x = norm(x)
+            # x = norm(x)
             x = self.dropout(x)
 
         # Pooling

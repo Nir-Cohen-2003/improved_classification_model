@@ -3,6 +3,7 @@
   "featurizer_type": "pos-cos",
   "hidden_dim": 8,
   "depth": 2,
+  "mlp_depth": 2,
   "pooling": "TopK",
   "formula_length": 6,
   "use_node_featurizer": false,
