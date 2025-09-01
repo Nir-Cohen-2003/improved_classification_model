@@ -48,8 +48,8 @@ class SimpleGNNClassifier(nn.Module):
     def __init__(
         self, 
         config: ModelConfig, 
-        norm_vec_formula_elements: torch.Tensor = None, 
-        max_dbe_val: torch.Tensor = None):
+        norm_vec_formula_elements: torch.Tensor, 
+        max_dbe_val: torch.Tensor):
         super().__init__()
         node_feature_dim = config.node_feature_dim
         edge_feature_dim = config.edge_feature_dim
@@ -60,17 +60,15 @@ class SimpleGNNClassifier(nn.Module):
         #     norm_vec_formula_elements = NORM_VEC_FORMULA_ELEMENTS[:formula_length]
         # else:
         # accept list/np/torch -> torch tensor
+        
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
             norm_vec_formula_elements = torch.tensor(norm_vec_formula_elements, dtype=torch.float32)
         norm_vec_formula_elements = norm_vec_formula_elements[:formula_length].float()
 
-        if max_dbe_val is None:
-            max_dbe_val = MAX_DBE_VAL
+        if not isinstance(max_dbe_val, torch.Tensor):
+            max_dbe_val = torch.tensor([float(max_dbe_val)], dtype=torch.float32)
         else:
-            if not isinstance(max_dbe_val, torch.Tensor):
-                max_dbe_val = torch.tensor([float(max_dbe_val)], dtype=torch.float32)
-            else:
-                max_dbe_val = max_dbe_val.clone().float().reshape(-1)[:1]
+            max_dbe_val = max_dbe_val.clone().float().reshape(-1)[:1]
 
         # Featurizers
         

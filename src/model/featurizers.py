@@ -491,9 +491,6 @@ def get_graph_featurizer(
     component_embedding_dim: Optional[int] = 32, 
     direction_embedding_dim: Optional[int] = 2,
     num_fourier_frequencies: Optional[int] = 4,    
-    fourier_variant: Optional[Literal[
-        "concat_cos_sin", "sines", "cos", "abs_sines", "pos_cos"
-    ]] = "concat_cos_sin", 
     num_rbf_kernels: Optional[int] = 16,           
     **kwargs 
 ) -> BaseFeaturizer:
@@ -503,6 +500,8 @@ def get_graph_featurizer(
     - Use featurizer_type='none' (string) to request a no-op featurizer that
       preserves the featurizer interface but returns inputs unchanged.
     """
+
+    assert formula_length == norm_vec_formula_elements.shape[0], "Formula length must match formula normalization vector length"
     featurizer_map = {
         "onehot": OneHotFeaturizer,
         "learned": LearnedFeaturizer,

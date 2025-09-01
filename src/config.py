@@ -71,7 +71,9 @@ class ModelConfig:
             elif self.graph_type == "anti_directed_tree":
                 self.edge_feature_dim = self.formula_length + 1
             elif self.graph_type == "all_to_all":
-                self.edge_feature_dim = 1
+                self.edge_feature_dim = 0
+                if self.edge_featurizer_type != "none":
+                    raise ValueError("edge_featurizer_type must be 'none' when graph_type is 'all_to_all', since 'all_to_all' lacks information on edges- no edge_attr")
             else:
                 raise ValueError(f"Unknown graph_type: {self.graph_type}")
         if self.node_feature_dim <= 0 or self.edge_feature_dim <= 0:
