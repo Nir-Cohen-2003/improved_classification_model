@@ -76,9 +76,9 @@ class ModelConfig:
                     raise ValueError("edge_featurizer_type must be 'none' when graph_type is 'all_to_all', since 'all_to_all' lacks information on edges- no edge_attr")
             else:
                 raise ValueError(f"Unknown graph_type: {self.graph_type}")
-        if self.node_feature_dim <= 0 or self.edge_feature_dim <= 0:
+        if self.node_feature_dim <= 0:
             raise ValueError(
-                "Feature dimension mismatch before GNN layers: node_feature_dim and edge_feature_dim must be positive integers."
+                "Feature dimension mismatch before GNN layers: node_feature_dim must be positive integers."
             )
 
 
