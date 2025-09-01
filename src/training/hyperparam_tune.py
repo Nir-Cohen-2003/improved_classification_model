@@ -50,25 +50,18 @@ def build_objective(dm: SpectralLightningDataModule,
                                                 tuning_cfg.false_neg_penalty_min,
                                                 tuning_cfg.false_neg_penalty_max, log=True)
 
-        # Handle legacy single featurizer list
-        if getattr(tuning_cfg, "node_featurizer_type_choices", None):
-            node_featurizer_type = trial.suggest_categorical(
-                "node_featurizer_type",
-                list(tuning_cfg.node_featurizer_type_choices)
-            )
-        else:
-            node_featurizer_type = trial.suggest_categorical(
-                "node_featurizer_type",
-                list(getattr(tuning_cfg, "featurizer_type_choices", ["pos-cos"]))
-            )
 
-        if getattr(tuning_cfg, "edge_featurizer_type_choices", None):
-            edge_featurizer_type = trial.suggest_categorical(
-                "edge_featurizer_type",
-                list(tuning_cfg.edge_featurizer_type_choices)
-            )
-        else:
-            edge_featurizer_type = "none"
+        node_featurizer_type = trial.suggest_categorical(
+            "node_featurizer_type",
+            list(tuning_cfg.node_featurizer_type_choices)
+        )
+
+
+        edge_featurizer_type = trial.suggest_categorical(
+            "edge_featurizer_type",
+            list(tuning_cfg.edge_featurizer_type_choices)
+        )
+        
 
         positive_threshold = base_training_cfg.positive_threshold
 

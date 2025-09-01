@@ -11,7 +11,7 @@
   "depth_max": 3,
   "dropout_min": 0.0,
   "dropout_max": 0.2,
-  "optimizer_choices": ["adam", "sgd"],
+  "optimizer_choices": ["adam"],
   "conv_type_choices": ["GCN", "GIN", "GraphSAGE"],
   "pooling_choices": ["TopK", "SAG"],
   "batch_size_choices": [256],
