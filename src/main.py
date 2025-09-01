@@ -2,7 +2,8 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, fields as dataclass_fields, MISSING as DATACLASS_MISSING, Field
+from typing import get_origin, get_args, Union
 from .config import DataConfig, ModelConfig, TrainingConfig
 from .training.trainer import train_from_configs
 
@@ -28,35 +29,53 @@ def load_json_to_dataclass(path: Path, cls):
 
 def validate_configs(data_cfg: DataConfig, model_cfg: ModelConfig, training_cfg: TrainingConfig):
     """
-    Check for obviously missing/None required fields and report them.
-    This does not attempt exhaustive validation of semantics.
+    Dynamically validate dataclass-based configs.
+
+    For each dataclass field:
+      - If the field's value is None and the field is NOT marked optional
+        (via typing.Optional / Union[..., None] OR has a default of None OR its
+        default_factory returns None), report it as missing.
+
+    This avoids hardcoding field names and adapts to changes in the config dataclasses.
     """
     missing = {"data": [], "model": [], "training": []}
 
-    for f in ("formula_length", "graph_type", "batch_size"):
-        if not hasattr(data_cfg, f) or getattr(data_cfg, f) is None:
-            missing["data"].append(f)
+    def field_is_optional(f:Field) -> bool:
+        # Check type annotation for Optional[...] or Union[..., None]
+        ann = f.type
+        try:
+            origin = get_origin(ann)
+            if origin is Union:
+                args = get_args(ann)
+                if type(None) in args:
+                    return True
+        except Exception:
+            # If introspection fails, continue checking defaults
+            pass
 
-    for f in (
-        "formula_length",
-        "node_feature_dim",
-        "edge_feature_dim",
-        "featurizer_type",
-        "use_node_featurizer",
-        "use_edge_featurizer",
-        "conv_type",
-        "hidden_dim",
-        "depth",
-        "pooling",
-        "dropout",
-        "graph_type",
-    ):
-        if not hasattr(model_cfg, f) or getattr(model_cfg, f) is None:
-            missing["model"].append(f)
+        # If the declared default is explicitly None, treat as optional
+        if f.default is None:
+            return True
 
-    for f in ("epochs", "lr", "optimizer"):
-        if not hasattr(training_cfg, f) or getattr(training_cfg, f) is None:
-            missing["training"].append(f)
+        # If there's a default_factory, attempt to call it to see if it yields None.
+        if f.default is DATACLASS_MISSING and getattr(f, "default_factory", DATACLASS_MISSING) is not DATACLASS_MISSING:
+            try:
+                default_val = f.default_factory()
+                if default_val is None:
+                    return True
+            except Exception:
+                # If calling the factory fails, assume it's not optional
+                pass
+
+        return False
+
+    for name, cfg in (("data", data_cfg), ("model", model_cfg), ("training", training_cfg)):
+        if not is_dataclass(cfg):
+            raise RuntimeError(f"{cfg} is not a dataclass instance")
+        for f in dataclass_fields(cfg):
+            val = getattr(cfg, f.name, None)
+            if val is None and not field_is_optional(f):
+                missing[name].append(f.name)
 
     any_missing = any(len(v) for v in missing.values())
     if any_missing:

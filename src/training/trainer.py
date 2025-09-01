@@ -14,7 +14,7 @@ import lightning as pl
 from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
 from lightning.pytorch.loggers import CSVLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
-from ..model.simple_gnn import build_gnn_from_config
+from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
 
 class GNNLitModule(pl.LightningModule):
@@ -343,7 +343,11 @@ def train_from_configs(
     max_dbe = meta.get("max_dbe_val")
 
 
-    model = build_gnn_from_config(model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe)
+    model = SimpleGNNClassifier(
+        model_cfg, 
+        norm_vec_formula_elements=norm_vec, 
+        max_dbe_val=max_dbe
+    )
     lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=data_cfg.batch_size)
 
     ckpt_cb = ModelCheckpoint(monitor="val/loss", mode="min", save_top_k=1, filename="best-{epoch:02d}-{val/loss:.4f}")

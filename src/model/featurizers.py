@@ -51,10 +51,11 @@ class BaseFeaturizer(nn.Module):
         - embed_dbe_component
         - get_output_dim
     """
-    def __init__(self,
-                 formula_length: int,
-                 norm_vec_formula_elements: torch.Tensor,
-                 max_dbe_val: torch.Tensor):
+    def __init__(
+        self,
+        formula_length: int,
+        norm_vec_formula_elements: torch.Tensor,
+        max_dbe_val: torch.Tensor):
         super().__init__()
         if not isinstance(formula_length, int) or formula_length <= 0:
             raise ValueError("formula_length must be a positive integer.")
@@ -194,6 +195,34 @@ class BaseFeaturizer(nn.Module):
             int: Output dimension.
         """
         raise NotImplementedError
+
+class NoOpFeaturizer(BaseFeaturizer):
+    """
+    A featurizer that performs no embedding and simply returns the input features
+    unchanged (cast to float). It still exposes get_output_dim() consistent with
+    the convention used by other featurizers:
+      - node: formula_length + 1 (formula elements + DBE)
+      - edge_undirected: formula_length
+      - edge_antidirected: 1 + formula_length (direction + formula)
+    This lets existing model logic compute passthrough dims the same way when
+    the "featurizer" is intended to be a no-op.
+    """
+    def __init__(self, formula_length: int, norm_vec_formula_elements: torch.Tensor, max_dbe_val: torch.Tensor):
+        super().__init__(formula_length, norm_vec_formula_elements, max_dbe_val)
+
+    def forward(self, features: torch.Tensor, feature_kind: Literal["node", "edge_undirected", "edge_antidirected"]) -> torch.Tensor:
+        if features is None:
+            return None
+        return features
+    def get_output_dim(self, feature_kind: Literal["node", "edge_undirected", "edge_antidirected"]) -> int:
+        if feature_kind == "node":
+            return self.formula_length + 1
+        elif feature_kind == "edge_undirected":
+            return self.formula_length
+        elif feature_kind == "edge_antidirected":
+            return 1 + self.formula_length
+        else:
+            raise ValueError(f"Unknown feature_kind: {feature_kind}")
 
 
 class OneHotFeaturizer(BaseFeaturizer):
@@ -452,10 +481,9 @@ class RBFFeaturizer(BaseFeaturizer):
             total_dim += self.formula_length * comp_rbf_dim
         return total_dim
 
-
 def get_graph_featurizer(
     featurizer_type: Literal[
-        "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos"
+        "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos", "none"
     ],
     formula_length: int,
     norm_vec_formula_elements: torch.Tensor,
@@ -472,21 +500,8 @@ def get_graph_featurizer(
     """
     Factory function to create a graph featurizer.
 
-    Args:
-        featurizer_type: Type of featurizer. Options:
-            "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos".
-        formula_length: Number of formula elements.
-        norm_vec_formula_elements: Max values for each formula element.
-        max_dbe_val: Max DBE value.
-        component_embedding_dim: Embedding dim for learned featurizer.
-        direction_embedding_dim: Embedding dim for direction.
-        num_fourier_frequencies: Number of Fourier frequencies.
-        fourier_variant: Fourier variant. Options:
-            "concat_cos_sin", "sines", "cos", "abs_sines", "pos_cos".
-        num_rbf_kernels: Number of RBF kernels.
-
-    Returns:
-        BaseFeaturizer: Instantiated featurizer.
+    - Use featurizer_type='none' (string) to request a no-op featurizer that
+      preserves the featurizer interface but returns inputs unchanged.
     """
     featurizer_map = {
         "onehot": OneHotFeaturizer,
@@ -497,6 +512,7 @@ def get_graph_featurizer(
         "fourier-cos": FourierCosOnlyFeaturizer,
         "abs-sines": FourierAbsSinFeaturizer,
         "pos-cos": FourierPosCosFeaturizer,
+        "none": NoOpFeaturizer,
     }
 
     if featurizer_type not in featurizer_map:
@@ -508,53 +524,14 @@ def get_graph_featurizer(
     if featurizer_class == LearnedFeaturizer:
         return featurizer_class(formula_length, norm_vec_formula_elements, max_dbe_val,
                                 component_embedding_dim=component_embedding_dim,
-                                direction_embedding_dim=direction_embedding_dim) # Arg renamed
+                                direction_embedding_dim=direction_embedding_dim)
     elif issubclass(featurizer_class, _BaseFourierVariantFeaturizer): 
-        # This covers FourierConcatCosSinFeaturizer and other Fourier variants
-        # that inherit from _BaseFourierVariantFeaturizer
         return featurizer_class(formula_length, norm_vec_formula_elements, max_dbe_val,
                                 num_frequencies_per_component=num_fourier_frequencies)
     elif featurizer_class == RBFFeaturizer:
         return featurizer_class(formula_length, norm_vec_formula_elements, max_dbe_val,
                                 num_rbf_kernels=num_rbf_kernels)
-    # Default for OneHotFeaturizer 
-    return featurizer_class(formula_length, norm_vec_formula_elements, max_dbe_val)
+    else:
+        # OneHotFeaturizer, NoOpFeaturizer and other simple classes
+        return featurizer_class(formula_length, norm_vec_formula_elements, max_dbe_val)
 
-
-# --- Deprecated/Removed ---
-# BaseGraphFeaturizer and its subclasses (FourierGraphFeaturizer, RBFGraphFeaturizer, etc.)
-# that used MAX_COUNT_FLOAT, NUM_DISCRETE_VALUES are effectively replaced by the new structure.
-# The old get_graph_embedder is replaced by get_graph_featurizer.
-# normalize_features function is no longer used by these featurizers.
-
-# --- Functions for PyTorch Geometric integration (conceptual, adapt to new featurizers) ---
-# These would now use the new featurizer's forward method and get_output_dim.
-# The model using these featurizers (in net_builder.py) will be responsible for:
-# 1. Initializing the featurizer: `node_featurizer = get_graph_featurizer(...)`
-# 2. Applying it: `embedded_x = node_featurizer(data.x, feature_kind="node")`
-# 3. Knowing the output dimension: `input_to_gnn_dim = node_featurizer.get_output_dim(feature_kind="node")`
-
-def embed_features_for_pyg(
-    raw_features: Optional[torch.Tensor],
-    featurizer: Optional[BaseFeaturizer],
-    feature_kind: Literal["node", "edge_undirected", "edge_antidirected"]
-) -> Optional[torch.Tensor]:
-    """
-    Applies a featurizer to raw features for PyTorch Geometric.
-
-    Args:
-        raw_features: Raw input features.
-        featurizer: Featurizer instance.
-        feature_kind: Feature kind. Options: "node", "edge_undirected", "edge_antidirected".
-
-    Returns:
-        torch.Tensor: Embedded features.
-    """
-    if featurizer is None or raw_features is None:
-        return raw_features
-    return featurizer(raw_features, feature_kind=feature_kind)
-
-# Usage Example:
-# node_featurizer = get_graph_featurizer("onehot", formula_length, norm_vec, max_dbe)
-# embedded_x = node_featurizer(data.x, feature_kind="node")
-# input_dim = node_featurizer.get_output_dim("node")

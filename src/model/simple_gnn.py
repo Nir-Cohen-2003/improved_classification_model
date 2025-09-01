@@ -45,7 +45,11 @@ class TopKPool(nn.Module):
         return gnn.global_mean_pool(x, batch)
 
 class SimpleGNNClassifier(nn.Module):
-    def __init__(self, config: ModelConfig, norm_vec_formula_elements: torch.Tensor = None, max_dbe_val: torch.Tensor = None):
+    def __init__(
+        self, 
+        config: ModelConfig, 
+        norm_vec_formula_elements: torch.Tensor = None, 
+        max_dbe_val: torch.Tensor = None):
         super().__init__()
         node_feature_dim = config.node_feature_dim
         edge_feature_dim = config.edge_feature_dim
@@ -69,62 +73,60 @@ class SimpleGNNClassifier(nn.Module):
                 max_dbe_val = max_dbe_val.clone().float().reshape(-1)[:1]
 
         # Featurizers
-        if config.use_node_featurizer:
-            self.node_featurizer = get_graph_featurizer(
-                featurizer_type=config.featurizer_type,
-                formula_length=formula_length,
-                norm_vec_formula_elements=norm_vec_formula_elements,
-                max_dbe_val=max_dbe_val
-            )
-            # The graphs created by graph_builder append these passthrough node features:
-            #  - intensity (1)
-            #  - energy (1)
-            #  - ion_mode one-hot (2)
-            # So expect 4 passthrough dims beyond formula_length + DBE.
-            expected_node_passthrough = 4
-            # Featurizer explicitly processes formula_length (formula) + 1 (DBE).
-            processed_by_featurizer = formula_length + 1
-            # If user provided a node_feature_dim in config, we will sanity-check it but
-            # prefer the graph_builder convention of 4 passthrough dims.
-            raw_node_dim = config.node_feature_dim
-            inferred_passthrough = max(0, raw_node_dim - processed_by_featurizer)
-            # Use the larger of inferred and expected to avoid undercounting passthroughs
-            passthrough_node = max(inferred_passthrough, expected_node_passthrough)
+        
+        self.node_featurizer = get_graph_featurizer(
+            featurizer_type=config.node_featurizer_type,
+            formula_length=formula_length,
+            norm_vec_formula_elements=norm_vec_formula_elements,
+            max_dbe_val=max_dbe_val
+        )
+        # The graphs created by graph_builder append these passthrough node features:
+        #  - intensity (1)
+        #  - energy (1)
+        #  - ion_mode one-hot (2)
+        # So expect 4 passthrough dims beyond formula_length + DBE.
+        expected_node_passthrough = 4
+        # Featurizer explicitly processes formula_length (formula) + 1 (DBE).
+        processed_by_featurizer = formula_length + 1
+        # If user provided a node_feature_dim in config, we will sanity-check it but
+        # prefer the graph_builder convention of 4 passthrough dims.
+        raw_node_dim = config.node_feature_dim
+        inferred_passthrough = max(0, raw_node_dim - processed_by_featurizer)
+        # Use the larger of inferred and expected to avoid undercounting passthroughs
+        passthrough_node = max(inferred_passthrough, expected_node_passthrough)
 
-            node_feature_dim = self.node_featurizer.get_output_dim("node") + passthrough_node
-        else:
-             self.node_featurizer = None
- 
-        if config.use_edge_featurizer and edge_feature_dim > 0 and config.graph_type in ["undirected_tree", "anti_directed_tree"]:
-            if config.graph_type == "undirected_tree":
-                edge_formula_length = edge_feature_dim
-                edge_kind = "edge_undirected"
-            elif config.graph_type == "anti_directed_tree":
-                edge_formula_length = edge_feature_dim - 1
-                edge_kind = "edge_antidirected"
-            
-            self.edge_featurizer = get_graph_featurizer(
-                featurizer_type=config.featurizer_type,
-                formula_length=edge_formula_length,
-                norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_length],
-                max_dbe_val=max_dbe_val
-            )
-            # Edges produced by graph_builder include only formula components (undirected)
-            # or direction + formula (anti-directed). There are no extra passthroughs in current builder.
-            raw_edge_dim = getattr(config, "edge_feature_dim", None)
-            if raw_edge_dim is not None:
-                if edge_kind == "edge_undirected":
-                    processed_by_edge_featurizer = edge_formula_length
-                else:
-                    processed_by_edge_featurizer = 1 + edge_formula_length
-                passthrough_edge = max(0, raw_edge_dim - processed_by_edge_featurizer)
+        node_feature_dim = self.node_featurizer.get_output_dim("node") + passthrough_node
+        
+        if config.graph_type == "undirected_tree":
+            edge_formula_length = edge_feature_dim
+            edge_kind = "edge_undirected"
+        elif config.graph_type == "anti_directed_tree":
+            edge_formula_length = edge_feature_dim - 1
+            edge_kind = "edge_antidirected"
+        elif config.graph_type == "all_to_all":
+            edge_formula_length = edge_feature_dim
+            edge_kind = "edge_all_to_all"
+
+        self.edge_featurizer = get_graph_featurizer(
+            featurizer_type=config.edge_featurizer_type,
+            formula_length=edge_formula_length,
+            norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_length],
+            max_dbe_val=max_dbe_val
+        )
+        # Edges produced by graph_builder include only formula components (undirected)
+        # or direction + formula (anti-directed). There are no extra passthroughs in current builder.
+        raw_edge_dim = config.edge_feature_dim
+        if raw_edge_dim is not None:
+            if edge_kind == "edge_undirected":
+                processed_by_edge_featurizer = edge_formula_length
             else:
-                passthrough_edge = 0
-            edge_feature_dim = self.edge_featurizer.get_output_dim(edge_kind) + passthrough_edge
-            self.edge_kind = edge_kind
+                processed_by_edge_featurizer = 1 + edge_formula_length
+            passthrough_edge = max(0, raw_edge_dim - processed_by_edge_featurizer)
         else:
-            self.edge_featurizer = None
-            self.edge_kind = None
+            passthrough_edge = 0
+        edge_feature_dim = self.edge_featurizer.get_output_dim(edge_kind) + passthrough_edge
+        self.edge_kind = edge_kind
+        
 
         # remember expected input dim to assert at runtime
         self.expected_input_dim = node_feature_dim
@@ -195,8 +197,11 @@ class SimpleGNNClassifier(nn.Module):
 
         # GNN layers
         for conv, norm in zip(self.convs, self.norms):
-            if isinstance(conv, gnn.GATConv) or isinstance(conv, gnn.TransformerConv):
-                x = conv(x, edge_index, edge_attr=edge_attr)
+            if edge_attr is not None:
+                if isinstance(conv, gnn.GATConv) or isinstance(conv, gnn.TransformerConv):
+                    x = conv(x, edge_index, edge_attr=edge_attr)
+                else:
+                    x = conv(x, edge_index)
             else:
                 x = conv(x, edge_index)
             # x = norm(x)
@@ -209,5 +214,3 @@ class SimpleGNNClassifier(nn.Module):
         logits = self.classifier(x)
         return logits
 
-def build_gnn_from_config(config, norm_vec_formula_elements: list | None = None, max_dbe_val: float | None = None):
-    return SimpleGNNClassifier(config, norm_vec_formula_elements=norm_vec_formula_elements, max_dbe_val=max_dbe_val)

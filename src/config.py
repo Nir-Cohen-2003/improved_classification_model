@@ -29,7 +29,7 @@ class DataConfig:
 @dataclass
 class ModelConfig:
     conv_type: Literal["GCN", "GAT", "GIN", "Transformer", "GraphSAGE"] = "GCN"
-    featurizer_type: Literal[
+    node_featurizer_type: Literal[
         "onehot",
         "learned",
         "fourier",
@@ -38,7 +38,19 @@ class ModelConfig:
         "fourier-cos",
         "abs-sines",
         "pos-cos",
+        "none"
     ] = "pos-cos"
+    edge_featurizer_type: Literal[
+        "onehot",
+        "learned",
+        "fourier",
+        "rbf",
+        "fourier-sines",
+        "fourier-cos",
+        "abs-sines",
+        "pos-cos",
+        "none"
+    ] = "none"
     hidden_dim: int = 16
     depth: int = 2
     mlp_depth: int = 2
@@ -46,8 +58,6 @@ class ModelConfig:
     formula_length: int = 6
     node_feature_dim: int = -1
     edge_feature_dim: int = -1
-    use_node_featurizer: bool = False
-    use_edge_featurizer: bool = False
     graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = (
         "undirected_tree"
     )

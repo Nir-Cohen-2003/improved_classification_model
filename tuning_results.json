@@ -1,0 +1,16 @@
+{
+  "best_params": {
+    "lr": 0.0007933252427643574,
+    "hidden_dim": 8,
+    "depth": 2,
+    "dropout": 0.08000886650715007,
+    "optimizer": "adam",
+    "conv_type": "GCN",
+    "pooling": "SAG",
+    "batch_size": 256,
+    "false_negative_penalty_factor": 1.0487627589200663,
+    "featurizer_type": "pos-cos"
+  },
+  "best_val_f3": 0.38199180364608765,
+  "study_name": "amphetamines_f3_tuning"
+}

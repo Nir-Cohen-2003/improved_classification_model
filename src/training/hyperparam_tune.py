@@ -7,7 +7,7 @@ import lightning as pl
 from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig
 from .trainer import compute_class_weight_from_meta, GNNLitModule
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
-from ..model.simple_gnn import build_gnn_from_config
+from ..model.simple_gnn import SimpleGNNClassifier
 
 def load_json_to_dataclass(path: Path | None, cls):
     if path is None:
@@ -96,7 +96,7 @@ def build_objective(dm: SpectralLightningDataModule,
 
         norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
         max_dbe = dm.featurizer_meta.get("max_dbe_val")
-        model = build_gnn_from_config(model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe)
+        model = SimpleGNNClassifier(model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe)
         lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=data_cfg.batch_size)
 
         # Trainer (no need for checkpointing during tuning; keeps speed)
