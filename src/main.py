@@ -40,34 +40,7 @@ def validate_configs(data_cfg: DataConfig, model_cfg: ModelConfig, training_cfg:
     """
     missing = {"data": [], "model": [], "training": []}
 
-    def field_is_optional(f:Field) -> bool:
-        # Check type annotation for Optional[...] or Union[..., None]
-        ann = f.type
-        try:
-            origin = get_origin(ann)
-            if origin is Union:
-                args = get_args(ann)
-                if type(None) in args:
-                    return True
-        except Exception:
-            # If introspection fails, continue checking defaults
-            pass
 
-        # If the declared default is explicitly None, treat as optional
-        if f.default is None:
-            return True
-
-        # If there's a default_factory, attempt to call it to see if it yields None.
-        if f.default is DATACLASS_MISSING and getattr(f, "default_factory", DATACLASS_MISSING) is not DATACLASS_MISSING:
-            try:
-                default_val = f.default_factory()
-                if default_val is None:
-                    return True
-            except Exception:
-                # If calling the factory fails, assume it's not optional
-                pass
-
-        return False
 
     for name, cfg in (("data", data_cfg), ("model", model_cfg), ("training", training_cfg)):
         if not is_dataclass(cfg):
@@ -93,6 +66,34 @@ def validate_configs(data_cfg: DataConfig, model_cfg: ModelConfig, training_cfg:
     # return boolean indicating if any missing
     return not any_missing
 
+def field_is_optional(f:Field) -> bool:
+    # Check type annotation for Optional[...] or Union[..., None]
+    ann = f.type
+    try:
+        origin = get_origin(ann)
+        if origin is Union:
+            args = get_args(ann)
+            if type(None) in args:
+                return True
+    except Exception:
+        # If introspection fails, continue checking defaults
+        pass
+
+    # If the declared default is explicitly None, treat as optional
+    if f.default is None:
+        return True
+
+    # If there's a default_factory, attempt to call it to see if it yields None.
+    if f.default is DATACLASS_MISSING and getattr(f, "default_factory", DATACLASS_MISSING) is not DATACLASS_MISSING:
+        try:
+            default_val = f.default_factory()
+            if default_val is None:
+                return True
+        except Exception:
+            # If calling the factory fails, assume it's not optional
+            pass
+
+    return False
 
 def main():
     p = argparse.ArgumentParser(description="Run end-to-end training using dataclasses in src/config.py")

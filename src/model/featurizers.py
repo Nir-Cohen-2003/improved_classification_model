@@ -200,7 +200,7 @@ class RBFFeaturizer(BaseFeaturizer):
         centers = torch.linspace(0, max_val, self.num_kernels, device=device)
         width = max(max_val / self.num_kernels, 1e-6)
         diff = x.float() - centers[None, :]
-        return torch.exp(-0.5 * (diff / width) ** 2)
+        return torch.exp(-0.5 * (diff / width) ** 2) #type: ignore
 
     def embed_formula_component(self, x, component_idx, max_val):
         return self._rbf(x, float(max_val))

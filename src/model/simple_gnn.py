@@ -1,8 +1,9 @@
 import torch
+from torch import Tensor
 import torch.nn as nn
 import torch.nn.functional as F
 import torch_geometric.nn as gnn
-from torch_geometric.data import Batch
+from torch_geometric.data import Batch, Data
 from .featurizers import get_graph_featurizer, NORM_VEC_FORMULA_ELEMENTS, MAX_DBE_VAL
 from ..config import ModelConfig
 
@@ -156,7 +157,7 @@ class SimpleGNNClassifier(nn.Module):
             raise ValueError(f"Unknown pooling: {config.pooling}")
 
         self.dropout = nn.Dropout(config.dropout)
-        self.classifier = gnn.models.MLP(
+        self.classifier = gnn.models.MLP( #type: ignore
             in_channels=config.hidden_dim,
             hidden_channels=config.hidden_dim,
             out_channels=2,
@@ -167,9 +168,11 @@ class SimpleGNNClassifier(nn.Module):
         indices = ((dir_vals.squeeze(-1) + 1) / 2).long().clamp(0,1)
         return F.one_hot(indices, num_classes=2).float()
 
-    def forward(self, batch: Batch):
-        x_raw, edge_index, batch_idx = batch.x, batch.edge_index, batch.batch
-        edge_attr_raw = getattr(batch, "edge_attr", None)
+    def forward(self, batch: Data):
+        x_raw: Tensor = batch.x #type: ignore
+        edge_index: Tensor = batch.edge_index #type: ignore
+        batch_idx: Tensor = batch.batch #type: ignore
+        edge_attr_raw: Tensor | None = getattr(batch, "edge_attr", None) 
 
         # Node split
         formula = x_raw[:, :self.node_featurizer.formula_length]
@@ -202,6 +205,8 @@ class SimpleGNNClassifier(nn.Module):
                 x = conv(x, edge_index, edge_attr=edge_attr)
             else:
                 x = conv(x, edge_index)
+            
+            x = norm(x)
             x = self.dropout(x)
 
         # Pool
