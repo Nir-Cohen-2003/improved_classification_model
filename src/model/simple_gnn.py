@@ -1,9 +1,11 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch_geometric.nn as gnn
 from torch_geometric.data import Batch
 from .featurizers import get_graph_featurizer, NORM_VEC_FORMULA_ELEMENTS, MAX_DBE_VAL
 from ..config import ModelConfig
+
 class TransformerPool(nn.Module):
     def __init__(self, in_channels, num_heads=4, dim_feedforward=128, dropout_rate=0.1):
         super().__init__()
@@ -51,16 +53,8 @@ class SimpleGNNClassifier(nn.Module):
         norm_vec_formula_elements: torch.Tensor, 
         max_dbe_val: torch.Tensor):
         super().__init__()
-        node_feature_dim = config.node_feature_dim
-        edge_feature_dim = config.edge_feature_dim
         formula_length = config.formula_length
 
-        # Use dataset-provided normalization vectors when available, otherwise fallback to hardcoded defaults
-        # if norm_vec_formula_elements is None:
-        #     norm_vec_formula_elements = NORM_VEC_FORMULA_ELEMENTS[:formula_length]
-        # else:
-        # accept list/np/torch -> torch tensor
-        
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
             norm_vec_formula_elements = torch.tensor(norm_vec_formula_elements, dtype=torch.float32)
         norm_vec_formula_elements = norm_vec_formula_elements[:formula_length].float()
@@ -70,73 +64,69 @@ class SimpleGNNClassifier(nn.Module):
         else:
             max_dbe_val = max_dbe_val.clone().float().reshape(-1)[:1]
 
-        # Featurizers
-        
+        # Node featurizer over (formula + DBE)
         self.node_featurizer = get_graph_featurizer(
             featurizer_type=config.node_featurizer_type,
             formula_length=formula_length,
             norm_vec_formula_elements=norm_vec_formula_elements,
-            max_dbe_val=max_dbe_val
+            max_dbe_val=max_dbe_val,
+            include_dbe=True
         )
-        # The graphs created by graph_builder append these passthrough node features:
-        #  - intensity (1)
-        #  - energy (1)
-        #  - ion_mode one-hot (2)
-        # So expect 4 passthrough dims beyond formula_length + DBE.
-        expected_node_passthrough = 4
-        # Featurizer explicitly processes formula_length (formula) + 1 (DBE).
-        processed_by_featurizer = formula_length + 1
-        # If user provided a node_feature_dim in config, we will sanity-check it but
-        # prefer the graph_builder convention of 4 passthrough dims.
+
+        # Determine passthrough node dims (intensity, energy, ion_mode one-hot, etc.)
+        # Raw node layout expected: formula_length + 1(DBE) + passthrough
         raw_node_dim = config.node_feature_dim
-        inferred_passthrough = max(0, raw_node_dim - processed_by_featurizer)
-        # Use the larger of inferred and expected to avoid undercounting passthroughs
-        passthrough_node = max(inferred_passthrough, expected_node_passthrough)
-
-        node_feature_dim = self.node_featurizer.get_output_dim("node") + passthrough_node
-        
-        if config.graph_type == "undirected_tree":
-            edge_formula_length = edge_feature_dim
-            edge_kind = "edge_undirected"
-        elif config.graph_type == "anti_directed_tree":
-            edge_formula_length = edge_feature_dim - 1
-            edge_kind = "edge_antidirected"
-        elif config.graph_type == "all_to_all":
-            edge_formula_length = edge_feature_dim
-            edge_kind = "edge_all_to_all"
-
-        self.edge_featurizer = get_graph_featurizer(
-            featurizer_type=config.edge_featurizer_type,
-            formula_length=edge_formula_length,
-            norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_length],
-            max_dbe_val=max_dbe_val
-        )
-        # Edges produced by graph_builder include only formula components (undirected)
-        # or direction + formula (anti-directed). There are no extra passthroughs in current builder.
-        raw_edge_dim = config.edge_feature_dim
-        if raw_edge_dim is not None:
-            if edge_kind == "edge_undirected":
-                processed_by_edge_featurizer = edge_formula_length
-            else:
-                processed_by_edge_featurizer = 1 + edge_formula_length
-            passthrough_edge = max(0, raw_edge_dim - processed_by_edge_featurizer)
-        else:
-            passthrough_edge = 0
-        edge_feature_dim = self.edge_featurizer.get_output_dim(edge_kind) + passthrough_edge
-        self.edge_kind = edge_kind
-        
-
-        # remember expected input dim to assert at runtime
+        processed_core = formula_length + 1
+        inferred_passthrough = max(0, raw_node_dim - processed_core)
+        # Graph builder convention: intensity(1)+energy(1)+ion_mode(2)=4
+        passthrough_node = max(inferred_passthrough, 4)
+        node_feature_dim = self.node_featurizer.get_output_dim() + passthrough_node
         self.expected_input_dim = node_feature_dim
 
-        # Convolution layers
+        # Edge featurizer (formula only) unless all_to_all
+        if config.graph_type == "undirected_tree":
+            self.edge_has_direction = False
+            edge_formula_len = config.edge_feature_dim  # equals formula_length per config
+        elif config.graph_type == "anti_directed_tree":
+            self.edge_has_direction = True
+            # edge_feature_dim = direction(1) + formula_length
+            edge_formula_len = config.edge_feature_dim - 1
+        else:
+            self.edge_has_direction = False
+            edge_formula_len = 0  # all_to_all: no edge attrs
+
+        if config.graph_type == "all_to_all":
+            self.edge_featurizer = None
+            edge_feature_dim = 0
+        else:
+            self.edge_featurizer = get_graph_featurizer(
+                featurizer_type=config.edge_featurizer_type,
+                formula_length=edge_formula_len,
+                norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_len],
+                max_dbe_val=max_dbe_val,
+                include_dbe=False
+            ) if edge_formula_len > 0 and config.edge_featurizer_type != "none" else get_graph_featurizer(
+                featurizer_type="none",
+                formula_length=edge_formula_len,
+                norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_len],
+                max_dbe_val=max_dbe_val,
+                include_dbe=False
+            )
+            core_dim = self.edge_featurizer.get_output_dim()
+            dir_dim = 2 if self.edge_has_direction else 0
+            edge_feature_dim = core_dim + dir_dim
+
+        self.edge_feature_dim = edge_feature_dim
+
+        # Convolutions
         convs = []
         for i in range(config.depth):
             in_dim = node_feature_dim if i == 0 else config.hidden_dim
             if config.conv_type == "GCN":
                 convs.append(gnn.GCNConv(in_dim, config.hidden_dim))
             elif config.conv_type == "GAT":
-                convs.append(gnn.GATConv(in_dim, config.hidden_dim, edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
+                convs.append(gnn.GATConv(in_dim, config.hidden_dim,
+                                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
             elif config.conv_type == "GIN":
                 nn_seq = nn.Sequential(
                     nn.Linear(in_dim, config.hidden_dim),
@@ -145,14 +135,14 @@ class SimpleGNNClassifier(nn.Module):
                 )
                 convs.append(gnn.GINConv(nn_seq))
             elif config.conv_type == "Transformer":
-                convs.append(gnn.TransformerConv(in_dim, config.hidden_dim, heads=4, dropout=config.dropout, edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
-            elif config.conv_type == "GraphSAGE" or config.conv_type == "SAGE":
+                convs.append(gnn.TransformerConv(in_dim, config.hidden_dim,
+                                                 heads=4, dropout=config.dropout,
+                                                 edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
+            elif config.conv_type in ("GraphSAGE", "SAGE"):
                 convs.append(gnn.SAGEConv(in_dim, config.hidden_dim))
             else:
                 raise ValueError(f"Unknown conv_type: {config.conv_type}")
         self.convs = nn.ModuleList(convs)
-
-        # Normalization
         self.norms = nn.ModuleList([nn.LayerNorm(config.hidden_dim) for _ in range(config.depth)])
 
         # Pooling
@@ -172,43 +162,51 @@ class SimpleGNNClassifier(nn.Module):
             out_channels=2,
             num_layers=config.mlp_depth)
 
-    def forward(self, batch):
-        x, edge_index, batch_idx = batch.x, batch.edge_index, batch.batch
-        edge_attr = getattr(batch, "edge_attr", None)
+    def _one_hot_direction(self, dir_vals: torch.Tensor) -> torch.Tensor:
+        # dir_vals shape (E,1) with +1/-1
+        indices = ((dir_vals.squeeze(-1) + 1) / 2).long().clamp(0,1)
+        return F.one_hot(indices, num_classes=2).float()
 
-        # Featurize
-        if self.node_featurizer is not None:
-            x = self.node_featurizer(x, feature_kind="node")
-        if self.edge_featurizer is not None and edge_attr is not None:
-            edge_attr = self.edge_featurizer(edge_attr, feature_kind=self.edge_kind)
+    def forward(self, batch: Batch):
+        x_raw, edge_index, batch_idx = batch.x, batch.edge_index, batch.batch
+        edge_attr_raw = getattr(batch, "edge_attr", None)
 
-        # Runtime sanity check: surface any remaining dim mismatches early with a helpful message
-        if x.ndim == 2 and hasattr(self, "expected_input_dim"):
-            if x.shape[1] != self.expected_input_dim:
-                raise RuntimeError(
-                    f"Feature dimension mismatch before GNN layers: featurized node dim = {x.shape[1]}, "
-                    f"but model expected {self.expected_input_dim}. "
-                    f"Check that graph_builder node feature layout (formula, DBE, intensity, energy, ion-mode) "
-                    f"matches the featurizer/config. If your dataset uses different passthroughs, set "
-                    f"config.node_feature_dim accordingly."
-                )
+        # Node split
+        formula = x_raw[:, :self.node_featurizer.formula_length]
+        dbe = x_raw[:, self.node_featurizer.formula_length:self.node_featurizer.formula_length+1]
+        core_feats = torch.cat([formula, dbe], dim=1)
+        core_emb = self.node_featurizer(core_feats)
+        passthrough = x_raw[:, self.node_featurizer.formula_length+1:]
+        x = torch.cat([core_emb, passthrough], dim=1)
 
-        # GNN layers
+        if x.shape[1] != self.expected_input_dim:
+            raise RuntimeError(f"Node dim mismatch: got {x.shape[1]}, expected {self.expected_input_dim}")
+
+        # Edge features
+        if self.edge_featurizer is not None and edge_attr_raw is not None and edge_attr_raw.numel() > 0:
+            if self.edge_has_direction:
+                direction = edge_attr_raw[:, :1]
+                formula_e = edge_attr_raw[:, 1:1+self.edge_featurizer.formula_length]
+                dir_one_hot = self._one_hot_direction(direction).to(formula_e.device)
+                edge_core = self.edge_featurizer(formula_e)
+                edge_attr = torch.cat([dir_one_hot, edge_core], dim=1)
+            else:
+                formula_e = edge_attr_raw[:, :self.edge_featurizer.formula_length]
+                edge_attr = self.edge_featurizer(formula_e)
+        else:
+            edge_attr = None
+
+        # GNN stack
         for conv, norm in zip(self.convs, self.norms):
-            if edge_attr is not None:
-                if isinstance(conv, gnn.GATConv) or isinstance(conv, gnn.TransformerConv):
-                    x = conv(x, edge_index, edge_attr=edge_attr)
-                else:
-                    x = conv(x, edge_index)
+            if edge_attr is not None and isinstance(conv, (gnn.GATConv, gnn.TransformerConv)):
+                x = conv(x, edge_index, edge_attr=edge_attr)
             else:
                 x = conv(x, edge_index)
-            # x = norm(x)
             x = self.dropout(x)
 
-        # Pooling
-        x = self.pool(x, edge_index, batch_idx) # , edge_attr=edge_attr
+        # Pool
+        x = self.pool(x, edge_index, batch_idx)
 
-        # Classification head
         logits = self.classifier(x)
         return logits
 
