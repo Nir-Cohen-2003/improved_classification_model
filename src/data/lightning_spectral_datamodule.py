@@ -33,7 +33,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         val_fraction: float = 0.1,
         batch_size: int = 32,
         lmdb_dir: str = "data/lmdb_splits",
-        classification_method: Literal["amphetamine"] = "amphetamine",
         force_rebuild: bool = False,
     ):
         super().__init__()
@@ -46,7 +45,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.batch_size = batch_size
         # treat provided lmdb_dir as base runs directory
         self._base_lmdb_dir = Path(lmdb_dir)
-        self.classification_method = classification_method
         self.force_rebuild = force_rebuild
 
         # store per-split metadata loaded during setup (so trainers can reuse without rescanning)
@@ -78,7 +76,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             "test_fraction": self.test_fraction,
             "val_fraction": self.val_fraction,
             "batch_size": self.batch_size,
-            "classification_method": self.classification_method,
         }
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
@@ -142,15 +139,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         prep_elapsed = perf_counter() - t_prep
         print(f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s")
 
-        # --- NEW: compute featurizer metadata from prepared dataframe ---
-        
-            
-
-        featurizer_meta = self.compute_featurizer_meta(df, self.data_config.formula_length)
-        # save global featurizer metadata
-        with open(self.lmdb_dir / "featurizer_meta.json", "w") as fh:
-            json.dump(featurizer_meta, fh)
-        print(f"[SpectralLightningDataModule] prepare_data: Wrote featurizer metadata to {self.lmdb_dir / 'featurizer_meta.json'}")
         
 
         df = self.add_annotation(df)
@@ -162,6 +150,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(f"[SpectralLightningDataModule] prepare_data: Size of full dataset after restricting negative class to the formula bound of the positive class: {df.shape}")
         #here save the dataframe as parquet
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
+
+
+        featurizer_meta = self.compute_featurizer_meta(df, self.data_config.formula_length)
+        # save global featurizer metadata
+        with open(self.lmdb_dir / "featurizer_meta.json", "w") as fh:
+            json.dump(featurizer_meta, fh)
+        print(f"[SpectralLightningDataModule] prepare_data: Wrote featurizer metadata to {self.lmdb_dir / 'featurizer_meta.json'}")
+
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
         train_df, val_df, test_df = split_by_given_column_balanced_positives(
             df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
@@ -266,7 +262,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] setup: START (stage={stage})")
         # load featurizer metadata if present
-        self.featurizer_meta = None
         meta_path = self.lmdb_dir / "featurizer_meta.json"
         with open(meta_path, "r") as fh:
             self.featurizer_meta = json.load(fh)
@@ -357,8 +352,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
     def add_annotation(self, df: pl.DataFrame) -> pl.DataFrame:
         t0 = perf_counter()
-        print(f"[SpectralLightningDataModule] add_annotation: START (method={self.classification_method})")
-        match self.classification_method:
+        print(f"[SpectralLightningDataModule] add_annotation: START (method={self.data_config.mol_annotation})")
+        match self.data_config.mol_annotation:
             case "amphetamine":
                 df = df.with_columns(
                     pl.col('SMILES').map_batches(
@@ -369,7 +364,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 )
                 print("[SpectralLightningDataModule] add_annotation: Applied 'amphetamine' annotation")
             case _:
-                raise ValueError(f"Unknown classification method: {self.classification_method}")
+                raise ValueError(f"Unknown classification method: {self.data_config.mol_annotation}")
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] add_annotation: END — took {elapsed:.3f}s")
@@ -388,8 +383,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         pos_class = df.filter(pl.col("mol_annotation").arr.get(index=-1) == 0.0)
         max_formula = pos_class.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0)
         min_formula = pos_class.select(pl.col("Formula_array")).to_series().to_numpy().min(axis=0)
-        max_dbe = pos_class.select(pl.col("DBE").max()).item(row=0,column=0)
-        min_dbe = pos_class.select(pl.col("DBE").min()).item(row=0,column=0)
+        max_dbe = pos_class.select(pl.col("DBE")).max().item(row=0,column=0)
+        min_dbe = pos_class.select(pl.col("DBE")).min().item(row=0,column=0)
 
         df = df.filter(
             pl.col("Formula_array").map_batches(lambda arrs: self.is_in_bounds(arrs, min_formula, max_formula), return_dtype=pl.Boolean, is_elementwise=True).alias("in_bounds_formula"),
@@ -416,32 +411,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         Returns dict with formula_length, norm_vec_formula_elements, max_dbe_val, max_intensity.
         """
         # precursor max across Formula_array (no fragment usage)
-        prec_max = [0] * formula_length
-        try:
-            # prefer vectorized polars max per position
-            for i in range(formula_length):
-                m = df.select(pl.col("Formula_array").arr.get(i).max()).to_series()[0]
-                prec_max[i] = int(m) if m is not None else 0
-        except Exception:
-            # fallback python-side
-            for row in df["Formula_array"]:
-                for i in range(min(len(row), formula_length)):
-                    prec_max[i] = max(prec_max[i], int(row[i]))
-
-        norm_vec = prec_max
-
-        # max DBE from precursor DBE only (no fragment DBE)
-        max_dbe = 0.0
-        try:
-            m1 = df.select(pl.col("DBE").max()).to_series()[0]
-            if m1 is not None:
-                max_dbe = float(m1)
-        except Exception:
-            for v in df["DBE"]:
-                try:
-                    max_dbe = max(max_dbe, float(v))
-                except Exception:
-                    continue
+        prec_max = df.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).astype(float)
+        assert prec_max.shape == (formula_length,)
+        norm_vec = list(prec_max)
+        max_dbe = df.select(pl.col("DBE")).max().item(row=0,column=0)
 
         # intensities are normalized in pipeline; keep diagnostic default 1.0
         max_intensity = 1.0

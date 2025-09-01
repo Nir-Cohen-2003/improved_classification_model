@@ -88,31 +88,31 @@ def compute_DBE(spectral_library: pl.DataFrame) -> pl.DataFrame:
     '''computes the double bond equivalent for each molecule and each fragment, for the reduced formula'''
     spectral_library = spectral_library.with_columns(
         pl.col('clean_spectrum_formula_array').list.eval(
-            pl.element().arr.get(1) + # C
+            pl.element().arr.get(2) + # C
             pl.lit(1) +
             pl.element().arr.get(0)*(pl.lit(-0.5)) + # H
-            pl.element().arr.get(2)*(pl.lit(0.5)) + # N
-            pl.element().arr.get(4)*(pl.lit(0.5)) + # P
-            pl.element().arr.get(6)*(pl.lit(-0.5)) + # F
-            pl.element().arr.get(7)*(pl.lit(-0.5)) + # Cl
-            pl.element().arr.get(8)*(pl.lit(-0.5)) + # Br
-            pl.element().arr.get(9)*(pl.lit(-0.5))  # I
+            pl.element().arr.get(3)*(pl.lit(0.5)) + # N
+            pl.element().arr.get(8)*(pl.lit(0.5)) + # P
+            pl.element().arr.get(5)*(pl.lit(-0.5)) + # F
+            pl.element().arr.get(10)*(pl.lit(-0.5)) + # Cl
+            pl.element().arr.get(13)*(pl.lit(-0.5)) + # Br
+            pl.element().arr.get(14)*(pl.lit(-0.5))  # I
         ).alias('spectrum_DBE'),
     )
     spectral_library = spectral_library.with_columns(
         DBE=(
-            pl.col('Formula_array').arr.get(1) + # C    
+            pl.col('Formula_array').arr.get(2) + # C    
             pl.lit(1) +
             pl.col('Formula_array').arr.get(0)*(pl.lit(-0.5)) + # H
-            pl.col('Formula_array').arr.get(2)*(pl.lit(0.5)) + # N
+            pl.col('Formula_array').arr.get(3)*(pl.lit(0.5)) + # N
             pl.col('Formula_array').arr.get(4)*(pl.lit(0.5)) + # P
-            pl.col('Formula_array').arr.get(6)*(pl.lit(-0.5)) + # F
-            pl.col('Formula_array').arr.get(7)*(pl.lit(-0.5)) + # Cl
-            pl.col('Formula_array').arr.get(8)*(pl.lit(-0.5)) + # Br
-            pl.col('Formula_array').arr.get(9)*(pl.lit(-0.5))  # I
+            pl.col('Formula_array').arr.get(5)*(pl.lit(-0.5)) + # F
+            pl.col('Formula_array').arr.get(10)*(pl.lit(-0.5)) + # Cl
+            pl.col('Formula_array').arr.get(13)*(pl.lit(-0.5)) + # Br
+            pl.col('Formula_array').arr.get(14)*(pl.lit(-0.5))  # I
         )
     )
-
+    print(spectral_library.schema)
     return spectral_library
 
 def normalize_intensity(spectral_library: pl.DataFrame) -> pl.DataFrame:

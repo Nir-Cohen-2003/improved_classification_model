@@ -10,6 +10,7 @@ except Exception:
 import torch.nn as nn
 import numpy as np
 from pathlib import Path
+from typing import Tuple
 import lightning as pl
 from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
 from lightning.pytorch.loggers import CSVLogger
@@ -307,7 +308,7 @@ def train_from_configs(
     spectral_library: Path,
     pubchem: Path,
     lmdb_dir: str = "data/lmdb_splits",
-):
+) -> Tuple[pl.Trainer, GNNLitModule, SpectralLightningDataModule]:
     """
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
     """
@@ -336,8 +337,6 @@ def train_from_configs(
     print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
 
     # attempt to get featurizer metadata from datamodule and pass to model builder
-    norm_vec = None
-    max_dbe = None
     meta = dm.featurizer_meta
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
