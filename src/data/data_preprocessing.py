@@ -112,7 +112,6 @@ def compute_DBE(spectral_library: pl.DataFrame) -> pl.DataFrame:
             pl.col('Formula_array').arr.get(14)*(pl.lit(-0.5))  # I
         )
     )
-    print(spectral_library.schema)
     return spectral_library
 
 def normalize_intensity(spectral_library: pl.DataFrame) -> pl.DataFrame:

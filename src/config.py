@@ -89,7 +89,7 @@ class TrainingConfig:
     optimizer: str = "adam"
     scheduler: Optional[str] = None
     false_negative_penalty_factor: float = 1.0
-    positive_threshold: float = 0.8
+    positive_threshold: float = 0.5
     early_stop_patience: int = 5
 
 

@@ -4,6 +4,6 @@
   "optimizer": "adam",
   "scheduler": null,
   "false_negative_penalty_factor": 1.3,
-  "positive_threshold": 0.8,
+  "positive_threshold": 0.5,
   "early_stop_patience": 10
 }
