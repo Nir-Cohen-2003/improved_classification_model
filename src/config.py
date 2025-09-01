@@ -119,4 +119,9 @@ class TuningConfig:
     batch_size_choices: List[int] = field(default_factory=lambda: [256])
     false_neg_penalty_min: float = 0.5
     false_neg_penalty_max: float = 5.0
-    featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])
+
+    # Updated: separate node / edge featurizer choices
+    node_featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])
+    edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
+    # Legacy field retained for backward compatibility (ignored if new ones provided)
+    featurizer_type_choices: List[str] = field(default_factory=list)

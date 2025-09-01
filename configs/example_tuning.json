@@ -17,5 +17,6 @@
   "batch_size_choices": [256],
   "false_neg_penalty_min": 0.5,
   "false_neg_penalty_max": 2.0,
-  "featurizer_type_choices": ["pos-cos"]
+  "node_featurizer_type_choices": ["pos-cos", "none"],
+  "edge_featurizer_type_choices": ["none"]
 }

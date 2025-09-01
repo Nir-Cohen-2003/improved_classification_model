@@ -49,15 +49,35 @@ def build_objective(dm: SpectralLightningDataModule,
         false_neg_penalty = trial.suggest_float("false_negative_penalty_factor",
                                                 tuning_cfg.false_neg_penalty_min,
                                                 tuning_cfg.false_neg_penalty_max, log=True)
-        featurizer_type = trial.suggest_categorical("featurizer_type", list(tuning_cfg.featurizer_type_choices))
-        # Never tune positive_threshold here; always use the value from the base training config.
+
+        # Handle legacy single featurizer list
+        if getattr(tuning_cfg, "node_featurizer_type_choices", None):
+            node_featurizer_type = trial.suggest_categorical(
+                "node_featurizer_type",
+                list(tuning_cfg.node_featurizer_type_choices)
+            )
+        else:
+            node_featurizer_type = trial.suggest_categorical(
+                "node_featurizer_type",
+                list(getattr(tuning_cfg, "featurizer_type_choices", ["pos-cos"]))
+            )
+
+        if getattr(tuning_cfg, "edge_featurizer_type_choices", None):
+            edge_featurizer_type = trial.suggest_categorical(
+                "edge_featurizer_type",
+                list(tuning_cfg.edge_featurizer_type_choices)
+            )
+        else:
+            edge_featurizer_type = "none"
+
         positive_threshold = base_training_cfg.positive_threshold
 
         # Clone configs
         data_cfg = DataConfig(**{**base_data_cfg.__dict__, "batch_size": batch_size})
         model_cfg = ModelConfig(
             conv_type=conv_type,
-            featurizer_type=featurizer_type,
+            node_featurizer_type=node_featurizer_type,
+            edge_featurizer_type=edge_featurizer_type,
             hidden_dim=hidden_dim,
             depth=depth,
             pooling=pooling,
