@@ -23,7 +23,7 @@ def get_graphs(
         data: Input dataframe with spectrum data
         data_config: Data configuration (from config.py)
         config: MSEncoder configuration
-        inference: If True, skip fingerprint generation (no SMILES/NIST_ID needed)
+        inference: Whether the data contains molecular information
     """
 
     graph_type = data_config.graph_type
@@ -32,10 +32,10 @@ def get_graphs(
     required_columns = [
             'PrecursorMZ', 'clean_spectrum_formula_array',
             'clean_spectrum_intensity', 'spectrum_DBE', 'num_clean_peaks',
-            'Collision_energy_NCE', 'mol_label','Ion_mode']
+            'Collision_energy_NCE', 'spectrum_id', 'Ion_mode']
     if not inference:
         # mol_annotation is provided during data preparation now (instead of SMILES)
-        required_columns.extend(['mol_annotation', 'NIST_ID'])
+        required_columns.extend(['mol_annotation', 'mol_label'])
 
     if isinstance(data, pl.LazyFrame):
         present_columns = data.collect_schema().names()
@@ -82,12 +82,12 @@ def get_graphs(
         'num_clean_peaks',
         'Collision_energy_NCE',
         'PrecursorMZ',
-        'mol_label',
+        'spectrum_id',
         'edges',
         'Ion_mode'  
     ]
     if not inference:
-        columns_to_select.extend(['mol_annotation', 'NIST_ID'])
+        columns_to_select.extend(['mol_annotation', 'mol_label'])
         
     data = data.select(columns_to_select)
     
@@ -161,32 +161,31 @@ def get_graphs(
 
         # Create graph data with different attributes based on mode
         if inference:
-            label_val = row['mol_label']
+            label_val = row['spectrum_id']
             g = Data(
                 x=x,
                 edge_index=edge_index, 
                 edge_attr=edge_attr if edge_attr.size(0) > 0 else None,
                 energy=torch.tensor(energy_val, dtype=x.dtype),
                 mass=torch.tensor(mass_val, dtype=x.dtype),
-                label=torch.tensor(label_val, dtype=torch.int64),
-                #id is not used in inference, but we still need to create it due to tech debt, so we use the label as id
-                id=torch.tensor(label_val, dtype=torch.int64)
+                spectrum_id=torch.tensor(row['spectrum_id'], dtype=torch.int64)
+                # mol_label is not used in inference, but we still need to create it due to tech debt, so we use the label as id
             )
         else:
             # Training mode - include annotation and labels
             molecular_annotation = np.array(row['mol_annotation'], dtype=np.float32).reshape(1, -1)
-            y = torch.tensor(molecular_annotation, dtype=torch.float32)
+            mol_annotation = torch.tensor(molecular_annotation, dtype=torch.float32)
             label_val = row['mol_label']
-            id_val = row['NIST_ID']
-            
+            id_val = row['spectrum_id']
+
             g = Data(
                 x=x,
-                y=y,
+                y=mol_annotation,
                 edge_index=edge_index, 
                 edge_attr=edge_attr if edge_attr.size(0) > 0 else None,
                 energy=torch.tensor(energy_val, dtype=x.dtype),
-                id=torch.tensor(id_val, dtype=torch.int64),
-                label=torch.tensor(label_val, dtype=torch.int64),
+                spectrum_id=torch.tensor(id_val, dtype=torch.int64),
+                mol_label=torch.tensor(label_val, dtype=torch.int64),
                 mass=torch.tensor(mass_val, dtype=x.dtype),
             )
         

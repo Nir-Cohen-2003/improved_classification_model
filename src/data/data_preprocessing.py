@@ -22,6 +22,8 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
 
     return spectral_library
 
+# def prepare_chromatogram(chromatogram:pl.DataFrame,)
+
 def filter_to_specs(spectral_library: pl.DataFrame) -> pl.DataFrame:
     spectral_library = spectral_library.filter(
         pl.col('num_clean_peaks').ge(3), #this ensures that there is the minimal information needed, maybe
@@ -70,16 +72,16 @@ def reduce_formula_and_combine_halogens(spectral_library: pl.LazyFrame | pl.Data
         pl.col('clean_spectrum_formula_array').list.eval(pl.element().arr.to_list().list.gather([5,10,13,14]).list.sum().cast(pl.List(pl.Int64))).alias('Halogen_sum'), # F,Cl,Br,I
         pl.col('clean_spectrum_formula_array').list.eval(pl.element().arr.to_list().list.gather([0,2,3,4,9])).alias('non_halogens') # H,C,N,O,S
     )
-    spectral_library2 = spectral_library.select(['NIST_ID','non_halogens','Halogen_sum'])
+    spectral_library2 = spectral_library.select(['spectrum_id','non_halogens','Halogen_sum'])
     spectral_library2 = (
         spectral_library2.explode('non_halogens', 'Halogen_sum')
         .with_columns(
             new_clean_spectrum_formula_array=pl.concat_list([pl.col('non_halogens'), pl.col('Halogen_sum')])
-            ).group_by('NIST_ID').agg(
+            ).group_by('spectrum_id').agg(
                 pl.col('new_clean_spectrum_formula_array').list.to_array(width=6).alias('new_clean_spectrum_formula_array')
         ))
 
-    spectral_library = spectral_library.join(spectral_library2, on='NIST_ID', how='inner').drop('non_halogens','Halogen_sum','clean_spectrum_formula_array')
+    spectral_library = spectral_library.join(spectral_library2, on='spectrum_id', how='inner').drop('non_halogens','Halogen_sum','clean_spectrum_formula_array')
     spectral_library = spectral_library.with_columns(pl.col('new_clean_spectrum_formula_array').alias('clean_spectrum_formula_array'))
     spectral_library = spectral_library.drop('new_clean_spectrum_formula_array')
     return spectral_library

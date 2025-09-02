@@ -131,7 +131,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print("[SpectralLightningDataModule] prepare_data: Loading and preparing spectral library...")
         t_prep = perf_counter()
         df = pl.read_parquet(self.spectral_library_path)
-
+        #dirty hack
+        if "NIST_ID" in df.columns:
+            df = df.rename(
+                {"NIST_ID": "spectrum_id"}
+            )
         if DEBUG:
             df = df.head(100000)  # Limit to 1000 rows for debugging
             print(f"[SpectralLightningDataModule] prepare_data: Debug mode ON, using only {df.height} rows for testing.")
