@@ -9,30 +9,43 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     '''formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens'''
     print('preparing spectral_library data')
     print(f'initially {spectral_library.height=} rows')
-    spectral_library = filter_to_specs(spectral_library) # here you control the data you want to keep
+    spectral_library = filter_metadata(spectral_library) # here you control the data you want to keep
+    spectral_library = filter_spectra(spectral_library) # here you control the data you want to keep
     print(f'after filtering {spectral_library.height=} rows')
     spectral_library = label_mols(spectral_library,pubchem) # this is the CID from pubchem, and the base InChIKey
     print(f'after adding cid, {spectral_library.unique(subset=['mol_label']).height=} unique labels') 
     # assure there are no rows missing the mol_label
     spectral_library = spectral_library.filter(pl.col('mol_label').is_not_null())
     print(f'after removing missing mol_label, {spectral_library.height=} rows, should remain the sames')
-    spectral_library = compute_DBE(spectral_library)
-    spectral_library = reduce_formula_and_combine_halogens(spectral_library) # same here, making all halogens together is non trivial
+    spectral_library = compute_DBE(spectral_library)# keep this before the formula reduction, as it depends on the element positions
+    spectral_library = reduce_formula_and_combine_halogens(spectral_library) 
     spectral_library = normalize_intensity(spectral_library)
 
     return spectral_library
 
-# def prepare_chromatogram(chromatogram:pl.DataFrame,)
+def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
+    chromatogram = filter_spectra(chromatogram)
+    chromatogram = compute_DBE(chromatogram)# keep this before the formula reduction, as it depends on the element positions
+    chromatogram = reduce_formula_and_combine_halogens(chromatogram) 
+    chromatogram = normalize_intensity(chromatogram)
+    return chromatogram
 
-def filter_to_specs(spectral_library: pl.DataFrame) -> pl.DataFrame:
+def filter_metadata(spectral_library: pl.DataFrame) -> pl.DataFrame:
     spectral_library = spectral_library.filter(
-        pl.col('num_clean_peaks').ge(3), #this ensures that there is the minimal information needed, maybe
         pl.col('Collision_energy_NCE').is_not_null(),
+        pl.col('num_clean_peaks').ge(3), #this ensures that there is the minimal information needed, maybe
         pl.col('Instrument_type').eq('HCD') | pl.col('Instrument_type').str.contains('FT'),
         pl.col('Precursor_type').eq('[M+H]+'),
         #| pl.col('Precursor_type').eq('[M+Na]+') | 
         #| pl.col('Precursor_type').eq('[M-H]-'),
-        pl.col('PrecursorMZ').cast(dtype=pl.Float64).le(900.0),
+        
+    )
+    return spectral_library
+
+def filter_spectra(spectral_library:pl.DataFrame) -> pl.DataFrame:
+
+    spectral_library = spectral_library.filter(
+        pl.col('precursor_mass').cast(dtype=pl.Float64).le(900.0),
         # we focus on those with protonated precursors, and very few have Si, B or As, so we filter them out. as to Na and K, they don't appear as this is a protonated dataset.
         pl.col('Formula_array').arr.get(1).eq(0) & #B
         pl.col('Formula_array').arr.get(6).eq(0) & #Na
@@ -41,7 +54,6 @@ def filter_to_specs(spectral_library: pl.DataFrame) -> pl.DataFrame:
         pl.col('Formula_array').arr.get(12).eq(0) # As
     )
     return spectral_library
-
         
 
 

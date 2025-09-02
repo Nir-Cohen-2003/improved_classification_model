@@ -30,7 +30,7 @@ def get_graphs(
 
     # Required columns depend on whether we're doing inference or training
     required_columns = [
-            'PrecursorMZ', 'clean_spectrum_formula_array',
+            'precursor_mass', 'clean_spectrum_formula_array',
             'clean_spectrum_intensity', 'spectrum_DBE', 'num_clean_peaks',
             'Collision_energy_NCE', 'spectrum_id', 'Ion_mode']
     if not inference:
@@ -53,9 +53,9 @@ def get_graphs(
         data = data.collect()
 
     start_data_prep = time()
-    data = data.sort(pl.col('PrecursorMZ'))
+    data = data.sort(pl.col('precursor_mass'))
     
-    data = data.with_columns(pl.col('PrecursorMZ').round(4))
+    data = data.with_columns(pl.col('precursor_mass').round(4))
     num_spectra = data.height
     if num_spectra == 0:
         return []
@@ -81,7 +81,7 @@ def get_graphs(
         'spectrum_DBE',
         'num_clean_peaks',
         'Collision_energy_NCE',
-        'PrecursorMZ',
+        'precursor_mass',
         'spectrum_id',
         'edges',
         'Ion_mode'  
@@ -108,7 +108,7 @@ def get_graphs(
         
         # Other metadata
         energy_val = row['Collision_energy_NCE']
-        mass_val = row['PrecursorMZ']
+        mass_val = row['precursor_mass']
         ion_mode_val = row['Ion_mode']
 
         # Create energy feature for nodes
