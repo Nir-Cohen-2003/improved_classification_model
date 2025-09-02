@@ -1,6 +1,7 @@
 import polars as pl
 from scipy.stats import entropy 
 from pathlib import Path
+import numpy as np
 # from ms_utils.pubchem import get_pubchem_isomers_by_mass
 
 ####################################### Data preprocessing for training purposes ############################
@@ -29,6 +30,41 @@ def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
     chromatogram = reduce_formula_and_combine_halogens(chromatogram) 
     chromatogram = normalize_intensity(chromatogram)
     return chromatogram
+
+def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
+    """
+    Filters an inference dataframe based on pre-calculated formula and DBE bounds.
+    Args:
+        df: The inference dataframe. Must have 'Formula_array' and 'DBE' columns.
+        bounds: A dictionary with 'min_formula', 'max_formula', 'min_dbe', 'max_dbe'.
+    Returns:
+        A filtered Polars DataFrame.
+    """
+    min_formula, max_formula = bounds.get("min_formula"), bounds.get("max_formula")
+    min_dbe, max_dbe = bounds.get("min_dbe"), bounds.get("max_dbe")
+
+    if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
+        print("[WARNING] Invalid bounds provided for inference; skipping filter.")
+        return df
+
+    initial_rows = df.height
+    filtered_df = df.filter(
+        pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_formula, max_formula), return_dtype=pl.Boolean) &
+        pl.col("DBE").is_between(min_dbe, max_dbe)
+    )
+    print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
+    return filtered_df
+
+
+def is_in_bounds(formula_arrays, min_arr, max_arr):
+        is_in_bounds = np.empty(len(formula_arrays), dtype=bool)
+        formula_arrays = np.array(formula_arrays)
+        for i in range(len(formula_arrays)):
+            if np.all(np.greater_equal(formula_arrays[i],min_arr))  and np.all(np.greater_equal(max_arr,formula_arrays[i])):
+                is_in_bounds[i] = True
+            else:
+                is_in_bounds[i] = False
+        return is_in_bounds
 
 def filter_metadata(spectral_library: pl.DataFrame) -> pl.DataFrame:
     spectral_library = spectral_library.filter(

@@ -17,6 +17,8 @@ from lightning.pytorch.loggers import CSVLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
+import json
+from dataclasses import asdict
 
 class GNNLitModule(pl.LightningModule):
     def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32):
@@ -365,7 +367,34 @@ def train_from_configs(
         log_every_n_steps=10,
         enable_progress_bar=True,
     )
-
     trainer.fit(lit, datamodule=dm)
     trainer.test(lit, datamodule=dm)
+
+    # --- Save bounds + configs exactly once next to checkpoints ---
+
+    ckpt_dir = Path(ckpt_cb.dirpath) if ckpt_cb.dirpath is not None else Path(logger.log_dir) / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+
+    target_bounds_path = ckpt_dir / "bounds_meta.json"
+    if not target_bounds_path.exists():
+        with open(target_bounds_path, "w") as fh:
+            json.dump(dm.bounds, fh, indent=2)
+        print(f"[train_from_configs] Wrote bounds to {target_bounds_path}")
+    else:
+        print(f"[train_from_configs] Bounds already present at {target_bounds_path}, not overwriting.")
+   
+    # Save configs
+    configs_path = ckpt_dir / "configs_used.json"
+
+    cfg_payload = {
+        "data_config": asdict(data_cfg),
+        "model_config": asdict(model_cfg),
+        "training_config": asdict(training_cfg),
+    }
+    with open(configs_path, "w") as fh:
+        json.dump(cfg_payload, fh, indent=2)
+    print(f"[train_from_configs] Wrote configs to {configs_path}")
+
+    
     return trainer, lit, dm

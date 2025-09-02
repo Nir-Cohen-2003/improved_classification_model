@@ -1,134 +1,132 @@
 from hrms_utils.formula_annotation import annotate_chromatogram_with_formulas
 import polars as pl
 import torch
-from torch_geometric.loader import DataLoader as PyGDataLoader
-from torch_geometric.data import Batch
 import numpy as np
+from torch_geometric.loader import DataLoader as PyGDataLoader
 from pathlib import Path
+import json
+from typing import Optional
 
 from ..training.trainer import GNNLitModule
-from ..data.data_preprocessing import prepare_inference_data
+from ..model.simple_gnn import SimpleGNNClassifier
+from ..config import DataConfig, ModelConfig, TrainingConfig
+from ..data.data_preprocessing import compute_DBE, prepare_chromatogram, apply_bounds_filter
 from ..data.graph_building.graph_builder import get_graphs
-from ..config import DataConfig, ModelConfig
+
+
+def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Path:
+    if preferred:
+        p = ckpt_dir / preferred
+        if not p.exists():
+            raise FileNotFoundError(f"Specified checkpoint '{preferred}' not found in {ckpt_dir}")
+        return p
+    candidates = sorted(ckpt_dir.glob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not candidates:
+        raise FileNotFoundError(f"No checkpoint files found in {ckpt_dir}")
+    return candidates[0]
+
+
+def _load_configs(ckpt_dir: Path):
+    cfg_path = ckpt_dir / "configs_used.json"
+    with open(cfg_path, "r") as fh:
+        payload = json.load(fh)
+    data_cfg = DataConfig(**payload["data_config"])
+    model_cfg = ModelConfig(**payload["model_config"])
+    training_cfg = TrainingConfig(**payload["training_config"])
+    # ensure consistency (training pipeline mutated these)
+    model_cfg.formula_length = data_cfg.formula_length
+    model_cfg.graph_type = data_cfg.graph_type
+    return data_cfg, model_cfg, training_cfg
+
+
+def _load_bounds(ckpt_dir: Path) -> dict:
+    bounds_path = ckpt_dir / "bounds_meta.json"
+    with open(bounds_path, "r") as fh:
+        return json.load(fh)
 
 
 def run_inference(
     spectra_df: pl.DataFrame,
-    model: GNNLitModule,
-    data_config: DataConfig,
+    checkpoint_dir: str | Path,
     batch_size: int = 256,
+    checkpoint_name: str | None = None,
 ) -> pl.DataFrame:
     """
-    Runs inference on a DataFrame of spectra.
-
-    Args:
-        spectra_df: A DataFrame containing spectral data. Must include a unique 'peak_id' column.
-        model: The trained GNNLitModule model.
-        data_config: The data configuration object.
-        batch_size: The batch size for the DataLoader.
-
-    Returns:
-        A DataFrame with 'peak_id' and the model's predictions ('score_amphetamine', 'score_other').
+    Load model, configs, and bounds from checkpoint_dir and run inference.
+    Expects (must exist):
+      - configs_used.json
+      - bounds_meta.json
+      - one or more *.ckpt (or checkpoint_name)
+    Always applies bounds; missing files raise.
     """
+    checkpoint_dir = Path(checkpoint_dir)
+    if not checkpoint_dir.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
+
+    data_cfg, model_cfg, training_cfg = _load_configs(checkpoint_dir)
+    bounds = _load_bounds(checkpoint_dir)
+    ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model = SimpleGNNClassifier(
+        model_cfg,
+        norm_vec_formula_elements=None,
+        max_dbe_val=None,
+    )
+    lit_module = GNNLitModule(
+        model=model,
+        training_config=training_cfg,
+        class_weight=None,
+        batch_size=data_cfg.batch_size,
+    )
+    state = torch.load(ckpt_path, map_location=device)
+    lit_module.load_state_dict(state["state_dict"])
+    lit_module.to(device)
+    lit_module.eval()
+
     if "peak_id" not in spectra_df.columns:
-        raise ValueError("Input DataFrame for inference must contain a 'peak_id' column.")
+        raise ValueError("Input DataFrame must contain 'peak_id' column.")
 
-    # 1. Prepare data for inference
-    inference_df = prepare_inference_data(spectra_df)
+    df = compute_DBE(spectra_df)
+    # mandatory bounds filtering
+    df = apply_bounds_filter(df, bounds)
+    if df.is_empty():
+        raise RuntimeError("All rows were filtered out by bounds; cannot run inference.")
 
-    # 2. Create graphs
-    graphs = get_graphs(inference_df, data_config, inference=True)
+    df = prepare_chromatogram(df)
+
+    graphs = get_graphs(df, data_cfg, inference=True)
     if not graphs:
-        return pl.DataFrame({"peak_id": [], "score_amphetamine": [], "score_other": []})
+        raise RuntimeError("Graph construction returned zero graphs.")
 
-    # 3. Create DataLoader
-    inference_loader = PyGDataLoader(
-        graphs,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=0,
-        collate_fn=Batch.from_data_list,
-    )
+    loader = PyGDataLoader(graphs, batch_size=batch_size, shuffle=False, num_workers=0)
 
-    # 4. Run model predictions
-    model.eval()  # Set model to evaluation mode
-    device = next(model.parameters()).device
-    
     all_peak_ids = []
-    all_predictions = []
-
+    all_probs = []
     with torch.no_grad():
-        for batch in inference_loader:
+        for batch in loader:
             batch = batch.to(device)
-            logits = model(batch)
-            # Apply softmax to get probabilities
+            logits = lit_module(batch)
             probs = torch.softmax(logits, dim=1).cpu().numpy()
-            
             all_peak_ids.extend(batch.id.cpu().numpy())
-            all_predictions.append(probs)
+            all_probs.append(probs)
 
-    predictions_np = np.concatenate(all_predictions, axis=0)
-
-    # 5. Format results into a DataFrame
-    results_df = pl.DataFrame({
-        "peak_id": all_peak_ids,
-        "score_amphetamine": predictions_np[:, 0],
-        "score_other": predictions_np[:, 1]
-    })
-
-    return results_df
-
-
-if __name__ == '__main__':
-    # This is an example of how to use the inference pipeline.
-    # You will need to replace the placeholder paths and data loading.
-
-    # --- Configuration ---
-    # Ensure these match the configurations used for training the model
-    DATA_CONFIG = DataConfig(graph_type="undirected_tree", formula_length=6)
-    MODEL_CONFIG = ModelConfig(graph_type="undirected_tree", formula_length=6)
-    CHECKPOINT_PATH = "path/to/your/best-model.ckpt" # IMPORTANT: Update this path
-
-    # --- Load Model ---
-    print(f"Loading model from checkpoint: {CHECKPOINT_PATH}")
-    lit_model = GNNLitModule.load_from_checkpoint(
-        checkpoint_path=CHECKPOINT_PATH,
-        # Provide the necessary arguments that were saved with the model
-        model=None, # The model architecture will be loaded from the checkpoint
-        training_config=None, # Not needed for inference
-        map_location=torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    probs_np = np.concatenate(all_probs, axis=0)
+    return pl.DataFrame(
+        {
+            "peak_id": all_peak_ids,
+            "score_amphetamine": probs_np[:, 0],
+            "score_other": probs_np[:, 1],
+        }
     )
-    print("Model loaded successfully.")
 
-    # --- Load and Prepare Data (Example) ---
-    # In a real scenario, you would load your chromatogram data here.
-    # For this example, we'll create a dummy DataFrame.
-    # The structure should match what `prepare_inference_data` expects.
-    # IMPORTANT: You need to generate this data from your chromatogram.
-    
-    # Let's assume you have a parquet file from your chromatogram processing
-    # chromatogram_features_path = "path/to/your/chromatogram_features.parquet"
-    # try:
-    #     input_spectra = pl.read_parquet(chromatogram_features_path)
-    # except Exception as e:
-    #     print(f"Could not load example data: {e}")
-    #     print("Please prepare your input data and update the path.")
-    #     input_spectra = pl.DataFrame() # Empty DF
 
-    # if not input_spectra.is_empty():
-    #     # --- Run Inference ---
-    #     print("Running inference...")
-    #     results = run_inference(
-    #         spectra_df=input_spectra,
-    #         model=lit_model,
-    #         data_config=DATA_CONFIG
-    #     )
-    #     print("Inference complete.")
-    #     print("Results:")
-    #     print(results)
-
-    #     # You can now save or further process the results
-    #     results.write_csv("inference_results.csv")
-    #     print("Results saved to inference_results.csv")
-
-    print("\nInference script example is set up. Please update the checkpoint path and data loading logic.")
+if __name__ == "__main__":
+    CHECKPOINT_DIR = "path/to/checkpoint_dir"  # update
+    INPUT_PARQUET = "path/to/input_spectra.parquet"  # update
+    df_input = pl.read_parquet(INPUT_PARQUET)
+    results = run_inference(df_input, CHECKPOINT_DIR, batch_size=256)
+    print(results.head())
+    results.write_parquet("inference_results.parquet")
+    print("Saved predictions to inference_results.parquet")
