@@ -313,6 +313,9 @@ def train_from_configs(
 ) -> Tuple[pl.Trainer, GNNLitModule, SpectralLightningDataModule]:
     """
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
+
+    Modified: Save bounds_meta.json and configs_used.json BEFORE training starts,
+    so they exist even if training fails early.
     """
     # ensure model has fields expected by model builder: copy necessary data fields
     model_cfg.formula_length = data_cfg.formula_length
@@ -329,28 +332,61 @@ def train_from_configs(
     dm.prepare_data()
     dm.setup()
 
-
     train_meta = dm.split_meta["train"]
-
-    class_weight = compute_class_weight_from_meta(train_meta, false_negative_penalty=training_cfg.false_negative_penalty_factor)
+    class_weight = compute_class_weight_from_meta(
+        train_meta,
+        false_negative_penalty=training_cfg.false_negative_penalty_factor
+    )
     print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
 
-    # attempt to get featurizer metadata from datamodule and pass to model builder
+    # featurizer meta -> model
     meta = dm.featurizer_meta
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
 
-
     model = SimpleGNNClassifier(
-        model_cfg, 
-        norm_vec_formula_elements=norm_vec, 
+        model_cfg,
+        norm_vec_formula_elements=norm_vec,
         max_dbe_val=max_dbe
     )
     lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=data_cfg.batch_size)
 
-    ckpt_cb = ModelCheckpoint(monitor="val/loss", mode="min", save_top_k=1, filename="best-{epoch:02d}-{val/loss:.4f}")
-    lr_cb = LearningRateMonitor(logging_interval="epoch")
+    # --- Create logger first to lock in version so we can derive checkpoint dir early ---
     logger = CSVLogger(save_dir="logs", name="gnn_run")
+    ckpt_dir = Path(logger.log_dir) / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- Save bounds + configs BEFORE training ---
+    target_bounds_path = ckpt_dir / "bounds_meta.json"
+    if not target_bounds_path.exists():
+        with open(target_bounds_path, "w") as fh:
+            json.dump(dm.bounds, fh, indent=2)
+        print(f"[train_from_configs] (pre-fit) Wrote bounds to {target_bounds_path}")
+    else:
+        print(f"[train_from_configs] (pre-fit) Bounds already present at {target_bounds_path}, not overwriting.")
+
+    configs_path = ckpt_dir / "configs_used.json"
+    cfg_payload = {
+        "data_config": asdict(data_cfg),
+        "model_config": asdict(model_cfg),
+        "training_config": asdict(training_cfg),
+    }
+    if not configs_path.exists():
+        with open(configs_path, "w") as fh:
+            json.dump(cfg_payload, fh, indent=2)
+        print(f"[train_from_configs] (pre-fit) Wrote configs to {configs_path}")
+    else:
+        print(f"[train_from_configs] (pre-fit) Configs already present at {configs_path}, not overwriting.")
+
+    # Callbacks (explicitly set dirpath so it matches where we saved early artifacts)
+    ckpt_cb = ModelCheckpoint(
+        dirpath=str(ckpt_dir),
+        monitor="val/loss",
+        mode="min",
+        save_top_k=1,
+        filename="best-{epoch:02d}-{val/loss:.4f}"
+    )
+    lr_cb = LearningRateMonitor(logging_interval="epoch")
     early_stop_cb = EarlyStopping(
         monitor="val/f3",
         patience=training_cfg.early_stop_patience,
@@ -358,6 +394,7 @@ def train_from_configs(
         min_delta=0.001,
         verbose=True
     )
+
     trainer = pl.Trainer(
         max_epochs=training_cfg.epochs,
         accelerator="auto",
@@ -367,34 +404,8 @@ def train_from_configs(
         log_every_n_steps=10,
         enable_progress_bar=True,
     )
+
     trainer.fit(lit, datamodule=dm)
     trainer.test(lit, datamodule=dm)
 
-    # --- Save bounds + configs exactly once next to checkpoints ---
-
-    ckpt_dir = Path(ckpt_cb.dirpath) if ckpt_cb.dirpath is not None else Path(logger.log_dir) / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-
-    target_bounds_path = ckpt_dir / "bounds_meta.json"
-    if not target_bounds_path.exists():
-        with open(target_bounds_path, "w") as fh:
-            json.dump(dm.bounds, fh, indent=2)
-        print(f"[train_from_configs] Wrote bounds to {target_bounds_path}")
-    else:
-        print(f"[train_from_configs] Bounds already present at {target_bounds_path}, not overwriting.")
-   
-    # Save configs
-    configs_path = ckpt_dir / "configs_used.json"
-
-    cfg_payload = {
-        "data_config": asdict(data_cfg),
-        "model_config": asdict(model_cfg),
-        "training_config": asdict(training_cfg),
-    }
-    with open(configs_path, "w") as fh:
-        json.dump(cfg_payload, fh, indent=2)
-    print(f"[train_from_configs] Wrote configs to {configs_path}")
-
-    
     return trainer, lit, dm
