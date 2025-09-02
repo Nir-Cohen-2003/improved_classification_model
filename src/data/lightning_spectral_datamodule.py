@@ -278,7 +278,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
             # try to load precomputed metadata (written during prepare_data) to avoid scanning LMDB
             meta_path = self.lmdb_dir / f"{split}_meta.json"
-            meta_loaded = False
             with open(meta_path, "r") as fh:
                 meta = json.load(fh)
             total = meta.get("total", 0)
@@ -313,7 +312,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             shuffle=True,
             num_workers=4,  # use >0 after confirming worker-safety
             prefetch_factor=4,  # prefetch batches to speed up training
-            collate_fn=Batch.from_data_list,
+            # collate_fn=Batch.from_data_list,
             persistent_workers=True,
         )
         elapsed = perf_counter() - t0
@@ -330,7 +329,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             shuffle=False,
             num_workers=2,
             prefetch_factor=4,
-            collate_fn=Batch.from_data_list,
+            # collate_fn=Batch.from_data_list,
             persistent_workers=True,
         )
         elapsed = perf_counter() - t0
@@ -347,7 +346,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             shuffle=False,
             num_workers=2,
             prefetch_factor=4,
-            collate_fn=Batch.from_data_list,
+            # collate_fn=Batch.from_data_list,
             persistent_workers=True,
         )
         elapsed = perf_counter() - t0

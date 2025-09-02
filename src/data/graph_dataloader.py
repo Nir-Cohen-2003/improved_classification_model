@@ -2,7 +2,6 @@ import lmdb
 import pickle
 import torch
 from torch_geometric.data import Dataset, Data, Batch
-from torch_geometric.loader import DataLoader
 
 class LMDBGraphDataset(Dataset):
     """
@@ -69,33 +68,21 @@ class LMDBGraphDataset(Dataset):
             txn.put(b'__len__', pickle.dumps(start_idx + len(graphs)))
         env.close()
 
-class LMDBGraphDataLoader(DataLoader):
-    """
-    PyG DataLoader for LMDBGraphDataset.
-    """
-    def __init__(self, dataset, batch_size=32, shuffle=True, num_workers=1, prefetch_factor=2, persistent_workers=False):
-        super().__init__(
-            dataset,
-            batch_size=batch_size,
-            shuffle=shuffle,
-            num_workers=num_workers,
-            prefetch_factor=prefetch_factor,
-            persistent_workers=persistent_workers,
-            # no collate_fn needed — PyG DataLoader defaults to Batch.from_data_list
-        )
 
 if __name__ == "__main__":
     # Example usage
 
     # Create some dummy PyG graphs
-    from torch_geometric.data import Data
     import torch
+    from torch_geometric.loader import DataLoader
+
 
     graphs = []
     for i in range(10):
         x = torch.randn((5, 3))  # 5 nodes, 3 features
         edge_index = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.long)
-        graphs.append(Data(x=x, edge_index=edge_index,id_val=i))
+        edge_attr = torch.randn((4, 2))  # 4 edges, 2 features
+        graphs.append(Data(x=x, edge_index=edge_index, edge_attr=edge_attr, id_val=i))
 
     lmdb_path = "example_graphs.lmdb"
 
@@ -106,7 +93,7 @@ if __name__ == "__main__":
     dataset = LMDBGraphDataset(lmdb_path, readonly=True)
 
     # Create PyG DataLoader
-    loader = LMDBGraphDataLoader(dataset, batch_size=4, shuffle=True, num_workers=2)
+    loader = DataLoader(dataset, batch_size=4, shuffle=True, num_workers=2)
 
     # Iterate over batches
     for batch in loader:

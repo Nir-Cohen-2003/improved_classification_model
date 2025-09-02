@@ -140,21 +140,16 @@ def get_graphs(
         else:
             raise ValueError(f"Unknown graph_type: {graph_type}")
 
-        # handle empty edge lists
-        if edges_arr.size == 0:
-            edge_index = torch.empty((2, 0), dtype=torch.long)
-            edge_attr = torch.empty((0, per_edge_len - 2), dtype=torch.float32)
-        else:
-            if edges_arr.size % per_edge_len != 0:
-                raise ValueError(
-                    f"Edge array length {edges_arr.size} is not divisible by expected per-edge length {per_edge_len}. "
-                    "This indicates a mismatch between edge generation and config (formula_length / graph_type)."
-                )
-            edges_arr = edges_arr.reshape(-1, per_edge_len)
-            edge_index = edges_arr[:, :2].T
-            edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
-            edges_attr = edges_arr[:, 2:]
-            edge_attr = torch.tensor(edges_attr, dtype=torch.float32)
+        if edges_arr.size % per_edge_len != 0:
+            raise ValueError(
+                f"Edge array length {edges_arr.size} is not divisible by expected per-edge length {per_edge_len}. "
+                "This indicates a mismatch between edge generation and config (formula_length / graph_type)."
+            )
+        edges_arr = edges_arr.reshape(-1, per_edge_len)
+        edge_index = edges_arr[:, :2].T
+        edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
+        edge_attr = edges_arr[:, 2:]
+        edge_attr = torch.tensor(edge_attr, dtype=torch.float32)
 
         # Convert to PyTorch tensors
         x = torch.tensor(nodes_arr, dtype=torch.float32)
@@ -165,7 +160,7 @@ def get_graphs(
             g = Data(
                 x=x,
                 edge_index=edge_index, 
-                edge_attr=edge_attr if edge_attr.size(0) > 0 else None,
+                edge_attr=edge_attr,
                 energy=torch.tensor(energy_val, dtype=x.dtype),
                 mass=torch.tensor(mass_val, dtype=x.dtype),
                 spectrum_id=torch.tensor(row['spectrum_id'], dtype=torch.int64)
@@ -182,7 +177,7 @@ def get_graphs(
                 x=x,
                 y=mol_annotation,
                 edge_index=edge_index, 
-                edge_attr=edge_attr if edge_attr.size(0) > 0 else None,
+                edge_attr=edge_attr,
                 energy=torch.tensor(energy_val, dtype=x.dtype),
                 spectrum_id=torch.tensor(id_val, dtype=torch.int64),
                 mol_label=torch.tensor(label_val, dtype=torch.int64),

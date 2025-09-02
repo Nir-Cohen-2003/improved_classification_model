@@ -327,13 +327,10 @@ def train_from_configs(
     dm.prepare_data()
     dm.setup()
 
-    # Read false-negative penalty from the training config (moved from model config).
-    penalty = training_cfg.false_negative_penalty_factor
-
 
     train_meta = dm.split_meta["train"]
 
-    class_weight = compute_class_weight_from_meta(train_meta, false_negative_penalty=penalty)
+    class_weight = compute_class_weight_from_meta(train_meta, false_negative_penalty=training_cfg.false_negative_penalty_factor)
     print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
 
     # attempt to get featurizer metadata from datamodule and pass to model builder
