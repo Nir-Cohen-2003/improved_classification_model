@@ -7,3 +7,4 @@ logs/
 checkpoints/
 tuning_results.json
 inference_results.*
+**.tar

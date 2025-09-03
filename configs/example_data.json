@@ -3,7 +3,7 @@
   "graph_type": "all_to_all",
   "positional_encoding_type": null,
   "positional_encoding_dim": null,
-  "batch_size": 256,
+  "batch_size": 1024,
   "num_edge_features": 7,
   "mol_annotation": "amphetamine",
   "fingerprint_params": null
