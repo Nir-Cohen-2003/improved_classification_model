@@ -9,7 +9,7 @@ preview = ["pixi-build"]
 [tasks]
 file = "python "
 data = "python -m src.data.main"
-train = {cmd = "python -m src.main --spectral-library data/raw_data/NIST_hr_msms.parquet --pubchem /home/analytit_admin/Data/pubchem/pubchem_reduced.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
+train = {cmd = "python -m src.training.main --spectral-library data/processed_data/NIST_with_CID.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 tune = {cmd = "python -m src.training.hyperparam_tune --spectral-library data/raw_data/NIST_hr_msms.parquet --pubchem /home/analytit_admin/Data/pubchem/pubchem_reduced.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json --tuning-config configs/example_tuning.json"}
 
 

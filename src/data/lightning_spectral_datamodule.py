@@ -27,7 +27,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def __init__(
         self,
         spectral_library_path: str|Path,
-        pubchem_path: str|Path,
+        pubchem_path: str|Path|None,
         data_config,
         test_fraction: float = 0.1,
         val_fraction: float = 0.1,
@@ -37,7 +37,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     ):
         super().__init__()
         self.spectral_library_path = Path(spectral_library_path)
-        self.pubchem_path = Path(pubchem_path)
+        self.pubchem_path = Path(pubchem_path) if pubchem_path is not None else None
         self.data_config = data_config
         self.split_column = "base_inchikey"
         self.test_fraction = test_fraction
@@ -73,7 +73,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         payload = {
             "spectral_library_path": str(self.spectral_library_path.resolve()),
-            "pubchem_path": str(self.pubchem_path.resolve()),
+            "pubchem_path": str(self.pubchem_path.resolve()) if self.pubchem_path is not None else None,
             "data_config": self.data_config,
             "test_fraction": self.test_fraction,
             "val_fraction": self.val_fraction,
@@ -147,7 +147,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         if DEBUG:
             df = df.head(100000)  # Limit to 1000 rows for debugging
             print(f"[SpectralLightningDataModule] prepare_data: Debug mode ON, using only {df.height} rows for testing.")
-        df = prepare_spectral_library(spectral_library=df,pubchem=pl.scan_parquet(self.pubchem_path))
+        df = prepare_spectral_library(spectral_library=df,pubchem_path=self.pubchem_path)
         prep_elapsed = perf_counter() - t_prep
         print(f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s")
 

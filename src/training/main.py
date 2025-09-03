@@ -4,8 +4,8 @@ import sys
 from pathlib import Path
 from dataclasses import asdict, is_dataclass, fields as dataclass_fields, MISSING as DATACLASS_MISSING, Field
 from typing import get_origin, get_args, Union
-from .config import DataConfig, ModelConfig, TrainingConfig
-from .training.trainer import train_from_configs
+from ..config import DataConfig, ModelConfig, TrainingConfig
+from .trainer import train_from_configs
 
 
 def load_json_to_dataclass(path: Path, cls):
@@ -110,7 +110,7 @@ def main():
         "--pubchem",
         dest="pubchem",
         type=Path,
-        required=True,
+        required=False,
         help="Path to pubchem parquet file",
     )
     p.add_argument(

@@ -1,5 +1,5 @@
 {
-  "epochs": 10,
+  "epochs": 50,
   "lr": 0.0014,
   "optimizer": "adam",
   "scheduler": null,

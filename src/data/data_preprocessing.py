@@ -6,10 +6,10 @@ import numpy as np
 
 ####################################### Data preprocessing for training purposes ############################
 
-def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFrame) -> pl.DataFrame:
+def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem_path: Path | str | None) -> pl.DataFrame:
     '''formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens'''
 
-    REQUIRED_TRAINING_COLUMNS = [
+    REQUIRED_INPUT_COLUMNS = [
     "precursor_mass",
     "clean_spectrum_formula_array",
     "clean_spectrum_intensity",
@@ -17,11 +17,10 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     "Collision_energy_NCE",
     "spectrum_id",
     "Ion_mode",
-    "mol_annotation",
     "mol_label",
     ]
     missing = []
-    for col in REQUIRED_TRAINING_COLUMNS:
+    for col in REQUIRED_INPUT_COLUMNS:
         if col not in spectral_library.columns:
             missing.append(col)
     if missing:
@@ -32,7 +31,12 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     spectral_library = filter_metadata(spectral_library) # here you control the data you want to keep
     spectral_library = filter_spectra(spectral_library) # here you control the data you want to keep
     print(f'after filtering {spectral_library.height=} rows')
-    spectral_library = label_mols(spectral_library,pubchem) # this is the CID from pubchem, and the base InChIKey
+    if "mol_label" not in spectral_library.columns:
+        if pubchem_path is not None:
+            pubchem = pl.scan_parquet(Path(pubchem_path))
+            spectral_library = label_mols(spectral_library,pubchem) # this is the CID from pubchem, and the base InChIKey
+        else:
+            raise ValueError("PubChem data is required for molecular labeling if 'mol_label' is not present.")
     print(f'after adding cid, {spectral_library.unique(subset=['mol_label']).height=} unique labels') 
     # assure there are no rows missing the mol_label
     spectral_library = spectral_library.filter(pl.col('mol_label').is_not_null())
@@ -41,6 +45,7 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     spectral_library = reduce_formula_and_combine_halogens(spectral_library) 
     spectral_library = normalize_intensity(spectral_library)
 
+    
     return spectral_library
 
 def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
