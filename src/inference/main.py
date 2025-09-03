@@ -11,7 +11,7 @@ import argparse
 
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
-from ..data.data_preprocessing import compute_DBE, prepare_chromatogram, apply_bounds_filter
+from ..data.data_preprocessing import prepare_chromatogram, apply_bounds_filter
 from ..data.graph_building.graph_builder import get_graphs
 
 
