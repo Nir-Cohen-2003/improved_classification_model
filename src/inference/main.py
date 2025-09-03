@@ -1,4 +1,5 @@
 from hrms_utils.formula_annotation import annotate_chromatogram_with_formulas
+from hrms_utils.interfaces import get_chromatogram
 import polars as pl
 import torch
 import numpy as np
@@ -6,8 +7,8 @@ from torch_geometric.loader import DataLoader as PyGDataLoader
 from pathlib import Path
 import json
 from typing import Optional
+import argparse
 
-from ..training.trainer import GNNLitModule
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
 from ..data.data_preprocessing import compute_DBE, prepare_chromatogram, apply_bounds_filter
@@ -15,15 +16,24 @@ from ..data.graph_building.graph_builder import get_graphs
 
 
 def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Path:
+    """
+    Resolve checkpoint to load.
+
+    Rules:
+      - If 'preferred' is given, that exact file must exist.
+      - Otherwise require best_model.ckpt (new convention).
+    No fallback to other *.ckpt files.
+    """
+    # unchanged logic; still reuse the Lightning checkpoint as the container for model.* params
     if preferred:
         p = ckpt_dir / preferred
         if not p.exists():
             raise FileNotFoundError(f"Specified checkpoint '{preferred}' not found in {ckpt_dir}")
         return p
-    candidates = sorted(ckpt_dir.glob("*.ckpt"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not candidates:
-        raise FileNotFoundError(f"No checkpoint files found in {ckpt_dir}")
-    return candidates[0]
+    best = ckpt_dir / "best_model.ckpt"
+    if not best.exists():
+        raise FileNotFoundError(f"best_model.ckpt not found in {ckpt_dir}. Training must produce this file.")
+    return best
 
 
 def _load_configs(ckpt_dir: Path):
@@ -45,19 +55,39 @@ def _load_bounds(ckpt_dir: Path) -> dict:
         return json.load(fh)
 
 
+def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
+    """
+    Load the Lightning checkpoint and extract only the underlying model.* parameters.
+
+    We strip the 'model.' prefix so they match SimpleGNNClassifier's state_dict.
+    We fail fast if no model.* keys are present because that implies an incompatible checkpoint.
+    """
+    raw = torch.load(ckpt_path, map_location="cpu")
+    if "state_dict" not in raw:
+        raise RuntimeError(f"Checkpoint {ckpt_path} missing 'state_dict'.")
+    state_dict = raw["state_dict"]
+    model_state = {k.removeprefix("model."): v for k, v in state_dict.items() if k.startswith("model.")}
+    if not model_state:
+        raise RuntimeError("No model.* keys found in checkpoint; cannot load model weights.")
+    return model_state
+
+
 def run_inference(
-    spectra_df: pl.DataFrame,
+    chromatogram_path: str | Path,
     checkpoint_dir: str | Path,
     batch_size: int = 256,
     checkpoint_name: str | None = None,
 ) -> pl.DataFrame:
     """
     Load model, configs, and bounds from checkpoint_dir and run inference.
-    Expects (must exist):
+
+    Required:
       - configs_used.json
       - bounds_meta.json
-      - one or more *.ckpt (or checkpoint_name)
-    Always applies bounds; missing files raise.
+      - best_model.ckpt (unless checkpoint_name explicitly provided)
+
+    We intentionally load only the bare model weights to avoid restoring Lightning
+    training artifacts (class weights, optimizer state) that are irrelevant for inference.
     """
     checkpoint_dir = Path(checkpoint_dir)
     if not checkpoint_dir.is_dir():
@@ -65,68 +95,99 @@ def run_inference(
 
     data_cfg, model_cfg, training_cfg = _load_configs(checkpoint_dir)
     bounds = _load_bounds(checkpoint_dir)
-    ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
+    
+    chromatogram = get_chromatogram(chromatogram_path).filter(
+        pl.col("msms_m/z").is_not_null()
+    )
+    chromatogram = annotate_chromatogram_with_formulas(chromatogram)
+    print(chromatogram.schema)
+    chromatogram = chromatogram.rename(
+        {
+            "Precursor_mz_MSDIAL": "precursor_mass",
+            "decomposed_formulas": "Formula_array",
+            "cleaned_spectrum_formulas": "clean_spectrum_formula_array",
+            "cleaned_msms_intensity": "clean_spectrum_intensity",
+        }
+    ).with_columns(
+        num_clean_peaks=pl.col("clean_spectrum_formula_array").list.len(),
+        Collision_energy_NCE=pl.lit(35.0),
+        Ion_mode=pl.lit("P")
+    ).filter(
+        pl.col("num_clean_peaks") > 0
+    ).with_row_index(offset=1, name="spectrum_id")
 
+    chromatogram = prepare_chromatogram(chromatogram)
+    chromatogram = apply_bounds_filter(chromatogram, bounds)
+
+    graphs = get_graphs(chromatogram, data_cfg, inference=True)
+
+
+    ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    max_formula_vec = torch.tensor(bounds["max_formula"], dtype=torch.float32)
+    max_dbe_val = bounds.get("max_dbe", None)
 
     model = SimpleGNNClassifier(
         model_cfg,
-        norm_vec_formula_elements=None,
-        max_dbe_val=None,
+        norm_vec_formula_elements=max_formula_vec,
+        max_dbe_val=max_dbe_val,
     )
-    lit_module = GNNLitModule(
-        model=model,
-        training_config=training_cfg,
-        class_weight=None,
-        batch_size=data_cfg.batch_size,
-    )
-    state = torch.load(ckpt_path, map_location=device)
-    lit_module.load_state_dict(state["state_dict"])
-    lit_module.to(device)
-    lit_module.eval()
+    # Load only model.* weights
+    model_state = _load_model_state_from_checkpoint(ckpt_path)
+    missing, unexpected = model.load_state_dict(model_state, strict=True)
+    if missing or unexpected:
+        # strict=True should already raise, but guard to be explicit if API changes.
+        raise RuntimeError(f"State dict mismatch. Missing: {missing}, Unexpected: {unexpected}")
+    model.to(device)
+    model.eval()
 
-    if "peak_id" not in spectra_df.columns:
-        raise ValueError("Input DataFrame must contain 'peak_id' column.")
-
-    df = compute_DBE(spectra_df)
-    # mandatory bounds filtering
-    df = apply_bounds_filter(df, bounds)
-    if df.is_empty():
-        raise RuntimeError("All rows were filtered out by bounds; cannot run inference.")
-
-    df = prepare_chromatogram(df)
-
-    graphs = get_graphs(df, data_cfg, inference=True)
     if not graphs:
         raise RuntimeError("Graph construction returned zero graphs.")
 
     loader = PyGDataLoader(graphs, batch_size=batch_size, shuffle=False, num_workers=0)
 
-    all_peak_ids = []
+    spectrum_ids = []
     all_probs = []
     with torch.no_grad():
         for batch in loader:
             batch = batch.to(device)
-            logits = lit_module(batch)
+            logits = model(batch)
             probs = torch.softmax(logits, dim=1).cpu().numpy()
-            all_peak_ids.extend(batch.id.cpu().numpy())
+            spectrum_ids.extend(batch.spectrum_id.cpu().numpy())
             all_probs.append(probs)
 
     probs_np = np.concatenate(all_probs, axis=0)
-    return pl.DataFrame(
+    results = pl.DataFrame(
         {
-            "peak_id": all_peak_ids,
+            "spectrum_id": spectrum_ids,
             "score_amphetamine": probs_np[:, 0],
             "score_other": probs_np[:, 1],
         }
     )
 
+    results = results.join(other=chromatogram, on="spectrum_id", how="left")
+    return results
+
+
+def _parse_args():
+    p = argparse.ArgumentParser(description="Run GNN inference for amphetamine scoring.")
+    p.add_argument("--checkpoint-dir", required=True, help="Directory containing best_model.ckpt and configs_used.json")
+    p.add_argument("--input", required=True, help="Input chromatogram file (MSDIAL format).")
+    p.add_argument("--output", required=False, default="inference_results.parquet", help="Output parquet file for predictions.")
+    p.add_argument("--batch-size", type=int, default=256, help="Inference batch size.")
+    p.add_argument("--checkpoint-name", default=None, help="Explicit checkpoint filename (overrides best_model.ckpt).")
+    return p.parse_args()
+
 
 if __name__ == "__main__":
-    CHECKPOINT_DIR = "path/to/checkpoint_dir"  # update
-    INPUT_PARQUET = "path/to/input_spectra.parquet"  # update
-    df_input = pl.read_parquet(INPUT_PARQUET)
-    results = run_inference(df_input, CHECKPOINT_DIR, batch_size=256)
-    print(results.head())
-    results.write_parquet("inference_results.parquet")
-    print("Saved predictions to inference_results.parquet")
+    args = _parse_args()
+    results = run_inference(
+        chromatogram_path=args.input,
+        checkpoint_dir=args.checkpoint_dir,
+        batch_size=args.batch_size,
+        checkpoint_name=args.checkpoint_name,
+    )
+    # args.output is without file suffix
+    results.write_parquet(args.output + ".parquet")
+    results.write_excel(args.output + ".xlsx")

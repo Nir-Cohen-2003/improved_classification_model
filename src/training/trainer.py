@@ -353,7 +353,8 @@ def train_from_configs(
 
     # --- Create logger first to lock in version so we can derive checkpoint dir early ---
     logger = CSVLogger(save_dir="logs", name="gnn_run")
-    ckpt_dir = Path(logger.log_dir) / "checkpoints"
+    # CHANGED: place checkpoints directly in logger.log_dir (next to metrics.csv)
+    ckpt_dir = Path(logger.log_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     # --- Save bounds + configs BEFORE training ---
@@ -378,13 +379,13 @@ def train_from_configs(
     else:
         print(f"[train_from_configs] (pre-fit) Configs already present at {configs_path}, not overwriting.")
 
-    # Callbacks (explicitly set dirpath so it matches where we saved early artifacts)
+    # Callbacks: save best model as best_model.ckpt next to metrics.csv
     ckpt_cb = ModelCheckpoint(
         dirpath=str(ckpt_dir),
         monitor="val/loss",
         mode="min",
         save_top_k=1,
-        filename="best-{epoch:02d}-{val/loss:.4f}"
+        filename="best_model",  # results in best_model.ckpt
     )
     lr_cb = LearningRateMonitor(logging_interval="epoch")
     early_stop_cb = EarlyStopping(
@@ -406,6 +407,13 @@ def train_from_configs(
     )
 
     trainer.fit(lit, datamodule=dm)
-    trainer.test(lit, datamodule=dm)
+
+    # CHANGED: run test using the best saved checkpoint
+    if ckpt_cb.best_model_path:
+        print(f"[train_from_configs] Testing with best model at {ckpt_cb.best_model_path}")
+        trainer.test(lit, datamodule=dm, ckpt_path=ckpt_cb.best_model_path)
+    else:
+        print("[train_from_configs] No best checkpoint recorded; testing with current weights.")
+        trainer.test(lit, datamodule=dm)
 
     return trainer, lit, dm

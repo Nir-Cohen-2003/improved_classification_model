@@ -102,7 +102,12 @@ def get_graphs(
     for row in data.iter_rows(named=True):
         # Build node features
         num_frag = row['num_clean_peaks']
-        formulas_np_arr = np.array(row['clean_spectrum_formula_array'], dtype=np.float32).reshape(num_frag, data_config.formula_length)
+
+        try:
+            formulas_np_arr = np.array(row['clean_spectrum_formula_array'], dtype=np.float32).reshape(num_frag, data_config.formula_length)
+        except Exception as e:
+            print(f"num_frag: {num_frag}, cleaned_formulas: {row['clean_spectrum_formula_array']}, spectrum_id: {row['spectrum_id']}")
+            raise e
         dbe_arr = np.array(row['spectrum_DBE'], dtype=np.float32).reshape(num_frag, 1)
         intensity_arr = np.array(row['clean_spectrum_intensity'], dtype=np.float32).reshape(num_frag, 1)
         
@@ -156,7 +161,6 @@ def get_graphs(
 
         # Create graph data with different attributes based on mode
         if inference:
-            label_val = row['spectrum_id']
             g = Data(
                 x=x,
                 edge_index=edge_index, 

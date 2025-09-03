@@ -25,6 +25,23 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFra
     return spectral_library
 
 def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
+
+    needed_columns = [
+    "precursor_mass",                 # used to filter by mass and later as graph/mass feature
+    "Formula_array",                  # molecular formula vector for parent molecule
+    "clean_spectrum_formula_array",   # list of fragment formula vectors
+    "clean_spectrum_intensity",       # list of fragment intensities (normalized later)
+    "num_clean_peaks",                # number of fragments (can be derived but validated here)
+
+
+    # acquisition / metadata
+    "Collision_energy_NCE",           # collision energy used (node feature)
+    "spectrum_id",                    # unique id used to join/track spectra
+    ]
+    # now we make sure they are all present
+    for col in needed_columns:
+        if col not in chromatogram.columns:
+            raise ValueError(f"Missing required column: {col}")
     chromatogram = filter_spectra(chromatogram)
     chromatogram = compute_DBE(chromatogram)# keep this before the formula reduction, as it depends on the element positions
     chromatogram = reduce_formula_and_combine_halogens(chromatogram) 
