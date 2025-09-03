@@ -8,6 +8,25 @@ import numpy as np
 
 def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem: pl.LazyFrame) -> pl.DataFrame:
     '''formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens'''
+
+    REQUIRED_TRAINING_COLUMNS = [
+    "precursor_mass",
+    "clean_spectrum_formula_array",
+    "clean_spectrum_intensity",
+    "num_clean_peaks",
+    "Collision_energy_NCE",
+    "spectrum_id",
+    "Ion_mode",
+    "mol_annotation",
+    "mol_label",
+    ]
+    missing = []
+    for col in REQUIRED_TRAINING_COLUMNS:
+        if col not in spectral_library.columns:
+            missing.append(col)
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
+
     print('preparing spectral_library data')
     print(f'initially {spectral_library.height=} rows')
     spectral_library = filter_metadata(spectral_library) # here you control the data you want to keep
@@ -39,9 +58,12 @@ def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
     "spectrum_id",                    # unique id used to join/track spectra
     ]
     # now we make sure they are all present
+    missing = []
     for col in needed_columns:
         if col not in chromatogram.columns:
-            raise ValueError(f"Missing required column: {col}")
+            missing.append(col)
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
     chromatogram = filter_spectra(chromatogram)
     chromatogram = compute_DBE(chromatogram)# keep this before the formula reduction, as it depends on the element positions
     chromatogram = reduce_formula_and_combine_halogens(chromatogram) 
