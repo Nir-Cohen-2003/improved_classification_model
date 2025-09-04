@@ -1,10 +1,10 @@
 [workspace]
-authors = ["Nir <<>>"]
-channels = ["conda-forge"]
+authors = ["Nir Cohen"]
+channels = ["https://prefix.dev/conda-forge","https://prefix.dev/nir-cohen"]
 name = "tidy_amphetamines"
 platforms = ["linux-64"]
 version = "0.1.0"
-preview = ["pixi-build"]
+# preview = ["pixi-build"]
 
 
 [system-requirements]
@@ -29,17 +29,18 @@ cmd = "python -m src.inference.main --checkpoint-dir logs/gnn_run/version_{{ ver
 [dependencies]
 python = "3.12.*"
 pip = "*"
-ipykernel = ">=6.30.1,<7"
-lightning = "*"
+ipykernel = "*"
+
 numpy = "2.1.*" # this version solves some numba version issues that come from hrms_utils
-optuna = "*"
 rdkit = "*"
-python-lmdb = ">=1.7.3,<2"
 polars = ">=1.32.0,<2"
+
+optuna = "*"
+lightning = "*"
+python-lmdb = "*"
+
 pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
+pytorch_geometric = ">=2.6.1"
 
-# pytorch-cuda = "12.8.*" 
-[pypi-dependencies]
-torch_geometric = ">=2.6.1"
-hrms_utils = { version = "==0.3.0", index = "https://test.pypi.org/simple" }
+hrms_utils = "*"
