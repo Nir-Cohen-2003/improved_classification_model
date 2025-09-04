@@ -11,3 +11,4 @@ inference_results.*
 **.tar
 activate.sh
 environment.sh
+compressed/
