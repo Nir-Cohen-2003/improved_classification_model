@@ -22,7 +22,7 @@ def load_json_to_dataclass(path: Path | None, cls):
 def parse_args():
     p = argparse.ArgumentParser(description="Hyperparameter tuning (maximize val f3)")
     p.add_argument("--spectral-library", dest="spectral_library", type=Path, required=True)
-    p.add_argument("--pubchem", dest="pubchem", type=Path, required=True)
+    p.add_argument("--pubchem", dest="pubchem", type=Path, required=False)
     p.add_argument("--lmdb-dir", dest="lmdb_dir", type=Path, required=True)
     p.add_argument("--data-config", type=Path, default=None)
     p.add_argument("--model-config", type=Path, default=None)
