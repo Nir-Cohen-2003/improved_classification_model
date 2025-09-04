@@ -12,3 +12,6 @@ inference_results.*
 activate.sh
 environment.sh
 compressed/
+**.parquet
+**.csv
+**.xlsx

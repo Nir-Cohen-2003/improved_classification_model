@@ -33,7 +33,7 @@ ipykernel = "*"
 
 numpy = "2.1.*" # this version solves some numba version issues that come from hrms_utils
 rdkit = "*"
-polars = ">=1.32.0,<2"
+polars = ">=1.33.0,<2"
 
 optuna = "*"
 lightning = "*"
@@ -43,4 +43,4 @@ pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
 pytorch_geometric = ">=2.6.1"
 
-hrms_utils = "*"
+hrms_utils = "==0.3.4"

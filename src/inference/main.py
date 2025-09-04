@@ -13,7 +13,7 @@ from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
 from ..data.data_preprocessing import prepare_chromatogram, apply_bounds_filter
 from ..data.graph_building.graph_builder import get_graphs
-
+from .fragmentation_rules import fragments_like_amphetamine
 
 def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Path:
     """
@@ -99,7 +99,9 @@ def run_inference(
     chromatogram = get_chromatogram(chromatogram_path).filter(
         pl.col("msms_m/z").is_not_null()
     )
-    chromatogram = annotate_chromatogram_with_formulas(chromatogram)
+    chromatogram = annotate_chromatogram_with_formulas(
+        chromatogram=chromatogram
+        )
     print(chromatogram.schema)
     chromatogram = chromatogram.rename(
         {
@@ -116,9 +118,14 @@ def run_inference(
         pl.col("num_clean_peaks") > 0
     ).with_row_index(offset=1, name="spectrum_id")
 
+
+    
     chromatogram = prepare_chromatogram(chromatogram)
     chromatogram = apply_bounds_filter(chromatogram, bounds)
 
+    # this is the heuristic route - yes it needs the cleaning.
+    heuristic_results = fragments_like_amphetamine(chromatogram)
+    # this is the AI route
     graphs = get_graphs(chromatogram, data_cfg, inference=True)
 
 
@@ -167,7 +174,7 @@ def run_inference(
     )
 
     results = results.join(other=chromatogram, on="spectrum_id", how="left")
-    return results
+    return results, heuristic_results
 
 
 def _parse_args():
@@ -182,7 +189,7 @@ def _parse_args():
 
 if __name__ == "__main__":
     args = _parse_args()
-    results = run_inference(
+    results, heuristic_results = run_inference(
         chromatogram_path=args.input,
         checkpoint_dir=args.checkpoint_dir,
         batch_size=args.batch_size,
@@ -191,3 +198,5 @@ if __name__ == "__main__":
     # args.output is without file suffix
     results.write_parquet(args.output + ".parquet")
     results.write_excel(args.output + ".xlsx")
+    heuristic_results.write_parquet(args.output + "_heuristic.parquet")
+    heuristic_results.write_excel(args.output + "_heuristic.xlsx")
