@@ -116,3 +116,61 @@ This is a new component that will manage the sequential execution of the trainin
             *   Call the `run_training_phase` helper with the appropriate parameters.
 *   **Move `main` from `trainer.py` to `pipeline.py`**: The `main` function will now call `run_training_pipeline`. The `trainer.py` file will be left with only the `GNNLitModule` and related helpers.
 *   **Update `pixi.toml`**: Change the `train` task to execute `python -m src.training.pipeline`.
+
+# Multi-Phase Training Pipeline — Status and Next Steps
+
+This plan has been executed; below is a concise record of what landed and what remains.
+
+## What was done
+- Data module cleanup and fail-fast
+  - Removed duplicate NumPy import in lightning_spectral_datamodule.py.
+  - Added explicit assertions before writing split parquet files to fail fast on unexpected splitter outputs.
+  - Validated DataConfig.bounds_override: min_formula/max_formula lengths must match DataConfig.formula_length; clear error on mismatch.
+  - Persisted null bounds in modes that skip bounds to keep metadata consistent across runs.
+- Pipeline typing and robustness
+  - data_preparation_mode typed with Literal to restrict supported modes.
+  - Safe helper for fingerprint output dimension (supports nBits/n_bits, defaults to 1024).
+  - Eliminated analyzer warnings about possibly-unbound attributes for fingerprint size.
+- Fragmentation rule correction
+  - Fixed nitrogen-neutral-loss condition (should be 0 nitrogen in the loss).
+- Quality-of-life and traceability
+  - Standardized YAML metadata for bounds and featurizer; kept save points explicit.
+  - Preserved model head switching across phases; reinitialized final MLP with correct output dimension per phase.
+- Current status
+  - Multi-phase pipeline implemented and wired:
+    - Phases: fingerprint pretraining, classify_all, classify_bounded (with optional bounds override), classify_fragment_match.
+    - Single model instance reused; head reinitialized per phase.
+    - CSV logs and per-phase checkpoints live under one logger directory.
+  - Bounds override
+    - DataConfig.bounds_override available, validated, and persisted to bounds_meta.yaml in classify_bounded mode.
+  - Generalization, no hardcoding
+    - Class annotation via mol_annotation (supports amphetamine and fingerprint); registry pattern in the datamodule for fragment-match rules.
+  - Env notes
+    - Analyzer “cannot resolve import” warnings for external deps (torch, lightning, torch-geometric, polars, rdkit, yaml) are expected until the Pixi env is active.
+  - Tooling
+    - pixi.toml train task points to the new pipeline entry point.
+
+## Remaining work
+- Metrics and evaluation
+  - Add Tanimoto similarity metric in fingerprint mode (batch-wise and epoch-aggregated) and log as train/val metrics.
+- Fragmentation rules and registry
+  - Expand fragments registry to additional classes; add small, well-documented rule functions and register in the datamodule.
+- Testing
+  - Bounds override validation tests (shape/type checks, failure messages).
+  - Split metadata correctness and class weight computation tests.
+  - Fragment-match rule behavior on synthetic spectra.
+- CI/quality gates
+  - Run typecheck/lint under the Pixi environment; ensure no remaining “possibly unbound” paths.
+  - Add lightweight smoke tests for pipeline setup (prepare_data + setup per mode).
+- Docs/examples
+  - Optional: Add a minimal bounds_override example to example_data.json.
+  - Optional: Document how to add a new class + fragmentation rule to the registry.
+
+## How to proceed (short)
+1) Activate env and run training
+   - pixi run train
+2) Optional: test bounds override
+   - Add bounds_override to example_data.json; ensure array lengths match formula_length.
+3) Implement and wire Tanimoto metric for fingerprint head; add unit tests.
+
+Status: Done. The pipeline plan has been executed; remaining work is tracked above.
