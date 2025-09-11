@@ -18,6 +18,7 @@ import hashlib
 import json
 import uuid
 import torch
+import yaml
 
 
 DEBUG = False
@@ -171,10 +172,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
 
         featurizer_meta = self.compute_featurizer_meta(df, self.data_config.formula_length)
-        # save global featurizer metadata
-        with open(self.lmdb_dir / "featurizer_meta.json", "w") as fh:
-            json.dump(featurizer_meta, fh)
-        print(f"[SpectralLightningDataModule] prepare_data: Wrote featurizer metadata to {self.lmdb_dir / 'featurizer_meta.json'}")
+        # save global featurizer metadata (YAML for human readability & repo consistency)
+        with open(self.lmdb_dir / "featurizer_meta.yaml", "w", encoding="utf-8") as fh:
+            # Why: YAML is easier to inspect/edit and matches repo-wide helpers.
+            yaml.safe_dump(featurizer_meta, fh, sort_keys=False)
+        print(f"[SpectralLightningDataModule] prepare_data: Wrote featurizer metadata to {self.lmdb_dir / 'featurizer_meta.yaml'}")
 
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
         train_df, val_df, test_df = split_by_given_column_balanced_positives(
@@ -262,10 +264,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 neg_count = counts.get(neg_idx, 0)
                 pos_count = total - neg_count
                 meta.update({"num_classes": num_classes, "neg_idx": neg_idx, "neg_count": neg_count, "pos_count": pos_count})
-            meta_path = self.lmdb_dir / f"{split_name}_meta.json"
+            meta_path = self.lmdb_dir / f"{split_name}_meta.yaml"
             try:
-                with open(meta_path, "w") as fh:
-                    json.dump(meta, fh)
+                with open(meta_path, "w", encoding="utf-8") as fh:
+                    yaml.safe_dump(meta, fh, sort_keys=False)
                 print(f"[SpectralLightningDataModule] prepare_data: Wrote metadata for split='{split_name}' to {meta_path}")
             except Exception as exc:
                 print(f"[SpectralLightningDataModule] prepare_data: Warning writing metadata for split='{split_name}': {exc}")
@@ -280,9 +282,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] setup: START (stage={stage})")
         # load featurizer metadata if present
-        meta_path = self.lmdb_dir / "featurizer_meta.json"
-        with open(meta_path, "r") as fh:
-            self.featurizer_meta = json.load(fh)
+        meta_path = self.lmdb_dir / "featurizer_meta.yaml"
+        if not meta_path.exists():
+            raise AssertionError(f"Missing featurizer metadata: {meta_path}")  # fail-fast per repo guidelines
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            self.featurizer_meta = yaml.safe_load(fh)
         print(f"[SpectralLightningDataModule] setup: Loaded featurizer metadata from {meta_path}")
             
 
@@ -291,9 +295,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             self.datasets[split] = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
 
             # try to load precomputed metadata (written during prepare_data) to avoid scanning LMDB
-            meta_path = self.lmdb_dir / f"{split}_meta.json"
-            with open(meta_path, "r") as fh:
-                meta = json.load(fh)
+            meta_path = self.lmdb_dir / f"{split}_meta.yaml"
+            if not meta_path.exists():
+                raise AssertionError(f"Missing split metadata: {meta_path}")
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = yaml.safe_load(fh)
             total = meta.get("total", 0)
             pos = meta.get("pos_count")
             neg = meta.get("neg_count")
@@ -315,10 +321,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             self.split_meta[split] = meta
 
         # load bounds (ensure exposed after resume)
-        bounds_path = self.lmdb_dir / "bounds_meta.json"
-   
-        with open(bounds_path, "r") as fh:
-            self.bounds = json.load(fh)
+        bounds_path = self.lmdb_dir / "bounds_meta.yaml"
+        if not bounds_path.exists():
+            raise AssertionError(f"Missing bounds metadata: {bounds_path}")
+        with open(bounds_path, "r", encoding="utf-8") as fh:
+            self.bounds = yaml.safe_load(fh)
         print(f"[SpectralLightningDataModule] setup: Loaded bounds from {bounds_path}")
     
         elapsed = perf_counter() - t0
@@ -415,9 +422,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 "max_dbe": pos_class.select(pl.col("DBE")).max().item(),
             }
 
-        bounds_path = self.lmdb_dir / "bounds_meta.json"
-        with open(bounds_path, "w") as f:
-            json.dump(bounds, f, indent=2)
+        bounds_path = self.lmdb_dir / "bounds_meta.yaml"
+        with open(bounds_path, "w", encoding="utf-8") as f:
+            # Why: YAML is human-friendly and consistent with trainer's config saving.
+            yaml.safe_dump(bounds, f, sort_keys=False)
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] Saved bounds to {bounds_path} — took {elapsed:.3f}s")
         return bounds

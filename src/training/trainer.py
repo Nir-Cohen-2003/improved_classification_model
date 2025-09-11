@@ -17,7 +17,8 @@ from lightning.pytorch.loggers import CSVLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
-import json
+from ..config import save_dataclass_yaml, load_dataclass_yaml
+import yaml
 from dataclasses import asdict
 
 class GNNLitModule(pl.LightningModule):
@@ -212,17 +213,20 @@ class GNNLitModule(pl.LightningModule):
         Returns plain Python floats (suitable for logging).
         """
         eps = 1e-8
-        # Option A: threshold-based positive decision using probability of class 0 (amphetamine)
-        # If a positive_threshold is defined on the training config, use it; otherwise fall back
-        # to the original argmax-based rule (predicted class != negative index).
         threshold = self.training_config.positive_threshold
 
-        
         # compute probabilities (softmax) and use index 0 as the positive class probability
         probs = torch.softmax(logits, dim=1)
         preds_pos = (probs[:, 0] >= threshold)
 
-        true_pos = (y[:, 0] == 1)
+        # Normalize expected label form: support class-index or one-hot by converting to indices.
+        if y.dim() > 1 and y.size(1) > 1:
+            y_idx = y.argmax(dim=1)
+        else:
+            y_idx = y.view(-1).long()
+
+        neg_idx = logits.size(1) - 1
+        true_pos = (y_idx != neg_idx)
 
         TP = int(((preds_pos) & (true_pos)).sum().item())
         FP = int(((preds_pos) & (~true_pos)).sum().item())
@@ -358,23 +362,26 @@ def train_from_configs(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     # --- Save bounds + configs BEFORE training ---
-    target_bounds_path = ckpt_dir / "bounds_meta.json"
+    # Use YAML for human-editable outputs (aligns with repository config helpers).
+    target_bounds_path = ckpt_dir / "bounds_meta.yaml"
     if not target_bounds_path.exists():
-        with open(target_bounds_path, "w") as fh:
-            json.dump(dm.bounds, fh, indent=2)
+        with open(target_bounds_path, "w", encoding="utf-8") as fh:
+            # Why: bounds is a plain mapping from the datamodule; YAML is easier to inspect/edit.
+            yaml.safe_dump(dm.bounds, fh, sort_keys=False)
         print(f"[train_from_configs] (pre-fit) Wrote bounds to {target_bounds_path}")
     else:
         print(f"[train_from_configs] (pre-fit) Bounds already present at {target_bounds_path}, not overwriting.")
 
-    configs_path = ckpt_dir / "configs_used.json"
-    cfg_payload = {
-        "data_config": asdict(data_cfg),
-        "model_config": asdict(model_cfg),
-        "training_config": asdict(training_cfg),
-    }
+    configs_path = ckpt_dir / "configs_used.yaml"
     if not configs_path.exists():
-        with open(configs_path, "w") as fh:
-            json.dump(cfg_payload, fh, indent=2)
+        # Why: keep a single YAML file with nested mappings for all dataclass configs.
+        cfg_payload = {
+            "data_config": data_cfg.to_dict(),
+            "model_config": model_cfg.to_dict(),
+            "training_config": training_cfg.to_dict(),
+        }
+        with open(configs_path, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(cfg_payload, fh, sort_keys=False)
         print(f"[train_from_configs] (pre-fit) Wrote configs to {configs_path}")
     else:
         print(f"[train_from_configs] (pre-fit) Configs already present at {configs_path}, not overwriting.")
@@ -417,3 +424,87 @@ def train_from_configs(
         trainer.test(lit, datamodule=dm)
 
     return trainer, lit, dm
+
+# --- CLI helpers merged here (YAML-based, simplified validation) ---
+def load_yaml_to_dataclass(path: Path | None, cls):
+    """
+    Load YAML file into dataclass via load_dataclass_yaml helper.
+    If path is None, return a default-constructed dataclass instance.
+    Fail fast if the file is missing or invalid (load_dataclass_yaml already validates).
+    """
+    if path is None:
+        return cls()
+    assert isinstance(path, (str, Path)), "path must be a Path or string"
+    return load_dataclass_yaml(cls, str(path))
+
+
+def simple_validate_configs(data_cfg: DataConfig, model_cfg: ModelConfig, training_cfg: TrainingConfig) -> bool:
+    """
+    Simplified validation:
+    - Ensure objects are dataclass instances (basic contract).
+    - Basic positive-value checks for critical numeric fields to catch obvious misconfigs.
+    This keeps validation lightweight while still failing fast on blatant errors.
+    """
+    from dataclasses import is_dataclass
+
+    assert is_dataclass(data_cfg), "data_cfg must be a dataclass instance"
+    assert is_dataclass(model_cfg), "model_cfg must be a dataclass instance"
+    assert is_dataclass(training_cfg), "training_cfg must be a dataclass instance"
+
+    if getattr(data_cfg, "formula_length", None) is None or int(data_cfg.formula_length) <= 0:
+        raise AssertionError("data_cfg.formula_length must be a positive integer")
+    if getattr(training_cfg, "epochs", None) is None or int(training_cfg.epochs) <= 0:
+        raise AssertionError("training_cfg.epochs must be a positive integer")
+    if getattr(data_cfg, "batch_size", None) is None or int(data_cfg.batch_size) <= 0:
+        raise AssertionError("data_cfg.batch_size must be a positive integer")
+
+    # Minimal sanity: copy formula_length into model_cfg if missing (keeps downstream expectation)
+    if getattr(model_cfg, "formula_length", None) in (None, -1):
+        model_cfg.formula_length = data_cfg.formula_length
+
+    return True
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Run end-to-end training using YAML dataclass configs (merged into trainer.py)")
+    p.add_argument("--spectral-library", dest="spectral_library", type=Path, required=True, help="Path to spectral library parquet file")
+    p.add_argument("--pubchem", dest="pubchem", type=Path, required=False, help="Path to pubchem parquet file (optional)")
+    p.add_argument("--lmdb-dir", dest="lmdb_dir", type=Path, required=True, help="LMDB base directory")
+    p.add_argument("--data-config", dest="data_config", type=Path, default=None, help="Optional YAML file to override DataConfig fields")
+    p.add_argument("--model-config", dest="model_config", type=Path, default=None, help="Optional YAML file to override ModelConfig fields")
+    p.add_argument("--training-config", dest="training_config", type=Path, default=None, help="Optional YAML file to override TrainingConfig fields")
+
+    args = p.parse_args(argv)
+
+    # Load dataclasses from YAML (or defaults when not provided)
+    data_cfg = load_yaml_to_dataclass(args.data_config, DataConfig)
+    model_cfg = load_yaml_to_dataclass(args.model_config, ModelConfig)
+    training_cfg = load_yaml_to_dataclass(args.training_config, TrainingConfig)
+
+    # Lightweight validation
+    try:
+        simple_validate_configs(data_cfg, model_cfg, training_cfg)
+    except AssertionError as e:
+        print(f"[config validation error] {e}")
+        raise SystemExit(2)
+
+    print("[run] Starting training run with the following effective configs:")
+    print("  data_config:", asdict(data_cfg))
+    print("  model_config:", asdict(model_cfg))
+    print("  training_config:", asdict(training_cfg))
+    print("  spectral_library:", str(args.spectral_library))
+    print("  pubchem:", str(args.pubchem) if args.pubchem is not None else "None")
+    print("  lmdb_dir:", str(args.lmdb_dir))
+
+    train_from_configs(
+        data_cfg,
+        model_cfg,
+        training_cfg,
+        spectral_library=args.spectral_library,
+        pubchem=args.pubchem,
+        lmdb_dir=str(args.lmdb_dir),
+    )
+
+
+if __name__ == "__main__":
+    main()
