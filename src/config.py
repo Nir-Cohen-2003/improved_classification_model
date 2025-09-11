@@ -1,7 +1,9 @@
-from dataclasses import dataclass, field
-from typing import Literal, Optional, List
+from dataclasses import dataclass, field, asdict, fields
+from typing import Literal, Optional, List, Type, TypeVar, Dict, Any
 from hrms_utils.rdkit import FingerprintParams
+import yaml
 
+T = TypeVar("T")
 
 @dataclass
 class DataConfig:
@@ -16,6 +18,7 @@ class DataConfig:
 
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
+            # Why: allow YAML/JSON to specify fingerprint params as a nested mapping
             self.fingerprint_params = FingerprintParams(**self.fingerprint_params)
         if self.mol_annotation == "fingerprint":
             if self.fingerprint_params is None:
@@ -24,6 +27,26 @@ class DataConfig:
                 raise ValueError(
                     "fingerprint_params must be a FingerprintParams instance or a dict when mol_annotation='fingerprint'"
                 )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """
+        Convert to plain dict suitable for YAML/JSON serialization.
+        Why: asdict handles nested dataclasses; keep a thin wrapper for clarity.
+        """
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls: Type[T], data: Dict[str, Any]) -> "DataConfig":
+        """
+        Construct DataConfig from a mapping loaded from YAML/JSON.
+        - Fail fast on unknown fields.
+        - Rely on __post_init__ to normalize fingerprint_params when provided as dict.
+        """
+        assert isinstance(data, dict), "DataConfig.from_dict expects a dict"
+        allowed = {f.name for f in fields(cls)}
+        extra = set(data) - allowed
+        assert not extra, f"Unknown fields for DataConfig: {extra}"
+        return cls(**data)
 
 
 @dataclass
@@ -81,6 +104,17 @@ class ModelConfig:
                 "Feature dimension mismatch before GNN layers: node_feature_dim must be positive integers."
             )
 
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls: Type[T], data: Dict[str, Any]) -> "ModelConfig":
+        assert isinstance(data, dict), "ModelConfig.from_dict expects a dict"
+        allowed = {f.name for f in fields(cls)}
+        extra = set(data) - allowed
+        assert not extra, f"Unknown fields for ModelConfig: {extra}"
+        return cls(**data)
+
 
 @dataclass
 class TrainingConfig:
@@ -91,6 +125,17 @@ class TrainingConfig:
     false_negative_penalty_factor: float = 1.0
     positive_threshold: float = 0.5
     early_stop_patience: int = 5
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls: Type[T], data: Dict[str, Any]) -> "TrainingConfig":
+        assert isinstance(data, dict), "TrainingConfig.from_dict expects a dict"
+        allowed = {f.name for f in fields(cls)}
+        extra = set(data) - allowed
+        assert not extra, f"Unknown fields for TrainingConfig: {extra}"
+        return cls(**data)
 
 
 
@@ -125,3 +170,49 @@ class TuningConfig:
     edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
     # Legacy field retained for backward compatibility (ignored if new ones provided)
     featurizer_type_choices: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls: Type[T], data: Dict[str, Any]) -> "TuningConfig":
+        assert isinstance(data, dict), "TuningConfig.from_dict expects a dict"
+        allowed = {f.name for f in fields(cls)}
+        extra = set(data) - allowed
+        assert not extra, f"Unknown fields for TuningConfig: {extra}"
+        return cls(**data)
+
+
+# --- YAML (de)serialization helpers using per-class constructors ---
+def save_dataclass_yaml(obj: Any, path: str) -> None:
+    """
+    Serialize a dataclass instance to YAML.
+    Why: human-editable config files; asdict produces nested mappings automatically.
+    """
+    assert hasattr(obj, "to_dict"), "Object must implement to_dict()"
+    data = obj.to_dict()
+    with open(path, "w", encoding="utf-8") as fh:
+        yaml.safe_dump(data, fh, sort_keys=False)
+
+
+def load_dataclass_yaml(cls: Type[T], path: str) -> T:
+    """
+    Load YAML into a dataclass by calling the class's from_dict.
+    - Fail fast on missing file, empty file, or unknown fields.
+    - Rely on each dataclass.from_dict to validate/normalize nested parts.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+    except FileNotFoundError as e:
+        raise AssertionError(f"Config file not found: {path}") from e
+
+    if data is None:
+        raise AssertionError(f"Config file {path} is empty")
+
+    assert isinstance(data, dict), f"Top-level config in {path} must be a mapping"
+
+    if not hasattr(cls, "from_dict"):
+        raise AssertionError(f"{cls.__name__} must implement from_dict to use load_dataclass_yaml")
+
+    return cls.from_dict(data)
