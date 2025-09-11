@@ -117,7 +117,28 @@ class ModelConfig:
 
 
 @dataclass
+class PhaseConfig:
+    """Configuration for a single training phase."""
+    epochs: int = 50
+    lr: float = 1e-4
+    # Why: Allow phase-specific penalty factor. If None, will use the global one from TrainingConfig.
+    false_negative_penalty_factor: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls: Type[T], data: Dict[str, Any]) -> "PhaseConfig":
+        assert isinstance(data, dict), "PhaseConfig.from_dict expects a dict"
+        allowed = {f.name for f in fields(cls)}
+        extra = set(data) - allowed
+        assert not extra, f"Unknown fields for PhaseConfig: {extra}"
+        return cls(**data)
+
+
+@dataclass
 class TrainingConfig:
+    # Why: These are now global defaults if not overridden by a specific phase.
     epochs: int = 100
     lr: float = 1e-3
     optimizer: str = "adam"
@@ -125,6 +146,19 @@ class TrainingConfig:
     false_negative_penalty_factor: float = 1.0
     positive_threshold: float = 0.5
     early_stop_patience: int = 5
+
+    # --- Phase Control Flags ---
+    run_phase1_fingerprint: bool = False
+    run_phase2_classify_all: bool = False
+    run_phase3_classify_bounded: bool = True
+    run_phase4_classify_fragment_match: bool = False
+
+    # --- Phase-Specific Configurations ---
+    phase1_config: PhaseConfig = field(default_factory=PhaseConfig)
+    phase2_config: PhaseConfig = field(default_factory=PhaseConfig)
+    phase3_config: PhaseConfig = field(default_factory=PhaseConfig)
+    phase4_config: PhaseConfig = field(default_factory=PhaseConfig)
+
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -135,6 +169,14 @@ class TrainingConfig:
         allowed = {f.name for f in fields(cls)}
         extra = set(data) - allowed
         assert not extra, f"Unknown fields for TrainingConfig: {extra}"
+
+        # Why: Explicitly convert nested dicts to dataclass instances.
+        data = dict(data) # Create a mutable copy
+        for f in fields(cls):
+            if f.name.endswith("_config") and isinstance(data.get(f.name), dict):
+                # f.type will be the dataclass (e.g., PhaseConfig)
+                data[f.name] = f.type.from_dict(data[f.name])
+
         return cls(**data)
 
 

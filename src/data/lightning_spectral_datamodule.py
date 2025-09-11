@@ -460,17 +460,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s")
         return filtered_df
 
-    # @staticmethod
-    # def is_in_bounds(formula_arrays, min_arr, max_arr):
-    #     is_in_bounds = np.empty(len(formula_arrays), dtype=bool)
-    #     formula_arrays = np.array(formula_arrays)
-    #     for i in range(len(formula_arrays)):
-    #         if np.all(np.greater_equal(formula_arrays[i],min_arr))  and np.all(np.greater_equal(max_arr,formula_arrays[i])):
-    #             is_in_bounds[i] = True
-    #         else:
-    #             is_in_bounds[i] = False
-    #     return is_in_bounds
-
     @staticmethod
     def compute_featurizer_meta(df: pl.DataFrame, formula_length: int):
         """
