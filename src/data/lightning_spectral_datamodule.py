@@ -189,94 +189,94 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         print("[SpectralLightningDataModule] prepare_data: Building graphs and saving to LMDB (batched)...")
 
-        # Helper to submit get_graphs tasks in a controlled window and write results as they complete.
-        def process_split_batched(split_name: str, split_df: pl.DataFrame):
-            num_rows = len(split_df)
-            if num_rows == 0:
-                print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' is empty, skipping.")
-                return
-
-            # fixed large batch size as requested
-            batch_size = min(200_000, num_rows)
-            print(f"[SpectralLightningDataModule] prepare_data: Building graphs for split='{split_name}' (rows={num_rows}) "
-                  f"seq_batch_size={batch_size}")
-
-            path_str = str(self.lmdb_paths[split_name])
-            first_write = True
-
-            # accumulate label counts across batches so we can save metadata and avoid rescanning LMDB
-            counts = {}
-            total = 0
-
-            start_idx = 0
-            while start_idx < num_rows:
-                end = min(start_idx + batch_size, num_rows)
-                batch = split_df.slice(start_idx, end - start_idx)
-                try:
-                    graphs = get_graphs(batch, self.data_config, False)
-                except Exception as exc:
-                    print(f"[SpectralLightningDataModule] prepare_data: Error building graphs for "
-                          f"split={split_name} batch_start={start_idx}: {exc}")
-                    raise
-
-                # update counts from returned graphs
-                for g in graphs:
-                    y = None
-                    for attr in ("y", "label", "labels", "target"):
-                        if hasattr(g, attr):
-                            y = getattr(g, attr)
-                            break
-                    if y is None:
-                        continue
-                    class_idx = self._class_idx_from_y(y)
-                    if class_idx is None:
-                        continue
-                    counts[class_idx] = counts.get(class_idx, 0) + 1
-                    total += 1
-
-                # write this batch to LMDB (append after the first write)
-                LMDBGraphDataset.from_graphs(graphs, path_str, append=not first_write)
-                print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
-                      f"wrote {len(graphs)} graphs (batch_start={start_idx}) to {path_str}")
-                first_write = False
-
-                # free memory for graphs and batch
-                try:
-                    del graphs
-                except Exception:
-                    pass
-                try:
-                    del batch
-                except Exception:
-                    pass
-                gc.collect()
-
-                start_idx = end
-
-            print(f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'")
-
-            # write metadata for this split (counts, totals, computed positive/negative)
-            meta = {"counts": counts, "total": total}
-            if total > 0:
-                max_idx = max(counts.keys())
-                num_classes = max_idx + 1
-                neg_idx = num_classes - 1
-                neg_count = counts.get(neg_idx, 0)
-                pos_count = total - neg_count
-                meta.update({"num_classes": num_classes, "neg_idx": neg_idx, "neg_count": neg_count, "pos_count": pos_count})
-            meta_path = self.lmdb_dir / f"{split_name}_meta.yaml"
-            try:
-                with open(meta_path, "w", encoding="utf-8") as fh:
-                    yaml.safe_dump(meta, fh, sort_keys=False)
-                print(f"[SpectralLightningDataModule] prepare_data: Wrote metadata for split='{split_name}' to {meta_path}")
-            except Exception as exc:
-                print(f"[SpectralLightningDataModule] prepare_data: Warning writing metadata for split='{split_name}': {exc}")
-
         for split, split_df in zip(["train", "val", "test"], [train_df, val_df, test_df]):
-            process_split_batched(split, split_df)
+            self._process_split_batched(split, split_df)
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] prepare_data: END — took {elapsed:.3f}s")
+
+    def _process_split_batched(self, split_name: str, split_df: pl.DataFrame):
+        """Helper to build graphs for a split and write them to LMDB."""
+        num_rows = len(split_df)
+        if num_rows == 0:
+            print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' is empty, skipping.")
+            return
+
+        # fixed large batch size as requested
+        batch_size = min(200_000, num_rows)
+        print(f"[SpectralLightningDataModule] prepare_data: Building graphs for split='{split_name}' (rows={num_rows}) "
+              f"seq_batch_size={batch_size}")
+
+        path_str = str(self.lmdb_paths[split_name])
+        first_write = True
+
+        # accumulate label counts across batches so we can save metadata and avoid rescanning LMDB
+        counts = {}
+        total = 0
+
+        start_idx = 0
+        while start_idx < num_rows:
+            end = min(start_idx + batch_size, num_rows)
+            batch = split_df.slice(start_idx, end - start_idx)
+            try:
+                graphs = get_graphs(batch, self.data_config, False)
+            except Exception as exc:
+                print(f"[SpectralLightningDataModule] prepare_data: Error building graphs for "
+                      f"split={split_name} batch_start={start_idx}: {exc}")
+                raise
+
+            # update counts from returned graphs
+            for g in graphs:
+                y = None
+                for attr in ("y", "label", "labels", "target"):
+                    if hasattr(g, attr):
+                        y = getattr(g, attr)
+                        break
+                if y is None:
+                    continue
+                class_idx = self._class_idx_from_y(y)
+                if class_idx is None:
+                    continue
+                counts[class_idx] = counts.get(class_idx, 0) + 1
+                total += 1
+
+            # write this batch to LMDB (append after the first write)
+            LMDBGraphDataset.from_graphs(graphs, path_str, append=not first_write)
+            print(f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
+                  f"wrote {len(graphs)} graphs (batch_start={start_idx}) to {path_str}")
+            first_write = False
+
+            # free memory for graphs and batch
+            try:
+                del graphs
+            except Exception:
+                pass
+            try:
+                del batch
+            except Exception:
+                pass
+            gc.collect()
+
+            start_idx = end
+
+        print(f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'")
+
+        # write metadata for this split (counts, totals, computed positive/negative)
+        meta = {"counts": counts, "total": total}
+        if total > 0:
+            max_idx = max(counts.keys())
+            num_classes = max_idx + 1
+            neg_idx = num_classes - 1
+            neg_count = counts.get(neg_idx, 0)
+            pos_count = total - neg_count
+            meta.update({"num_classes": num_classes, "neg_idx": neg_idx, "neg_count": neg_count, "pos_count": pos_count})
+        meta_path = self.lmdb_dir / f"{split_name}_meta.yaml"
+        try:
+            with open(meta_path, "w", encoding="utf-8") as fh:
+                yaml.safe_dump(meta, fh, sort_keys=False)
+            print(f"[SpectralLightningDataModule] prepare_data: Wrote metadata for split='{split_name}' to {meta_path}")
+        except Exception as exc:
+            print(f"[SpectralLightningDataModule] prepare_data: Warning writing metadata for split='{split_name}': {exc}")
 
     def setup(self, stage=None):
         t0 = perf_counter()

@@ -18,6 +18,7 @@ Concise, actionable rules for editing this repository. Keep changes explicit, fa
 - Fail fast when a required resource, file, or configuration is missing (raise AssertionError or custom exception).
 - Comments should explain *why* a decision was made or why the code is required, not restate *what* the code does.
 - Use clear, descriptive names (no abbreviations). Prefer longer names that convey purpose.
+- Avoid nested functions. Define helpers as private methods on a class or as standalone functions in a module.
 
 ---
 
