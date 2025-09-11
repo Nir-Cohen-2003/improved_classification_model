@@ -1,24 +1,24 @@
 import polars as pl
 import lightning as pl_lightning
-from torch_geometric.data import Dataset, Batch
 from torch_geometric.loader import DataLoader as PyGDataLoader
 from pathlib import Path
-import rdkit.Chem as Chem
 import numpy as np
-from typing import Optional, Callable, Literal
+from typing import Optional, Callable, Literal, Dict
 from .graph_dataloader import LMDBGraphDataset
 from .data_preprocessing import prepare_spectral_library, apply_bounds_filter
 from .mol_annotation import is_amphetamine_polars
 from .dataset_splitting import split_by_given_column_balanced_positives
 from .graph_building.graph_builder import get_graphs
 from time import perf_counter
-import os
 import gc
 import hashlib
 import json
 import uuid
 import torch
 import yaml
+from ..inference.fragmentation_rules import fragments_like_amphetamine
+from rdkit import Chem
+from rdkit.Chem import AllChem
 
 
 DEBUG = False
@@ -30,6 +30,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         spectral_library_path: str|Path,
         pubchem_path: str|Path|None,
         data_config,
+        data_preparation_mode: Literal["fingerprint", "classify_all", "classify_bounded", "classify_fragment_match"] = "classify_bounded",
         test_fraction: float = 0.1,
         val_fraction: float = 0.1,
         batch_size: int = 32,
@@ -40,6 +41,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.spectral_library_path = Path(spectral_library_path)
         self.pubchem_path = Path(pubchem_path) if pubchem_path is not None else None
         self.data_config = data_config
+        self.data_preparation_mode = data_preparation_mode
         self.split_column = "base_inchikey"
         self.test_fraction = test_fraction
         self.val_fraction = val_fraction
@@ -76,6 +78,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             "spectral_library_path": str(self.spectral_library_path.resolve()),
             "pubchem_path": str(self.pubchem_path.resolve()) if self.pubchem_path is not None else None,
             "data_config": self.data_config,
+            "data_preparation_mode": getattr(self, "data_preparation_mode", None),
             "test_fraction": self.test_fraction,
             "val_fraction": self.val_fraction,
             "batch_size": self.batch_size,
@@ -152,22 +155,68 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         prep_elapsed = perf_counter() - t_prep
         print(f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s")
 
-        
-
         df = self.add_annotation(df)
 
-        # Calculate and save the bounds from the positive class
-        bounds = self._calculate_and_save_bounds(df)
-        # expose for trainer
-        self.bounds = bounds
+        # Optional: fragment-match filtering depending on mode and class rules registry
+        if self.data_preparation_mode == "classify_fragment_match":
+            rules_registry: Dict[str, Callable[[pl.DataFrame], pl.DataFrame]] = {
+                "amphetamine": fragments_like_amphetamine,
+            }
+            rule_fn = rules_registry.get(getattr(self.data_config, "mol_annotation", ""))
+            if rule_fn is None:
+                raise AssertionError(f"No fragmentation rule registered for class '{self.data_config.mol_annotation}'.")
+            before = df.height
+            df = rule_fn(df)
+            print(f"[SpectralLightningDataModule] prepare_data: Fragment-match filter '{self.data_config.mol_annotation}' reduced rows from {before} to {df.height}")
 
-        # Restrict negative-class examples to the numeric bounds observed in positive-class examples.
-        # This keeps negatives only if their precursor formula vectors and DBE lie within the min/max
-        # ranges computed from positive-class rows.
-        df = apply_bounds_filter(df, bounds)
-        #now print the size of the df after
-        print(f"[SpectralLightningDataModule] prepare_data: Size of full dataset after restricting negative class to the formula bound of the positive class: {df.shape}")
-        #here save the dataframe as parquet
+        # Bounds logic depends on mode
+        if self.data_preparation_mode in ("fingerprint", "classify_all"):
+            # Skip bounds computation but persist a null-bounds file for downstream consistency
+            bounds = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
+            with open(self.lmdb_dir / "bounds_meta.yaml", "w", encoding="utf-8") as f:
+                yaml.safe_dump(bounds, f, sort_keys=False)
+            self.bounds = bounds
+        elif self.data_preparation_mode == "classify_bounded":
+            # Calculate bounds from positive class, unless override provided
+            if getattr(self.data_config, "bounds_override", None) is not None:
+                bo = self.data_config.bounds_override
+                # Validate override shape/types quickly; fail fast
+                assert isinstance(bo.min_formula, (list, type(None)))
+                assert isinstance(bo.max_formula, (list, type(None)))
+                # If provided, ensure lengths match formula_length
+                fl = int(getattr(self.data_config, "formula_length", 0))
+                if bo.min_formula is not None:
+                    assert len(bo.min_formula) == fl, (
+                        f"bounds_override.min_formula length {len(bo.min_formula)} != formula_length {fl}"
+                    )
+                if bo.max_formula is not None:
+                    assert len(bo.max_formula) == fl, (
+                        f"bounds_override.max_formula length {len(bo.max_formula)} != formula_length {fl}"
+                    )
+                bounds = {
+                    "min_formula": bo.min_formula,
+                    "max_formula": bo.max_formula,
+                    "min_dbe": bo.min_dbe,
+                    "max_dbe": bo.max_dbe,
+                }
+                with open(self.lmdb_dir / "bounds_meta.yaml", "w", encoding="utf-8") as f:
+                    yaml.safe_dump(bounds, f, sort_keys=False)
+                print("[SpectralLightningDataModule] prepare_data: Using explicit bounds_override from DataConfig.")
+            else:
+                bounds = self._calculate_and_save_bounds(df)
+            self.bounds = bounds
+            df = apply_bounds_filter(df, bounds)
+            print(f"[SpectralLightningDataModule] prepare_data: Size after bounds filter: {df.shape}")
+        elif self.data_preparation_mode == "classify_fragment_match":
+            # For fragment-match we keep only rule-passing spectra and skip bounds
+            bounds = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
+            with open(self.lmdb_dir / "bounds_meta.yaml", "w", encoding="utf-8") as f:
+                yaml.safe_dump(bounds, f, sort_keys=False)
+            self.bounds = bounds
+        else:
+            raise AssertionError(f"Unknown data_preparation_mode: {self.data_preparation_mode}")
+
+        # Save the possibly-filtered dataframe for traceability
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
 
 
@@ -183,6 +232,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
         )
         #here save the dataframes as parquet
+        # Fail-fast: ensure splits are valid DataFrames before writing
+        assert isinstance(train_df, pl.DataFrame), "train_df must be a Polars DataFrame"
+        assert isinstance(val_df, pl.DataFrame), "val_df must be a Polars DataFrame"
+        assert isinstance(test_df, pl.DataFrame), "test_df must be a Polars DataFrame"
         train_df.write_parquet(self.lmdb_dir / "train.parquet")
         val_df.write_parquet(self.lmdb_dir / "val.parquet") 
         test_df.write_parquet(self.lmdb_dir / "test.parquet")
@@ -395,6 +448,36 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     ).over(pl.col('SMILES')).alias('mol_annotation')
                 )
                 print("[SpectralLightningDataModule] add_annotation: Applied 'amphetamine' annotation")
+            case "fingerprint":
+                # Compute RDKit Morgan fingerprints as float array per row (0/1 floats)
+                # Prefer parameters from data_config.fingerprint_params when available
+                fp_params = getattr(self.data_config, "fingerprint_params", None)
+                n_bits = int(getattr(fp_params, "nBits", getattr(fp_params, "n_bits", 1024)) if fp_params is not None else 1024)
+                radius = int(getattr(fp_params, "radius", 2) if fp_params is not None else 2)
+
+                def smiles_to_fp(series: pl.Series) -> pl.Series:
+                    out: list[list[float]] = []
+                    for s in series:
+                        try:
+                            mol = Chem.MolFromSmiles(s) if s is not None else None
+                            if mol is None:
+                                out.append([0.0] * n_bits)
+                                continue
+                            bv = AllChem.GetMorganFingerprintAsBitVect(mol, radius, nBits=n_bits)
+                            arr = [float(bv.GetBit(i)) for i in range(n_bits)]
+                            out.append(arr)
+                        except Exception:
+                            out.append([0.0] * n_bits)
+                    return pl.Series(values=out, dtype=pl.Array(inner=pl.Float32, shape=(n_bits,)))
+
+                df = df.with_columns(
+                    pl.col('SMILES').map_batches(
+                        function=smiles_to_fp,
+                        return_dtype=pl.Array(inner=pl.Float32, shape=(n_bits,)),
+                        is_elementwise=True
+                    ).alias('mol_annotation')
+                )
+                print(f"[SpectralLightningDataModule] add_annotation: Applied 'fingerprint' annotation with n_bits={n_bits}, radius={radius}")
             case _:
                 raise ValueError(f"Unknown classification method: {self.data_config.mol_annotation}")
 

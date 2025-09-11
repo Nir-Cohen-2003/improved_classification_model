@@ -74,7 +74,7 @@ def _fragments_like_amphetamine_single(Formula_array, fragment_formulas) -> bool
     frag_has_C_gt5 = fragment_formulas[:, C_idx] > 5
     frag_has_N_ge1 = fragment_formulas[:, N_idx] >= 1
     loss_has_C_ge2 = neutral_losses[:, C_idx] >= 2
-    loss_has_no_N = neutral_losses[:, N_idx] == 1
+    loss_has_no_N = neutral_losses[:, N_idx] == 0
 
     candidates = frag_has_C_gt5 & frag_has_N_ge1 & loss_has_C_ge2 & loss_has_no_N
 

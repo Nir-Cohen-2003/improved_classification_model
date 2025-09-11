@@ -6,6 +6,27 @@ import yaml
 T = TypeVar("T")
 
 @dataclass
+class FormulaBounds:
+    """Explicit bounds override for formula and DBE.
+    All arrays must match DataConfig.formula_length.
+    """
+    min_formula: Optional[List[float]] = None
+    max_formula: Optional[List[float]] = None
+    min_dbe: Optional[float] = None
+    max_dbe: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls: Type[T], data: Dict[str, Any]) -> "FormulaBounds":
+        assert isinstance(data, dict), "FormulaBounds.from_dict expects a dict"
+        allowed = {f.name for f in fields(cls)}
+        extra = set(data) - allowed
+        assert not extra, f"Unknown fields for FormulaBounds: {extra}"
+        return cls(**data)
+
+@dataclass
 class DataConfig:
     formula_length: int = 6
     graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = "undirected_tree"
@@ -15,6 +36,8 @@ class DataConfig:
     num_edge_features: int = 7
     mol_annotation: Literal["fingerprint", "amphetamine"] = "amphetamine"
     fingerprint_params: Optional[FingerprintParams] = None
+    # Optional: if provided, overrides auto-deduced bounds in bounded modes
+    bounds_override: Optional[FormulaBounds] = None
 
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
@@ -27,13 +50,17 @@ class DataConfig:
                 raise ValueError(
                     "fingerprint_params must be a FingerprintParams instance or a dict when mol_annotation='fingerprint'"
                 )
+        # Normalize bounds_override if provided as mapping
+        if isinstance(self.bounds_override, dict):
+            self.bounds_override = FormulaBounds.from_dict(self.bounds_override)
 
     def to_dict(self) -> Dict[str, Any]:
         """
         Convert to plain dict suitable for YAML/JSON serialization.
         Why: asdict handles nested dataclasses; keep a thin wrapper for clarity.
         """
-        return asdict(self)
+        data = asdict(self)
+        return data
 
     @classmethod
     def from_dict(cls: Type[T], data: Dict[str, Any]) -> "DataConfig":
@@ -46,6 +73,10 @@ class DataConfig:
         allowed = {f.name for f in fields(cls)}
         extra = set(data) - allowed
         assert not extra, f"Unknown fields for DataConfig: {extra}"
+        # Convert nested bounds_override mapping to dataclass if present
+        if isinstance(data.get("bounds_override"), dict):
+            data = dict(data)
+            data["bounds_override"] = FormulaBounds.from_dict(data["bounds_override"])
         return cls(**data)
 
 

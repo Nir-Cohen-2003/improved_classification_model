@@ -3,8 +3,8 @@ from torch import Tensor
 import torch.nn as nn
 import torch.nn.functional as F
 import torch_geometric.nn as gnn
-from torch_geometric.data import Batch, Data
-from .featurizers import get_graph_featurizer, NORM_VEC_FORMULA_ELEMENTS, MAX_DBE_VAL
+from torch_geometric.data import Data
+from .featurizers import get_graph_featurizer
 from ..config import ModelConfig
 
 class TransformerPool(nn.Module):
@@ -49,11 +49,15 @@ class TopKPool(nn.Module):
 
 class SimpleGNNClassifier(nn.Module):
     def __init__(
-        self, 
-        config: ModelConfig, 
-        norm_vec_formula_elements: torch.Tensor, 
-        max_dbe_val: torch.Tensor):
+        self,
+        config: ModelConfig,
+        norm_vec_formula_elements: torch.Tensor,
+        max_dbe_val: torch.Tensor,
+        prediction_head: str = "classification",
+        fingerprint_output_dim: int | None = None,
+    ):
         super().__init__()
+        self.config = config
         formula_length = config.formula_length
 
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
@@ -157,11 +161,32 @@ class SimpleGNNClassifier(nn.Module):
             raise ValueError(f"Unknown pooling: {config.pooling}")
 
         self.dropout = nn.Dropout(config.dropout)
-        self.classifier = gnn.models.MLP( #type: ignore
+        self.prediction_head = prediction_head
+        if self.prediction_head not in ("classification", "fingerprint"):
+            raise ValueError(f"Unsupported prediction_head: {self.prediction_head}")
+        if self.prediction_head == "fingerprint":
+            assert isinstance(fingerprint_output_dim, int) and fingerprint_output_dim > 0, (
+                "fingerprint_output_dim must be a positive int when prediction_head='fingerprint'"
+            )
+            out_dim = fingerprint_output_dim
+        else:
+            out_dim = 2
+
+        self.classifier = gnn.models.MLP(  # type: ignore
             in_channels=config.hidden_dim,
             hidden_channels=config.hidden_dim,
-            out_channels=2,
-            num_layers=config.mlp_depth)
+            out_channels=out_dim,
+            num_layers=config.mlp_depth,
+        )
+
+    def reset_output_head(self, out_dim: int):
+        """Reinitialize final classifier layer to a new output dimension (used when switching phases)."""
+        self.classifier = gnn.models.MLP(  # type: ignore
+            in_channels=self.config.hidden_dim,
+            hidden_channels=self.config.hidden_dim,
+            out_channels=out_dim,
+            num_layers=self.config.mlp_depth,
+        )
 
     def _one_hot_direction(self, dir_vals: torch.Tensor) -> torch.Tensor:
         # dir_vals shape (E,1) with +1/-1

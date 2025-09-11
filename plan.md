@@ -22,6 +22,7 @@ This is the foundational task that defines the contract for the entire pipeline.
 *   Create a new `PhaseConfig` dataclass to hold parameters common to each training phase (e.g., `epochs`, `learning_rate`).
 *   Update `TrainingConfig` to include boolean flags for enabling each phase and nested `PhaseConfig` objects for their respective settings.
 *   Update the `TrainingConfig.from_dict` classmethod to correctly deserialize the new nested structure, following the project's coding guidelines.
+*   Add an optional explicit bounds override to `DataConfig` (e.g., `bounds_override`), represented by a small dataclass with `min_formula`, `max_formula`, `min_dbe`, and `max_dbe`. When present, the data module will use these values instead of auto-deduced bounds. Fail fast on malformed overrides.
 
 ---
 
@@ -42,8 +43,10 @@ The data module must be updated to prepare datasets corresponding to each traini
     *   Crucially, the data filtering logic needs to be conditional:
         *   If `data_preparation_mode` is `"fingerprint"` or `"classify_all"`, skip all filtering steps (`_calculate_and_save_bounds` and `apply_bounds_filter`).
         *   If `data_preparation_mode` is `"classify_bounded"`, execute the existing logic (calculate bounds and apply filter).
-        *   If `data_preparation_mode` is `"classify_fragment_match"`, add a new filtering step that applies the logic from `src.inference.fragmentation_rules.fragments_like_amphetamine`. This will require importing that function.
+    *   If `data_preparation_mode` is `"classify_fragment_match"`, add a new filtering step that applies the logic from `src.inference.fragmentation_rules.fragments_like_amphetamine`. This will require importing that function. Do not hardcode the class: use a small registry keyed by `data_config.mol_annotation` so adding new classes later is straightforward.
+    *   If `bounds_override` is provided in `DataConfig`, use it to replace the auto-deduced bounds when running in `classify_bounded` mode. Validate shapes and types and save them to `bounds_meta.yaml`.
 *   **Update `_select_or_create_run_dir`**: The `data_preparation_mode` must be added to the payload hash to ensure that different data preparations result in different LMDB directories.
+*   **Update `add_annotation`**: Support `mol_annotation == "fingerprint"` by computing molecular fingerprints from `SMILES` using RDKit (parameters from `fingerprint_params` when provided). The output should be a fixed-length float array per row to serve as the training target.
 
 ---
 
