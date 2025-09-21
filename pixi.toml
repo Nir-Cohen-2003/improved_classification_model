@@ -34,6 +34,11 @@ ipykernel = "*"
 numpy = "2.1.*" # this version solves some numba version issues that come from hrms_utils
 rdkit = "*"
 polars = ">=1.33.0,<2"
+python-calamine = "*"
+openpyxl = "*"
+xlsx2csv = "*"
+xlsxwriter = "*"
+
 
 optuna = "*"
 lightning = "*"

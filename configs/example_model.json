@@ -1,8 +1,8 @@
 {
   "conv_type": "GraphSAGE",
   "edge_featurizer_type": "none",
-  "node_featurizer_type": "pos-cos",
-  "hidden_dim": 16,
+  "node_featurizer_type": "none",
+  "hidden_dim": 8,
   "depth": 2,
   "mlp_depth": 2,
   "pooling": "TopK",
