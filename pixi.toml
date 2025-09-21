@@ -49,3 +49,5 @@ cuda-version = "12.8.*"
 pytorch_geometric = ">=2.6.1"
 
 hrms_utils = "==0.3.4"
+scikit-learn = ">=1.7.2,<2"
+tensorboard = ">=2.20.0,<3"

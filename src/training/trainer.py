@@ -10,15 +10,16 @@ except Exception:
 import torch.nn as nn
 import numpy as np
 from pathlib import Path
-from typing import Tuple
+from typing import Tuple, Dict
 import lightning as pl
-from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
+from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping, Callback
 from lightning.pytorch.loggers import CSVLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
 import json
 from dataclasses import asdict
+import torchmetrics as tm
 
 class GNNLitModule(pl.LightningModule):
     def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32):
@@ -37,18 +38,39 @@ class GNNLitModule(pl.LightningModule):
         # use provided/defined batch size for logging to avoid ambiguous inference warnings
         self.batch_size = int(batch_size)
 
-        # epoch-level counters for aggregated metrics (kept as buffers to follow device)
-        self.register_buffer("train_TP", torch.tensor(0, dtype=torch.long))
-        self.register_buffer("train_FP", torch.tensor(0, dtype=torch.long))
-        self.register_buffer("train_FN", torch.tensor(0, dtype=torch.long))
+        # Binary metrics over the derived task: positive = any class except the last (negative index).
+        # We accumulate states across steps and compute once per epoch to ensure correct epoch metrics.
+        def metric_set(threshold: float):
+            return nn.ModuleDict(
+                dict(
+                    precision=tm.Precision(task="binary", threshold=threshold),
+                    recall=tm.Recall(task="binary", threshold=threshold),
+                    auroc=tm.AUROC(task="binary"),
+                    specificity=tm.Specificity(task="binary", threshold=threshold),
+                    f1=tm.F1Score(task="binary", threshold=threshold),
+                    f3=tm.FBetaScore(beta=3.0, task="binary", threshold=threshold),
+                )
+            )
 
-        self.register_buffer("val_TP", torch.tensor(0, dtype=torch.long))
-        self.register_buffer("val_FP", torch.tensor(0, dtype=torch.long))
-        self.register_buffer("val_FN", torch.tensor(0, dtype=torch.long))
+        thr = float(self.training_config.positive_threshold)
+        # Avoid clashing with nn.Module.train attribute by using non-reserved keys.
+        self.metrics = nn.ModuleDict({
+            "train_split": metric_set(thr),
+            "val_split": metric_set(thr),
+            "test_split": metric_set(thr),
+        })
+        # Centralized mapping keeps call sites clean and prevents typos drifting.
+        self._split_key = {"train": "train_split", "val": "val_split", "test": "test_split"}
 
-        self.register_buffer("test_TP", torch.tensor(0, dtype=torch.long))
-        self.register_buffer("test_FP", torch.tensor(0, dtype=torch.long))
-        self.register_buffer("test_FN", torch.tensor(0, dtype=torch.long))
+        # Track label presence to fail fast when a split lacks positives/negatives in an epoch.
+        self._label_counts: Dict[str, Dict[str, int]] = {
+            "train": {"pos": 0, "neg": 0},
+            "val": {"pos": 0, "neg": 0},
+            "test": {"pos": 0, "neg": 0},
+        }
+
+        # Hold last computed epoch metrics for JSON writer callback.
+        self.last_epoch_metrics: Dict[str, Dict[str, float]] = {"train": {}, "val": {}, "test": {}}
 
     def _get_loss(self):
         if self.loss_fn is None:
@@ -61,138 +83,103 @@ class GNNLitModule(pl.LightningModule):
     def forward(self, batch):
         return self.model(batch)
 
-    def _binary_counts(self, logits: torch.Tensor, y: torch.Tensor):
+    def _update_metrics(self, split: str, logits: torch.Tensor, y: torch.Tensor):
         """
-        Return TP, FP, FN (as plain python ints) aggregated for this batch.
-        Positive decision uses probability of class 0 vs threshold from config.
+        Convert multiclass (last index = negative) into binary targets, and update TorchMetrics.
+        Using 1 - P(negative) as the positive probability avoids assuming a single positive class.
         """
-        # compute probabilities (softmax) and use index 0 as the positive class probability
         probs = torch.softmax(logits, dim=1)
-        preds_pos = (probs[:, 0] >= self.training_config.positive_threshold)
+        neg_idx = probs.size(1) - 1
+        probs_pos = 1.0 - probs[:, neg_idx]
 
-        # Expect y to be class indices; positive if class != neg_idx
-        # The original code assumed one-hot like y[:,0]==1; handle class index form:
+        # y may be class indices or one-hot; normalize to index then to binary {0,1}.
         if y.dim() > 1 and y.size(1) > 1:
-            # if y is one-hot, convert to indices
             y_idx = y.argmax(dim=1)
         else:
             y_idx = y.view(-1).long()
+        y_bin = (y_idx != neg_idx).to(torch.int)
 
-        neg_idx = logits.size(1) - 1
-        true_pos = (y_idx != neg_idx)
+        # Count labels to detect degenerate epochs that would yield undefined metrics.
+        self._label_counts[split]["pos"] += int(y_bin.sum().item())
+        self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
 
-        TP = int(((preds_pos) & (true_pos)).sum().item())
-        FP = int(((preds_pos) & (~true_pos)).sum().item())
-        FN = int(((~preds_pos) & (true_pos)).sum().item())
-        return TP, FP, FN
+        m = self.metrics[self._split_key[split]]
+        m["precision"](probs_pos, y_bin)
+        m["recall"](probs_pos, y_bin)
+        m["auroc"](probs_pos, y_bin)
+        m["specificity"](probs_pos, y_bin)
+        m["f1"](probs_pos, y_bin)
+        m["f3"](probs_pos, y_bin)
 
     def training_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
         loss = self._get_loss()(logits, y)
-
-        # accumulate counts for epoch-level metric computation
-        TP, FP, FN = self._binary_counts(logits, y)
-        device = self.train_TP.device
-        # increment registered buffers (convert to tensor on correct device)
-        self.train_TP += torch.tensor(TP, dtype=torch.long, device=device)
-        self.train_FP += torch.tensor(FP, dtype=torch.long, device=device)
-        self.train_FN += torch.tensor(FN, dtype=torch.long, device=device)
-
+        self._update_metrics("train", logits, y)
         bs = self.batch_size
-        self.log("train/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
-        # do NOT log per-batch precision/recall here; they'll be computed in training_epoch_end
+        self.log("train/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
         return loss
 
-    def on_training_epoch_end(self):
-        # compute aggregated metrics for the whole epoch
-        eps = 1e-8
-        TP = float(self.train_TP.item())
-        FP = float(self.train_FP.item())
-        FN = float(self.train_FN.item())
-
-        precision = TP / (TP + FP + eps)
-        recall = TP / (TP + FN + eps)
-        f1 = (2 * precision * recall) / (precision + recall + eps)
-        beta = 3.0
-        f3 = ((1 + beta ** 2) * precision * recall) / ((beta ** 2) * precision + recall + eps)
-
-        self.log("train/precision", precision, prog_bar=False)
-        self.log("train/recall", recall, prog_bar=False)
-        self.log("train/f1", f1, prog_bar=False)
-        self.log("train/f3", f3, prog_bar=False)
+    def on_train_epoch_end(self):
+        self._finalize_epoch_split("train")
 
     def validation_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
         loss = self._get_loss()(logits, y)
-
-        TP, FP, FN = self._binary_counts(logits, y)
-        device = self.val_TP.device
-        self.val_TP += torch.tensor(TP, dtype=torch.long, device=device)
-        self.val_FP += torch.tensor(FP, dtype=torch.long, device=device)
-        self.val_FN += torch.tensor(FN, dtype=torch.long, device=device)
-
+        self._update_metrics("val", logits, y)
         bs = self.batch_size
-        self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
 
     def on_validation_epoch_end(self):
-        eps = 1e-8
-        TP = float(self.val_TP.item())
-        FP = float(self.val_FP.item())
-        FN = float(self.val_FN.item())
-
-        precision = TP / (TP + FP + eps)
-        recall = TP / (TP + FN + eps)
-        f1 = (2 * precision * recall) / (precision + recall + eps)
-        beta = 3.0
-        f3 = ((1 + beta ** 2) * precision * recall) / ((beta ** 2) * precision + recall + eps)
-
-        self.log("val/precision", precision, prog_bar=False)
-        self.log("val/recall", recall, prog_bar=False)
-        self.log("val/f1", f1, prog_bar=False)
-        self.log("val/f3", f3, prog_bar=False)
+        self._finalize_epoch_split("val")
 
     def test_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
         loss = self._get_loss()(logits, y)
-
-        TP, FP, FN = self._binary_counts(logits, y)
-        device = self.test_TP.device
-        self.test_TP += torch.tensor(TP, dtype=torch.long, device=device)
-        self.test_FP += torch.tensor(FP, dtype=torch.long, device=device)
-        self.test_FN += torch.tensor(FN, dtype=torch.long, device=device)
-
+        self._update_metrics("test", logits, y)
         bs = self.batch_size
-        self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
 
     def on_test_epoch_end(self):
-        eps = 1e-8
-        TP = float(self.test_TP.item())
-        FP = float(self.test_FP.item())
-        FN = float(self.test_FN.item())
+        self._finalize_epoch_split("test")
 
-        precision = TP / (TP + FP + eps)
-        recall = TP / (TP + FN + eps)
-        f1 = (2 * precision * recall) / (precision + recall + eps)
-        beta = 3.0
-        f3 = ((1 + beta ** 2) * precision * recall) / ((beta ** 2) * precision + recall + eps)
+    def _finalize_epoch_split(self, split: str):
+        """
+        Compute and log epoch metrics, fail fast if split lacked both classes, and reset state.
+        Crashing early prevents silently writing misleading metrics downstream.
+        """
+        counts = self._label_counts[split]
+        if counts["pos"] == 0 or counts["neg"] == 0:
+            raise RuntimeError(f"{split} epoch {self.current_epoch}: needs both positive and negative samples; got {counts}.")
 
-        self.log("test/precision", precision, prog_bar=False)
-        self.log("test/recall", recall, prog_bar=False)
-        self.log("test/f1", f1, prog_bar=False)
-        self.log("test/f3", f3, prog_bar=False)
+        m = self.metrics[self._split_key[split]]
+        precision = m["precision"].compute().item()
+        recall = m["recall"].compute().item()
+        auroc = m["auroc"].compute().item()
+        specificity = m["specificity"].compute().item()
+        f1 = m["f1"].compute().item()
+        f3 = m["f3"].compute().item()
 
-    # reset counters at epoch start
-    def on_train_epoch_start(self):
-        self.train_TP.zero_(); self.train_FP.zero_(); self.train_FN.zero_()
+        out = {
+            "precision": precision,
+            "recall": recall,
+            "auroc": auroc,
+            "fpr": float(1.0 - specificity),
+            "f1": f1,
+            "f3": f3,
+        }
 
-    def on_validation_epoch_start(self):
-        self.val_TP.zero_(); self.val_FP.zero_(); self.val_FN.zero_()
+        for k, v in out.items():
+            self.log(f"{split}/{k}", v, on_step=False, on_epoch=True, prog_bar=(split != "train"), sync_dist=True)
 
-    def on_test_epoch_start(self):
-        self.test_TP.zero_(); self.test_FP.zero_(); self.test_FN.zero_()
+        self.last_epoch_metrics[split] = out
+
+        # Reset states to avoid leakage into next epoch.
+        for metric in m.values():
+            metric.reset()
+        self._label_counts[split] = {"pos": 0, "neg": 0}
 
     def configure_optimizers(self):
         cfg = self.training_config
@@ -204,37 +191,34 @@ class GNNLitModule(pl.LightningModule):
             opt = torch.optim.Adam(self.parameters(), lr=cfg.lr)
         return opt
 
-    def _binary_metrics(self, logits: torch.Tensor, y: torch.Tensor):
-        """
-        Treat last class (num_classes-1) as the negative class.
-        Compute precision, recall, F1 and F3 for the binary task 'positive' vs 'negative'
-        where positive = (pred != neg_idx) and true positive = (y != neg_idx).
-        Returns plain Python floats (suitable for logging).
-        """
-        eps = 1e-8
-        # Option A: threshold-based positive decision using probability of class 0 (amphetamine)
-        # If a positive_threshold is defined on the training config, use it; otherwise fall back
-        # to the original argmax-based rule (predicted class != negative index).
-        threshold = self.training_config.positive_threshold
+# Persist final metrics next to metrics.csv for robust, script-friendly reading.
+class FinalMetricsWriter(Callback):
+    def on_fit_end(self, trainer: pl.Trainer, pl_module: GNNLitModule):
+        log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
+        if log_dir is None:
+            # Without a logger, downstream tools cannot locate results; fail fast.
+            raise RuntimeError("No logger configured; cannot determine output directory for final metrics.")
+        payload = {
+            "train": pl_module.last_epoch_metrics.get("train"),
+            "val": pl_module.last_epoch_metrics.get("val"),
+            "hparams": dict(pl_module.training_config.__dict__),
+            "epoch": pl_module.current_epoch,
+        }
+        if not payload["train"] or not payload["val"]:
+            raise RuntimeError("Missing final train/val metrics; ensure validation runs and metrics compute.")
+        (log_dir / "final_metrics.json").write_text(json.dumps(payload, indent=2))
 
-        
-        # compute probabilities (softmax) and use index 0 as the positive class probability
-        probs = torch.softmax(logits, dim=1)
-        preds_pos = (probs[:, 0] >= threshold)
-
-        true_pos = (y[:, 0] == 1)
-
-        TP = int(((preds_pos) & (true_pos)).sum().item())
-        FP = int(((preds_pos) & (~true_pos)).sum().item())
-        FN = int(((~preds_pos) & (true_pos)).sum().item())
-
-        precision = float(TP / (TP + FP + eps))
-        recall = float(TP / (TP + FN + eps))
-        f1 = float((2 * precision * recall) / (precision + recall + eps))
-        beta = 3.0
-        f3 = float(((1 + beta ** 2) * precision * recall) / ((beta ** 2) * precision + recall + eps))
-
-        return precision, recall, f1, f3
+    def on_test_end(self, trainer: pl.Trainer, pl_module: GNNLitModule):
+        log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
+        if log_dir is None:
+            raise RuntimeError("No logger configured; cannot determine output directory for final test metrics.")
+        payload = {
+            "test": pl_module.last_epoch_metrics.get("test"),
+            "epoch": pl_module.current_epoch,
+        }
+        if not payload["test"]:
+            raise RuntimeError("Missing final test metrics; ensure test loop ran.")
+        (log_dir / "final_test_metrics.json").write_text(json.dumps(payload, indent=2))
 
 def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1.0):
     """
@@ -395,12 +379,13 @@ def train_from_configs(
         min_delta=0.001,
         verbose=True
     )
+    final_metrics_cb = FinalMetricsWriter()
 
     trainer = pl.Trainer(
         max_epochs=training_cfg.epochs,
         accelerator="auto",
         devices="auto",
-        callbacks=[ckpt_cb, lr_cb, early_stop_cb],
+        callbacks=[ckpt_cb, lr_cb, early_stop_cb, final_metrics_cb],
         logger=logger,
         log_every_n_steps=10,
         enable_progress_bar=True,

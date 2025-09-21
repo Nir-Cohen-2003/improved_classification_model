@@ -16,3 +16,4 @@ compressed/
 **.csv
 **.xlsx
 to_compress/
+runs/
