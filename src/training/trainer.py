@@ -20,6 +20,7 @@ from ..config import DataConfig, ModelConfig, TrainingConfig
 import json
 from dataclasses import asdict
 import torchmetrics as tm
+import polars as polars
 
 class GNNLitModule(pl.LightningModule):
     def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32):
@@ -72,6 +73,9 @@ class GNNLitModule(pl.LightningModule):
         # Hold last computed epoch metrics for JSON writer callback.
         self.last_epoch_metrics: Dict[str, Dict[str, float]] = {"train": {}, "val": {}, "test": {}}
 
+        # Buffer for test predictions
+        self.test_step_outputs = []
+
     def _get_loss(self):
         if self.loss_fn is None:
             if self.class_weight is not None:
@@ -97,6 +101,7 @@ class GNNLitModule(pl.LightningModule):
             y_idx = y.argmax(dim=1)
         else:
             y_idx = y.view(-1).long()
+            
         y_bin = (y_idx != neg_idx).to(torch.int)
 
         # Count labels to detect degenerate epochs that would yield undefined metrics.
@@ -104,12 +109,15 @@ class GNNLitModule(pl.LightningModule):
         self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
 
         m = self.metrics[self._split_key[split]]
-        m["precision"](probs_pos, y_bin)
-        m["recall"](probs_pos, y_bin)
-        m["auroc"](probs_pos, y_bin)
-        m["specificity"](probs_pos, y_bin)
-        m["f1"](probs_pos, y_bin)
-        m["f3"](probs_pos, y_bin)
+        
+        # Use .update() to accumulate state without computing the batch-level metric.
+        # This avoids "No positive samples" warnings on unlucky batches and improves speed.
+        m["precision"].update(probs_pos, y_bin)
+        m["recall"].update(probs_pos, y_bin)
+        m["auroc"].update(probs_pos, y_bin)
+        m["specificity"].update(probs_pos, y_bin)
+        m["f1"].update(probs_pos, y_bin)
+        m["f3"].update(probs_pos, y_bin)
 
     def training_step(self, batch, batch_idx):
         logits = self(batch)
@@ -142,8 +150,61 @@ class GNNLitModule(pl.LightningModule):
         bs = self.batch_size
         self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
 
+        # Collect predictions
+        if not hasattr(batch, "spectrum_id"):
+            raise RuntimeError("Batch missing 'spectrum_id'. Ensure DataModule provides it for test output.")
+        
+        ids = batch.spectrum_id
+        if isinstance(ids, torch.Tensor):
+            ids = ids.cpu()
+            
+        self.test_step_outputs.append({
+            "logits": logits.detach().cpu(),
+            "y": y.detach().cpu(),
+            "ids": ids
+        })
+
     def on_test_epoch_end(self):
         self._finalize_epoch_split("test")
+        
+        if not self.test_step_outputs:
+            return
+
+        # Aggregate results
+        all_logits = torch.cat([x["logits"] for x in self.test_step_outputs])
+        all_y = torch.cat([x["y"] for x in self.test_step_outputs])
+        
+        first_ids = self.test_step_outputs[0]["ids"]
+        if isinstance(first_ids, torch.Tensor):
+            all_ids = torch.cat([x["ids"] for x in self.test_step_outputs]).numpy()
+        else:
+            all_ids = [item for x in self.test_step_outputs for item in x["ids"]]
+
+        probs = torch.softmax(all_logits, dim=1).numpy()
+        preds = all_logits.argmax(dim=1).numpy()
+        
+        # Normalize targets
+        if all_y.dim() > 1 and all_y.size(1) > 1:
+            targets = all_y.argmax(dim=1).numpy()
+        else:
+            targets = all_y.view(-1).long().numpy()
+
+        data = {
+            "spectrum_id": all_ids,
+            "target": targets,
+            "prediction": preds
+        }
+        for i in range(probs.shape[1]):
+            data[f"prob_class_{i}"] = probs[:, i]
+            
+        df = polars.DataFrame(data)
+        
+        if self.logger and self.logger.log_dir:
+            out_path = Path(self.logger.log_dir) / "test_predictions.parquet"
+            df.write_parquet(out_path)
+            print(f"[GNNLitModule] Saved test predictions to {out_path}")
+        
+        self.test_step_outputs.clear()
 
     def _finalize_epoch_split(self, split: str):
         """
