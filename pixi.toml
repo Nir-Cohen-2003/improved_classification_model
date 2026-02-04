@@ -4,7 +4,7 @@ channels = ["https://prefix.dev/conda-forge","https://prefix.dev/nir-cohen"]
 name = "tidy_amphetamines"
 platforms = ["linux-64"]
 version = "0.1.0"
-# preview = ["pixi-build"]
+preview = ["pixi-build"]
 
 
 [system-requirements]
@@ -15,6 +15,16 @@ file = "python "
 data = "python -m src.data.main"
 train = {cmd = "python -m src.training.main --spectral-library data/processed_data/NIST_with_CID.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 tune = {cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/NIST_with_CID.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json --tuning-config configs/example_tuning.json"}
+
+[tasks.train-stage1]
+args = [
+    { "arg" = "ssl_method", "default" = "barlow_twins" },
+    { "arg" = "ssl_weight", "default" = "1.0" },
+    { "arg" = "ssl_start_epoch", "default" = "0" },
+    { "arg" = "fingerprint_weight", "default" = "1.0" },
+]
+cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1_fp.json --model-config configs/example_model.json --training-config configs/stage1_fp.json --stage pretrain --ssl-method {{ ssl_method }} --ssl-weight {{ ssl_weight }} --ssl-start-epoch {{ ssl_start_epoch }} --fingerprint-weight {{ fingerprint_weight }}"
+
 
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
@@ -48,6 +58,7 @@ pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
 pytorch_geometric = ">=2.6.1"
 
-hrms_utils = "==0.3.4"
+hrms_utils = {path = "../HRMS_utils"}
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"
+numba= "*"

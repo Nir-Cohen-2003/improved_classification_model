@@ -124,6 +124,13 @@ def main():
     p.add_argument("--data-config", type=Path, default=None, help="Optional JSON file to override DataConfig fields")
     p.add_argument("--model-config", type=Path, default=None, help="Optional JSON file to override ModelConfig fields")
     p.add_argument("--training-config", type=Path, default=None, help="Optional JSON file to override TrainingConfig fields")
+    
+    # CLI Overrides for flexible Stage 1 configuration
+    p.add_argument("--stage", type=str, default=None, help="Override stage (pretrain/finetune)")
+    p.add_argument("--ssl-method", type=str, default=None, help="Override SSL method (barlow_twins/contrastive)")
+    p.add_argument("--ssl-weight", type=float, default=None, help="Override SSL weight")
+    p.add_argument("--ssl-start-epoch", type=int, default=None, help="Override SSL start epoch")
+    p.add_argument("--fingerprint-weight", type=float, default=None, help="Override fingerprint loss weight")
 
     args = p.parse_args()
 
@@ -131,6 +138,18 @@ def main():
     data_cfg = load_json_to_dataclass(args.data_config, DataConfig)
     model_cfg = load_json_to_dataclass(args.model_config, ModelConfig)
     training_cfg = load_json_to_dataclass(args.training_config, TrainingConfig)
+
+    # Apply CLI overrides to training_cfg
+    if args.stage is not None:
+        training_cfg.stage = args.stage
+    if args.ssl_method is not None:
+        training_cfg.ssl_method = args.ssl_method
+    if args.ssl_weight is not None:
+        training_cfg.ssl_weight = args.ssl_weight
+    if args.ssl_start_epoch is not None:
+        training_cfg.ssl_start_epoch = args.ssl_start_epoch
+    if args.fingerprint_weight is not None:
+        training_cfg.fingerprint_weight = args.fingerprint_weight
 
     # trainer.train_from_configs expects model_cfg.formula_length to be set (it copies from data_cfg if missing),
     # but we still perform a basic validation and print any missing fields.

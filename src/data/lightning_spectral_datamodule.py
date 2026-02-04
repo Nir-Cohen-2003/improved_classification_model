@@ -8,7 +8,7 @@ import numpy as np
 from typing import Optional, Callable, Literal
 from .graph_dataloader import LMDBGraphDataset
 from .data_preprocessing import prepare_spectral_library, apply_bounds_filter
-from .mol_annotation import is_amphetamine_polars
+from .mol_annotation import is_class_polars, get_fingerprint_polars
 from .dataset_splitting import split_by_given_column_balanced_positives
 from .graph_building.graph_builder import get_graphs
 from time import perf_counter
@@ -18,7 +18,7 @@ import hashlib
 import json
 import uuid
 import torch
-
+from dataclasses import asdict, is_dataclass
 
 DEBUG = False
 if DEBUG:
@@ -74,7 +74,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         payload = {
             "spectral_library_path": str(self.spectral_library_path.resolve()),
             "pubchem_path": str(self.pubchem_path.resolve()) if self.pubchem_path is not None else None,
-            "data_config": self.data_config,
+            "data_config": asdict(self.data_config) if is_dataclass(self.data_config) else self.data_config, # Ensure full config (including class_name/fp_params) is hashed
             "test_fraction": self.test_fraction,
             "val_fraction": self.val_fraction,
             "batch_size": self.batch_size,
@@ -133,7 +133,60 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print("[SpectralLightningDataModule] prepare_data: Loading and preparing spectral library...")
         t_prep = perf_counter()
         df = pl.read_parquet(self.spectral_library_path)
+        
         # Renaming spectral library columns to fit the schema
+
+        # Check if we are loading nist_mspec format (by checking for a characteristic column)
+        if "molecular_formula_array" in df.columns:
+            print("[SpectralLightningDataModule] prepare_data: Detected nist_mspec schema, applying renames and transformations.")
+            df = df.rename({
+                "molecular_formula_array": "Formula_array",
+                "precursor_mz": "precursor_mass",
+                "cleaned_normalized_intensity": "clean_spectrum_intensity",
+                "cleaned_fragment_formulas": "clean_spectrum_formula_array",
+                "collision_energy_NCE": "Collision_energy_NCE",
+                "ion_mode": "Ion_mode",
+                "instrument_type": "Instrument_type",
+                "precursor_type": "Precursor_type",
+            })
+            
+            # Create aliases and calculated columns
+            df = df.with_columns(
+                pl.col("base_inchikey").rle_id().alias("mol_label"),
+                pl.col("clean_spectrum_intensity").list.len().alias("num_clean_peaks")
+            )
+            
+            # Create spectrum_id if not present
+            if "spectrum_id" not in df.columns:
+                 df = df.with_row_count("spectrum_id")
+        else:
+             # Validate that we have the expected schema if it's not the "old" one
+             # (User stated "the old one was removed", so we assume nist_mspec schema or fully compliant input)
+             missing_cols = []
+             required_cols = [
+                 "Formula_array", "precursor_mass", "clean_spectrum_intensity", 
+                 "clean_spectrum_formula_array", "Collision_energy_NCE", 
+                 "Ion_mode", "Instrument_type", "Precursor_type", "base_inchikey"
+             ]
+             for col in required_cols:
+                 if col not in df.columns:
+                     missing_cols.append(col)
+             
+             if missing_cols:
+                 raise ValueError(f"Input dataframe missing required columns (and didn't match nist_mspec schema to auto-rename): {missing_cols}")
+
+             # Ensure mol_label exists as numeric ID
+             if "mol_label" not in df.columns:
+                  print("[SpectralLightningDataModule] prepare_data: generating mol_label from base_inchikey using rle_id()")
+                  df = df.with_columns(pl.col("base_inchikey").rle_id().alias("mol_label"))
+             
+             if "num_clean_peaks" not in df.columns:
+                  df = df.with_columns(pl.col("clean_spectrum_intensity").list.len().alias("num_clean_peaks"))
+
+             if "spectrum_id" not in df.columns:
+                  df = df.with_row_count("spectrum_id")
+
+
         if "NIST_ID" in df.columns: #NIST
             df = df.rename(
                 {
@@ -141,6 +194,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     "PrecursorMZ": "precursor_mass"
                 }
             )
+
+        # Filter by Ion_mode
+        if "Ion_mode" in df.columns:
+            target_mode = self.data_config.ion_mode
+            print(f"[SpectralLightningDataModule] prepare_data: Filtering for Ion_mode='{target_mode}'")
+            initial_count = df.height
+            df = df.filter(pl.col("Ion_mode") == target_mode)
+            print(f"[SpectralLightningDataModule] prepare_data: Filtered from {initial_count} to {df.height} rows based on Ion_mode.")
+        else:
+             print("[SpectralLightningDataModule] WARNING: 'Ion_mode' column not found, skipping ion mode filtering.")
+
         if "FEATURE_ID" in df.columns: #MSnLib
             raise NotImplementedError("MSnLib support not implemented yet- need to find a spectrum key to use there")
 
@@ -156,16 +220,23 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         df = self.add_annotation(df)
 
         # Calculate and save the bounds from the positive class
-        bounds = self._calculate_and_save_bounds(df)
-        # expose for trainer
-        self.bounds = bounds
+        # Only needed if we are doing classification fine-tuning
+        if self.data_config.mol_annotation == "class":
+            bounds = self._calculate_and_save_bounds(df)
+            # expose for trainer
+            self.bounds = bounds
 
-        # Restrict negative-class examples to the numeric bounds observed in positive-class examples.
-        # This keeps negatives only if their precursor formula vectors and DBE lie within the min/max
-        # ranges computed from positive-class rows.
-        df = apply_bounds_filter(df, bounds)
-        #now print the size of the df after
-        print(f"[SpectralLightningDataModule] prepare_data: Size of full dataset after restricting negative class to the formula bound of the positive class: {df.shape}")
+            # Restrict negative-class examples to the numeric bounds observed in positive-class examples.
+            # This keeps negatives only if their precursor formula vectors and DBE lie within the min/max
+            # ranges computed from positive-class rows.
+            df = apply_bounds_filter(df, bounds)
+            #now print the size of the df after
+            print(f"[SpectralLightningDataModule] prepare_data: Size of full dataset after restricting negative class to the formula bound of the positive class: {df.shape}")
+        else:
+             print(f"[SpectralLightningDataModule] prepare_data: mol_annotation='{self.data_config.mol_annotation}', skipping bounds filtering (using full library).")
+             # Set empty bounds just so the attribute exists
+             self.bounds = {}
+
         #here save the dataframe as parquet
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
 
@@ -180,6 +251,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         train_df, val_df, test_df = split_by_given_column_balanced_positives(
             df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
         )
+        
+        if self.data_config.sort_by_mass:
+            print("[SpectralLightningDataModule] prepare_data: Sorting training data by precursor_mass (Mass Sorting) and mol_label")
+            train_df = train_df.sort(["precursor_mass", "mol_label"])
+
         #here save the dataframes as parquet
         train_df.write_parquet(self.lmdb_dir / "train.parquet")
         val_df.write_parquet(self.lmdb_dir / "val.parquet") 
@@ -327,11 +403,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def train_dataloader(self, batch_size=None):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] train_dataloader: requested batch_size={batch_size or self.batch_size}")
+        
+        shuffle = True
+        if self.data_config.sort_by_mass:
+            print("[SpectralLightningDataModule] train_dataloader: Disabling shuffle because sort_by_mass is True")
+            shuffle = False
+
         # enable shuffling for training
         dl = PyGDataLoader(
             self.datasets["train"],
             batch_size=batch_size or self.batch_size,
-            shuffle=True,
+            shuffle=shuffle,
             num_workers=4,  # use >0 after confirming worker-safety
             prefetch_factor=4,  # prefetch batches to speed up training
             # collate_fn=Batch.from_data_list,
@@ -378,18 +460,50 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def add_annotation(self, df: pl.DataFrame) -> pl.DataFrame:
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] add_annotation: START (method={self.data_config.mol_annotation})")
-        match self.data_config.mol_annotation:
-            case "amphetamine":
-                df = df.with_columns(
+        
+        # Determine annotation type
+        if self.data_config.mol_annotation == "class":
+            class_name = getattr(self.data_config, "class_name", "amphetamine")
+            df = df.with_columns(
+                pl.col('SMILES').map_batches(
+                    function=lambda x: is_class_polars(x, class_name),
+                    return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
+                    is_elementwise=True
+                ).over(pl.col('SMILES')).alias('mol_annotation')
+            )
+            print(f"[SpectralLightningDataModule] add_annotation: Applied class annotation for '{class_name}'")
+            
+        elif self.data_config.mol_annotation == "fingerprint":
+            params = self.data_config.fingerprint_params
+            # Determine output shape
+            n_bits = getattr(params, 'n_bits', 2048)
+            if getattr(params, 'fingerprint_type', '') == 'maccs':
+                 n_bits = 167
+
+            df = df.with_columns(
+                pl.col('SMILES').map_batches(
+                    function=lambda x: get_fingerprint_polars(x, params),
+                    return_dtype=pl.Array(inner=pl.Float32, shape=(n_bits,)),
+                    is_elementwise=True
+                ).alias('mol_annotation')
+            )
+            print(f"[SpectralLightningDataModule] add_annotation: Applied 'fingerprint' annotation (size={n_bits})")
+            
+        else:
+             # Legacy or unknown
+             # If someone passed "amphetamine" directly to mol_annotation (old config style), handle it
+             if self.data_config.mol_annotation == "amphetamine":
+                  # use class logic with amphetamine
+                  df = df.with_columns(
                     pl.col('SMILES').map_batches(
-                        function=is_amphetamine_polars,
+                        function=lambda x: is_class_polars(x, "amphetamine"),
                         return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
                         is_elementwise=True
                     ).over(pl.col('SMILES')).alias('mol_annotation')
                 )
-                print("[SpectralLightningDataModule] add_annotation: Applied 'amphetamine' annotation")
-            case _:
-                raise ValueError(f"Unknown classification method: {self.data_config.mol_annotation}")
+                  print("[SpectralLightningDataModule] add_annotation: Applied legacy 'amphetamine' annotation")
+             else:
+                raise ValueError(f"Unknown annotation method: {self.data_config.mol_annotation}")
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] add_annotation: END — took {elapsed:.3f}s")

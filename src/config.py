@@ -11,9 +11,12 @@ class DataConfig:
     positional_encoding_dim: Optional[int] = None
     batch_size: int = 256
     num_edge_features: int = 7
-    mol_annotation: Literal["fingerprint", "amphetamine"] = "amphetamine"
+    mol_annotation: Literal["fingerprint", "class"] = "class" # Changed from "amphetamine" to generic "class"
+    class_name: str = "amphetamine" # Specific class to fine-tune on
     fingerprint_params: Optional[FingerprintParams] = None
-
+    sort_by_mass: bool = False
+    ion_mode: Literal["P", "N"] = "P"
+    
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = FingerprintParams(**self.fingerprint_params)
@@ -91,6 +94,21 @@ class TrainingConfig:
     false_negative_penalty_factor: float = 1.0
     positive_threshold: float = 0.5
     early_stop_patience: int = 5
+    
+    # Stage 1 / Pre-training specific
+    stage: Literal["pretrain", "finetune"] = "finetune"
+    ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
+    ssl_weight: float = 1.0
+    ssl_start_epoch: int = 0
+    fingerprint_weight: float = 1.0
+    aug_prob: float = 0.5
+    aug_noise_std: float = 0.05
+    freeze_encoder: bool = False
+    temperature: float = 0.1  # For contrastive loss
+
+    # Checkpoint / Loading
+    checkpoint_path: Optional[str] = None
+    load_mode: Literal["from_scratch", "resume", "encoder_only"] = "from_scratch"
 
 
 

@@ -1,0 +1,20 @@
+{
+    "data_config": {
+        "mol_annotation": "amphetamine",
+        "sort_by_mass": false,
+        "batch_size": 128
+    },
+    "model_config": {
+        "hidden_dim": 128,
+        "depth": 3,
+        "dropout": 0.1,
+        "mlp_depth": 2
+    },
+    "training_config": {
+        "stage": "finetune",
+        "epochs": 50,
+        "lr": 1e-3,
+        "freeze_encoder": false,
+        "early_stop_patience": 10
+    }
+}

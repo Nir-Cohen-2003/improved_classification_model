@@ -1,0 +1,295 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import lightning as L
+from typing import Optional, Tuple, List, Dict
+from torch_geometric.data import Data
+
+from ..config import TrainingConfig, ModelConfig, DataConfig
+from ..model.stage1_model import SpectralFingerprintRegressor
+from ..data.augmentation import SpectralAugmenter
+
+class BarlowTwinsLoss(nn.Module):
+    def __init__(self, lambda_coeff: float = 0.005):
+        super().__init__()
+        self.lambda_coeff = lambda_coeff
+
+    def forward(self, z1: torch.Tensor, z2: torch.Tensor) -> torch.Tensor:
+        # z1, z2: [batch_size, feature_dim]
+        # Normalize representations along the batch dimension
+        z1_norm = (z1 - z1.mean(0)) / (z1.std(0) + 1e-6)
+        z2_norm = (z2 - z2.mean(0)) / (z2.std(0) + 1e-6)
+
+        # Cross-correlation matrix
+        c = torch.mm(z1_norm.T, z2_norm)
+        c = c / z1.size(0)
+
+        # Loss
+        on_diag = torch.diagonal(c).add_(-1).pow_(2).sum()
+        off_diag = off_diagonal(c).pow_(2).sum()
+        
+        loss = on_diag + self.lambda_coeff * off_diag
+        return loss
+
+def off_diagonal(x):
+    # return a flattened view of the off-diagonal elements of a square matrix
+    n, m = x.shape
+    assert n == m
+    return x.flatten()[:-1].view(n - 1, n + 1)[:, 1:].flatten()
+
+class NTXentLoss(nn.Module):
+    def __init__(self, temperature: float = 0.1):
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(self, z1: torch.Tensor, z2: torch.Tensor, mol_labels: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        z1: representations of view 1 (original)
+        z2: representations of view 2 (augmented)
+        mol_labels: [batch_size] - if provided, use supervised contrastive loss (isomers/same molecule)
+        """
+        batch_size = z1.size(0)
+        device = z1.device
+        
+        # Normalize features
+        z1 = F.normalize(z1, dim=1)
+        z2 = F.normalize(z2, dim=1)
+        
+        # Concatenate features: [2*B, D]
+        features = torch.cat([z1, z2], dim=0)
+        
+        # Similarity matrix: [2*B, 2*B]
+        logits = torch.matmul(features, features.T) / self.temperature
+        
+        # Mask self-similarity
+        mask = torch.eye(2 * batch_size, dtype=torch.bool, device=device)
+        logits = logits.masked_fill(mask, -9e15)
+        
+        # Create labels for positive pairs
+        # Case 1: Standard SimCLR (augmentations of same image are positives)
+        # z1[i] and z2[i] are positive pairs.
+        # Indices: i and i + batch_size are positives.
+        
+        # If mol_labels provided, we might have multiple positives in the batch
+        if mol_labels is not None:
+            # Create a label matrix: [B, B] where (i, j) is 1 if labels match
+            labels = mol_labels.view(-1, 1) == mol_labels.view(1, -1)
+            # Expand to [2*B, 2*B]
+            # Pattern: 
+            # [LL, LL]
+            # [LL, LL]
+            full_labels = labels.repeat(2, 2).float()
+            
+            # Ensure (i, i+B) is always a positive (augmentation consistency)
+            # This is implicitly covered if mol_labels are consistent for i and i (trivially true)
+            
+            # However, for NT-Xent with multiple positives, we compute log( sum(exp(pos)) / sum(exp(all)) )
+            # Standard implementation uses CrossEntropy if only one positive.
+            # With multiple positives, we need SupCon loss formulation.
+            
+            # For simplicity, let's stick to standard SimCLR (view matching) if mol_labels not used for strictly defining pairs,
+            # or extend to SupCon.
+            # Plan says: "Same-Molecule View: Pair different spectra belonging to the same molecule"
+            
+            # Let's implement SupCon logic:
+            # For each anchor i, positive set P(i) contains all indices j such that label_j == label_i (including augs)
+            
+            # Remove self-contrast from mask (already done with -9e15 diagonal)
+            # But full_labels has 1s on diagonal, we should zero them out to avoid self-match being counted?
+            # Actually standard code often keeps diagonal masked out in logits.
+            
+            full_labels = full_labels - torch.eye(2 * batch_size, device=device)
+            
+            # Log-sum-exp trick for numerical stability
+            exp_logits = torch.exp(logits)
+            
+            # Sum of all exp_logits (denominator)
+            # Denom for i: sum_{k!=i} exp(sim(i, k))
+            denom = exp_logits.sum(dim=1, keepdim=True)
+            
+            # Log prob
+            log_prob = logits - torch.log(denom + 1e-6)
+            
+            # Compute mean log-likelihood over positive pairs
+            # mask * log_prob selects only positive pairs
+            # Divide by number of positives
+            mask_pos_pairs = full_labels
+            mask_pos_pairs_sum = mask_pos_pairs.sum(dim=1)
+            
+            # Avoid division by zero
+            mask_pos_pairs_sum = torch.where(mask_pos_pairs_sum > 0, mask_pos_pairs_sum, torch.ones_like(mask_pos_pairs_sum))
+            
+            mean_log_prob_pos = (mask_pos_pairs * log_prob).sum(dim=1) / mask_pos_pairs_sum
+            
+            # Loss
+            loss = -mean_log_prob_pos.mean()
+            return loss
+            
+        else:
+            # Standard SimCLR
+            labels = torch.arange(batch_size, device=device)
+            labels = torch.cat([labels + batch_size, labels], dim=0)
+            
+            # We want to match i with i+B.
+            # logits: 2B x 2B.
+            # For row i (0..B-1), target is i+B.
+            # For row i+B (B..2B-1), target is i.
+            
+            # However, simple CrossEntropy works if we treat it as classification.
+            # But we have 2B classes? No, we classify which sample in the batch is the pair.
+            # Target for sample i is index i+B.
+            
+            target = torch.cat([
+                torch.arange(batch_size, device=device) + batch_size,
+                torch.arange(batch_size, device=device)
+            ], dim=0)
+            
+            return F.cross_entropy(logits, target)
+
+
+class Stage1LitModule(L.LightningModule):
+    def __init__(
+        self,
+        model_config: ModelConfig,
+        training_config: TrainingConfig,
+        data_config: DataConfig,
+        norm_vec_formula_elements: torch.Tensor,
+        max_dbe_val: torch.Tensor,
+        fingerprint_dim: int = 2048,
+        projection_dim: int = 128
+    ):
+        super().__init__()
+        self.save_hyperparameters(ignore=['norm_vec_formula_elements', 'max_dbe_val'])
+        
+        self.model_config = model_config
+        self.training_config = training_config
+        self.data_config = data_config
+        
+        self.model = SpectralFingerprintRegressor(
+            config=model_config,
+            norm_vec_formula_elements=norm_vec_formula_elements,
+            max_dbe_val=max_dbe_val,
+            fingerprint_dim=fingerprint_dim,
+            projection_dim=projection_dim
+        )
+        
+        self.augmenter = SpectralAugmenter(
+            prob=training_config.aug_prob,
+            noise_std=training_config.aug_noise_std,
+            intensity_idx=data_config.formula_length + 1 # Assuming dbe is after formula
+        )
+        
+        self.ssl_method = training_config.ssl_method
+        if self.ssl_method == "barlow_twins":
+            self.ssl_criterion = BarlowTwinsLoss()
+        else:
+            self.ssl_criterion = NTXentLoss(temperature=training_config.temperature)
+            
+        # Loss for fingerprint
+        # Using MSE or BCEWithLogits. If fingerprints are bits, BCEWithLogits is good.
+        # If fingerprints are counts or similar, MSE.
+        # RDKit fingerprints are usually bit vectors.
+        self.fp_criterion = nn.BCEWithLogitsLoss() 
+
+    def configure_optimizers(self):
+        optimizer_cls = getattr(torch.optim, self.training_config.optimizer.capitalize())
+        optimizer = optimizer_cls(self.parameters(), lr=self.training_config.lr)
+        
+        if self.training_config.scheduler:
+             scheduler_cls = getattr(torch.optim.lr_scheduler, self.training_config.scheduler)
+             scheduler = scheduler_cls(optimizer) # Add args if needed
+             return [optimizer], [scheduler]
+             
+        return optimizer
+
+    def training_step(self, batch, batch_idx):
+        # 1. Augmentation View
+        # Clone batch for augmentation
+        # We need to deep copy the Data object to avoid modifying the original in place if we want it for View 1?
+        # Data object structure: x, edge_index, etc.
+        # We only modify x.
+        
+        # View 1: Original
+        # View 2: Augmented
+        
+        batch_aug = batch.clone()
+        batch_aug.x = self.augmenter(batch_aug.x, formula_length=self.data_config.formula_length)
+        
+        # Forward View 1
+        fp_pred_1, proj_1 = self.model(batch)
+        
+        # Forward View 2
+        fp_pred_2, proj_2 = self.model(batch_aug)
+        
+        total_loss = 0.0
+        
+        # --- SSL Loss ---
+        if self.training_config.ssl_weight > 0 and self.current_epoch >= self.training_config.ssl_start_epoch:
+            if self.ssl_method == "barlow_twins":
+                loss_ssl = self.ssl_criterion(proj_1, proj_2)
+            else: # contrastive
+                # Use mol_label for SupCon if available
+                mol_labels = getattr(batch, 'mol_label', None)
+                loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=mol_labels)
+                
+            self.log("train/loss_ssl", loss_ssl, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)
+            total_loss += self.training_config.ssl_weight * loss_ssl
+
+        # --- Fingerprint Loss ---
+        if self.training_config.fingerprint_weight > 0:
+            # batch.y might be the class label (amphetamine), we need the fingerprint.
+            # Check where fingerprint is stored.
+            # Plan says: "Ensure `mol_annotation="fingerprint"` logic ... works".
+            # If mol_annotation="fingerprint", then batch.y should be the fingerprint?
+            # Or is it a separate attribute?
+            # Standard GNN datasets usually put target in y.
+            
+            targets = batch.y
+            
+            # Check dimensions
+            # fp_pred: [B, fp_dim]
+            # targets: [B, fp_dim] ?
+            
+            if targets is not None and targets.shape == fp_pred_1.shape:
+                loss_fp = self.fp_criterion(fp_pred_1, targets.float())
+                self.log("train/loss_fp", loss_fp, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)
+                total_loss += self.training_config.fingerprint_weight * loss_fp
+            else:
+                # If targets don't match (e.g. classification target vs fp prediction), warn or skip?
+                # Assuming batch.y is the fingerprint if we are in Pretraining mode
+                pass
+
+        self.log("train/loss", total_loss, batch_size=batch.num_graphs, on_step=True, on_epoch=True)
+        return total_loss
+
+    def validation_step(self, batch, batch_idx):
+        fp_pred, proj = self.model(batch)
+        targets = batch.y
+        
+        if targets is not None and targets.shape == fp_pred.shape:
+            # Metrics
+            # Sigmoid for BCE
+            probs = torch.sigmoid(fp_pred)
+            
+            # Cosine Similarity
+            cos_sim = F.cosine_similarity(probs, targets.float(), dim=1).mean()
+            self.log("val/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+            
+            # Tanimoto Similarity (Continuous)
+            # T(A, B) = (A . B) / (|A|^2 + |B|^2 - A . B)
+            
+            # Using logits or probs? Probs [0,1].
+            # A . B
+            dot_prod = (probs * targets).sum(dim=1)
+            # |A|^2
+            a_sq = (probs * probs).sum(dim=1)
+            # |B|^2
+            b_sq = (targets * targets).sum(dim=1)
+            
+            denom = a_sq + b_sq - dot_prod
+            tanimoto = dot_prod / (denom + 1e-6)
+            self.log("val/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+            
+            # Loss
+            loss_fp = self.fp_criterion(fp_pred, targets.float())
+            self.log("val/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
