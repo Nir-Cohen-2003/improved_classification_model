@@ -38,7 +38,7 @@ def _get_edges_all_to_all_numba(num_frag: int)-> np.ndarray:
     
     return result
 
-def get_edges_undirected_tree(spectra, formula_length: int = 10):
+def get_edges_undirected_tree(spectra, formula_length: int = 7):
     spectra_edges = []
     for spectrum in spectra:
         spectrum = np.array(spectrum)
@@ -47,7 +47,7 @@ def get_edges_undirected_tree(spectra, formula_length: int = 10):
     return pl.Series(values=spectra_edges,dtype=pl.List(pl.Int64))
 
 @jit(nopython=True)
-def _get_edges_undirected_tree_numba(spectrum: np.ndarray, formula_length: int = 10):
+def _get_edges_undirected_tree_numba(spectrum: np.ndarray, formula_length: int = 7):
     """
     Calculates edges for an undirected tree graph based on fragment formulas.
 
@@ -106,7 +106,7 @@ def _get_edges_undirected_tree_numba(spectrum: np.ndarray, formula_length: int =
 
     return result_array[:current_idx]
 
-def get_edges_antidirected_tree(spectra, formula_length: int = 10):
+def get_edges_antidirected_tree(spectra, formula_length: int = 7):
     spectra_edges = []
     for spectrum in spectra:
         spectrum = np.array(spectrum)
@@ -115,7 +115,7 @@ def get_edges_antidirected_tree(spectra, formula_length: int = 10):
     return pl.Series(values=spectra_edges,dtype=pl.List(pl.Int64))
 
 @jit(nopython=True)
-def _get_edges_antidirected_tree_numba(spectrum: np.ndarray, formula_length: int = 10):
+def _get_edges_antidirected_tree_numba(spectrum: np.ndarray, formula_length: int = 7):
     """
     Calculates edges for an anti-deircted tree graph based on fragment formulas, where the edge from parent to child is positive and the edge from child to parent is negative, and both are added to the graph.
 

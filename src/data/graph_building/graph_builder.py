@@ -172,8 +172,16 @@ def get_graphs(
             )
         else:
             # Training mode - include annotation and labels
-            molecular_annotation = np.array(row['mol_annotation'], dtype=np.float32).reshape(1, -1)
-            mol_annotation = torch.tensor(molecular_annotation, dtype=torch.float32)
+            # Determine dtype: if fingerprint (int8 in polars/numpy), keep as int8. If class (float32), keep as float32.
+            # We avoid explicit casting to float32 here to save memory for fingerprints.
+            target_dtype = np.float32
+            if data_config.mol_annotation == "fingerprint":
+                target_dtype = np.int8
+                
+            molecular_annotation = np.array(row['mol_annotation'], dtype=target_dtype).reshape(1, -1)
+            # Use torch.from_numpy to preserve dtype (int8 -> int8)
+            mol_annotation = torch.from_numpy(molecular_annotation)
+            
             label_val = row['mol_label']
             id_val = row['spectrum_id']
 

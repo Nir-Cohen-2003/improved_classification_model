@@ -17,13 +17,7 @@ train = {cmd = "python -m src.training.main --spectral-library data/processed_da
 tune = {cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/NIST_with_CID.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json --tuning-config configs/example_tuning.json"}
 
 [tasks.train-stage1]
-args = [
-    { "arg" = "ssl_method", "default" = "barlow_twins" },
-    { "arg" = "ssl_weight", "default" = "1.0" },
-    { "arg" = "ssl_start_epoch", "default" = "0" },
-    { "arg" = "fingerprint_weight", "default" = "1.0" },
-]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1_fp.json --model-config configs/example_model.json --training-config configs/stage1_fp.json --stage pretrain --ssl-method {{ ssl_method }} --ssl-weight {{ ssl_weight }} --ssl-start-epoch {{ ssl_start_epoch }} --fingerprint-weight {{ fingerprint_weight }}"
+cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --stage pretrain"
 
 
 

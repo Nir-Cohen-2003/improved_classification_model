@@ -116,7 +116,7 @@ def _is_class_batch(args) -> List[List[float]]:
 is_amphetamine_polars = lambda s: is_class_polars(s, "amphetamine")
 
 
-def _get_fingerprint_batch(args) -> List[List[float]]:
+def _get_fingerprint_batch(args) -> List[List[int]]:
     """
     Worker function to compute fingerprints for a batch of smiles.
     args is a tuple (smiles_batch, params).
@@ -134,36 +134,36 @@ def _get_fingerprint_batch(args) -> List[List[float]]:
     for s in smiles_batch:
         try:
             if s is None:
-                results.append([0.0] * n_bits)
+                results.append([0] * n_bits)
                 continue
 
             mol = Chem.MolFromSmiles(s)
             if mol is None:
-                results.append([0.0] * n_bits)
+                results.append([0] * n_bits)
                 continue
             
             if fp_type == 'morgan':
                 fp = AllChem.GetMorganFingerprintAsBitVect(mol, radius, nBits=n_bits)
-                results.append([float(x) for x in fp])
+                results.append([int(x) for x in fp])
             elif fp_type == 'maccs':
                 from rdkit.Chem import MACCSkeys
                 fp = MACCSkeys.GenMACCSKeys(mol)
                 # MACCS is usually 167 bits
-                results.append([float(x) for x in fp])
+                results.append([int(x) for x in fp])
             else:
                  # Default to Morgan if unknown
                 fp = AllChem.GetMorganFingerprintAsBitVect(mol, radius, nBits=n_bits)
-                results.append([float(x) for x in fp])
+                results.append([int(x) for x in fp])
 
         except Exception:
-            results.append([0.0] * n_bits)
+            results.append([0] * n_bits)
     return results
 
 
 def get_fingerprint_polars(smiles_series: pl.Series, params: Any, batch_size: int = 1000) -> pl.Series:
     """
     Parallelized fingerprint generation.
-    Returns a polars Series of float32 arrays (fingerprints).
+    Returns a polars Series of int8 arrays (fingerprints).
     """
     smiles_iterable = (x for x in smiles_series)
     batches = list(batched(smiles_iterable, batch_size))
@@ -188,4 +188,4 @@ def get_fingerprint_polars(smiles_series: pl.Series, params: Any, batch_size: in
         elif getattr(params, 'fingerprint_type', '') == 'maccs':
              n_bits = 167
 
-    return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(n_bits,)))
+    return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)))

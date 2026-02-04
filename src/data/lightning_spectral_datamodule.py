@@ -71,13 +71,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def _select_or_create_run_dir(self):
         self._base_lmdb_dir.mkdir(parents=True, exist_ok=True)
 
+        # Exclude batch_size from hash as it doesn't affect the stored data
+        config_dict = asdict(self.data_config) if is_dataclass(self.data_config) else self.data_config.copy()
+        if "batch_size" in config_dict:
+            del config_dict["batch_size"]
+
         payload = {
             "spectral_library_path": str(self.spectral_library_path.resolve()),
             "pubchem_path": str(self.pubchem_path.resolve()) if self.pubchem_path is not None else None,
-            "data_config": asdict(self.data_config) if is_dataclass(self.data_config) else self.data_config, # Ensure full config (including class_name/fp_params) is hashed
+            "data_config": config_dict,
             "test_fraction": self.test_fraction,
             "val_fraction": self.val_fraction,
-            "batch_size": self.batch_size,
             "splitting_method": self.data_config.splitting_method,
             "splitting_seed": self.data_config.splitting_seed,
         }
@@ -126,11 +130,42 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         t0 = perf_counter()
         print("[SpectralLightningDataModule] prepare_data: START")
         self.lmdb_dir.mkdir(exist_ok=True, parents=True)
-        if all(p.exists() and not self.force_rebuild for p in self.lmdb_paths.values()):
-            print("[SpectralLightningDataModule] prepare_data: LMDB files already exist, skipping graph generation.")
-            elapsed = perf_counter() - t0
-            print(f"[SpectralLightningDataModule] prepare_data: END (skipped) — took {elapsed:.3f}s")
-            return
+        
+        bounds_path = self.lmdb_dir / "bounds_meta.json"
+        lmdb_files_exist = all(p.exists() for p in self.lmdb_paths.values())
+
+        if lmdb_files_exist and not self.force_rebuild:
+            if bounds_path.exists():
+                print("[SpectralLightningDataModule] prepare_data: LMDB files and bounds exist, skipping graph generation.")
+                elapsed = perf_counter() - t0
+                print(f"[SpectralLightningDataModule] prepare_data: END (skipped) — took {elapsed:.3f}s")
+                return
+            else:
+                 print("[SpectralLightningDataModule] prepare_data: LMDB files exist but bounds_meta.json is missing.")
+                 full_data_path = self.lmdb_dir / "full_dataset.parquet"
+                 if full_data_path.exists():
+                      print(f"[SpectralLightningDataModule] prepare_data: Loading {full_data_path} to calculate bounds.")
+                      # We need to make sure we handle the config logic for bounds calculation
+                      df = pl.read_parquet(full_data_path)
+                      # Ensure mol_annotation is set correctly in data_config (it should be if we are running this)
+                      
+                      # Re-run bounds calculation logic
+                      if self.data_config.mol_annotation == "fingerprint":
+                           self._calculate_and_save_bounds(df)
+                      elif self.data_config.mol_annotation == "class":
+                           # This is the tricky part. If it was 'class' mode, and bounds are missing, maybe we should calc them.
+                           # But user specifically asked for fingerprint.
+                           # If we are in 'class' mode but missing bounds, we should probably recalc them too.
+                           self._calculate_and_save_bounds(df)
+                      else:
+                           # Create empty bounds
+                           with open(bounds_path, "w") as fh:
+                                json.dump({}, fh)
+                      
+                      print("[SpectralLightningDataModule] prepare_data: Recovered bounds. Skipping full rebuild.")
+                      return
+                 else:
+                      print("[SpectralLightningDataModule] prepare_data: full_dataset.parquet missing, forcing full rebuild to generate bounds.")
 
         print("[SpectralLightningDataModule] prepare_data: Loading and preparing spectral library...")
         t_prep = perf_counter()
@@ -236,8 +271,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(f"[SpectralLightningDataModule] prepare_data: Size of full dataset after restricting negative class to the formula bound of the positive class: {df.shape}")
         else:
              print(f"[SpectralLightningDataModule] prepare_data: mol_annotation='{self.data_config.mol_annotation}', skipping bounds filtering (using full library).")
-             # Set empty bounds just so the attribute exists
-             self.bounds = {}
+             # Set empty bounds just so the attribute exists, UNLESS it's fingerprint, then we calculate them from full dataset
+             if self.data_config.mol_annotation == "fingerprint":
+                  self.bounds = self._calculate_and_save_bounds(df)
+             else:
+                  self.bounds = {}
 
         #here save the dataframe as parquet
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
@@ -484,7 +522,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             df = df.with_columns(
                 pl.col('smiles').map_batches(
                     function=lambda x: get_fingerprint_polars(x, params),
-                    return_dtype=pl.Array(inner=pl.Float32, shape=(n_bits,)),
+                    return_dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)),
                     is_elementwise=True
                 ).alias('mol_annotation')
             )
@@ -516,11 +554,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         Returns the bounds dictionary.
         """
         t0 = perf_counter()
-        print("[SpectralLightningDataModule] Calculating and saving positive-class bounds...")
-        pos_class = df.filter(pl.col("mol_annotation").arr.get(index=-1) == 0.0)
+        print("[SpectralLightningDataModule] Calculating and saving bounds...")
+
+        if self.data_config.mol_annotation == "fingerprint":
+             print("[SpectralLightningDataModule] mol_annotation='fingerprint': Using full dataset for bounds calculation.")
+             pos_class = df
+        else:
+            print("[SpectralLightningDataModule] mol_annotation='class': Using positive class for bounds calculation.")
+            pos_class = df.filter(pl.col("mol_annotation").arr.get(index=-1) == 0.0)
 
         if pos_class.height == 0:
-            print("[WARNING] No positive class examples found to calculate bounds. Bounds will not be restrictive.")
+            print("[WARNING] No examples found to calculate bounds. Bounds will not be restrictive.")
             bounds = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
         else:
             bounds = {
@@ -593,7 +637,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             first_elem = df.select(pl.col("Formula_array")).head(1).to_series().to_list()[0]
             print(f"[debug] First element of Formula_array: {first_elem} (len={len(first_elem)})")
 
-        assert prec_max.shape == (formula_length,)
+        if prec_max.shape != (formula_length,):
+             raise ValueError(f"Formula length mismatch! Config expects {formula_length}, but data has {prec_max.shape[0]} elements. "
+                              f"Please update formula_length in your config (src/config.py or json configs) to {prec_max.shape[0]}.")
         norm_vec = list(prec_max)
         max_dbe = df.select(pl.col("DBE")).max().item(row=0,column=0)
 

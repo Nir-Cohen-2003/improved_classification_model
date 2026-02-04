@@ -1,0 +1,10 @@
+{
+  "conv_type": "GCN",
+  "node_featurizer_type": "pos-cos",
+  "edge_featurizer_type": "none",
+  "hidden_dim": 256,
+  "depth": 3,
+  "mlp_depth": 2,
+  "pooling": "TopK",
+  "dropout": 0.1
+}

@@ -494,7 +494,7 @@ def train_from_configs(
         # For now, let's just assign it, as Stage1LitModule stores it in self.model
         lit.model = model 
         
-        monitor_metric = "val/loss"
+        monitor_metric = "val/loss_fp"
         monitor_mode = "min"
         
     else:

@@ -1,0 +1,13 @@
+{
+  "formula_length": 7,
+  "graph_type": "undirected_tree",
+  "batch_size": 256,
+  "mol_annotation": "fingerprint",
+  "fingerprint_params": {
+    "n_bits": 2048,
+    "fingerprint_type": "morgan"
+  },
+  "ion_mode": "P",
+  "splitting_method": "random",
+  "splitting_seed": 42
+}

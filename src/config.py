@@ -5,7 +5,7 @@ from hrms_utils.rdkit import FingerprintParams
 
 @dataclass
 class DataConfig:
-    formula_length: int = 6
+    formula_length: int = 7
     graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = "undirected_tree"
     positional_encoding_type: Optional[str] = None
     positional_encoding_dim: Optional[int] = None
@@ -60,7 +60,7 @@ class ModelConfig:
     depth: int = 2
     mlp_depth: int = 2
     pooling: Literal["TopK", "SAG", "Transformer"] = "TopK"
-    formula_length: int = 6
+    formula_length: int = 7
     node_feature_dim: int = -1
     edge_feature_dim: int = -1
     graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = (
