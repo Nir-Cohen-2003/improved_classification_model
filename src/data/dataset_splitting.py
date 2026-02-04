@@ -1,6 +1,6 @@
 import polars as pl
 import random
-from typing import Optional, Iterable, Set
+from typing import Optional, Iterable, Set, Literal
 
 
 
@@ -70,7 +70,8 @@ def split_by_given_column_balanced_positives(
     validate_fraction: float = 0.1,
     positive_column: str = 'mol_annotation',
     positive_index: int = 0,
-    random_seed: int = 42
+    random_seed: int = 42,
+    splitting_method: Literal["random", "mces"] = "random"
 ) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
     """
     Split by `column` (property-disjoint groups) while ensuring the positive class (from `positive_column` at `positive_index`)
@@ -85,6 +86,9 @@ def split_by_given_column_balanced_positives(
 
     Returns (train, validate_or_None, test).
     """
+    if splitting_method == "mces":
+        raise NotImplementedError("MCES splitting is not implemented yet.")
+    
     pl.set_random_seed(random_seed)
     rnd = random.Random(random_seed)
 

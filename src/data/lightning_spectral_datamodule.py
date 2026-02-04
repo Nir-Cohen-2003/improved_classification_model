@@ -78,6 +78,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             "test_fraction": self.test_fraction,
             "val_fraction": self.val_fraction,
             "batch_size": self.batch_size,
+            "splitting_method": self.data_config.splitting_method,
+            "splitting_seed": self.data_config.splitting_seed,
         }
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
@@ -249,7 +251,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
         train_df, val_df, test_df = split_by_given_column_balanced_positives(
-            df, column=self.split_column, test_fraction=self.test_fraction, validate_fraction=self.val_fraction
+            df, 
+            column=self.split_column, 
+            test_fraction=self.test_fraction, 
+            validate_fraction=self.val_fraction,
+            random_seed=self.data_config.splitting_seed,
+            splitting_method=self.data_config.splitting_method
         )
         
         if self.data_config.sort_by_mass:
@@ -465,11 +472,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         if self.data_config.mol_annotation == "class":
             class_name = getattr(self.data_config, "class_name", "amphetamine")
             df = df.with_columns(
-                pl.col('SMILES').map_batches(
+                pl.col('smiles').map_batches(
                     function=lambda x: is_class_polars(x, class_name),
                     return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
                     is_elementwise=True
-                ).over(pl.col('SMILES')).alias('mol_annotation')
+                ).over(pl.col('smiles')).alias('mol_annotation')
             )
             print(f"[SpectralLightningDataModule] add_annotation: Applied class annotation for '{class_name}'")
             
@@ -481,7 +488,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                  n_bits = 167
 
             df = df.with_columns(
-                pl.col('SMILES').map_batches(
+                pl.col('smiles').map_batches(
                     function=lambda x: get_fingerprint_polars(x, params),
                     return_dtype=pl.Array(inner=pl.Float32, shape=(n_bits,)),
                     is_elementwise=True
@@ -495,11 +502,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
              if self.data_config.mol_annotation == "amphetamine":
                   # use class logic with amphetamine
                   df = df.with_columns(
-                    pl.col('SMILES').map_batches(
+                    pl.col('smiles').map_batches(
                         function=lambda x: is_class_polars(x, "amphetamine"),
                         return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
                         is_elementwise=True
-                    ).over(pl.col('SMILES')).alias('mol_annotation')
+                    ).over(pl.col('smiles')).alias('mol_annotation')
                 )
                   print("[SpectralLightningDataModule] add_annotation: Applied legacy 'amphetamine' annotation")
              else:
@@ -585,6 +592,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         """
         # precursor max across Formula_array (no fragment usage)
         prec_max = df.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).astype(float)
+        if prec_max.shape != (formula_length,):
+            print(f"[debug] prec_max.shape={prec_max.shape}, formula_length={formula_length}")
+            # If shape is (N, something), it means to_numpy() returned object array or something else.
+            # Inspect first element
+            first_elem = df.select(pl.col("Formula_array")).head(1).to_series().to_list()[0]
+            print(f"[debug] First element of Formula_array: {first_elem} (len={len(first_elem)})")
+
         assert prec_max.shape == (formula_length,)
         norm_vec = list(prec_max)
         max_dbe = df.select(pl.col("DBE")).max().item(row=0,column=0)

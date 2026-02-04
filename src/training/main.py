@@ -12,18 +12,50 @@ def load_json_to_dataclass(path: Path, cls):
     """
     Load a JSON object and apply keys to a dataclass instance.
     Only sets keys that already exist on the dataclass.
+    
+    Handles both flat JSON and nested JSON where the config is under a key 
+    matching the dataclass name (e.g. DataConfig -> data_config).
     """
     if path is None:
         return cls()
-    data = json.loads(path.read_text())
+    
+    try:
+        data = json.loads(path.read_text())
+    except Exception as e:
+        print(f"[error] Failed to read config file {path}: {e}")
+        return cls()
+
+    # Check for nested config structure
+    # Map class to expected key in the JSON file
+    key_map = {
+        DataConfig: "data_config",
+        ModelConfig: "model_config",
+        TrainingConfig: "training_config"
+    }
+    
+    if cls in key_map and key_map[cls] in data:
+        # If we find the specific section, use that sub-dictionary
+        print(f"[config] Loading {cls.__name__} from section '{key_map[cls]}' in {path}")
+        data = data[key_map[cls]]
+    
     inst = cls()
     if not is_dataclass(inst):
         raise RuntimeError(f"{cls} is not a dataclass")
+    
     for k, v in data.items():
         if hasattr(inst, k):
             setattr(inst, k, v)
         else:
-            print(f"[warning] Unknown field in {path}: '{k}' (ignoring)")
+            # Only warn if we are looking at the relevant section or a flat file
+            # If we are loading DataConfig but the file contains "model_config" (and we are at top level),
+            # we shouldn't warn about "model_config" being unknown field of DataConfig.
+            # But here 'data' is either the sub-dict or the whole dict.
+            # If it's the whole dict and contains sibling configs, this warning is annoying.
+            # We can silence it for known sibling keys.
+            known_siblings = {"data_config", "model_config", "training_config"}
+            if k not in known_siblings:
+                print(f"[warning] Unknown field in {path} for {cls.__name__}: '{k}' (ignoring)")
+            
     return inst
 
 

@@ -111,27 +111,54 @@ def is_in_bounds(formula_arrays, min_arr, max_arr):
         return is_in_bounds
 
 def filter_metadata(spectral_library: pl.DataFrame) -> pl.DataFrame:
+    """
+    Filter metadata based on instrument type, collision energy, and precursor type.
+    Filters by appropriate precursor type based on Ion_mode:
+    - Ion_mode='P' -> [M+H]+ (protonated)
+    - Ion_mode='N' -> [M-H]- (deprotonated)
+    """
+    # Determine which precursor types to allow based on Ion_mode in the data
+    # Data is already filtered by Ion_mode before this function is called
+    ion_mode = spectral_library['Ion_mode'].unique().to_list()
+    
+    # Build precursor type filter
+    if len(ion_mode) == 1:
+        if ion_mode[0] == 'P':
+            # Positive mode: allow protonated adducts
+            precursor_filter = pl.col('Precursor_type').is_in(['[M+H]+', '[M+Na]+', '[M+K]+'])
+        elif ion_mode[0] == 'N':
+            # Negative mode: allow deprotonated adducts
+            precursor_filter = pl.col('Precursor_type').is_in(['[M-H]-', '[M+Cl]-', '[M+formate]-'])
+        else:
+            # Unknown mode, be permissive but exclude obvious mismatches
+            precursor_filter = pl.col('Precursor_type').is_not_null()
+    else:
+        # Multiple ion modes present (shouldn't happen after ion mode filtering)
+        # Allow all common adducts
+        precursor_filter = pl.col('Precursor_type').is_in([
+            '[M+H]+', '[M+Na]+', '[M+K]+', '[M-H]-', '[M+Cl]-'
+        ])
+    
     spectral_library = spectral_library.filter(
         pl.col('Collision_energy_NCE').is_not_null(),
         pl.col('num_clean_peaks').ge(3), #this ensures that there is the minimal information needed, maybe
         pl.col('Instrument_type').eq('HCD') | pl.col('Instrument_type').str.contains('FT'),
-        pl.col('Precursor_type').eq('[M+H]+'),
-        #| pl.col('Precursor_type').eq('[M+Na]+') | 
-        #| pl.col('Precursor_type').eq('[M-H]-'),
-        
+        precursor_filter
     )
     return spectral_library
 
 def filter_spectra(spectral_library:pl.DataFrame) -> pl.DataFrame:
-
+    """
+    Filter spectra based on mass and element composition.
+    Formula_array elements (12 total): H(0), C(1), N(2), O(3), F(4), Na(5), P(6), S(7), Cl(8), K(9), Br(10), I(11)
+    Filters out: B(not present), Na(5), Si(not present), K(9), As(not present)
+    """
     spectral_library = spectral_library.filter(
         pl.col('precursor_mass').cast(dtype=pl.Float64).le(900.0),
-        # we focus on those with protonated precursors, and very few have Si, B or As, so we filter them out. as to Na and K, they don't appear as this is a protonated dataset.
-        pl.col('Formula_array').arr.get(1).eq(0) & #B
-        pl.col('Formula_array').arr.get(6).eq(0) & #Na
-        pl.col('Formula_array').arr.get(7).eq(0) & #Si
-        pl.col('Formula_array').arr.get(11).eq(0) & # K
-        pl.col('Formula_array').arr.get(12).eq(0) # As
+        # Filter out unwanted elements based on new 12-element formula array
+        pl.col('Formula_array').arr.get(5).eq(0) & # Na (index 5)
+        pl.col('Formula_array').arr.get(9).eq(0)    # K (index 9)
+        # Note: B, Si, As are not in the new element list, so no filtering needed for them
     )
     return spectral_library
         
@@ -139,71 +166,107 @@ def filter_spectra(spectral_library:pl.DataFrame) -> pl.DataFrame:
 
 
 def reduce_formula_and_combine_halogens(spectral_library: pl.LazyFrame | pl.DataFrame) -> pl.LazyFrame| pl.DataFrame:
-    '''combines all halogens to x, in index 5, and keeps only H,C,N,O,S in the formula arrays, in postions 0-5.'''
-    spectral_library = spectral_library.filter( # note that this is in the formula, not the precursor formula. so removing Na doesn't remove sodiated spectra
-        pl.col('Formula_array').arr.get(1).eq(0) & #B
-        pl.col('Formula_array').arr.get(6).eq(0) & #Na
-        pl.col('Formula_array').arr.get(7).eq(0) & #Si
-        pl.col('Formula_array').arr.get(8).eq(0) & #P
-        pl.col('Formula_array').arr.get(11).eq(0) & # K
-        pl.col('Formula_array').arr.get(12).eq(0) # As
+    '''
+    Combines all halogens into one element and reduces formula arrays.
+    
+    Original Formula_array elements (12 total): 
+        H(0), C(1), N(2), O(3), F(4), Na(5), P(6), S(7), Cl(8), K(9), Br(10), I(11)
+    
+    Filter out: Na(5), K(9) - as requested by user
+    Combine halogens: F(4) + Cl(8) + Br(10) + I(11) -> Halogen_sum
+    Keep: H(0), C(1), N(2), O(3), P(6), S(7), Halogen_sum
+    
+    Result: 7-element array [H, C, N, O, P, S, Halogen_sum]
+    '''
+    # Filter out rows containing Na(5) or K(9) as requested
+    spectral_library = spectral_library.filter(
+        pl.col('Formula_array').arr.get(5).eq(0) & # Na (index 5)
+        pl.col('Formula_array').arr.get(9).eq(0)    # K (index 9)
     )
 
+    # Reduce precursor Formula_array: gather and combine halogens, keep main elements
+    # H(0), C(1), N(2), O(3), P(6), S(7) are the non-halogens we want to keep
     spectral_library = spectral_library.with_columns(
-        pl.col('Formula_array').arr.to_list().list.gather([5,10,13,14]).list.to_array(width=4).arr.sum().alias('Halogen_sum'),
-        pl.col('Formula_array').arr.to_list().list.gather([0,2,3,4,9]).alias('non_halogens'))
-    spectral_library = spectral_library.with_columns(
-        pl.col('non_halogens').list.concat(pl.col('Halogen_sum')).list.to_array(width=6).alias('new_formula_array'))
+        # Combine halogens: F(4), Cl(8), Br(10), I(11)
+        pl.col('Formula_array').arr.to_list().list.gather([4, 8, 10, 11]).list.to_array(width=4).arr.sum().alias('Halogen_sum'),
+        # Keep non-halogens: H(0), C(1), N(2), O(3), P(6), S(7)
+        pl.col('Formula_array').arr.to_list().list.gather([0, 1, 2, 3, 6, 7]).alias('non_halogens')
+    )
     
-    spectral_library = spectral_library.drop('Formula_array','Halogen_sum','non_halogens')  
+    # Concatenate to create new 7-element array: [H, C, N, O, P, S, Halogen_sum]
+    spectral_library = spectral_library.with_columns(
+        pl.col('non_halogens').list.concat(pl.col('Halogen_sum')).list.to_array(width=7).alias('new_formula_array')
+    )
+    
+    spectral_library = spectral_library.drop('Formula_array', 'Halogen_sum', 'non_halogens')  
     spectral_library = spectral_library.with_columns(pl.col('new_formula_array').alias('Formula_array'))
     spectral_library = spectral_library.drop('new_formula_array')
 
-    #this is for the fragments' formula arrays
+    # Process fragment formula arrays (clean_spectrum_formula_array)
+    # Each element in clean_spectrum_formula_array is itself a formula array
     spectral_library = spectral_library.with_columns(
-        pl.col('clean_spectrum_formula_array').list.eval(pl.element().arr.to_list().list.gather([5,10,13,14]).list.sum().cast(pl.List(pl.Int64))).alias('Halogen_sum'), # F,Cl,Br,I
-        pl.col('clean_spectrum_formula_array').list.eval(pl.element().arr.to_list().list.gather([0,2,3,4,9])).alias('non_halogens') # H,C,N,O,S
+        # For each fragment, combine halogens: F(4) + Cl(8) + Br(10) + I(11)
+        pl.col('clean_spectrum_formula_array').list.eval(
+            pl.element().arr.to_list().list.gather([4, 8, 10, 11]).list.sum().cast(pl.List(pl.Int64))
+        ).alias('Halogen_sum'),
+        # Keep non-halogens: H(0), C(1), N(2), O(3), P(6), S(7)
+        pl.col('clean_spectrum_formula_array').list.eval(
+            pl.element().arr.to_list().list.gather([0, 1, 2, 3, 6, 7])
+        ).alias('non_halogens')
     )
-    spectral_library2 = spectral_library.select(['spectrum_id','non_halogens','Halogen_sum'])
+    
+    # Create the reduced fragment arrays by concatenating
+    spectral_library2 = spectral_library.select(['spectrum_id', 'non_halogens', 'Halogen_sum'])
     spectral_library2 = (
         spectral_library2.explode('non_halogens', 'Halogen_sum')
         .with_columns(
             new_clean_spectrum_formula_array=pl.concat_list([pl.col('non_halogens'), pl.col('Halogen_sum')])
-            ).group_by('spectrum_id').agg(
-                pl.col('new_clean_spectrum_formula_array').list.to_array(width=6).alias('new_clean_spectrum_formula_array')
-        ))
+        )
+        .group_by('spectrum_id')
+        .agg(
+            pl.col('new_clean_spectrum_formula_array').list.to_array(width=7).alias('new_clean_spectrum_formula_array')
+        )
+    )
 
-    spectral_library = spectral_library.join(spectral_library2, on='spectrum_id', how='inner').drop('non_halogens','Halogen_sum','clean_spectrum_formula_array')
+    spectral_library = spectral_library.join(spectral_library2, on='spectrum_id', how='inner').drop('non_halogens', 'Halogen_sum', 'clean_spectrum_formula_array')
     spectral_library = spectral_library.with_columns(pl.col('new_clean_spectrum_formula_array').alias('clean_spectrum_formula_array'))
     spectral_library = spectral_library.drop('new_clean_spectrum_formula_array')
     return spectral_library
 
 def compute_DBE(spectral_library: pl.DataFrame) -> pl.DataFrame:
-    '''computes the double bond equivalent for each molecule and each fragment, for the reduced formula'''
+    '''
+    Computes the double bond equivalent for each molecule and each fragment.
+    Uses the original 12-element formula array before reduction.
+    
+    Original Formula_array elements: H(0), C(1), N(2), O(3), F(4), Na(5), P(6), S(7), Cl(8), K(9), Br(10), I(11)
+    
+    DBE formula: C + 1 - H/2 + N/2 + P/2 - X/2
+    Where X = F + Cl + Br + I (total halogens)
+    '''
     spectral_library = spectral_library.with_columns(
         pl.col('clean_spectrum_formula_array').list.eval(
-            pl.element().arr.get(2) + # C
+            pl.element().arr.get(1) + # C (index 1)
             pl.lit(1) +
-            pl.element().arr.get(0)*(pl.lit(-0.5)) + # H
-            pl.element().arr.get(3)*(pl.lit(0.5)) + # N
-            pl.element().arr.get(8)*(pl.lit(0.5)) + # P
-            pl.element().arr.get(5)*(pl.lit(-0.5)) + # F
-            pl.element().arr.get(10)*(pl.lit(-0.5)) + # Cl
-            pl.element().arr.get(13)*(pl.lit(-0.5)) + # Br
-            pl.element().arr.get(14)*(pl.lit(-0.5))  # I
+            pl.element().arr.get(0) * pl.lit(-0.5) + # H (index 0)
+            pl.element().arr.get(2) * pl.lit(0.5) + # N (index 2)
+            pl.element().arr.get(6) * pl.lit(0.5) + # P (index 6)
+            pl.element().arr.get(4) * pl.lit(-0.5) + # F (index 4)
+            pl.element().arr.get(8) * pl.lit(-0.5) + # Cl (index 8)
+            pl.element().arr.get(10) * pl.lit(-0.5) + # Br (index 10)
+            pl.element().arr.get(11) * pl.lit(-0.5)  # I (index 11)
         ).alias('spectrum_DBE'),
     )
     spectral_library = spectral_library.with_columns(
         DBE=(
-            pl.col('Formula_array').arr.get(2) + # C    
+            pl.col('Formula_array').arr.get(1) + # C (index 1)
             pl.lit(1) +
-            pl.col('Formula_array').arr.get(0)*(pl.lit(-0.5)) + # H
-            pl.col('Formula_array').arr.get(3)*(pl.lit(0.5)) + # N
-            pl.col('Formula_array').arr.get(4)*(pl.lit(0.5)) + # P
-            pl.col('Formula_array').arr.get(5)*(pl.lit(-0.5)) + # F
-            pl.col('Formula_array').arr.get(10)*(pl.lit(-0.5)) + # Cl
-            pl.col('Formula_array').arr.get(13)*(pl.lit(-0.5)) + # Br
-            pl.col('Formula_array').arr.get(14)*(pl.lit(-0.5))  # I
+            pl.col('Formula_array').arr.get(0) * pl.lit(-0.5) + # H (index 0)
+            pl.col('Formula_array').arr.get(2) * pl.lit(0.5) + # N (index 2)
+            pl.col('Formula_array').arr.get(6) * pl.lit(0.5) + # P (index 6)
+            pl.col('Formula_array').arr.get(4) * pl.lit(-0.5) + # F (index 4)
+            pl.col('Formula_array').arr.get(8) * pl.lit(-0.5) + # Cl (index 8)
+            pl.col('Formula_array').arr.get(10) * pl.lit(-0.5) + # Br (index 10)
+            pl.col('Formula_array').arr.get(11) * pl.lit(-0.5)  # I (index 11)
         )
     )
     return spectral_library
@@ -226,7 +289,7 @@ def label_mols(spectral_library: pl.DataFrame, pubchem: pl.LazyFrame) -> pl.Data
     '''labels the molecules with their CID from pubchem, and the base InChIKey'''
 
     pubchem = pubchem = pubchem.with_columns(
-    base_inchikey = pl.col("InChIKey").str.split("-").list.first()).sort(by="CID",descending=False).unique(subset=["base_inchikey"],keep="first").select(["base_inchikey", "CID","SMILES"])
+    base_inchikey = pl.col("InChIKey").str.split("-").list.first()).sort(by="CID",descending=False).unique(subset=["base_inchikey"],keep="first").select(["base_inchikey", "CID","smiles"])
     spectral_library_lf = spectral_library.lazy()
     spectral_library_lf = spectral_library_lf.with_columns(
         base_inchikey = pl.col("InChIKey").str.split("-").list.first())

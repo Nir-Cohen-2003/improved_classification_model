@@ -34,7 +34,7 @@ def get_graphs(
             'clean_spectrum_intensity', 'spectrum_DBE', 'num_clean_peaks',
             'Collision_energy_NCE', 'spectrum_id', 'Ion_mode']
     if not inference:
-        # mol_annotation is provided during data preparation now (instead of SMILES)
+        # mol_annotation is provided during data preparation now (instead of smiles)
         required_columns.extend(['mol_annotation', 'mol_label'])
 
     if isinstance(data, pl.LazyFrame):

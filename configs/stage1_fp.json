@@ -1,5 +1,6 @@
 {
     "data_config": {
+        "formula_length": 7,
         "mol_annotation": "fingerprint",
         "fingerprint_params": {
             "n_bits": 2048,

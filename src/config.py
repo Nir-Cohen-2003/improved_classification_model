@@ -16,6 +16,8 @@ class DataConfig:
     fingerprint_params: Optional[FingerprintParams] = None
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
+    splitting_method: Literal["random", "mces"] = "random"
+    splitting_seed: int = 42
     
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):

@@ -13,14 +13,14 @@ RDLogger.DisableLog('rdApp.*')
 
 
 def is_amphetamine(smiles: str) -> np.typing.NDArray[np.float32]:
-    '''checks if SMILES contains amphetamine substructure, not including Cathinones, returns an np array of type float32 and shape (2,0)
+    '''checks if smiles contains amphetamine substructure, not including Cathinones, returns an np array of type float32 and shape (2,0)
     '''
     if smiles is None:
-        raise ValueError("SMILES string is None, what do you want me to do?")
+        raise ValueError("smiles string is None, what do you want me to do?")
     amphetamine = Chem.MolFromSmarts('[NH,NH2][CH1]([CH3,CH2CH3])[CH2]c1ccccc1') # restricts to methyl or ethyl group
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
-        raise ValueError(f"Invalid SMILES: {smiles!r}")
+        raise ValueError(f"Invalid smiles: {smiles!r}")
     has_amphetamine_substructure = mol.HasSubstructMatch(amphetamine)
     if has_amphetamine_substructure:
         return np.array([1.0, 0.0], dtype=np.float32)  # Amphetamine
@@ -41,7 +41,7 @@ def _is_amphetamine_batch(smiles_batch: List[str]) -> List[List[float]]:
                 continue
             mol = Chem.MolFromSmiles(s)
             if mol is None:
-                # invalid SMILES -> treat as not-amphetamine
+                # invalid smiles -> treat as not-amphetamine
                 results.append([0.0, 1.0])
                 continue
             has_amphetamine = mol.HasSubstructMatch(amphetamine)
@@ -50,8 +50,8 @@ def _is_amphetamine_batch(smiles_batch: List[str]) -> List[List[float]]:
             else:
                 results.append([0.0, 1.0])
         except Exception as e:
-            # don't crash the whole pool for a single bad SMILES; log and mark as not-amphetamine
-            print(f"Error checking SMILES {s}: {e}")
+            # don't crash the whole pool for a single bad smiles; log and mark as not-amphetamine
+            print(f"Error checking smiles {s}: {e}")
             results.append([0.0, 1.0])
     return results
 
@@ -118,7 +118,7 @@ is_amphetamine_polars = lambda s: is_class_polars(s, "amphetamine")
 
 def _get_fingerprint_batch(args) -> List[List[float]]:
     """
-    Worker function to compute fingerprints for a batch of SMILES.
+    Worker function to compute fingerprints for a batch of smiles.
     args is a tuple (smiles_batch, params).
     """
     smiles_batch, params = args
