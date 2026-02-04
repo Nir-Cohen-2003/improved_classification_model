@@ -278,7 +278,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 return
 
             # fixed large batch size as requested
-            batch_size = min(200_000, num_rows)
+            batch_size = min(100_000, num_rows)
             print(f"[SpectralLightningDataModule] prepare_data: Building graphs for split='{split_name}' (rows={num_rows}) "
                   f"seq_batch_size={batch_size}")
 
@@ -322,14 +322,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 first_write = False
 
                 # free memory for graphs and batch
-                try:
-                    del graphs
-                except Exception:
-                    pass
-                try:
-                    del batch
-                except Exception:
-                    pass
+                del graphs
+                del batch
                 gc.collect()
 
                 start_idx = end
