@@ -9,7 +9,6 @@ class DataConfig:
     graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = "undirected_tree"
     positional_encoding_type: Optional[str] = None
     positional_encoding_dim: Optional[int] = None
-    batch_size: int = 256
     num_edge_features: int = 7
     mol_annotation: Literal["fingerprint", "class"] = "class" # Changed from "amphetamine" to generic "class"
     class_name: str = "amphetamine" # Specific class to fine-tune on
@@ -67,6 +66,11 @@ class ModelConfig:
         "undirected_tree"
     )
     dropout: float = 0.1
+    
+    # MLP Head Configuration
+    head_type: Literal["unfolding", "standard"] = "unfolding"
+    head_num_layers: int = -1  # -1 = auto-calculate for unfolding, otherwise use fixed number
+    head_use_layer_norm: bool = True
 
     def __post_init__(self):
         self.node_feature_dim = self.formula_length + 5
@@ -96,6 +100,7 @@ class TrainingConfig:
     false_negative_penalty_factor: float = 1.0
     positive_threshold: float = 0.5
     early_stop_patience: int = 5
+    batch_size: int = 256
     
     # Stage 1 / Pre-training specific
     stage: Literal["pretrain", "finetune"] = "finetune"

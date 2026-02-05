@@ -442,7 +442,7 @@ def train_from_configs(
         spectral_library_path=spectral_library,
         pubchem_path=pubchem,
         data_config=data_cfg,
-        batch_size=data_cfg.batch_size,
+        batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
     )
 
@@ -522,7 +522,7 @@ def train_from_configs(
             for param in model.encoder.parameters():
                 param.requires_grad = False
 
-        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=data_cfg.batch_size)
+        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
         
         monitor_metric = "val/f3"
         monitor_mode = "max"

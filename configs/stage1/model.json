@@ -1,5 +1,5 @@
 {
-  "conv_type": "GCN",
+  "conv_type": "Transformer",
   "node_featurizer_type": "pos-cos",
   "edge_featurizer_type": "none",
   "hidden_dim": 256,

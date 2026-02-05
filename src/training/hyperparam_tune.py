@@ -66,7 +66,7 @@ def build_objective(dm: SpectralLightningDataModule,
         positive_threshold = base_training_cfg.positive_threshold
 
         # Clone configs
-        data_cfg = DataConfig(**{**base_data_cfg.__dict__, "batch_size": batch_size})
+        data_cfg = DataConfig(**base_data_cfg.__dict__)
         model_cfg = ModelConfig(
             conv_type=conv_type,
             node_featurizer_type=node_featurizer_type,
@@ -85,7 +85,8 @@ def build_objective(dm: SpectralLightningDataModule,
             scheduler=None,
             false_negative_penalty_factor=false_neg_penalty,
             positive_threshold=positive_threshold,
-            early_stop_patience=base_training_cfg.early_stop_patience
+            early_stop_patience=base_training_cfg.early_stop_patience,
+            batch_size=batch_size
         )
 
         # Ensure reproducibility per trial
@@ -93,7 +94,7 @@ def build_objective(dm: SpectralLightningDataModule,
             pl.seed_everything(tuning_cfg.seed + trial.number, workers=True)
 
         # Update datamodule batch size (reusing same underlying data)
-        dm.batch_size = data_cfg.batch_size
+        dm.batch_size = training_cfg.batch_size
         # If datamodule caches loaders, re-run setup
         dm.setup()
 
@@ -110,7 +111,7 @@ def build_objective(dm: SpectralLightningDataModule,
         norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
         max_dbe = dm.featurizer_meta.get("max_dbe_val")
         model = SimpleGNNClassifier(model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe)
-        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=data_cfg.batch_size)
+        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
 
         # Trainer (no need for checkpointing during tuning; keeps speed)
         trainer = pl.Trainer(
@@ -157,7 +158,7 @@ def main():
         spectral_library_path=args.spectral_library,
         pubchem_path=args.pubchem,
         data_config=data_cfg,
-        batch_size=data_cfg.batch_size,
+        batch_size=training_cfg.batch_size,
         lmdb_dir=str(args.lmdb_dir),
     )
     dm.prepare_data()

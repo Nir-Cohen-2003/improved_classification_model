@@ -263,33 +263,50 @@ class Stage1LitModule(L.LightningModule):
         return total_loss
 
     def validation_step(self, batch, batch_idx):
-        fp_pred, proj = self.model(batch)
+        # Use predict() for inference (applies sigmoid)
+        fp_probs = self.model.predict(batch)
         targets = batch.y
         
-        if targets is not None and targets.shape == fp_pred.shape:
-            # Metrics
-            # Sigmoid for BCE
-            probs = torch.sigmoid(fp_pred)
-            
+        if targets is not None and targets.shape == fp_probs.shape:
             # Cosine Similarity
-            cos_sim = F.cosine_similarity(probs, targets.float(), dim=1).mean()
+            cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
             self.log("val/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
             
             # Tanimoto Similarity (Continuous)
             # T(A, B) = (A . B) / (|A|^2 + |B|^2 - A . B)
-            
-            # Using logits or probs? Probs [0,1].
-            # A . B
-            dot_prod = (probs * targets).sum(dim=1)
-            # |A|^2
-            a_sq = (probs * probs).sum(dim=1)
-            # |B|^2
+            dot_prod = (fp_probs * targets).sum(dim=1)
+            a_sq = (fp_probs * fp_probs).sum(dim=1)
             b_sq = (targets * targets).sum(dim=1)
             
             denom = a_sq + b_sq - dot_prod
             tanimoto = dot_prod / (denom + 1e-6)
             self.log("val/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
             
-            # Loss
-            loss_fp = self.fp_criterion(fp_pred, targets.float())
+            # Loss - get logits from forward for BCEWithLogitsLoss
+            fp_logits, _ = self.model(batch)
+            loss_fp = self.fp_criterion(fp_logits, targets.float())
             self.log("val/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
+
+    def test_step(self, batch, batch_idx):
+        # Use predict() for inference (applies sigmoid)
+        fp_probs = self.model.predict(batch)
+        targets = batch.y
+        
+        if targets is not None and targets.shape == fp_probs.shape:
+            # Cosine Similarity
+            cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
+            self.log("test/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+            
+            # Tanimoto Similarity (Continuous)
+            dot_prod = (fp_probs * targets).sum(dim=1)
+            a_sq = (fp_probs * fp_probs).sum(dim=1)
+            b_sq = (targets * targets).sum(dim=1)
+            
+            denom = a_sq + b_sq - dot_prod
+            tanimoto = dot_prod / (denom + 1e-6)
+            self.log("test/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+            
+            # Loss - get logits from forward for BCEWithLogitsLoss
+            fp_logits, _ = self.model(batch)
+            loss_fp = self.fp_criterion(fp_logits, targets.float())
+            self.log("test/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
