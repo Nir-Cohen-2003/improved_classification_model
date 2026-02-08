@@ -17,3 +17,4 @@ compressed/
 **.xlsx
 to_compress/
 runs/
+.opencode/plans/
