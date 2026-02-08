@@ -43,7 +43,12 @@ class GNNLitModule(pl.LightningModule):
 
         # Binary metrics over the derived task: positive = any class except the last (negative index).
         # We accumulate states across steps and compute once per epoch to ensure correct epoch metrics.
-        def metric_set(threshold: float):
+        self.fbeta_beta = float(self.training_config.fbeta_beta)
+        self.fbeta_metric_name = f"fbeta_{self.fbeta_beta:.1f}"
+        
+        print(f"[GNNLitModule] Using F-beta score with beta={self.fbeta_beta} (metric name: {self.fbeta_metric_name})")
+        
+        def metric_set(threshold: float, beta: float):
             return nn.ModuleDict(
                 dict(
                     precision=tm.Precision(task="binary", threshold=threshold),
@@ -51,16 +56,16 @@ class GNNLitModule(pl.LightningModule):
                     auroc=tm.AUROC(task="binary"),
                     specificity=tm.Specificity(task="binary", threshold=threshold),
                     f1=tm.F1Score(task="binary", threshold=threshold),
-                    f3=tm.FBetaScore(beta=3.0, task="binary", threshold=threshold),
+                    fbeta=tm.FBetaScore(beta=beta, task="binary", threshold=threshold),
                 )
             )
 
         thr = float(self.training_config.positive_threshold)
         # Avoid clashing with nn.Module.train attribute by using non-reserved keys.
         self.metrics = nn.ModuleDict({
-            "train_split": metric_set(thr),
-            "val_split": metric_set(thr),
-            "test_split": metric_set(thr),
+            "train_split": metric_set(thr, self.fbeta_beta),
+            "val_split": metric_set(thr, self.fbeta_beta),
+            "test_split": metric_set(thr, self.fbeta_beta),
         })
         # Centralized mapping keeps call sites clean and prevents typos drifting.
         self._split_key = {"train": "train_split", "val": "val_split", "test": "test_split"}
@@ -119,7 +124,7 @@ class GNNLitModule(pl.LightningModule):
         m["auroc"].update(probs_pos, y_bin)
         m["specificity"].update(probs_pos, y_bin)
         m["f1"].update(probs_pos, y_bin)
-        m["f3"].update(probs_pos, y_bin)
+        m["fbeta"].update(probs_pos, y_bin)
 
     def training_step(self, batch, batch_idx):
         logits = self(batch)
@@ -229,10 +234,10 @@ class GNNLitModule(pl.LightningModule):
             auroc = m["auroc"].compute().item()
             specificity = m["specificity"].compute().item()
             f1 = m["f1"].compute().item()
-            f3 = m["f3"].compute().item()
+            fbeta = m["fbeta"].compute().item()
         except Exception as e:
             print(f"[Warning] Metric computation failed for {split}: {e}")
-            precision = recall = auroc = specificity = f1 = f3 = 0.0
+            precision = recall = auroc = specificity = f1 = fbeta = 0.0
 
         out = {
             "precision": precision,
@@ -240,7 +245,7 @@ class GNNLitModule(pl.LightningModule):
             "auroc": auroc,
             "fpr": float(1.0 - specificity),
             "f1": f1,
-            "f3": f3,
+            self.fbeta_metric_name: fbeta,
         }
 
         for k, v in out.items():
@@ -605,8 +610,11 @@ def train_from_configs(
 
         lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
         
-        monitor_metric = "val/f3"
+        # Use the configured F-beta metric for model selection
+        fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
+        monitor_metric = f"val/{fbeta_metric_name}"
         monitor_mode = "max"
+        print(f"[train_from_configs] Model selection metric: {monitor_metric} (mode: {monitor_mode})")
 
     # --- Create logger first to lock in version so we can derive checkpoint dir early ---
     logger = CSVLogger(save_dir="logs", name=f"gnn_{training_cfg.stage}")

@@ -126,6 +126,9 @@ class TrainingConfig:
     early_stop_patience: int = 5
     batch_size: int = 256
     
+    # Stage 2 / Fine-tuning specific (classification metrics)
+    fbeta_beta: float = 3.0  # Beta value for F-beta score (F1=1.0, F2=2.0, F3=3.0, etc.)
+    
     # Stage 1 / Pre-training specific
     stage: Literal["pretrain", "finetune"] = "finetune"
     ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"

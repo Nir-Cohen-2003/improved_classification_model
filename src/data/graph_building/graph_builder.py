@@ -3,13 +3,17 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 from torch_geometric import EdgeIndex
-from torch_geometric.transforms import AddLaplacianEigenvectorPE, AddRandomWalkPE, VirtualNode, Compose, virtual_node
 from time import time
-from typing import List, Iterable
-from .edge_generation import get_edges_undirected_tree, get_edges_antidirected_tree, get_edges_all_to_all
+from typing import List
+from concurrent.futures import ThreadPoolExecutor
+import os
+from .edge_generation import (
+    _get_edges_undirected_tree_numba,
+    _get_edges_antidirected_tree_numba,
+    _get_edges_all_to_all_numba,
+    compute_edges_parallel
+)
 from ...config import DataConfig
-####################################### graph creation ############################
-
 
 
 def get_graphs(
@@ -22,30 +26,27 @@ def get_graphs(
     Args:
         data: Input dataframe with spectrum data
         data_config: Data configuration (from config.py)
-        config: MSEncoder configuration
         inference: Whether the data contains molecular information
     """
 
     graph_type = data_config.graph_type
+    formula_length = data_config.formula_length
 
     # Required columns depend on whether we're doing inference or training
     required_columns = [
-            'precursor_mass', 'clean_spectrum_formula_array',
-            'clean_spectrum_intensity', 'spectrum_DBE', 'num_clean_peaks',
-            'Collision_energy_NCE', 'spectrum_id', 'Ion_mode']
+        'precursor_mass', 'clean_spectrum_formula_array',
+        'clean_spectrum_intensity', 'spectrum_DBE', 'num_clean_peaks',
+        'Collision_energy_NCE', 'spectrum_id', 'Ion_mode']
     if not inference:
-        # mol_annotation is provided during data preparation now (instead of smiles)
         required_columns.extend(['mol_annotation', 'mol_label'])
 
     if isinstance(data, pl.LazyFrame):
         present_columns = data.collect_schema().names()
-    elif isinstance(data, pl.DataFrame):
+    else:
         present_columns = data.columns
     missing_columns = [col for col in required_columns if col not in present_columns]
     if missing_columns:
         raise ValueError(f"Missing required columns in dataframe: {missing_columns}")
-
-    ########### end of testing that stuff are present ############
 
     data = data.select(required_columns)
 
@@ -54,158 +55,168 @@ def get_graphs(
 
     start_data_prep = time()
     data = data.sort(pl.col('precursor_mass'))
-    
     data = data.with_columns(pl.col('precursor_mass').round(4))
     num_spectra = data.height
     if num_spectra == 0:
         return []
     end_data_prep = time()
-    start_edge_gen = time()
 
-    match graph_type:
-        case "undirected_tree":
-            data = data.with_columns(pl.col('clean_spectrum_formula_array').map_batches(lambda spec: get_edges_undirected_tree(spectra=spec,formula_length=data_config.formula_length), return_dtype=pl.List(pl.Int64),is_elementwise=True).alias('edges'))
-        case "anti_directed_tree":
-            data = data.with_columns(pl.col('clean_spectrum_formula_array').map_batches(lambda spec: get_edges_antidirected_tree(spectra=spec,formula_length=data_config.formula_length), return_dtype=pl.List(pl.Int64),is_elementwise=True).alias('edges'))
-        case "all_to_all":
-            data = data.with_columns(pl.col('num_clean_peaks').map_batches(function=get_edges_all_to_all, return_dtype=pl.List(pl.Int64),is_elementwise=True).alias('edges'))
-        case _:
-            raise ValueError(f"Invalid graph type: {graph_type}")
-    end_edge_gen = time()
-    start_graph_gen = time()
-    
-    # Select columns based on inference mode
-    columns_to_select = [
-        'clean_spectrum_formula_array',
-        'clean_spectrum_intensity',     
-        'spectrum_DBE',
-        'num_clean_peaks',
-        'Collision_energy_NCE',
-        'precursor_mass',
-        'spectrum_id',
-        'edges',
-        'Ion_mode'  
-    ]
+    start_extraction = time()
+    # Extract formula arrays as list of numpy arrays (Fix 1)
+    # .to_list() on pl.List(pl.Array(Int64, 7)) returns list of lists-of-lists
+    formula_lists = data['clean_spectrum_formula_array'].to_list()
+    formula_arrays = [np.array(f, dtype=np.int64) for f in formula_lists]
+
+    # Extract other list columns (Fix 2 - Phase A)
+    intensity_lists = data['clean_spectrum_intensity'].to_list()
+    dbe_lists = data['spectrum_DBE'].to_list()
+    ion_modes = data['Ion_mode'].to_list()
+
+    # Extract scalar columns as numpy arrays
+    num_peaks = data['num_clean_peaks'].to_numpy()
+    energies = data['Collision_energy_NCE'].to_numpy()
+    masses = data['precursor_mass'].to_numpy()
+    spectrum_ids = data['spectrum_id'].to_numpy()
+
+    # Extract training-specific columns if needed
+    mol_annotations = None
+    mol_labels = None
     if not inference:
-        columns_to_select.extend(['mol_annotation', 'mol_label'])
-        
-    data = data.select(columns_to_select)
-    
-    # Initialize graphs list
+        mol_annotations = data['mol_annotation'].to_list()
+        mol_labels = data['mol_label'].to_numpy()
+    end_extraction = time()
+
+    start_edge_gen = time()
+    # Generate edges in parallel (Fix 1 + Fix 3)
+    edges_list = compute_edges_parallel(
+        formula_arrays=formula_arrays,
+        num_peaks=num_peaks,
+        graph_type=graph_type,
+        formula_length=formula_length
+    )
+    end_edge_gen = time()
+
+    start_graph_gen = time()
+    # Pre-compute ion mode arrays (Fix 2)
+    ion_mode_positive = np.array([1.0, 0.0], dtype=np.float32)
+    ion_mode_negative = np.array([0.0, 1.0], dtype=np.float32)
+
+    # Determine node dimension
+    node_dim = formula_length + 5  # formula(7) + dbe(1) + intensity(1) + energy(1) + ion_mode(2)
+
+    # Determine target dtype for annotations
+    target_dtype = np.float32
+    if not inference and data_config.mol_annotation == "fingerprint":
+        target_dtype = np.int8
+
+    # Determine per-edge length for reshaping
+    if graph_type == "undirected_tree":
+        per_edge_len = 2 + formula_length
+    elif graph_type == "anti_directed_tree":
+        per_edge_len = 3 + formula_length
+    elif graph_type == "all_to_all":
+        per_edge_len = 2
+    else:
+        raise ValueError(f"Unknown graph_type: {graph_type}")
+
     graphs: List[Data] = []
     if __name__ == '__main__':
         mode_str = "inference" if inference else "training"
         print(f"converting {num_spectra} spectra to graphs for {mode_str}...")
 
-    
-    
-    for row in data.iter_rows(named=True):
-        # Build node features
-        num_frag = row['num_clean_peaks']
+    for i in range(num_spectra):
+        nf = int(num_peaks[i])
 
-        try:
-            formulas_np_arr = np.array(row['clean_spectrum_formula_array'], dtype=np.float32).reshape(num_frag, data_config.formula_length)
-        except Exception as e:
-            print(f"num_frag: {num_frag}, cleaned_formulas: {row['clean_spectrum_formula_array']}, spectrum_id: {row['spectrum_id']}")
-            raise e
-        dbe_arr = np.array(row['spectrum_DBE'], dtype=np.float32).reshape(num_frag, 1)
-        intensity_arr = np.array(row['clean_spectrum_intensity'], dtype=np.float32).reshape(num_frag, 1)
-        
-        # Other metadata
-        energy_val = row['Collision_energy_NCE']
-        mass_val = row['precursor_mass']
-        ion_mode_val = row['Ion_mode']
-
-        # Create energy feature for nodes
-        energy_node_arr = np.full((num_frag, 1), energy_val, dtype=np.float32)
-        # divide by 100 so the enrgy is at most around 1.0
-        energy_node_arr /= 100.0
-        # Create one-hot encoded ion_mode feature for nodes
-        if ion_mode_val == 'P':
-            ion_mode_one_hot = np.array([1.0, 0.0], dtype=np.float32)
-        elif ion_mode_val == 'N':
-            ion_mode_one_hot = np.array([0.0, 1.0], dtype=np.float32)
-        else:
-            #those are the only 2 ion modes that can exist, so if we get here, it means the data is corrupted
-            raise ValueError(f"Invalid ion mode value: {ion_mode_val}")
-        ion_mode_node_arr = np.tile(ion_mode_one_hot, (num_frag, 1))
-        
-        nodes_arr = np.concatenate([formulas_np_arr, dbe_arr, intensity_arr, energy_node_arr, ion_mode_node_arr], axis=1)
-        
-        # Convert edges to COO format
-        edges_arr = np.array(row['edges'], dtype=np.int64)
-
-        # determine expected per-edge length
-        if graph_type == "undirected_tree":
-            per_edge_len = 2 + data_config.formula_length # 2 for indexes
-        elif graph_type == "anti_directed_tree":
-            per_edge_len = 3 + data_config.formula_length # 2 for indexes, 1 for direction flag
-        elif graph_type == "all_to_all":
-            per_edge_len = 2  # 2 for indexes and no additional features
-        else:
-            raise ValueError(f"Unknown graph_type: {graph_type}")
-
-        if edges_arr.size % per_edge_len != 0:
+        # Validate formula array shape (Fix 2 - safety check)
+        if formula_arrays[i].shape[0] != nf:
             raise ValueError(
-                f"Edge array length {edges_arr.size} is not divisible by expected per-edge length {per_edge_len}. "
-                "This indicates a mismatch between edge generation and config (formula_length / graph_type)."
+                f"Formula array has {formula_arrays[i].shape[0]} rows but "
+                f"num_clean_peaks={nf} for spectrum_id={spectrum_ids[i]}"
             )
-        edges_arr = edges_arr.reshape(-1, per_edge_len)
-        edge_index = edges_arr[:, :2].T
-        edge_index = torch.tensor(edge_index, dtype=torch.long).contiguous()
-        edge_attr = edges_arr[:, 2:]
-        edge_attr = torch.tensor(edge_attr, dtype=torch.float32)
 
-        # Convert to PyTorch tensors
-        x = torch.tensor(nodes_arr, dtype=torch.float32)
+        # Pre-allocate node feature matrix (Fix 2 - Phase B)
+        nodes = np.empty((nf, node_dim), dtype=np.float32)
 
-        # Create graph data with different attributes based on mode
+        # Fill formula (implicit cast int64 -> float32)
+        nodes[:, :formula_length] = formula_arrays[i]
+
+        # Fill DBE and intensity
+        nodes[:, formula_length] = dbe_lists[i]
+        nodes[:, formula_length + 1] = intensity_lists[i]
+
+        # Fill energy (scalar broadcast)
+        nodes[:, formula_length + 2] = energies[i] / 100.0
+
+        # Fill ion mode
+        if ion_modes[i] == 'P':
+            nodes[:, formula_length + 3:] = ion_mode_positive
+        elif ion_modes[i] == 'N':
+            nodes[:, formula_length + 3:] = ion_mode_negative
+        else:
+            raise ValueError(f"Invalid ion mode: {ion_modes[i]}")
+
+        # Process edges
+        edges_flat = edges_list[i]
+
+        if edges_flat.size % per_edge_len != 0:
+            raise ValueError(
+                f"Edge array length {edges_flat.size} is not divisible by expected "
+                f"per-edge length {per_edge_len}. This indicates a mismatch between "
+                f"edge generation and config (formula_length={formula_length} / graph_type={graph_type})."
+            )
+
+        edges_reshaped = edges_flat.reshape(-1, per_edge_len)
+
+        # Convert to tensors (Fix 4 - zero-copy where possible)
+        x = torch.from_numpy(nodes)
+
+        # edge_index needs to be contiguous after transpose
+        edge_index_np = edges_reshaped[:, :2].T
+        edge_index = torch.from_numpy(np.ascontiguousarray(edge_index_np))
+
+        if per_edge_len > 2:
+            edge_attr = torch.from_numpy(edges_reshaped[:, 2:].astype(np.float32))
+        else:
+            # all_to_all has no edge attributes
+            edge_attr = torch.empty((edges_reshaped.shape[0], 0), dtype=torch.float32)
+
+        # Create graph data
         if inference:
             g = Data(
                 x=x,
-                edge_index=edge_index, 
+                edge_index=EdgeIndex(edge_index),
                 edge_attr=edge_attr,
-                energy=torch.tensor(energy_val, dtype=x.dtype),
-                mass=torch.tensor(mass_val, dtype=x.dtype),
-                spectrum_id=torch.tensor(row['spectrum_id'], dtype=torch.int64)
-                # mol_label is not used in inference, but we still need to create it due to tech debt, so we use the label as id
+                energy=torch.tensor(energies[i], dtype=x.dtype),
+                mass=torch.tensor(masses[i], dtype=x.dtype),
+                spectrum_id=torch.tensor(spectrum_ids[i], dtype=torch.int64)
             )
         else:
             # Training mode - include annotation and labels
-            # Determine dtype: if fingerprint (int8 in polars/numpy), keep as int8. If class (float32), keep as float32.
-            # We avoid explicit casting to float32 here to save memory for fingerprints.
-            target_dtype = np.float32
-            if data_config.mol_annotation == "fingerprint":
-                target_dtype = np.int8
-                
-            molecular_annotation = np.array(row['mol_annotation'], dtype=target_dtype).reshape(1, -1)
-            # Use torch.from_numpy to preserve dtype (int8 -> int8)
+            assert mol_annotations is not None, "mol_annotations should not be None in training mode"
+            assert mol_labels is not None, "mol_labels should not be None in training mode"
+            molecular_annotation = np.array(mol_annotations[i], dtype=target_dtype).reshape(1, -1)
             mol_annotation = torch.from_numpy(molecular_annotation)
-            
-            label_val = row['mol_label']
-            id_val = row['spectrum_id']
 
             g = Data(
                 x=x,
                 y=mol_annotation,
-                edge_index=edge_index, 
+                edge_index=EdgeIndex(edge_index),
                 edge_attr=edge_attr,
-                energy=torch.tensor(energy_val, dtype=x.dtype),
-                spectrum_id=torch.tensor(id_val, dtype=torch.int64),
-                mol_label=torch.tensor(label_val, dtype=torch.int64),
-                mass=torch.tensor(mass_val, dtype=x.dtype),
+                energy=torch.tensor(energies[i], dtype=x.dtype),
+                spectrum_id=torch.tensor(spectrum_ids[i], dtype=torch.int64),
+                mol_label=torch.tensor(mol_labels[i], dtype=torch.int64),
+                mass=torch.tensor(masses[i], dtype=x.dtype),
             )
-        
-        g.edge_index = EdgeIndex(g.edge_index)
-            
+
         graphs.append(g)
 
     end_graph_gen = time()
 
     if __name__ == '__main__':
         print(f"Data preparation time: {end_data_prep - start_data_prep:.2f}s")
+        print(f"Column extraction time: {end_extraction - start_extraction:.2f}s")
         print(f"Edge generation time: {end_edge_gen - start_edge_gen:.2f}s")
         print(f"Graph generation time: {end_graph_gen - start_graph_gen:.2f}s")
-        print(f"Total processing time for {num_spectra} spectra: {end_graph_gen - start_data_prep:.2f}s")   
+        print(f"Total processing time for {num_spectra} spectra: {end_graph_gen - start_data_prep:.2f}s")
 
     return graphs

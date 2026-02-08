@@ -7,6 +7,7 @@
   "early_stop_patience": 10,
   "false_negative_penalty_factor": 1.0,
   "positive_threshold": 0.5,
+  "fbeta_beta": 4.0,
   "freeze_encoder": false,
   "load_mode": "encoder_only",
   "checkpoint_path": "PATH/TO/STAGE1/best_model.ckpt"
