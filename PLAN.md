@@ -121,7 +121,7 @@ The plan is designed to be modular. Future agents can implement specific section
     - `val/cosine_sim`: Cosine similarity.
     - `val/loss`: Combined loss.
 - **Stage 2:**
-    - `val/f1`, `val/f3`, `val/auroc` (Existing metrics).
+    - `val/f1`, `val/fbeta_{beta}`, `val/auroc` (Existing metrics; fbeta_beta is configurable via TrainingConfig, e.g., 4.0 for F4).
 
 ## Execution Order for Agents
 1.  **Refactor:** `src/model/simple_gnn.py` (Phase 1).

@@ -1,5 +1,8 @@
-from dataclasses import dataclass, field
-from typing import Literal, Optional, List
+import json
+from pathlib import Path
+from dataclasses import dataclass, field, is_dataclass, fields as dataclass_fields
+from typing import Literal, Optional, List, TypeVar, Type
+
 from hrms_utils.rdkit import FingerprintParams
 
 
@@ -125,10 +128,10 @@ class TrainingConfig:
     positive_threshold: float = 0.5
     early_stop_patience: int = 5
     batch_size: int = 256
-    
+
     # Stage 2 / Fine-tuning specific (classification metrics)
     fbeta_beta: float = 3.0  # Beta value for F-beta score (F1=1.0, F2=2.0, F3=3.0, etc.)
-    
+
     # Stage 1 / Pre-training specific
     stage: Literal["pretrain", "finetune"] = "finetune"
     ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
@@ -146,6 +149,16 @@ class TrainingConfig:
     checkpoint_path: Optional[str] = None
     load_mode: Literal["from_scratch", "resume", "encoder_only", "strict"] = "from_scratch"
 
+    def __post_init__(self):
+        # SSL is only supported during pretraining, not finetuning
+        if self.stage == "finetune" and (self.use_ssl or self.ssl_weight > 0):
+            raise ValueError(
+                f"SSL is enabled (use_ssl={self.use_ssl}, ssl_weight={self.ssl_weight}) "
+                f"but stage='{self.stage}'. "
+                f"SSL (Self-Supervised Learning) is only supported during pretraining "
+                f"and is not used during finetuning. "
+                f"Please disable SSL by setting use_ssl=False and ssl_weight=0 in your config."
+            )
 
 
 @dataclass
@@ -179,3 +192,67 @@ class TuningConfig:
     edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
     # Legacy field retained for backward compatibility (ignored if new ones provided)
     featurizer_type_choices: List[str] = field(default_factory=list)
+
+
+T = TypeVar('T')
+
+def load_json_to_dataclass(path: Path | None, cls: Type[T]) -> T:
+    """
+    Load a JSON object and apply keys to a dataclass instance.
+    Only sets keys that already exist on the dataclass.
+    
+    Handles both flat JSON and nested JSON where the config is under a key 
+    matching the dataclass name (e.g. DataConfig -> data_config).
+    
+    Crucially, this creates the dataclass instance using keyword arguments 
+    extracted from the JSON, so that __post_init__ runs with the correct 
+    configuration values (instead of default values).
+    """
+    if path is None:
+        return cls()
+    
+    try:
+        data = json.loads(Path(path).read_text())
+    except Exception as e:
+        print(f"[error] Failed to read config file {path}: {e}")
+        return cls()
+
+    # Check for nested config structure
+    # Map class to expected key in the JSON file
+    key_map = {
+        DataConfig: "data_config",
+        ModelConfig: "model_config",
+        TrainingConfig: "training_config",
+        TuningConfig: "tuning_config"
+    }
+    
+    if cls in key_map and key_map[cls] in data:
+        # If we find the specific section, use that sub-dictionary
+        print(f"[config] Loading {cls.__name__} from section '{key_map[cls]}' in {path}")
+        data = data[key_map[cls]]
+    
+    if not is_dataclass(cls):
+        raise RuntimeError(f"{cls} is not a dataclass")
+    
+    # Filter data to only include valid dataclass fields
+    valid_keys = {f.name for f in dataclass_fields(cls)}
+    filtered_data = {}
+    
+    for k, v in data.items():
+        if k in valid_keys:
+            filtered_data[k] = v
+        else:
+            # Only warn if we are looking at the relevant section or a flat file
+            # If we are loading DataConfig but the file contains "model_config" (and we are at top level),
+            # we shouldn't warn about "model_config" being unknown field of DataConfig.
+            # But here 'data' is either the sub-dict or the whole dict.
+            # If it's the whole dict and contains sibling configs, this warning is annoying.
+            # We can silence it for known sibling keys.
+            known_siblings = {"data_config", "model_config", "training_config", "tuning_config"}
+            if k not in known_siblings:
+                print(f"[warning] Unknown field in {path} for {cls.__name__}: '{k}' (ignoring)")
+    
+    # Create instance with filtered data so __post_init__ runs with correct values
+    inst = cls(**filtered_data)
+            
+    return inst

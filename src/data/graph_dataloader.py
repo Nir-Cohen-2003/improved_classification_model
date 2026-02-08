@@ -1,12 +1,20 @@
 import lmdb
 import pickle
+import os
 import torch
 from torch_geometric.data import Dataset, Data, Batch
+from torch_geometric import EdgeIndex
+from concurrent.futures import ProcessPoolExecutor
+
 
 class LMDBGraphDataset(Dataset):
     """
     Stores PyG graphs in LMDB. Opens LMDB environment lazily per process to avoid
     inheriting C-level handles across multiprocessing forks (common cause of segfaults).
+
+    Edge indices are stored as plain torch.Tensor in LMDB and wrapped in EdgeIndex
+    at load time. This avoids pickle roundtrip issues with EdgeIndex (a torch.Tensor
+    subclass) across torch 2.7 + PyG 2.6.
     """
     def __init__(self, lmdb_path, readonly=True):
         super().__init__()
@@ -35,8 +43,12 @@ class LMDBGraphDataset(Dataset):
         with self.env.begin() as txn:
             graph_bytes = txn.get(str(idx).encode())
             if graph_bytes is None:
-                raise IndexError(f"Index {idx} out of range")
+                raise IndexError(f"Index {idx} out of range for LMDB dataset of length {self.length}")
             graph = pickle.loads(graph_bytes)
+            # Wrap edge_index in EdgeIndex at load time.
+            # Graphs are stored with plain torch.Tensor edge indices to avoid
+            # pickle issues with the EdgeIndex tensor subclass.
+            graph.edge_index = EdgeIndex(graph.edge_index)
             return graph
 
     def __getstate__(self):
@@ -57,15 +69,31 @@ class LMDBGraphDataset(Dataset):
         """
         Save a list of PyG Data objects to LMDB.
         If append=True, adds to existing DB.
+
+        For batches > 500 graphs, pickle serialization is parallelized across
+        multiple processes. The LMDB write itself remains sequential (single
+        write transaction) but is fast since it's just byte copies.
         """
+        num_graphs = len(graphs)
+
+        # Parallel pickle serialization for large batches
+        SERIALIZE_PARALLEL_THRESHOLD = 500
+        if num_graphs > SERIALIZE_PARALLEL_THRESHOLD:
+            max_workers = min(os.cpu_count() or 4, 8)
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                serialized = list(executor.map(pickle.dumps, graphs))
+        else:
+            serialized = [pickle.dumps(g) for g in graphs]
+
+        # Sequential LMDB write (single write transaction — fast byte copies)
         env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, lock=True)
         with env.begin(write=True) as txn:
             # Get current length if appending
             length_bytes = txn.get(b'__len__')
             start_idx = pickle.loads(length_bytes) if (append and length_bytes) else 0
-            for i, graph in enumerate(graphs):
-                txn.put(str(start_idx + i).encode(), pickle.dumps(graph))
-            txn.put(b'__len__', pickle.dumps(start_idx + len(graphs)))
+            for i, graph_bytes in enumerate(serialized):
+                txn.put(str(start_idx + i).encode(), graph_bytes)
+            txn.put(b'__len__', pickle.dumps(start_idx + num_graphs))
         env.close()
 
 

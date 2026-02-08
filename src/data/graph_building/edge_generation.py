@@ -56,7 +56,7 @@ def compute_edges_parallel(
 
     # Use ThreadPoolExecutor for parallel execution (Fix 3)
     # Cap max_workers to avoid memory pressure with large spectra
-    max_workers = min(os.cpu_count() or 4, 8)
+    max_workers = min(os.cpu_count() or 4, 16)
     
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         results = list(executor.map(lambda a: fn(*a), args_list))

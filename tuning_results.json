@@ -1,17 +1,18 @@
 {
   "best_params": {
-    "lr": 0.0040109062719844955,
-    "hidden_dim": 32,
-    "depth": 2,
-    "dropout": 0.006109455655435503,
+    "lr": 0.0013287904242130443,
+    "hidden_dim": 8,
+    "depth": 3,
+    "dropout": 0.06846840623141696,
     "optimizer": "adam",
-    "conv_type": "GraphSAGE",
-    "pooling": "SAG",
+    "conv_type": "GCN",
+    "pooling": "TopK",
     "batch_size": 256,
-    "false_negative_penalty_factor": 1.0187470853163691,
+    "false_negative_penalty_factor": 0.5276632313628002,
     "node_featurizer_type": "none",
     "edge_featurizer_type": "none"
   },
-  "best_val_f3": 0.5452390313148499,
-  "study_name": "amphetamines_f3_tuning"
+  "best_val_fbeta_4.0": 0.5278462171554565,
+  "fbeta_beta": 4.0,
+  "study_name": "amphetamines_stage2_tuning"
 }

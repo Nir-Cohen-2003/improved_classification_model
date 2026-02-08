@@ -8,7 +8,9 @@
   "false_negative_penalty_factor": 1.0,
   "positive_threshold": 0.5,
   "fbeta_beta": 4.0,
+  "use_ssl": false,
   "freeze_encoder": false,
   "load_mode": "encoder_only",
-  "checkpoint_path": "PATH/TO/STAGE1/best_model.ckpt"
+  "checkpoint_path": "PATH/TO/STAGE1/best_model.ckpt",
+  "note": "freeze_encoder: Set to true to freeze encoder weights, false to fine-tune. Encoder architecture is locked to match checkpoint."
 }

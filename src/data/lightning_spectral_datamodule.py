@@ -89,7 +89,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         payload = {
             "spectral_library_path": str(self.spectral_library_path.resolve()),
-            "pubchem_path": str(self.pubchem_path.resolve()) if self.pubchem_path is not None else None,
             "data_config": config_dict,
             "test_fraction": self.test_fraction,
             "val_fraction": self.val_fraction,

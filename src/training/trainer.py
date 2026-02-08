@@ -602,8 +602,14 @@ def train_from_configs(
                 f"load_mode={training_cfg.load_mode}, checkpoint_path={training_cfg.checkpoint_path}"
             )
              
-        # Freeze encoder if requested
+        # Validate and apply encoder freezing
         if training_cfg.freeze_encoder:
+            if training_cfg.load_mode == "from_scratch":
+                raise ValueError(
+                    f"Invalid configuration: freeze_encoder=True is not allowed when load_mode='from_scratch'. "
+                    f"The encoder can only be frozen when loading from a checkpoint (load_mode='encoder_only' or 'strict'). "
+                    f"Current configuration: load_mode={training_cfg.load_mode}, freeze_encoder={training_cfg.freeze_encoder}"
+                )
             print("[train_from_configs] Freezing encoder parameters.")
             for param in model.encoder.parameters():
                 param.requires_grad = False
