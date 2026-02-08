@@ -11,7 +11,8 @@ preview = ["pixi-build"]
 cuda = "12.8"
 
 [tasks]
-file = "python "
+check = "pyrefly check ./src"
+# file = "python "
 data = "python -m src.data.main"
 train = {cmd = "python -m src.training.main --spectral-library data/processed_data/NIST_with_CID.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 tune = {cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/NIST_with_CID.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json --tuning-config configs/example_tuning.json"}
@@ -34,7 +35,7 @@ cmd = "python -m src.inference.main --checkpoint-dir logs/gnn_run/version_{{ ver
 python = "3.12.*"
 pip = "*"
 ipykernel = "*"
-
+pyrefly = "*"
 numpy = "2.1.*" # this version solves some numba version issues that come from hrms_utils
 rdkit = "*"
 polars = ">=1.33.0,<2"

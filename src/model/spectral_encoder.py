@@ -120,47 +120,68 @@ class SpectralEncoder(nn.Module):
 
         self.edge_feature_dim = edge_feature_dim
 
-        # Convolutions
+        # Convolutions with dynamic dimension tracking
         convs = []
+        layer_out_dims = []  # Track output dimension of each layer
+        current_in_dim = node_feature_dim
+        
         for i in range(config.depth):
-            in_dim = node_feature_dim if i == 0 else config.hidden_dim
             if config.conv_type == "GCN":
-                convs.append(gnn.GCNConv(in_dim, config.hidden_dim))
+                convs.append(gnn.GCNConv(current_in_dim, config.hidden_dim))
+                out_dim = config.hidden_dim
             elif config.conv_type == "GAT":
-                convs.append(gnn.GATConv(in_dim, config.hidden_dim,
+                convs.append(gnn.GATConv(current_in_dim, config.hidden_dim,
                                          edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
+                out_dim = config.hidden_dim
             elif config.conv_type == "GIN":
                 nn_seq = nn.Sequential(
-                    nn.Linear(in_dim, config.hidden_dim),
+                    nn.Linear(current_in_dim, config.hidden_dim),
                     nn.ReLU(),
                     nn.Linear(config.hidden_dim, config.hidden_dim)
                 )
                 convs.append(gnn.GINConv(nn_seq))
+                out_dim = config.hidden_dim
             elif config.conv_type == "Transformer":
-                convs.append(gnn.TransformerConv(in_dim, config.hidden_dim,
-                                                 heads=4, dropout=config.dropout,
-                                                 edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
+                heads = config.transformer_heads
+                concat = config.transformer_concat_heads
+                convs.append(gnn.TransformerConv(
+                    current_in_dim, 
+                    config.hidden_dim,  # Each head has this many features
+                    heads=heads, 
+                    dropout=config.dropout,
+                    edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
+                    concat=concat
+                ))
+                # Output dimension depends on concat setting
+                out_dim = config.hidden_dim * heads if concat else config.hidden_dim
             elif config.conv_type in ("GraphSAGE", "SAGE"):
-                convs.append(gnn.SAGEConv(in_dim, config.hidden_dim))
+                convs.append(gnn.SAGEConv(current_in_dim, config.hidden_dim))
+                out_dim = config.hidden_dim
             else:
                 raise ValueError(f"Unknown conv_type: {config.conv_type}")
+            
+            layer_out_dims.append(out_dim)
+            current_in_dim = out_dim  # Next layer's input is this layer's output
+            
         self.convs = nn.ModuleList(convs)
-        self.norms = nn.ModuleList([nn.LayerNorm(config.hidden_dim) for _ in range(config.depth)])
+        # Create LayerNorms with correct dimensions for each layer
+        self.norms = nn.ModuleList([nn.LayerNorm(dim) for dim in layer_out_dims])
 
-        # Pooling
+        # Pooling uses the final layer's output dimension
+        final_dim = layer_out_dims[-1] if layer_out_dims else config.hidden_dim
         if config.pooling == "TopK":
-            self.pool = TopKPool(config.hidden_dim)
+            self.pool = TopKPool(final_dim)
         elif config.pooling == "SAG":
-            self.pool = SAGPool(config.hidden_dim)
+            self.pool = SAGPool(final_dim)
         elif config.pooling == "Transformer":
-            self.pool = TransformerPool(config.hidden_dim)
+            self.pool = TransformerPool(final_dim)
         else:
             raise ValueError(f"Unknown pooling: {config.pooling}")
 
         self.dropout = nn.Dropout(config.dropout)
         
         # Save output dimension for heads
-        self.output_dim = config.hidden_dim
+        self.output_dim = final_dim
 
     def _one_hot_direction(self, dir_vals: torch.Tensor) -> torch.Tensor:
         # dir_vals shape (E,1) with +1/-1

@@ -264,6 +264,64 @@ class GNNLitModule(pl.LightningModule):
         return opt
 
 # Persist final metrics next to metrics.csv for robust, script-friendly reading.
+class EpochMetricsLogger(Callback):
+    """
+    Callback to log per-epoch metrics to a separate CSV file (one row per epoch).
+    This provides an easier way to track training progress compared to metrics.csv
+    which logs per-batch values.
+    """
+    def __init__(self):
+        self.epoch_metrics = []
+        self.csv_path = None
+        
+    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
+        # Get the log directory from the logger
+        if trainer.logger is None:
+            return
+            
+        log_dir = Path(trainer.logger.log_dir)
+        if self.csv_path is None:
+            self.csv_path = log_dir / "epoch_metrics.csv"
+        
+        # Collect metrics for this epoch
+        epoch_data = {"epoch": trainer.current_epoch + 1}  # Use 1-based epoch numbering
+        
+        # Extract train and val metrics from callback_metrics
+        for key, value in trainer.callback_metrics.items():
+            # Only include train and val metrics (not test)
+            if key.startswith("train/") or key.startswith("val/"):
+                metric_name = key.replace("/", "_")
+                # Handle both tensor and float values
+                if hasattr(value, 'item'):
+                    epoch_data[metric_name] = value.item()
+                else:
+                    epoch_data[metric_name] = float(value)
+        
+        self.epoch_metrics.append(epoch_data)
+        
+        # Write to CSV immediately (append mode for resilience)
+        if self.csv_path is not None:
+            import csv
+            
+            # Determine fieldnames from accumulated data
+            if self.epoch_metrics:
+                fieldnames = ["epoch"]
+                # Collect all unique metric names across all epochs
+                all_metrics = set()
+                for row in self.epoch_metrics:
+                    all_metrics.update(row.keys())
+                # Sort metrics: train first, then val, alphabetically within each
+                train_metrics = sorted([m for m in all_metrics if m.startswith("train_")])
+                val_metrics = sorted([m for m in all_metrics if m.startswith("val_")])
+                fieldnames.extend(train_metrics + val_metrics)
+                
+                # Write CSV
+                with open(self.csv_path, 'w', newline='') as f:
+                    writer = csv.DictWriter(f, fieldnames=fieldnames)
+                    writer.writeheader()
+                    writer.writerows(self.epoch_metrics)
+
+
 class FinalMetricsWriter(Callback):
     def on_fit_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
@@ -444,6 +502,7 @@ def train_from_configs(
         data_config=data_cfg,
         batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
+        barlow_exclusive_batches=getattr(training_cfg, 'barlow_exclusive_batches', False),
     )
 
     dm.prepare_data()
@@ -472,7 +531,7 @@ def train_from_configs(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             fingerprint_dim=fp_dim,
-            projection_dim=128 # could be config
+            projection_dim=model_cfg.projection_dim
         )
         
         # Load weights if requested
@@ -486,7 +545,6 @@ def train_from_configs(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             fingerprint_dim=fp_dim,
-            projection_dim=128
         )
         # Inject the model instance we created (Stage1LitModule creates its own by default, but we might want to inject loaded weights?)
         # Actually Stage1LitModule creates the model inside __init__. 
@@ -565,13 +623,14 @@ def train_from_configs(
         min_delta=0.001,
         verbose=True
     )
+    epoch_metrics_cb = EpochMetricsLogger()
     final_metrics_cb = FinalMetricsWriter()
 
     trainer = pl.Trainer(
         max_epochs=training_cfg.epochs,
         accelerator="auto",
         devices="auto",
-        callbacks=[ckpt_cb, lr_cb, early_stop_cb, final_metrics_cb],
+        callbacks=[ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb],
         logger=logger,
         log_every_n_steps=10,
         enable_progress_bar=True,

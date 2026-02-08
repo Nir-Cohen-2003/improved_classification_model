@@ -38,9 +38,31 @@ def off_diagonal(x):
     return x.flatten()[:-1].view(n - 1, n + 1)[:, 1:].flatten()
 
 class NTXentLoss(nn.Module):
-    def __init__(self, temperature: float = 0.1):
+    def __init__(self, temperature: float = 0.1, positive_mode: str = "both"):
         super().__init__()
         self.temperature = temperature
+        self.positive_mode = positive_mode
+
+    def _create_augmentation_pairs(self, batch_size: int, device: torch.device) -> torch.Tensor:
+        """Creates mask where (i, i+B) and (i+B, i) are positive."""
+        mask = torch.zeros(2 * batch_size, 2 * batch_size, device=device)
+        for i in range(batch_size):
+            mask[i, i + batch_size] = 1
+            mask[i + batch_size, i] = 1
+        return mask
+
+    def _create_same_molecule_pairs(self, mol_labels: torch.Tensor, batch_size: int, device: torch.device) -> torch.Tensor:
+        """Creates mask where same-molecule pairs are positive."""
+        labels = mol_labels.view(-1, 1) == mol_labels.view(1, -1)
+        full_labels = labels.repeat(2, 2).float()
+        full_labels = full_labels - torch.eye(2 * batch_size, device=device)
+        return full_labels
+
+    def _create_both_pairs(self, mol_labels: torch.Tensor, batch_size: int, device: torch.device) -> torch.Tensor:
+        """Creates mask including both augmentation and same-molecule pairs."""
+        aug_mask = self._create_augmentation_pairs(batch_size, device)
+        mol_mask = self._create_same_molecule_pairs(mol_labels, batch_size, device)
+        return torch.clamp(aug_mask + mol_mask, 0, 1)
 
     def forward(self, z1: torch.Tensor, z2: torch.Tensor, mol_labels: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
@@ -65,86 +87,43 @@ class NTXentLoss(nn.Module):
         mask = torch.eye(2 * batch_size, dtype=torch.bool, device=device)
         logits = logits.masked_fill(mask, -9e15)
         
-        # Create labels for positive pairs
-        # Case 1: Standard SimCLR (augmentations of same image are positives)
-        # z1[i] and z2[i] are positive pairs.
-        # Indices: i and i + batch_size are positives.
-        
-        # If mol_labels provided, we might have multiple positives in the batch
-        if mol_labels is not None:
-            # Create a label matrix: [B, B] where (i, j) is 1 if labels match
-            labels = mol_labels.view(-1, 1) == mol_labels.view(1, -1)
-            # Expand to [2*B, 2*B]
-            # Pattern: 
-            # [LL, LL]
-            # [LL, LL]
-            full_labels = labels.repeat(2, 2).float()
-            
-            # Ensure (i, i+B) is always a positive (augmentation consistency)
-            # This is implicitly covered if mol_labels are consistent for i and i (trivially true)
-            
-            # However, for NT-Xent with multiple positives, we compute log( sum(exp(pos)) / sum(exp(all)) )
-            # Standard implementation uses CrossEntropy if only one positive.
-            # With multiple positives, we need SupCon loss formulation.
-            
-            # For simplicity, let's stick to standard SimCLR (view matching) if mol_labels not used for strictly defining pairs,
-            # or extend to SupCon.
-            # Plan says: "Same-Molecule View: Pair different spectra belonging to the same molecule"
-            
-            # Let's implement SupCon logic:
-            # For each anchor i, positive set P(i) contains all indices j such that label_j == label_i (including augs)
-            
-            # Remove self-contrast from mask (already done with -9e15 diagonal)
-            # But full_labels has 1s on diagonal, we should zero them out to avoid self-match being counted?
-            # Actually standard code often keeps diagonal masked out in logits.
-            
-            full_labels = full_labels - torch.eye(2 * batch_size, device=device)
-            
-            # Log-sum-exp trick for numerical stability
-            exp_logits = torch.exp(logits)
-            
-            # Sum of all exp_logits (denominator)
-            # Denom for i: sum_{k!=i} exp(sim(i, k))
-            denom = exp_logits.sum(dim=1, keepdim=True)
-            
-            # Log prob
-            log_prob = logits - torch.log(denom + 1e-6)
-            
-            # Compute mean log-likelihood over positive pairs
-            # mask * log_prob selects only positive pairs
-            # Divide by number of positives
-            mask_pos_pairs = full_labels
-            mask_pos_pairs_sum = mask_pos_pairs.sum(dim=1)
-            
-            # Avoid division by zero
-            mask_pos_pairs_sum = torch.where(mask_pos_pairs_sum > 0, mask_pos_pairs_sum, torch.ones_like(mask_pos_pairs_sum))
-            
-            mean_log_prob_pos = (mask_pos_pairs * log_prob).sum(dim=1) / mask_pos_pairs_sum
-            
-            # Loss
-            loss = -mean_log_prob_pos.mean()
-            return loss
-            
+        # Create positive pairs mask based on mode
+        if self.positive_mode == "augmentation":
+            # Only (i, i+B) pairs are positive
+            pos_mask = self._create_augmentation_pairs(batch_size, device)
+        elif self.positive_mode == "same_molecule":
+            if mol_labels is None:
+                raise ValueError("mol_labels required for 'same_molecule' positive_mode")
+            pos_mask = self._create_same_molecule_pairs(mol_labels, batch_size, device)
+        elif self.positive_mode == "both":
+            if mol_labels is None:
+                # Fall back to augmentation-only if no mol_labels
+                pos_mask = self._create_augmentation_pairs(batch_size, device)
+            else:
+                pos_mask = self._create_both_pairs(mol_labels, batch_size, device)
         else:
-            # Standard SimCLR
-            labels = torch.arange(batch_size, device=device)
-            labels = torch.cat([labels + batch_size, labels], dim=0)
-            
-            # We want to match i with i+B.
-            # logits: 2B x 2B.
-            # For row i (0..B-1), target is i+B.
-            # For row i+B (B..2B-1), target is i.
-            
-            # However, simple CrossEntropy works if we treat it as classification.
-            # But we have 2B classes? No, we classify which sample in the batch is the pair.
-            # Target for sample i is index i+B.
-            
-            target = torch.cat([
-                torch.arange(batch_size, device=device) + batch_size,
-                torch.arange(batch_size, device=device)
-            ], dim=0)
-            
-            return F.cross_entropy(logits, target)
+            raise ValueError(f"Unknown positive_mode: {self.positive_mode}")
+        
+        # Log-sum-exp trick for numerical stability
+        exp_logits = torch.exp(logits)
+        
+        # Sum of all exp_logits (denominator)
+        denom = exp_logits.sum(dim=1, keepdim=True)
+        
+        # Log prob
+        log_prob = logits - torch.log(denom + 1e-6)
+        
+        # Compute mean log-likelihood over positive pairs
+        mask_pos_pairs_sum = pos_mask.sum(dim=1)
+        
+        # Avoid division by zero
+        mask_pos_pairs_sum = torch.where(mask_pos_pairs_sum > 0, mask_pos_pairs_sum, torch.ones_like(mask_pos_pairs_sum))
+        
+        mean_log_prob_pos = (pos_mask * log_prob).sum(dim=1) / mask_pos_pairs_sum
+        
+        # Loss
+        loss = -mean_log_prob_pos.mean()
+        return loss
 
 
 class Stage1LitModule(L.LightningModule):
@@ -156,7 +135,6 @@ class Stage1LitModule(L.LightningModule):
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         fingerprint_dim: int = 2048,
-        projection_dim: int = 128
     ):
         super().__init__()
         self.save_hyperparameters(ignore=['norm_vec_formula_elements', 'max_dbe_val'])
@@ -165,25 +143,43 @@ class Stage1LitModule(L.LightningModule):
         self.training_config = training_config
         self.data_config = data_config
         
+        # Determine if SSL should be used
+        self.use_ssl = training_config.use_ssl and training_config.ssl_weight > 0
+        self.ssl_method = training_config.ssl_method
+        
+        # Log if using Barlow Twins with exclusive batches
+        if self.ssl_method == "barlow_twins" and getattr(training_config, 'barlow_exclusive_batches', False):
+            print("[Stage1LitModule] Using molecule-exclusive batches for Barlow Twins")
+        
         self.model = SpectralFingerprintRegressor(
             config=model_config,
             norm_vec_formula_elements=norm_vec_formula_elements,
             max_dbe_val=max_dbe_val,
             fingerprint_dim=fingerprint_dim,
-            projection_dim=projection_dim
+            projection_dim=model_config.projection_dim,
+            use_projection_head=self.use_ssl
         )
         
-        self.augmenter = SpectralAugmenter(
-            prob=training_config.aug_prob,
-            noise_std=training_config.aug_noise_std,
-            intensity_idx=data_config.formula_length + 1 # Assuming dbe is after formula
-        )
-        
-        self.ssl_method = training_config.ssl_method
-        if self.ssl_method == "barlow_twins":
-            self.ssl_criterion = BarlowTwinsLoss()
+        if self.use_ssl:
+            # Only create augmenter if SSL is enabled
+            self.augmenter = SpectralAugmenter(
+                prob=training_config.aug_prob,
+                noise_std=training_config.aug_noise_std,
+                intensity_idx=data_config.formula_length + 1 # Assuming dbe is after formula
+            )
+            
+            # Only create SSL criterion if SSL is enabled
+            if self.ssl_method == "barlow_twins":
+                self.ssl_criterion = BarlowTwinsLoss()
+            else:
+                self.ssl_criterion = NTXentLoss(
+                    temperature=training_config.temperature,
+                    positive_mode=getattr(training_config, 'positive_mode', 'both')
+                )
         else:
-            self.ssl_criterion = NTXentLoss(temperature=training_config.temperature)
+            self.augmenter = None
+            self.ssl_criterion = None
+            print("[Stage1LitModule] SSL disabled: skipping projection head, augmenter, and SSL loss")
             
         # Loss for fingerprint
         # Using MSE or BCEWithLogits. If fingerprints are bits, BCEWithLogits is good.
@@ -203,37 +199,41 @@ class Stage1LitModule(L.LightningModule):
         return optimizer
 
     def training_step(self, batch, batch_idx):
-        # 1. Augmentation View
-        # Clone batch for augmentation
-        # We need to deep copy the Data object to avoid modifying the original in place if we want it for View 1?
-        # Data object structure: x, edge_index, etc.
-        # We only modify x.
-        
-        # View 1: Original
-        # View 2: Augmented
-        
-        batch_aug = batch.clone()
-        batch_aug.x = self.augmenter(batch_aug.x, formula_length=self.data_config.formula_length)
-        
-        # Forward View 1
-        fp_pred_1, proj_1 = self.model(batch)
-        
-        # Forward View 2
-        fp_pred_2, proj_2 = self.model(batch_aug)
-        
         total_loss = 0.0
         
-        # --- SSL Loss ---
-        if self.training_config.ssl_weight > 0 and self.current_epoch >= self.training_config.ssl_start_epoch:
-            if self.ssl_method == "barlow_twins":
-                loss_ssl = self.ssl_criterion(proj_1, proj_2)
-            else: # contrastive
-                # Use mol_label for SupCon if available
-                mol_labels = getattr(batch, 'mol_label', None)
-                loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=mol_labels)
-                
-            self.log("train/loss_ssl", loss_ssl, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)
-            total_loss += self.training_config.ssl_weight * loss_ssl
+        if self.use_ssl:
+            # 1. Augmentation View
+            # Clone batch for augmentation
+            # We need to deep copy the Data object to avoid modifying the original in place if we want it for View 1?
+            # Data object structure: x, edge_index, etc.
+            # We only modify x.
+            
+            # View 1: Original
+            # View 2: Augmented
+            
+            batch_aug = batch.clone()
+            batch_aug.x = self.augmenter(batch_aug.x, formula_length=self.data_config.formula_length)
+            
+            # Forward View 1
+            fp_pred_1, proj_1 = self.model(batch)
+            
+            # Forward View 2
+            fp_pred_2, proj_2 = self.model(batch_aug)
+            
+            # --- SSL Loss ---
+            if self.training_config.ssl_weight > 0 and self.current_epoch >= self.training_config.ssl_start_epoch:
+                if self.ssl_method == "barlow_twins":
+                    loss_ssl = self.ssl_criterion(proj_1, proj_2)
+                else: # contrastive
+                    # Use mol_label for SupCon if available
+                    mol_labels = getattr(batch, 'mol_label', None)
+                    loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=mol_labels)
+                    
+                self.log("train/loss_ssl", loss_ssl, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)
+                total_loss += self.training_config.ssl_weight * loss_ssl
+        else:
+            # Just single forward pass for fingerprint prediction
+            fp_pred_1, _ = self.model(batch)
 
         # --- Fingerprint Loss ---
         if self.training_config.fingerprint_weight > 0:

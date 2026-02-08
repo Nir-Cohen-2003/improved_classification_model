@@ -11,6 +11,7 @@ from .data_preprocessing import prepare_spectral_library, apply_bounds_filter
 from .mol_annotation import is_class_polars, get_fingerprint_polars
 from .dataset_splitting import split_by_given_column_balanced_positives
 from .graph_building.graph_builder import get_graphs
+from .batch_utils import MoleculeExclusiveSampler
 from time import perf_counter
 import os
 import gc
@@ -34,6 +35,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         batch_size: int = 32,
         lmdb_dir: str = "data/lmdb_splits",
         force_rebuild: bool = False,
+        barlow_exclusive_batches: bool = False,
     ):
         super().__init__()
         self.spectral_library_path = Path(spectral_library_path)
@@ -46,6 +48,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # treat provided lmdb_dir as base runs directory
         self._base_lmdb_dir = Path(lmdb_dir)
         self.force_rebuild = force_rebuild
+        self.barlow_exclusive_batches = barlow_exclusive_batches
 
         # store per-split metadata loaded during setup (so trainers can reuse without rescanning)
         self.split_meta: dict = {}
@@ -443,21 +446,45 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] train_dataloader: requested batch_size={batch_size or self.batch_size}")
         
-        shuffle = True
-        if self.data_config.sort_by_mass:
-            print("[SpectralLightningDataModule] train_dataloader: Disabling shuffle because sort_by_mass is True")
-            shuffle = False
+        effective_batch_size = batch_size or self.batch_size
+        
+        # Use molecule-exclusive sampler for Barlow Twins if requested
+        if self.barlow_exclusive_batches:
+            print("[SpectralLightningDataModule] train_dataloader: Using MoleculeExclusiveSampler for Barlow Twins")
+            sampler = MoleculeExclusiveSampler(
+                self.datasets["train"],
+                batch_size=effective_batch_size,
+                shuffle=True,
+                drop_last=False
+            )
+            
+            if sampler.num_unique_molecules < effective_batch_size:
+                print(f"[SpectralLightningDataModule] train_dataloader: Warning: batch_size ({effective_batch_size}) > unique molecules ({sampler.num_unique_molecules}). "
+                      f"Effective batch size will be {sampler.num_unique_molecules}.")
+            
+            dl = PyGDataLoader(
+                self.datasets["train"],
+                batch_sampler=sampler,
+                num_workers=4,
+                prefetch_factor=4,
+                persistent_workers=True,
+            )
+        else:
+            shuffle = True
+            if self.data_config.sort_by_mass:
+                print("[SpectralLightningDataModule] train_dataloader: Disabling shuffle because sort_by_mass is True")
+                shuffle = False
 
-        # enable shuffling for training
-        dl = PyGDataLoader(
-            self.datasets["train"],
-            batch_size=batch_size or self.batch_size,
-            shuffle=shuffle,
-            num_workers=4,  # use >0 after confirming worker-safety
-            prefetch_factor=4,  # prefetch batches to speed up training
-            # collate_fn=Batch.from_data_list,
-            persistent_workers=True,
-        )
+            # enable shuffling for training
+            dl = PyGDataLoader(
+                self.datasets["train"],
+                batch_size=effective_batch_size,
+                shuffle=shuffle,
+                num_workers=4,  # use >0 after confirming worker-safety
+                prefetch_factor=4,  # prefetch batches to speed up training
+                # collate_fn=Batch.from_data_list,
+                persistent_workers=True,
+            )
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] train_dataloader: returning dataloader — took {elapsed:.3f}s")
         return dl

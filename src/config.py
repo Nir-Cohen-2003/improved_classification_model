@@ -57,7 +57,6 @@ class ModelConfig:
     ] = "none"
     hidden_dim: int = 16
     depth: int = 2
-    mlp_depth: int = 2
     pooling: Literal["TopK", "SAG", "Transformer"] = "TopK"
     formula_length: int = 7
     node_feature_dim: int = -1
@@ -67,10 +66,14 @@ class ModelConfig:
     )
     dropout: float = 0.1
     
+    # Transformer-specific configuration
+    transformer_heads: int = 4
+    transformer_concat_heads: bool = False  # If True, output = hidden_dim * heads; if False, output = hidden_dim
+    
     # MLP Head Configuration
-    head_type: Literal["unfolding", "standard"] = "unfolding"
-    head_num_layers: int = -1  # -1 = auto-calculate for unfolding, otherwise use fixed number
+    head_num_layers: int = 2  # Number of layers in the unfolding MLP head
     head_use_layer_norm: bool = True
+    projection_dim: int = 128  # Dimension of projection head output for SSL
 
     def __post_init__(self):
         self.node_feature_dim = self.formula_length + 5
@@ -112,6 +115,9 @@ class TrainingConfig:
     aug_noise_std: float = 0.05
     freeze_encoder: bool = False
     temperature: float = 0.1  # For contrastive loss
+    use_ssl: bool = True  # Set to False to completely disable SSL (saves memory/compute)
+    positive_mode: Literal["augmentation", "same_molecule", "both"] = "both"  # For NT-Xent: which pairs are positive
+    barlow_exclusive_batches: bool = True  # Ensure no duplicate molecules per batch for Barlow Twins
 
     # Checkpoint / Loading
     checkpoint_path: Optional[str] = None

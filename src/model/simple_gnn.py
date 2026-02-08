@@ -16,11 +16,9 @@ class SimpleGNNClassifier(nn.Module):
         self.encoder = SpectralEncoder(config, norm_vec_formula_elements, max_dbe_val)
         
         self.classifier = create_mlp_head(
-            head_type=config.head_type,
             input_dim=self.encoder.output_dim,
             output_dim=2,
-            hidden_dim=config.hidden_dim,
-            num_layers=config.head_num_layers if config.head_num_layers > 0 else config.mlp_depth,
+            num_layers=config.head_num_layers,
             dropout_rate=config.dropout,
             use_layer_norm=config.head_use_layer_norm,
         )
