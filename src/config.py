@@ -13,6 +13,7 @@ class DataConfig:
     mol_annotation: Literal["fingerprint", "class"] = "class" # Changed from "amphetamine" to generic "class"
     class_name: str = "amphetamine" # Specific class to fine-tune on
     fingerprint_params: Optional[FingerprintParams] = None
+    fingerprint_bits: Optional[int] = None
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
     splitting_method: Literal["random", "mces"] = "random"
@@ -23,11 +24,31 @@ class DataConfig:
             self.fingerprint_params = FingerprintParams(**self.fingerprint_params)
         if self.mol_annotation == "fingerprint":
             if self.fingerprint_params is None:
-                self.fingerprint_params = FingerprintParams()
+                if self.fingerprint_bits is not None:
+                    self.fingerprint_params = FingerprintParams(n_bits=self.fingerprint_bits)
+                else:
+                    self.fingerprint_params = FingerprintParams()
             elif not isinstance(self.fingerprint_params, FingerprintParams):
                 raise ValueError(
                     "fingerprint_params must be a FingerprintParams instance or a dict when mol_annotation='fingerprint'"
                 )
+            if self.fingerprint_bits is not None:
+                params_bits = getattr(self.fingerprint_params, "n_bits", None)
+                if params_bits is None:
+                    raise ValueError(
+                        "fingerprint_bits was provided but fingerprint_params does not expose n_bits; "
+                        f"fingerprint_bits={self.fingerprint_bits}, fingerprint_params={self.fingerprint_params}"
+                    )
+                if int(params_bits) != int(self.fingerprint_bits):
+                    raise ValueError(
+                        "fingerprint_bits does not match fingerprint_params.n_bits; "
+                        f"fingerprint_bits={self.fingerprint_bits}, fingerprint_params.n_bits={params_bits}"
+                    )
+        elif self.fingerprint_bits is not None:
+            raise ValueError(
+                "fingerprint_bits was provided but mol_annotation is not 'fingerprint'; "
+                f"mol_annotation={self.mol_annotation}, fingerprint_bits={self.fingerprint_bits}"
+            )
 
 
 @dataclass
@@ -121,7 +142,7 @@ class TrainingConfig:
 
     # Checkpoint / Loading
     checkpoint_path: Optional[str] = None
-    load_mode: Literal["from_scratch", "resume", "encoder_only"] = "from_scratch"
+    load_mode: Literal["from_scratch", "resume", "encoder_only", "strict"] = "from_scratch"
 
 
 

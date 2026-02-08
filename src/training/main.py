@@ -163,6 +163,8 @@ def main():
     p.add_argument("--ssl-weight", type=float, default=None, help="Override SSL weight")
     p.add_argument("--ssl-start-epoch", type=int, default=None, help="Override SSL start epoch")
     p.add_argument("--fingerprint-weight", type=float, default=None, help="Override fingerprint loss weight")
+    p.add_argument("--checkpoint-path", type=Path, default=None, help="Optional checkpoint path for resume/transfer")
+    p.add_argument("--load-mode", type=str, default=None, help="Load mode: from_scratch/resume/encoder_only/strict")
 
     args = p.parse_args()
 
@@ -182,6 +184,10 @@ def main():
         training_cfg.ssl_start_epoch = args.ssl_start_epoch
     if args.fingerprint_weight is not None:
         training_cfg.fingerprint_weight = args.fingerprint_weight
+    if args.checkpoint_path is not None:
+        training_cfg.checkpoint_path = str(args.checkpoint_path)
+    if args.load_mode is not None:
+        training_cfg.load_mode = args.load_mode
 
     # trainer.train_from_configs expects model_cfg.formula_length to be set (it copies from data_cfg if missing),
     # but we still perform a basic validation and print any missing fields.

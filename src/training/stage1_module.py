@@ -135,6 +135,7 @@ class Stage1LitModule(L.LightningModule):
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         fingerprint_dim: int = 2048,
+        model: Optional[SpectralFingerprintRegressor] = None,
     ):
         super().__init__()
         self.save_hyperparameters(ignore=['norm_vec_formula_elements', 'max_dbe_val'])
@@ -151,14 +152,17 @@ class Stage1LitModule(L.LightningModule):
         if self.ssl_method == "barlow_twins" and getattr(training_config, 'barlow_exclusive_batches', False):
             print("[Stage1LitModule] Using molecule-exclusive batches for Barlow Twins")
         
-        self.model = SpectralFingerprintRegressor(
-            config=model_config,
-            norm_vec_formula_elements=norm_vec_formula_elements,
-            max_dbe_val=max_dbe_val,
-            fingerprint_dim=fingerprint_dim,
-            projection_dim=model_config.projection_dim,
-            use_projection_head=self.use_ssl
-        )
+        if model is None:
+            self.model = SpectralFingerprintRegressor(
+                config=model_config,
+                norm_vec_formula_elements=norm_vec_formula_elements,
+                max_dbe_val=max_dbe_val,
+                fingerprint_dim=fingerprint_dim,
+                projection_dim=model_config.projection_dim,
+                use_projection_head=self.use_ssl,
+            )
+        else:
+            self.model = model
         
         if self.use_ssl:
             # Only create augmenter if SSL is enabled
@@ -212,6 +216,11 @@ class Stage1LitModule(L.LightningModule):
             # View 2: Augmented
             
             batch_aug = batch.clone()
+            if self.augmenter is None:
+                raise RuntimeError(
+                    "Augmenter is required for SSL but was not initialized. "
+                    f"use_ssl={self.use_ssl}, ssl_method={self.ssl_method}"
+                )
             batch_aug.x = self.augmenter(batch_aug.x, formula_length=self.data_config.formula_length)
             
             # Forward View 1
@@ -222,11 +231,16 @@ class Stage1LitModule(L.LightningModule):
             
             # --- SSL Loss ---
             if self.training_config.ssl_weight > 0 and self.current_epoch >= self.training_config.ssl_start_epoch:
+                if self.ssl_criterion is None:
+                    raise RuntimeError(
+                        "SSL criterion is required when ssl_weight > 0. "
+                        f"ssl_method={self.ssl_method}, ssl_weight={self.training_config.ssl_weight}"
+                    )
                 if self.ssl_method == "barlow_twins":
                     loss_ssl = self.ssl_criterion(proj_1, proj_2)
-                else: # contrastive
+                else:  # contrastive
                     # Use mol_label for SupCon if available
-                    mol_labels = getattr(batch, 'mol_label', None)
+                    mol_labels = getattr(batch, "mol_label", None)
                     loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=mol_labels)
                     
                 self.log("train/loss_ssl", loss_ssl, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)

@@ -444,7 +444,12 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     
     # Load checkpoint
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
-    state_dict = checkpoint["state_dict"]
+    state_dict = checkpoint.get("state_dict")
+    if state_dict is None:
+        raise ValueError(
+            "Checkpoint does not contain 'state_dict'; cannot load weights. "
+            f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
+        )
     
     # Adjust state_dict keys (remove 'model.' prefix if it exists, as we are loading into the model directly, not LitModule)
     # Actually, GNNLitModule has self.model, Stage1LitModule has self.model.
@@ -468,11 +473,16 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
         encoder_dict = {k: v for k, v in new_state_dict.items() if k.startswith("encoder.")}
         
         if not encoder_dict:
-            print("[warning] No 'encoder.' keys found in checkpoint. Skipping load.")
-            return
+            raise ValueError(
+                "No 'encoder.' keys found in checkpoint for encoder_only load; "
+                f"checkpoint_path={checkpoint_path}"
+            )
 
         missing, unexpected = model.load_state_dict(encoder_dict, strict=False)
-        print(f"[load_weights] Encoder load complete. Missing keys: {len(missing)}, Unexpected keys: {len(unexpected)}")
+        print(
+            f"[load_weights] Encoder load complete. Missing keys: {len(missing)}, "
+            f"Unexpected keys: {len(unexpected)}"
+        )
         # We expect missing keys (heads)
         
     else:
@@ -522,9 +532,9 @@ def train_from_configs(
         # Check fingerprint dims
         fp_dim = 2048 # default
         if data_cfg.fingerprint_params:
-             fp_dim = getattr(data_cfg.fingerprint_params, 'n_bits', 2048)
-             if getattr(data_cfg.fingerprint_params, 'fingerprint_type', '') == 'maccs':
-                 fp_dim = 167
+            fp_dim = getattr(data_cfg.fingerprint_params, "n_bits", 2048)
+            if getattr(data_cfg.fingerprint_params, "fingerprint_type", "") == "maccs":
+                fp_dim = 167
 
         model = SpectralFingerprintRegressor(
             config=model_cfg,
@@ -536,7 +546,12 @@ def train_from_configs(
         
         # Load weights if requested
         if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume" and training_cfg.checkpoint_path:
-             load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+            load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+        elif training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
+            raise ValueError(
+                "load_mode requires checkpoint_path but none was provided. "
+                f"load_mode={training_cfg.load_mode}, checkpoint_path={training_cfg.checkpoint_path}"
+            )
 
         lit = Stage1LitModule(
             model_config=model_cfg,
@@ -545,12 +560,8 @@ def train_from_configs(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             fingerprint_dim=fp_dim,
+            model=model,
         )
-        # Inject the model instance we created (Stage1LitModule creates its own by default, but we might want to inject loaded weights?)
-        # Actually Stage1LitModule creates the model inside __init__. 
-        # Let's override it or update Stage1LitModule to accept an instance.
-        # For now, let's just assign it, as Stage1LitModule stores it in self.model
-        lit.model = model 
         
         monitor_metric = "val/loss_fp"
         monitor_mode = "min"
@@ -572,7 +583,12 @@ def train_from_configs(
         
         # Load weights if requested
         if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume" and training_cfg.checkpoint_path:
-             load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+            load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+        elif training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
+            raise ValueError(
+                "load_mode requires checkpoint_path but none was provided. "
+                f"load_mode={training_cfg.load_mode}, checkpoint_path={training_cfg.checkpoint_path}"
+            )
              
         # Freeze encoder if requested
         if training_cfg.freeze_encoder:
