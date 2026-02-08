@@ -11,6 +11,5 @@
   "aug_noise_std": 0.05,
   "early_stop_patience": 10,
   "use_ssl": false,
-  "positive_mode": "both",
-  "barlow_exclusive_batches": false
+  "positive_mode": "both"
 }

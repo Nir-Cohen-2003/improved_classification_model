@@ -22,7 +22,7 @@ class MoleculeExclusiveSampler(Sampler):
         shuffle: bool = True,
         drop_last: bool = False
     ):
-        super().__init__(dataset)
+        super().__init__()
         self.dataset = dataset
         self.batch_size = batch_size
         self.mol_label_attr = mol_label_attr

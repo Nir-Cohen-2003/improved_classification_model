@@ -138,7 +138,6 @@ class TrainingConfig:
     temperature: float = 0.1  # For contrastive loss
     use_ssl: bool = True  # Set to False to completely disable SSL (saves memory/compute)
     positive_mode: Literal["augmentation", "same_molecule", "both"] = "both"  # For NT-Xent: which pairs are positive
-    barlow_exclusive_batches: bool = True  # Ensure no duplicate molecules per batch for Barlow Twins
 
     # Checkpoint / Loading
     checkpoint_path: Optional[str] = None

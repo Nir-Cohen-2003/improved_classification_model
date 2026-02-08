@@ -20,7 +20,8 @@ tune = {cmd = "python -m src.training.hyperparam_tune --spectral-library data/pr
 [tasks.train-stage1]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --stage pretrain"
 
-
+[tasks.train-stage2-from-scratch]
+cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --stage finetune --load-mode from_scratch"
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]

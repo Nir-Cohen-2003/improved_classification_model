@@ -148,9 +148,9 @@ class Stage1LitModule(L.LightningModule):
         self.use_ssl = training_config.use_ssl and training_config.ssl_weight > 0
         self.ssl_method = training_config.ssl_method
         
-        # Log if using Barlow Twins with exclusive batches
-        if self.ssl_method == "barlow_twins" and getattr(training_config, 'barlow_exclusive_batches', False):
-            print("[Stage1LitModule] Using molecule-exclusive batches for Barlow Twins")
+        # Log if using Barlow Twins with exclusive batches (automatically enabled for Barlow Twins)
+        if self.ssl_method == "barlow_twins":
+            print("[Stage1LitModule] Barlow Twins SSL method detected - molecule-exclusive batches will be used")
         
         if model is None:
             self.model = SpectralFingerprintRegressor(

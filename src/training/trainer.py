@@ -506,13 +506,20 @@ def train_from_configs(
     model_cfg.formula_length = data_cfg.formula_length
     model_cfg.graph_type = data_cfg.graph_type
 
+    # Automatically determine if we need molecule-exclusive batches (only for Barlow Twins pretraining)
+    use_exclusive_batches = (
+        training_cfg.stage == "pretrain" and training_cfg.ssl_method == "barlow_twins"
+    )
+    if use_exclusive_batches:
+        print(f"[train_from_configs] Using molecule-exclusive batches for Barlow Twins pretraining")
+    
     dm = SpectralLightningDataModule(
         spectral_library_path=spectral_library,
         pubchem_path=pubchem,
         data_config=data_cfg,
         batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
-        barlow_exclusive_batches=getattr(training_cfg, 'barlow_exclusive_batches', False),
+        barlow_exclusive_batches=use_exclusive_batches,
     )
 
     dm.prepare_data()
