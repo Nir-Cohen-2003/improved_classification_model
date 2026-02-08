@@ -1,0 +1,10 @@
+{
+  "formula_length": 7,
+  "graph_type": "undirected_tree",
+  "mol_annotation": "class",
+  "class_name": "amphetamine",
+  "sort_by_mass": false,
+  "ion_mode": "P",
+  "splitting_method": "random",
+  "splitting_seed": 42
+}

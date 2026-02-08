@@ -1,13 +1,16 @@
 {
   "stage": "pretrain",
-  "epochs": 5,
+  "epochs": 100,
   "lr": 0.001,
   "optimizer": "adam",
-  "ssl_method": "barlow_twins",
+  "ssl_method": "contrastive",
   "ssl_weight": 1.0,
   "fingerprint_weight": 1.0,
   "aug_prob": 0.5,
-  "batch_size": 1024,
+  "batch_size": 96,
   "aug_noise_std": 0.05,
-  "early_stop_patience": 10
+  "early_stop_patience": 10,
+  "use_ssl": false,
+  "positive_mode": "both",
+  "barlow_exclusive_batches": false
 }

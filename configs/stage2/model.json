@@ -1,0 +1,13 @@
+{
+  "node_featurizer_type": "pos-cos",
+  "edge_featurizer_type": "none",
+  "conv_type": "Transformer",
+  "transformer_heads": 8,
+  "transformer_concat_heads": true,
+  "hidden_dim": 32,
+  "depth": 2,
+  "head_num_layers": 2,
+  "head_use_layer_norm": true,
+  "pooling": "TopK",
+  "dropout": 0.1
+}

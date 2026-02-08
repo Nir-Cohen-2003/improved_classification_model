@@ -1,10 +1,14 @@
 {
-  "conv_type": "Transformer",
   "node_featurizer_type": "pos-cos",
   "edge_featurizer_type": "none",
-  "hidden_dim": 256,
-  "depth": 3,
-  "mlp_depth": 2,
+  "conv_type": "Transformer",
+  "transformer_heads": 8,
+  "transformer_concat_heads": true,
+  "hidden_dim": 32,
+  "depth": 2,
+  "head_num_layers": 2,
+  "head_use_layer_norm": true,
+  "projection_dim": 128,
   "pooling": "TopK",
   "dropout": 0.1
 }

@@ -79,6 +79,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         if "batch_size" in config_dict:
             del config_dict["batch_size"]
 
+        config_dict = self._normalize_data_config_for_cache(config_dict)
+
+        if not hasattr(self.data_config, "splitting_method") or not hasattr(self.data_config, "splitting_seed"):
+            raise AttributeError(
+                "data_config must define splitting_method and splitting_seed for cache hashing. "
+                f"data_config={self.data_config}"
+            )
+
         payload = {
             "spectral_library_path": str(self.spectral_library_path.resolve()),
             "pubchem_path": str(self.pubchem_path.resolve()) if self.pubchem_path is not None else None,
@@ -103,6 +111,21 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         new_dir.mkdir(parents=True, exist_ok=True)
         self.lmdb_dir = new_dir
         print(f"[SpectralLightningDataModule] Created new run directory: {self.lmdb_dir}")
+
+    def _normalize_data_config_for_cache(self, config_dict: dict) -> dict:
+        """
+        Normalize data config for hashing so fingerprints reflect dataset-defining parameters.
+        """
+        normalized = dict(config_dict)
+        fingerprint_params = normalized.get("fingerprint_params")
+        if fingerprint_params is not None:
+            if is_dataclass(fingerprint_params):
+                normalized["fingerprint_params"] = asdict(fingerprint_params)
+            elif hasattr(fingerprint_params, "__dict__"):
+                normalized["fingerprint_params"] = dict(fingerprint_params.__dict__)
+            else:
+                normalized["fingerprint_params"] = str(fingerprint_params)
+        return normalized
 
     # helper to robustly extract class index from a label-like object
     def _class_idx_from_y(self, y) -> Optional[int]:

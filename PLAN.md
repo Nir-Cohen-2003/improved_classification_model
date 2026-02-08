@@ -2,7 +2,9 @@
 
 This document outlines the roadmap for implementing the multi-stage training pipeline described in `training_pipeline.md`. The goal is to move from a single-task classification model to a two-stage process:
 1.  **Stage 1 (Pre-training):** Train an encoder to predict molecular fingerprints and/or learn robust representations via self-supervision (Barlow Twins).
-2.  **Stage 2 (Fine-tuning):** Use the pre-trained encoder for the downstream classification task (is_amphetamine).
+2.  **Stage 2 (Fine-tuning):** Train a classification model using the encoder from Stage 1 OR train from scratch. Stage 2 must work independently (from scratch) without requiring a Stage 1 checkpoint.
+
+**Key Design Principle:** Stage 2 is a standalone training pipeline that can optionally leverage pre-trained encoder weights. When loading from Stage 1, only the encoder weights (up to the latent space) are transferred—the fingerprint/projection heads are discarded. The classification head is always trained from scratch on formula-filtered data.
 
 The plan is designed to be modular. Future agents can implement specific sections or skip features (like jitter or specific losses) based on configuration.
 
@@ -28,16 +30,16 @@ The plan is designed to be modular. Future agents can implement specific section
     - [x] Verify `config.py` has parameters for fingerprint size/type (Morgan, MACCS, etc.).
     - [x] **Action:** If not present, add logic to `mol_annotation.py` to generate RDKit fingerprints.
 
-- [ ] **Data Filtering & Caching:**
-    - [ ] **Logic:**
-        - [ ] **Pre-training (Fingerprint):** Use the *full* spectral library (skip filtering).
-        - [ ] **Fine-tuning (Classification):** Use the *filtered* library (restrict negatives to positive bounds).
-    - [ ] **Implementation:** Modify `SpectralLightningDataModule.prepare_data()` to conditionally apply `apply_bounds_filter` based on `mol_annotation`.
-    - [ ] **Caching:** Ensure LMDB cache keys (fingerprints) include all relevant parameters:
-        - [ ] Source files, splitting method, random seed.
-        - [ ] `mol_annotation` type (fingerprint vs. class).
-        - [ ] `fingerprint_params` or `class_name` (e.g., "amphetamine", "cathinone").
-    - [ ] **Extensibility:** Add a field to `DataConfig` for `class_name` (default="amphetamine") to support future classes. Add corresponding logic in `mol_annotation.py`.
+- [x] **Data Filtering & Caching:**
+    - [x] **Logic:**
+        - [x] **Pre-training (Fingerprint):** Use the *full* spectral library (skip filtering).
+        - [x] **Fine-tuning (Classification):** Use the *filtered* library (restrict negatives to positive bounds).
+    - [x] **Implementation:** Modify `SpectralLightningDataModule.prepare_data()` to conditionally apply `apply_bounds_filter` based on `mol_annotation`.
+    - [x] **Caching:** Ensure LMDB cache keys (fingerprints) include all relevant parameters:
+        - [x] Source files, splitting method, random seed.
+        - [x] `mol_annotation` type (fingerprint vs. class).
+        - [x] `fingerprint_params` or `class_name` (e.g., "amphetamine", "cathinone").
+    - [x] **Extensibility:** Add a field to `DataConfig` for `class_name` (default="amphetamine") to support future classes. Add corresponding logic in `mol_annotation.py`.
 
 - [x] **Mass Sorting (Curriculum/Batching):**
     - [x] **Logic:** Isomers/similar compounds have similar masses. Sorting by mass keeps them in the same batch, which acts as a "hard positive" signal for contrastive learning.
@@ -47,7 +49,7 @@ The plan is designed to be modular. Future agents can implement specific section
 - [x] **Augmentation (Jitter):**
     - [x] **Logic:** Small noise to peak intensities makes the model robust.
     - [x] **Implementation:** Create a `SpectralAugmenter` class or function.
-    - [ ] Apply jitter to `batch.x[:, intensity_idx]` inside the LightningModule `training_step`, not in the dataloader (to keep LMDB static).
+    - [x] Apply jitter to `batch.x[:, intensity_idx]` inside the LightningModule `training_step`, not in the dataloader (to keep LMDB static).
 
 ## Phase 3: Stage 1 Implementation (Pre-training)
 **Goal:** Implement the training loop for fingerprint prediction and self-supervision.
@@ -74,38 +76,44 @@ The plan is designed to be modular. Future agents can implement specific section
     - [x] **Configuration:** Add weights for each loss term in `TrainingConfig` (e.g., `ssl_weight`, `fingerprint_weight`). If weight is 0, skip calculation.
 
 ## Phase 4: Stage 2 Implementation (Fine-tuning & Transfer)
-**Goal:** Refine the classification training to leverage pre-trained weights.
+**Goal:** Classification training that works both from scratch and with pre-trained encoder weights.
 
-- [ ] **Weight Loading Mechanism:**
-    - [ ] Update `TrainingConfig` to include `checkpoint_path` (str) and `load_weights_only` (bool) or `load_mode` (enum: "resume", "encoder_only", "from_scratch").
-    - [ ] Implement logic in `trainer.py` to load specific parts of the state dict when `load_mode="encoder_only"`.
-        - [ ] Load `encoder` weights from Stage 1 checkpoint.
-        - [ ] Ignore `fingerprint_head` / `projection_head`.
-        - [ ] Load into `SimpleGNNClassifier` (which has a compatible `encoder` submodule).
+**Requirement:** Stage 2 must function as a standalone training pipeline. It should work identically whether starting from random initialization or loading pre-trained encoder weights. The only difference is the initial encoder state—all other training logic, data filtering, and the classification head remain the same.
 
-- [ ] **Freezing Options:**
-    - [ ] Add `freeze_encoder` boolean to `TrainingConfig`.
-    - [ ] If `True`, set `requires_grad=False` on the encoder parameters in Stage 2.
+- [x] **Weight Loading Mechanism:**
+    - [x] Update `TrainingConfig` to include `checkpoint_path` (str) and `load_weights_only` (bool) or `load_mode` (enum: "resume", "encoder_only", "from_scratch").
+    - [x] **From Scratch (`load_mode="from_scratch"`):** Train the full model (encoder + classification head) from random initialization on formula-filtered data.
+    - [x] **From Pre-trained (`load_mode="encoder_only"`):**
+        - [x] Load only `encoder` weights from Stage 1 checkpoint (latent space representation only).
+        - [x] **Discard:** `fingerprint_head` and `projection_head` from Stage 1—these are task-specific and not used in classification.
+        - [x] **Initialize fresh:** Classification head is always initialized from scratch, never loaded from checkpoint.
+        - [x] Load compatible encoder weights into `SimpleGNNClassifier.encoder` submodule.
+
+- [x] **Freezing Options:**
+    - [x] Add `freeze_encoder` boolean to `TrainingConfig`.
+    - [x] If `True`, set `requires_grad=False` on the encoder parameters in Stage 2.
 
 ## Phase 5: Configuration & Orchestration
 **Goal:** Unify control via config files and enable multi-stage pipelines.
 
-- [ ] **Update `src/config.py`:**
+- [x] **Update `src/config.py`:**
     - [x] `TrainingConfig`: Add `stage` ("pretrain", "finetune"), `ssl_method`, `aug_prob`, `aug_noise_std`.
-    - [ ] `TrainingConfig`: Add `checkpoint_path`, `load_mode`.
-    - [ ] `DataConfig`: Ensure `fingerprint_bits` is exposed.
+    - [x] `TrainingConfig`: Add `checkpoint_path`, `load_mode`.
+    - [x] `DataConfig`: Ensure `fingerprint_bits` is exposed.
 
-- [ ] **Low-Level Trainer (`src/training/main.py` / `src/training/trainer.py`):**
-    - [ ] **Modularity:** Support running a specific stage defined by configs.
-    - [ ] **Switching:** Instantiate `Stage1LitModule` or `GNNLitModule` based on `stage`.
-    - [ ] **Checkpoints:** Handle `load_mode` logic (resume vs transfer).
+- [x] **Low-Level Trainer (`src/training/main.py` / `src/training/trainer.py`):**
+    - [x] **Modularity:** Support running a specific stage defined by configs.
+    - [x] **Switching:** Instantiate `Stage1LitModule` or `GNNLitModule` based on `stage`.
+    - [x] **Checkpoints:** Handle `load_mode` logic (resume vs transfer).
 
-- [ ] **High-Level Orchestrator (`src/run_pipeline.py`):**
-    - [ ] Python script to define and execute a sequence of stages.
-    - [ ] Example Flow:
-        1.  Stage 1: Pre-train on fingerprints (Barlow Twins).
+- [x] **High-Level Orchestrator (`src/run_pipeline.py`):**
+    - [x] Python script to define and execute a sequence of stages.
+    - [x] **Example Flow A (Full Pipeline with Pre-training):**
+        1.  Stage 1: Pre-train on fingerprints (Barlow Twins) using full spectral library.
         2.  Pass best checkpoint from Stage 1 to Stage 2.
-        3.  Stage 2: Fine-tune for classification using `load_mode="encoder_only"`.
+        3.  Stage 2: Fine-tune for classification using `load_mode="encoder_only"` on formula-filtered data.
+    - [x] **Example Flow B (Stage 2 Only - From Scratch):**
+        1.  Stage 2: Train classification model with `load_mode="from_scratch"` on formula-filtered data.
 
 ## Metrics Definition
 - **Stage 1:**
