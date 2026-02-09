@@ -5,7 +5,7 @@
   "optimizer": "adam",
   "batch_size": 128,
   "early_stop_patience": 10,
-  "false_negative_penalty_factor": 1.0,
+  "false_negative_penalty_factor": 1.5,
   "positive_threshold": 0.5,
   "fbeta_beta": 4.0,
   "use_ssl": false,

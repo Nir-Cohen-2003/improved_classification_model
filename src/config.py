@@ -1,9 +1,52 @@
 import json
 from pathlib import Path
 from dataclasses import dataclass, field, is_dataclass, fields as dataclass_fields
-from typing import Literal, Optional, List, TypeVar, Type
+from typing import Literal, Optional, List, TypeVar, Type, Any, Mapping
 
 from hrms_utils.rdkit import FingerprintParams
+
+
+def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
+    raw_params = dict(params)
+    try:
+        inst = FingerprintParams(**raw_params)
+    except TypeError as exc:
+        if "n_bits" in raw_params and "nBits" not in raw_params:
+            mapped_params = dict(raw_params)
+            mapped_params["nBits"] = mapped_params.pop("n_bits")
+            try:
+                inst = FingerprintParams(**mapped_params)
+            except TypeError as exc2:
+                raise TypeError(
+                    "Failed to construct FingerprintParams from config after mapping n_bits to nBits. "
+                    f"raw_keys={list(raw_params.keys())}, mapped_keys={list(mapped_params.keys())}, "
+                    f"error_raw={exc}, error_mapped={exc2}"
+                ) from exc2
+        else:
+            raise TypeError(
+                "Failed to construct FingerprintParams from config. "
+                f"raw_keys={list(raw_params.keys())}, error={exc}"
+            ) from exc
+
+    if not hasattr(inst, "n_bits") and hasattr(inst, "nBits"):
+        try:
+            setattr(inst, "n_bits", getattr(inst, "nBits"))
+        except Exception as exc:
+            raise TypeError(
+                "FingerprintParams missing n_bits attribute and aliasing from nBits failed. "
+                f"type={type(inst)}, nBits={getattr(inst, 'nBits', None)}, error={exc}"
+            ) from exc
+
+    if not hasattr(inst, "fingerprint_type") and hasattr(inst, "fp_type"):
+        try:
+            setattr(inst, "fingerprint_type", getattr(inst, "fp_type"))
+        except Exception as exc:
+            raise TypeError(
+                "FingerprintParams missing fingerprint_type attribute and aliasing from fp_type failed. "
+                f"type={type(inst)}, fp_type={getattr(inst, 'fp_type', None)}, error={exc}"
+            ) from exc
+
+    return inst
 
 
 @dataclass
@@ -24,13 +67,13 @@ class DataConfig:
     
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
-            self.fingerprint_params = FingerprintParams(**self.fingerprint_params)
+            self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
         if self.mol_annotation == "fingerprint":
             if self.fingerprint_params is None:
                 if self.fingerprint_bits is not None:
-                    self.fingerprint_params = FingerprintParams(n_bits=self.fingerprint_bits)
+                    self.fingerprint_params = _build_fingerprint_params({"n_bits": self.fingerprint_bits})
                 else:
-                    self.fingerprint_params = FingerprintParams()
+                    self.fingerprint_params = _build_fingerprint_params({})
             elif not isinstance(self.fingerprint_params, FingerprintParams):
                 raise ValueError(
                     "fingerprint_params must be a FingerprintParams instance or a dict when mol_annotation='fingerprint'"
