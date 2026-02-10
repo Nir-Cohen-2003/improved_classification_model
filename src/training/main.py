@@ -134,10 +134,12 @@ def main():
         training_cfg.ssl_start_epoch = args.ssl_start_epoch
     if args.fingerprint_weight is not None:
         training_cfg.fingerprint_weight = args.fingerprint_weight
-    if args.checkpoint_path is not None:
-        training_cfg.checkpoint_path = str(args.checkpoint_path)
     if args.load_mode is not None:
         training_cfg.load_mode = args.load_mode
+
+    # Only apply checkpoint_path from CLI if NOT resuming (resume uses config file path)
+    if args.checkpoint_path is not None and training_cfg.load_mode != "resume":
+        training_cfg.checkpoint_path = str(args.checkpoint_path)
 
     # trainer.train_from_configs expects model_cfg.formula_length to be set (it copies from data_cfg if missing),
     # but we still perform a basic validation and print any missing fields.

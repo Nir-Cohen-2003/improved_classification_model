@@ -1,0 +1,19 @@
+{
+  "stage": "finetune",
+  "epochs": 10,
+  "lr": 0.0001,
+  "optimizer": "adam",
+  "batch_size": 128,
+  "early_stop_patience": 10,
+  "false_negative_penalty_factor": 1.0,
+  "positive_threshold": 0.5,
+  "fbeta_beta": 4.0,
+  "use_ssl": false,
+  "freeze_encoder": false,
+  "load_mode": "finetuned_full",
+  "checkpoint_path": "logs/gnn_finetune/version_7/best_model.ckpt",
+  "use_focal_loss": true,
+  "start_focal_loss": 0,
+  "focal_gamma": 2.5,
+  "note": "Load full finetuned model (encoder + classifier) and continue training. Useful for fine-tuning on new data or continuing interrupted training. With freeze_encoder=true, only classifier is updated."
+}

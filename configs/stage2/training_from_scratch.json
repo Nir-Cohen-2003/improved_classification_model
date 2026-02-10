@@ -11,5 +11,8 @@
   "use_ssl": false,
   "ssl_weight": 0.0,
   "freeze_encoder": false,
-  "load_mode": "from_scratch"
+  "load_mode": "from_scratch",
+  "use_focal_loss": true,
+  "start_focal_loss": 25,
+  "focal_gamma": 2.0
 }

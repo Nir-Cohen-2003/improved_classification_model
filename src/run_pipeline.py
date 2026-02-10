@@ -39,11 +39,13 @@ def run_stage(
     training_cfg = load_config_from_json(training_config_path, TrainingConfig)
 
     # Apply Overrides
-    if checkpoint_path:
-        training_cfg.checkpoint_path = checkpoint_path
     if load_mode is not None:
         training_cfg.load_mode = load_mode
-        
+
+    # Only apply checkpoint_path from CLI if NOT resuming (resume uses config file path)
+    if checkpoint_path and training_cfg.load_mode != "resume":
+        training_cfg.checkpoint_path = checkpoint_path
+
     if override_training_args:
         for k, v in override_training_args.items():
             if hasattr(training_cfg, k):

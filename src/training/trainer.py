@@ -24,6 +24,70 @@ from dataclasses import asdict
 import torchmetrics as tm
 import polars as polars
 
+class FocalLoss(nn.Module):
+    """
+    Focal Loss for hard example mining with per-sample focusing.
+    
+    This implementation focuses on samples where the model is confident but wrong
+    (hard negatives/positives), helping to reduce false positives while maintaining recall.
+    
+    The loss applies (1 - p_max)^gamma weighting to each sample based on the
+    maximum predicted probability, down-weighting easy examples and focusing on hard ones.
+    """
+    def __init__(self, alpha: torch.Tensor | None = None, gamma: float = 2.0, reduction: str = "mean"):
+        super().__init__()
+        self.gamma = gamma
+        self.reduction = reduction
+        if alpha is not None:
+            self.register_buffer("alpha", alpha.float())
+        else:
+            self.alpha = None
+    
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """
+        Compute focal loss with per-sample hard example mining.
+        
+        Args:
+            logits: [batch_size, num_classes] raw model outputs
+            targets: [batch_size] class indices or [batch_size, num_classes] one-hot
+        
+        Returns:
+            Scalar loss value
+        """
+        # Convert targets to class indices if one-hot encoded
+        if targets.dim() > 1 and targets.size(1) > 1:
+            targets = targets.argmax(dim=1)
+        else:
+            targets = targets.view(-1).long()
+        
+        # Compute log probabilities for numerical stability
+        log_probs = torch.log_softmax(logits, dim=1)
+        probs = torch.exp(log_probs)
+        
+        # Get probabilities of true classes
+        batch_size = logits.size(0)
+        p_t = probs[torch.arange(batch_size), targets]
+        log_p_t = log_probs[torch.arange(batch_size), targets]
+        
+        # Per-sample focal weight: (1 - p_t)^gamma
+        # This down-weights easy examples (high p_t) and focuses on hard ones (low p_t)
+        focal_weight = torch.pow(1.0 - p_t, self.gamma)
+        
+        # Apply class weights (alpha) if provided for false negative penalty
+        if self.alpha is not None:
+            alpha_t = self.alpha[targets]
+            focal_loss = -alpha_t * focal_weight * log_p_t
+        else:
+            focal_loss = -focal_weight * log_p_t
+        
+        if self.reduction == "mean":
+            return focal_loss.mean()
+        elif self.reduction == "sum":
+            return focal_loss.sum()
+        else:
+            return focal_loss
+
+
 class GNNLitModule(pl.LightningModule):
     def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32):
         super().__init__()
@@ -40,6 +104,10 @@ class GNNLitModule(pl.LightningModule):
         self.loss_fn = None  # lazy init in forward/step to ensure device-correct weights
         # use provided/defined batch size for logging to avoid ambiguous inference warnings
         self.batch_size = int(batch_size)
+
+        # Focal loss gamma scheduling
+        self.current_gamma = 0.0
+        self._using_focal_loss = False
 
         # Binary metrics over the derived task: positive = any class except the last (negative index).
         # We accumulate states across steps and compute once per epoch to ensure correct epoch metrics.
@@ -85,14 +153,51 @@ class GNNLitModule(pl.LightningModule):
 
     def _get_loss(self):
         if self.loss_fn is None:
-            if self.class_weight is not None:
-                self.loss_fn = nn.CrossEntropyLoss(weight=self.class_weight)
+            cfg = self.training_config
+            if cfg.use_focal_loss and cfg.stage == "finetune":
+                # Use focal loss with dynamic gamma
+                self.loss_fn = FocalLoss(
+                    alpha=self.class_weight,
+                    gamma=self.current_gamma,
+                    reduction="mean"
+                )
+                self._using_focal_loss = True
+                print(f"[GNNLitModule] Using FocalLoss (hard example mining) with gamma={self.current_gamma:.4f}")
             else:
-                self.loss_fn = nn.CrossEntropyLoss()
+                # Standard cross-entropy loss
+                if self.class_weight is not None:
+                    self.loss_fn = nn.CrossEntropyLoss(weight=self.class_weight)
+                else:
+                    self.loss_fn = nn.CrossEntropyLoss()
+                self._using_focal_loss = False
+        elif self._using_focal_loss:
+            # Update gamma in existing focal loss if gamma changed
+            self.loss_fn.gamma = self.current_gamma
         return self.loss_fn
 
     def forward(self, batch):
         return self.model(batch)
+
+    def on_save_checkpoint(self, checkpoint):
+        # Exclude loss_fn from checkpoint since it's lazily initialized
+        # This prevents mismatch errors when resuming with different loss configs
+        state_dict = checkpoint.get("state_dict", {})
+        loss_fn_keys = [k for k in state_dict.keys() if k.startswith("loss_fn.")]
+        for key in loss_fn_keys:
+            del state_dict[key]
+
+    def on_load_checkpoint(self, checkpoint):
+        # Handle mismatched loss_fn keys when resuming training with different loss configurations
+        # loss_fn is lazily initialized, so we can safely remove any loss_fn keys from state_dict
+        # and reset loss_fn to None so it gets re-created with the correct type on first use
+        state_dict = checkpoint.get("state_dict", {})
+        loss_fn_keys = [k for k in state_dict.keys() if k.startswith("loss_fn.")]
+        if loss_fn_keys:
+            print(f"[GNNLitModule] Removing mismatched loss_fn keys from checkpoint: {loss_fn_keys}")
+            for key in loss_fn_keys:
+                del state_dict[key]
+        # Reset loss_fn to force lazy re-initialization with current config
+        self.loss_fn = None
 
     def _update_metrics(self, split: str, logits: torch.Tensor, y: torch.Tensor):
         """
@@ -125,6 +230,33 @@ class GNNLitModule(pl.LightningModule):
         m["specificity"].update(probs_pos, y_bin)
         m["f1"].update(probs_pos, y_bin)
         m["fbeta"].update(probs_pos, y_bin)
+
+    def on_train_epoch_start(self):
+        """Update focal loss gamma at the start of each training epoch."""
+        cfg = self.training_config
+        if cfg.use_focal_loss and cfg.stage == "finetune":
+            start_epoch = cfg.start_focal_loss
+            target_gamma = cfg.focal_gamma
+            total_epochs = cfg.epochs
+            current_epoch = self.current_epoch
+
+            if current_epoch < start_epoch:
+                # Before start epoch: gamma = 0 (standard cross-entropy)
+                self.current_gamma = 0.0
+            elif current_epoch >= total_epochs - 1:
+                # At or after last epoch: use full gamma
+                self.current_gamma = target_gamma
+            else:
+                # Linear ramp from 0 to target_gamma
+                # Epochs remaining after start: (total_epochs - 1) - start_epoch
+                epochs_in_ramp = (total_epochs - 1) - start_epoch
+                if epochs_in_ramp <= 0:
+                    self.current_gamma = target_gamma
+                else:
+                    progress = (current_epoch - start_epoch) / epochs_in_ramp
+                    self.current_gamma = target_gamma * min(1.0, progress)
+
+            self.log("train/focal_gamma", self.current_gamma, on_step=False, on_epoch=True, prog_bar=False)
 
     def training_step(self, batch, batch_idx):
         logits = self(batch)
@@ -446,7 +578,7 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     Load weights into the model based on the mode.
     """
     print(f"[load_weights] Loading weights from {checkpoint_path} with mode='{mode}'")
-    
+
     # Load checkpoint
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     state_dict = checkpoint.get("state_dict")
@@ -455,28 +587,28 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
             "Checkpoint does not contain 'state_dict'; cannot load weights. "
             f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
         )
-    
+
     # Adjust state_dict keys (remove 'model.' prefix if it exists, as we are loading into the model directly, not LitModule)
     # Actually, GNNLitModule has self.model, Stage1LitModule has self.model.
     # If checkpoint comes from GNNLitModule/Stage1LitModule, keys start with "model.".
     # We are loading into the inner model (SimpleGNNClassifier or SpectralFingerprintRegressor).
-    
+
     new_state_dict = {}
     for k, v in state_dict.items():
         if k.startswith("model."):
             new_state_dict[k.replace("model.", "")] = v
         else:
             new_state_dict[k] = v
-            
+
     if mode == "strict":
         model.load_state_dict(new_state_dict, strict=True)
         print("[load_weights] Strict load successful.")
-        
+
     elif mode == "encoder_only":
-        # Load only encoder weights
+        # Load only encoder weights from a pretraining checkpoint
         # Assumption: both source and target models have an 'encoder' attribute (SpectralEncoder)
         encoder_dict = {k: v for k, v in new_state_dict.items() if k.startswith("encoder.")}
-        
+
         if not encoder_dict:
             raise ValueError(
                 "No 'encoder.' keys found in checkpoint for encoder_only load; "
@@ -485,11 +617,37 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
 
         missing, unexpected = model.load_state_dict(encoder_dict, strict=False)
         print(
-            f"[load_weights] Encoder load complete. Missing keys: {len(missing)}, "
+            f"[load_weights] Encoder load complete (from pretrain). Missing keys: {len(missing)}, "
             f"Unexpected keys: {len(unexpected)}"
         )
         # We expect missing keys (heads)
-        
+
+    elif mode == "finetuned_encoder":
+        # Load only encoder weights from a finetuned model (Stage 2 checkpoint)
+        encoder_dict = {k: v for k, v in new_state_dict.items() if k.startswith("encoder.")}
+
+        if not encoder_dict:
+            raise ValueError(
+                "No 'encoder.' keys found in finetuned checkpoint for finetuned_encoder load; "
+                f"checkpoint_path={checkpoint_path}"
+            )
+
+        missing, unexpected = model.load_state_dict(encoder_dict, strict=False)
+        print(
+            f"[load_weights] Encoder load complete (from finetuned model). Missing keys: {len(missing)}, "
+            f"Unexpected keys: {len(unexpected)}"
+        )
+        # We expect missing keys (the classifier head from the new model)
+
+    elif mode == "finetuned_full":
+        # Load full model (encoder + classifier) from a finetuned checkpoint
+        # This loads everything and allows fine-tuning from a previous finetuned state
+        missing, unexpected = model.load_state_dict(new_state_dict, strict=False)
+        print(
+            f"[load_weights] Full model load complete (from finetuned model). Missing keys: {len(missing)}, "
+            f"Unexpected keys: {len(unexpected)}"
+        )
+
     else:
         # Resume handled by Trainer.fit(ckpt_path=...) usually, but if we want to load weights manually:
         model.load_state_dict(new_state_dict, strict=False)
@@ -555,15 +713,23 @@ def train_from_configs(
             fingerprint_dim=fp_dim,
             projection_dim=model_cfg.projection_dim
         )
-        
-        # Load weights if requested
-        if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume" and training_cfg.checkpoint_path:
-            load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
-        elif training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
-            raise ValueError(
-                "load_mode requires checkpoint_path but none was provided. "
-                f"load_mode={training_cfg.load_mode}, checkpoint_path={training_cfg.checkpoint_path}"
-            )
+
+        # Load weights if requested (for Stage 1 pretraining)
+        if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
+            if not training_cfg.checkpoint_path:
+                raise ValueError(
+                    f"load_mode='{training_cfg.load_mode}' requires checkpoint_path but none was provided. "
+                    f"checkpoint_path={training_cfg.checkpoint_path}"
+                )
+            # For Stage 1, only encoder loading makes sense (to initialize encoder from previous pretraining)
+            if training_cfg.load_mode in ["encoder_only", "strict"]:
+                load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+            else:
+                raise ValueError(
+                    f"load_mode='{training_cfg.load_mode}' is not supported for Stage 1 (pretrain). "
+                    f"Stage 1 only supports: 'from_scratch', 'resume', 'encoder_only', 'strict'. "
+                    f"Use 'encoder_only' to load encoder weights from a previous pretraining checkpoint."
+                )
 
         lit = Stage1LitModule(
             model_config=model_cfg,
@@ -592,22 +758,35 @@ def train_from_configs(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe
         )
-        
-        # Load weights if requested
-        if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume" and training_cfg.checkpoint_path:
-            load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
-        elif training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
-            raise ValueError(
-                "load_mode requires checkpoint_path but none was provided. "
-                f"load_mode={training_cfg.load_mode}, checkpoint_path={training_cfg.checkpoint_path}"
-            )
+
+        # Load weights if requested (for Stage 2 finetuning)
+        if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
+            if not training_cfg.checkpoint_path:
+                raise ValueError(
+                    f"load_mode='{training_cfg.load_mode}' requires checkpoint_path but none was provided. "
+                    f"checkpoint_path={training_cfg.checkpoint_path}"
+                )
+            # Stage 2 supports all non-resume load modes:
+            # - encoder_only: Load encoder from Stage 1 pretrain checkpoint
+            # - strict: Load full model strictly from compatible checkpoint
+            # - finetuned_encoder: Load encoder from another Stage 2 finetuned model
+            # - finetuned_full: Load full model from another Stage 2 finetuned model
+            valid_stage2_modes = ["encoder_only", "strict", "finetuned_encoder", "finetuned_full"]
+            if training_cfg.load_mode in valid_stage2_modes:
+                load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+            else:
+                raise ValueError(
+                    f"load_mode='{training_cfg.load_mode}' is not supported for Stage 2 (finetune). "
+                    f"Stage 2 supports: {valid_stage2_modes}."
+                )
              
         # Validate and apply encoder freezing
         if training_cfg.freeze_encoder:
-            if training_cfg.load_mode == "from_scratch":
+            allowed_modes = ["encoder_only", "strict", "finetuned_encoder", "finetuned_full"]
+            if training_cfg.load_mode not in allowed_modes:
                 raise ValueError(
-                    f"Invalid configuration: freeze_encoder=True is not allowed when load_mode='from_scratch'. "
-                    f"The encoder can only be frozen when loading from a checkpoint (load_mode='encoder_only' or 'strict'). "
+                    f"Invalid configuration: freeze_encoder=True requires loading from a checkpoint. "
+                    f"Allowed load_modes: {allowed_modes}. "
                     f"Current configuration: load_mode={training_cfg.load_mode}, freeze_encoder={training_cfg.freeze_encoder}"
                 )
             print("[train_from_configs] Freezing encoder parameters.")
@@ -663,8 +842,19 @@ def train_from_configs(
     epoch_metrics_cb = EpochMetricsLogger()
     final_metrics_cb = FinalMetricsWriter()
 
+    # Handle Resume logic - when resuming, we load weights but start fresh training
+    # based on current config only (epoch 0, gamma scheduling from scratch, etc.)
+    ckpt_path = None
+    max_epochs = training_cfg.epochs
+    if training_cfg.load_mode == "resume" and training_cfg.checkpoint_path:
+        # Load only model weights, not training state (optimizer, epoch counter, etc.)
+        # This ensures we start completely fresh based on current config
+        load_weights(lit.model, training_cfg.checkpoint_path, mode="finetuned_full")
+        print(f"[train_from_configs] Loaded weights from {training_cfg.checkpoint_path}")
+        print(f"[train_from_configs] Starting fresh training for {training_cfg.epochs} epochs based on current config")
+
     trainer = pl.Trainer(
-        max_epochs=training_cfg.epochs,
+        max_epochs=max_epochs,
         accelerator="auto",
         devices="auto",
         callbacks=[ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb],
@@ -672,12 +862,6 @@ def train_from_configs(
         log_every_n_steps=10,
         enable_progress_bar=True,
     )
-
-    # Handle Resume logic
-    ckpt_path = None
-    if training_cfg.load_mode == "resume" and training_cfg.checkpoint_path:
-        ckpt_path = training_cfg.checkpoint_path
-        print(f"[train_from_configs] Resuming training from {ckpt_path}")
 
     trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path)
 
