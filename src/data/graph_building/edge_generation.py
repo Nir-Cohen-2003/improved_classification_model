@@ -173,7 +173,7 @@ def _get_edges_undirected_tree_numba(spectrum: np.ndarray, formula_length: int =
                 result_array[current_idx] = j
                 result_array[current_idx + 1] = i
                 current_idx += 2
-                result_array[current_idx:current_idx + formula_length] = diff
+                result_array[current_idx:current_idx + formula_length] = -diff
                 current_idx += formula_length
 
     return result_array[:current_idx]

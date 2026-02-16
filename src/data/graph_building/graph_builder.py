@@ -2,7 +2,7 @@ import math
 import os
 from concurrent.futures import ProcessPoolExecutor
 from time import time
-from typing import List
+from typing import List, cast
 
 import numpy as np
 import polars as pl
@@ -361,7 +361,7 @@ def get_graphs(
     dbe_lists = data["spectrum_DBE"].to_list()
     ion_modes = data["Ion_mode"].to_list()
 
-    num_peaks = data["num_clean_peaks"].to_numpy()
+    num_peaks = data["num_clean_peaks"].to_numpy().astype(np.int64)
     energies = data["Collision_energy_NCE"].to_numpy()
     masses = data["precursor_mass"].to_numpy()
     spectrum_ids = data["spectrum_id"].to_numpy()
@@ -406,7 +406,15 @@ def get_graphs(
         raise ValueError(f"Unknown graph_type: {graph_type}")
 
     # Compute edge counts and offsets for vectorized processing
-    # Each edge array in edges_list is flat; compute how many edges per spectrum
+    # Each edge array in edges_list is flat; validate divisibility before computing counts
+    for idx, edges in enumerate(edges_list):
+        if edges.shape[0] % per_edge_len != 0:
+            raise ValueError(
+                f"Spectrum index {idx} (spectrum_id={spectrum_ids[idx]}): "
+                f"edge array length {edges.shape[0]} is not divisible by per_edge_len={per_edge_len} "
+                f"(graph_type='{graph_type}', formula_length={formula_length}). "
+                f"This indicates corrupted edge data for this spectrum."
+            )
     edges_per_spectrum = np.array([edges.shape[0] // per_edge_len for edges in edges_list], dtype=np.int64)
     edge_offsets = np.concatenate([[0], np.cumsum(edges_per_spectrum)])
     
@@ -512,7 +520,12 @@ def get_graphs(
     
     # Combine all chunks into single concatenated arrays with global offsets
     all_nodes = np.concatenate([r['nodes'] for r in chunk_results])
-    all_edge_index = np.concatenate([r['edge_index'] for r in chunk_results], axis=1)
+    adjusted_edge_indices = []
+    edge_node_offset_base = 0
+    for r in chunk_results:
+        adjusted_edge_indices.append(r['edge_index'] + edge_node_offset_base)
+        edge_node_offset_base = edge_node_offset_base + r['node_offsets'][-1]
+    all_edge_index = np.concatenate(adjusted_edge_indices, axis=1)
     all_edge_attr = np.concatenate([r['edge_attr'] for r in chunk_results]) if chunk_results[0]['edge_attr'] is not None else None
     
     # Build per-spectrum global offsets from chunk offsets
@@ -546,6 +559,17 @@ def get_graphs(
         all_mol_labels = np.concatenate([r['mol_labels'] for r in chunk_results])
         all_mol_annotations = [ann for r in chunk_results for ann in r['mol_annotations']]
     
+    if all_spectrum_ids is None:
+        raise RuntimeError("Spectrum IDs missing while building graphs.")
+    if not inference and (all_mol_annotations is None or all_mol_labels is None):
+        raise RuntimeError(
+            f"Missing training labels while building graphs. "
+            f"mol_annotations={type(all_mol_annotations)}, mol_labels={type(all_mol_labels)}"
+        )
+    if not inference:
+        all_mol_annotations = cast(List[np.ndarray], all_mol_annotations)
+        all_mol_labels = cast(np.ndarray, all_mol_labels)
+
     graphs: List[Data] = []
     for i in range(num_spectra):
         # Get slice boundaries using per-spectrum global offsets
@@ -554,8 +578,14 @@ def get_graphs(
         
         # Slice arrays for this spectrum
         x = torch.from_numpy(all_nodes[n_start:n_end])
-        edge_index = torch.from_numpy(all_edge_index[:, e_start:e_end])
+        edge_index = torch.from_numpy(all_edge_index[:, e_start:e_end] - n_start)
         
+        if edge_index.numel() > 0 and edge_index.max().item() >= x.shape[0]:
+            raise ValueError(
+                f"Graph {i} (spectrum_id={all_spectrum_ids[i]}): edge_index max={edge_index.max().item()} "
+                f"but num_nodes={x.shape[0]}. This indicates an offset mismatch in graph construction."
+            )
+
         if all_edge_attr is not None:
             edge_attr = torch.from_numpy(all_edge_attr[e_start:e_end])
         else:

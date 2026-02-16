@@ -239,7 +239,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
             df = df.rename(
                 {
-                    "molecular_formula_array": "Formula_array",
+                    "precursor_formula_array": "Formula_array",
                     "precursor_mz": "precursor_mass",
                     "cleaned_normalized_intensity": "clean_spectrum_intensity",
                     "cleaned_fragment_formulas": "clean_spectrum_formula_array",

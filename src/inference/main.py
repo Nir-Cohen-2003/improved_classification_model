@@ -1,19 +1,20 @@
-from hrms_utils.formula_annotation import annotate_chromatogram_with_formulas
-from hrms_utils.interfaces import get_chromatogram
+import argparse
+import json
+from pathlib import Path
+from typing import ChainMap, Optional
+
+import numpy as np
 import polars as pl
 import torch
-import numpy as np
+from hrms_utils.formats import annotate_chromatogram_with_formulas, get_chromatogram
 from torch_geometric.loader import DataLoader as PyGDataLoader
-from pathlib import Path
-import json
-from typing import Optional
-import argparse
 
-from ..model.simple_gnn import SimpleGNNClassifier
 from ..config import DataConfig, ModelConfig, TrainingConfig
-from ..data.data_preprocessing import prepare_chromatogram, apply_bounds_filter
+from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.graph_building.graph_builder import get_graphs
+from ..model.simple_gnn import SimpleGNNClassifier
 from .fragmentation_rules import fragments_like_amphetamine
+
 
 def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Path:
     """
@@ -28,11 +29,15 @@ def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Pa
     if preferred:
         p = ckpt_dir / preferred
         if not p.exists():
-            raise FileNotFoundError(f"Specified checkpoint '{preferred}' not found in {ckpt_dir}")
+            raise FileNotFoundError(
+                f"Specified checkpoint '{preferred}' not found in {ckpt_dir}"
+            )
         return p
     best = ckpt_dir / "best_model.ckpt"
     if not best.exists():
-        raise FileNotFoundError(f"best_model.ckpt not found in {ckpt_dir}. Training must produce this file.")
+        raise FileNotFoundError(
+            f"best_model.ckpt not found in {ckpt_dir}. Training must produce this file."
+        )
     return best
 
 
@@ -66,9 +71,15 @@ def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
     if "state_dict" not in raw:
         raise RuntimeError(f"Checkpoint {ckpt_path} missing 'state_dict'.")
     state_dict = raw["state_dict"]
-    model_state = {k.removeprefix("model."): v for k, v in state_dict.items() if k.startswith("model.")}
+    model_state = {
+        k.removeprefix("model."): v
+        for k, v in state_dict.items()
+        if k.startswith("model.")
+    }
     if not model_state:
-        raise RuntimeError("No model.* keys found in checkpoint; cannot load model weights.")
+        raise RuntimeError(
+            "No model.* keys found in checkpoint; cannot load model weights."
+        )
     return model_state
 
 
@@ -77,7 +88,7 @@ def run_inference(
     checkpoint_dir: str | Path,
     batch_size: int = 256,
     checkpoint_name: str | None = None,
-) -> pl.DataFrame:
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
     Load model, configs, and bounds from checkpoint_dir and run inference.
 
@@ -95,39 +106,45 @@ def run_inference(
 
     data_cfg, model_cfg, training_cfg = _load_configs(checkpoint_dir)
     bounds = _load_bounds(checkpoint_dir)
-    
+
     chromatogram = get_chromatogram(chromatogram_path).filter(
         pl.col("msms_m/z").is_not_null()
     )
-    chromatogram = annotate_chromatogram_with_formulas(
-        chromatogram=chromatogram
-        )
+    # now, the GNN expect charged formulas (ions).
+    print(chromatogram)
+    chromatogram = annotate_chromatogram_with_formulas(chromatogram=chromatogram)
+    chromatogram = chromatogram.with_row_index(offset=1, name="spectrum_id")
+    chromatogram_all = chromatogram.clone()
     print(chromatogram.schema)
-    chromatogram = chromatogram.rename(
-        {
-            "Precursor_mz_MSDIAL": "precursor_mass",
-            "decomposed_formulas": "Formula_array",
-            "cleaned_spectrum_formulas": "clean_spectrum_formula_array",
-            "cleaned_msms_intensity": "clean_spectrum_intensity",
-        }
-    ).with_columns(
-        num_clean_peaks=pl.col("clean_spectrum_formula_array").list.len(),
-        Collision_energy_NCE=pl.lit(35.0),
-        Ion_mode=pl.lit("P")
-    ).filter(
-        pl.col("num_clean_peaks") > 0
-    ).with_row_index(offset=1, name="spectrum_id")
+    chromatogram = (
+        chromatogram.rename(
+            {
+                "Precursor_mz_MSDIAL": "precursor_mass",
+                "precursor_formula": "Formula_array",
+                "cleaned_spectrum_formulas": "clean_spectrum_formula_array",
+                "cleaned_msms_intensity": "clean_spectrum_intensity",
+            }
+        )
+        .with_columns(
+            num_clean_peaks=pl.col("clean_spectrum_formula_array").list.len(),
+            Collision_energy_NCE=pl.lit(35.0),
+            Ion_mode=pl.lit("P"),
+        )
+        .filter(pl.col("num_clean_peaks") > 0)
+    )
 
-
-    
     chromatogram = prepare_chromatogram(chromatogram)
     chromatogram = apply_bounds_filter(chromatogram, bounds)
+    chromatogram_filtered = chromatogram.clone()
+    # Recalculate num_clean_peaks AFTER all filtering to ensure consistency
+    chromatogram = chromatogram.with_columns(
+        num_clean_peaks=pl.col("clean_spectrum_formula_array").list.len()
+    )
 
     # this is the heuristic route - yes it needs the cleaning.
     heuristic_results = fragments_like_amphetamine(chromatogram)
     # this is the AI route
     graphs = get_graphs(chromatogram, data_cfg, inference=True)
-
 
     ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -145,7 +162,9 @@ def run_inference(
     missing, unexpected = model.load_state_dict(model_state, strict=True)
     if missing or unexpected:
         # strict=True should already raise, but guard to be explicit if API changes.
-        raise RuntimeError(f"State dict mismatch. Missing: {missing}, Unexpected: {unexpected}")
+        raise RuntimeError(
+            f"State dict mismatch. Missing: {missing}, Unexpected: {unexpected}"
+        )
     model.to(device)
     model.eval()
 
@@ -174,22 +193,39 @@ def run_inference(
     )
 
     results = results.join(other=chromatogram, on="spectrum_id", how="left")
-    return results, heuristic_results
+    return results, heuristic_results, chromatogram_all, chromatogram_filtered
 
 
 def _parse_args():
-    p = argparse.ArgumentParser(description="Run GNN inference for amphetamine scoring.")
-    p.add_argument("--checkpoint-dir", required=True, help="Directory containing best_model.ckpt and configs_used.json")
-    p.add_argument("--input", required=True, help="Input chromatogram file (MSDIAL format).")
-    p.add_argument("--output", required=False, default="inference_results.parquet", help="Output parquet file for predictions.")
+    p = argparse.ArgumentParser(
+        description="Run GNN inference for amphetamine scoring."
+    )
+    p.add_argument(
+        "--checkpoint-dir",
+        required=True,
+        help="Directory containing best_model.ckpt and configs_used.json",
+    )
+    p.add_argument(
+        "--input", required=True, help="Input chromatogram file (MSDIAL format)."
+    )
+    p.add_argument(
+        "--output",
+        required=False,
+        default="inference_results",
+        help="Output base filename for predictions (suffixes will be added).",
+    )
     p.add_argument("--batch-size", type=int, default=256, help="Inference batch size.")
-    p.add_argument("--checkpoint-name", default=None, help="Explicit checkpoint filename (overrides best_model.ckpt).")
+    p.add_argument(
+        "--checkpoint-name",
+        default=None,
+        help="Explicit checkpoint filename (overrides best_model.ckpt).",
+    )
     return p.parse_args()
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    results, heuristic_results = run_inference(
+    results, heuristic_results, chromatogram_all, chromatogram_filtered = run_inference(
         chromatogram_path=args.input,
         checkpoint_dir=args.checkpoint_dir,
         batch_size=args.batch_size,
@@ -200,3 +236,8 @@ if __name__ == "__main__":
     results.write_excel(args.output + ".xlsx")
     heuristic_results.write_parquet(args.output + "_heuristic.parquet")
     heuristic_results.write_excel(args.output + "_heuristic.xlsx")
+
+    chromatogram_all.write_parquet(args.output + "_all_peaks.parquet")
+    chromatogram_all.write_excel(args.output + "_all_peaks.xlsx")
+    chromatogram_filtered.write_parquet(args.output + "_filtered_peaks.parquet")
+    chromatogram_filtered.write_excel(args.output + "_filtered_peaks.xlsx")

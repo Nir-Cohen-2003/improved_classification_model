@@ -51,9 +51,8 @@ def _fragments_like_amphetamine_single(Formula_array, fragment_formulas) -> bool
       - Only return True when the rule is satisfied by at least one fragment.
 
     Assumptions:
-      - Formula_array is length 6.
-      - fragment_formulas is shape (num_fragms, 6).
-      - Element order: index 0 = C (carbon), index 2 = N (nitrogen).
+      - Formula_array is the reduced 7-element array: [H, C, N, O, P, S, Halogen_sum]
+      - Element order: H=0, C=1, N=2.
     """
     Formula_array = np.asarray(Formula_array).ravel()
     fragment_formulas = np.asarray(fragment_formulas)
@@ -63,18 +62,18 @@ def _fragments_like_amphetamine_single(Formula_array, fragment_formulas) -> bool
     if fragment_formulas.shape[0] == 0:
         return False
 
-    # Element indices (documented above): C at 0, N at 2
-    C_idx = 0
+    # Element indices (H=0, C=1, N=2)
+    C_idx = 1
     N_idx = 2
 
-    # Use broadcasting: result shape (num_fragms, 6)
+    # Use broadcasting: result shape (num_fragms, 7)
     neutral_losses = Formula_array - fragment_formulas
 
     # Build masks for the rule components
     frag_has_C_gt5 = fragment_formulas[:, C_idx] > 5
     frag_has_N_ge1 = fragment_formulas[:, N_idx] >= 1
     loss_has_C_ge2 = neutral_losses[:, C_idx] >= 2
-    loss_has_no_N = neutral_losses[:, N_idx] == 1
+    loss_has_no_N = neutral_losses[:, N_idx] == 0
 
     candidates = frag_has_C_gt5 & frag_has_N_ge1 & loss_has_C_ge2 & loss_has_no_N
 

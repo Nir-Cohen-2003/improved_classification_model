@@ -12,6 +12,7 @@ cuda = "12.8"
 
 [tasks]
 check = "pyrefly check ./src"
+test-graphs = "PYTHONPATH=. python tests/test_graph_correctness.py"
 # file = "python "
 data = "python -m src.data.main"
 train = {cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
@@ -21,6 +22,17 @@ cmd = "python -m src.training.main --spectral-library data/processed_data/combin
 
 [tasks.train-stage2-from-scratch]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --stage finetune --load-mode from_scratch"
+
+# Transfer learning: Load encoder from Stage 1 pretrain checkpoint, train new classifier head
+[tasks.train-stage2-from-checkpoint]
+cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_checkpoint.json --stage finetune"
+
+# Resume training: Load full model state (weights + optimizer + epoch) from a checkpoint
+[tasks.train-stage2-resume]
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
+]
+cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_continue_finetuned.json --stage finetune --checkpoint-path {{ checkpoint_path }} --load-mode resume"
 
 [tasks.tune-stage1]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --tuning-config configs/stage1/tuning.json"
@@ -34,11 +46,12 @@ cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
 args = [
-  { "arg" = "version", "default" = "107" },
-  { "arg" = "input_path", "default" = "/home/analytit_admin/Data/raw_data/meth/250120_04amph.txt" },
+  { "arg" = "checkpoint", "default" = "gnn_finetune/version_20" },
+  # { "arg" = "version", "default" = "7" },
+  { "arg" = "input_path", "default" = "/home/analytit_admin/Data/raw_data/iibr_data/methamphetamine_in_plasma/250120_04amph.txt" },
   { "arg" = "output_path", "default" = "inference_results" },
 ]
-cmd = "python -m src.inference.main --checkpoint-dir logs/gnn_run/version_{{ version }} --input {{ input_path }} --output {{ output_path }}"
+cmd = "python -m src.inference.main --checkpoint-dir logs/{{checkpoint}} --input {{ input_path }} --output {{ output_path }}"
 
 [dependencies]
 python = "3.12.*"
