@@ -8,5 +8,7 @@
   "pooling": "TopK",
   "formula_length": 7,
   "graph_type": "all_to_all",
-  "dropout": 0
+  "dropout": 0,
+  "pooling_transformer_heads": 4,
+  "pooling_transformer_dim_feedforward": 32
 }

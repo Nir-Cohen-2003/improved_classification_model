@@ -66,6 +66,8 @@ def build_objective(dm: SpectralLightningDataModule,
             node_featurizer_type = base_model_cfg.node_featurizer_type
             edge_featurizer_type = base_model_cfg.edge_featurizer_type
             transformer_heads = base_model_cfg.transformer_heads
+            pooling_transformer_heads = base_model_cfg.pooling_transformer_heads
+            pooling_transformer_dim_feedforward = base_model_cfg.pooling_transformer_dim_feedforward
         else:
             # When training from scratch, encoder architecture IS tunable
             hidden_dim = trial.suggest_categorical("hidden_dim", list(tuning_cfg.hidden_dim_choices))
@@ -89,12 +91,21 @@ def build_objective(dm: SpectralLightningDataModule,
                     list(tuning_cfg.transformer_heads_choices)
                 )
             else:
-                # If we have other conv types, we should ensure transformer_heads is not being set/tuned 
-                # or just use default. The requirement says: "validate that those are explicitly given only when 
-                # the only conv tyep is trasnformer".
-                # If conv_type_choices is ONLY ["Transformer"], then it's always explicitly given.
-                # If there are other choices, and we picked one, we don't suggest it.
                 transformer_heads = base_model_cfg.transformer_heads
+
+            # Sample pooling transformer parameters
+            if pooling == "Transformer":
+                pooling_transformer_heads = trial.suggest_categorical(
+                    "pooling_transformer_heads",
+                    list(tuning_cfg.pooling_transformer_heads_choices)
+                )
+                pooling_transformer_dim_feedforward = trial.suggest_categorical(
+                    "pooling_transformer_dim_feedforward",
+                    list(tuning_cfg.pooling_transformer_dim_feedforward_choices)
+                )
+            else:
+                pooling_transformer_heads = base_model_cfg.pooling_transformer_heads
+                pooling_transformer_dim_feedforward = base_model_cfg.pooling_transformer_dim_feedforward
 
         # Clone configs
         data_cfg = DataConfig(**base_data_cfg.__dict__)
@@ -108,7 +119,9 @@ def build_objective(dm: SpectralLightningDataModule,
             formula_length=data_cfg.formula_length,
             graph_type=data_cfg.graph_type,
             dropout=dropout,
-            transformer_heads=transformer_heads if conv_type == "Transformer" else base_model_cfg.transformer_heads
+            transformer_heads=transformer_heads,
+            pooling_transformer_heads=pooling_transformer_heads if not loading_from_checkpoint else base_model_cfg.pooling_transformer_heads,
+            pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward if not loading_from_checkpoint else base_model_cfg.pooling_transformer_dim_feedforward
         )
         # Validate load_mode is one of the allowed values
         if load_mode is not None and load_mode not in ("from_scratch", "resume", "encoder_only", "strict"):
@@ -244,6 +257,8 @@ def build_objective(dm: SpectralLightningDataModule,
                 "node_featurizer_type": node_featurizer_type,
                 "edge_featurizer_type": edge_featurizer_type,
                 "transformer_heads": transformer_heads,
+                "pooling_transformer_heads": pooling_transformer_heads,
+                "pooling_transformer_dim_feedforward": pooling_transformer_dim_feedforward,
             })
         
         checkpoint_path_str = str(trial_ckpt_cb.best_model_path) if trial_ckpt_cb.best_model_path else None
@@ -308,6 +323,8 @@ def run_test_evaluation(
         graph_type=data_cfg.graph_type,
         dropout=best_params.get("dropout", base_model_cfg.dropout),
         transformer_heads=best_params.get("transformer_heads", base_model_cfg.transformer_heads),
+        pooling_transformer_heads=best_params.get("pooling_transformer_heads", base_model_cfg.pooling_transformer_heads),
+        pooling_transformer_dim_feedforward=best_params.get("pooling_transformer_dim_feedforward", base_model_cfg.pooling_transformer_dim_feedforward),
     )
     
     training_cfg = TrainingConfig(

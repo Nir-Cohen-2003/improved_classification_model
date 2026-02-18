@@ -4,10 +4,13 @@
   "conv_type": "Transformer",
   "transformer_heads": 16,
   "transformer_concat_heads": true,
-  "hidden_dim": 4,
+  "hidden_dim": 8,
   "depth": 2,
+  "projection_dim": 128,
   "head_num_layers": 2,
   "head_use_layer_norm": true,
-  "pooling": "TopK",
+  "pooling": "Transformer",
+  "pooling_transformer_heads": 16,
+  "pooling_transformer_dim_feedforward": 8,
   "dropout": 0.1
 }

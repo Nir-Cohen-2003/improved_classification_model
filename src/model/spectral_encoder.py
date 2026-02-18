@@ -1,21 +1,24 @@
 import torch
-from torch import Tensor
 import torch.nn as nn
 import torch.nn.functional as F
 import torch_geometric.nn as gnn
+from torch import Tensor
 from torch_geometric.data import Batch, Data
-from .featurizers import get_graph_featurizer, NORM_VEC_FORMULA_ELEMENTS, MAX_DBE_VAL
+
 from ..config import ModelConfig
+from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurizer
+from .GTConv import GTConv
+
 
 class TransformerPool(nn.Module):
-    def __init__(self, in_channels, num_heads=4, dim_feedforward=128, dropout_rate=0.1):
+    def __init__(self, in_channels, num_heads, dim_feedforward, dropout_rate):
         super().__init__()
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=in_channels,
             nhead=num_heads,
             dim_feedforward=dim_feedforward,
             dropout=dropout_rate,
-            batch_first=True
+            batch_first=True,
         )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=1)
 
@@ -24,8 +27,11 @@ class TransformerPool(nn.Module):
         x = x.unsqueeze(0)
         x = self.encoder(x, mask=attn_mask)
         x = x.squeeze(0)
-        is_first = torch.cat([torch.tensor([True], device=x.device), batch[1:] != batch[:-1]])
+        is_first = torch.cat(
+            [torch.tensor([True], device=x.device), batch[1:] != batch[:-1]]
+        )
         return x[is_first]
+
 
 class SAGPool(nn.Module):
     def __init__(self, in_channels, ratio=0.5):
@@ -34,8 +40,11 @@ class SAGPool(nn.Module):
 
     def forward(self, x, edge_index, batch, edge_attr=None):
         # pass edge_attr into the pool in the correct argument position
-        x, edge_index, edge_attr, batch, _, _ = self.pool(x, edge_index, edge_attr, batch)
+        x, edge_index, edge_attr, batch, _, _ = self.pool(
+            x, edge_index, edge_attr, batch
+        )
         return gnn.global_mean_pool(x, batch)
+
 
 class TopKPool(nn.Module):
     def __init__(self, in_channels, ratio=0.5):
@@ -44,21 +53,26 @@ class TopKPool(nn.Module):
 
     def forward(self, x, edge_index, batch, edge_attr=None):
         # pass edge_attr into the pool in the correct argument position
-        x, edge_index, edge_attr, batch, _, _ = self.pool(x, edge_index, edge_attr, batch)
+        x, edge_index, edge_attr, batch, _, _ = self.pool(
+            x, edge_index, edge_attr, batch
+        )
         return gnn.global_mean_pool(x, batch)
+
 
 class SpectralEncoder(nn.Module):
     def __init__(
-        self, 
-        config: ModelConfig, 
-        norm_vec_formula_elements: torch.Tensor, 
-        max_dbe_val: torch.Tensor
+        self,
+        config: ModelConfig,
+        norm_vec_formula_elements: torch.Tensor,
+        max_dbe_val: torch.Tensor,
     ):
         super().__init__()
         formula_length = config.formula_length
 
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
-            norm_vec_formula_elements = torch.tensor(norm_vec_formula_elements, dtype=torch.float32)
+            norm_vec_formula_elements = torch.tensor(
+                norm_vec_formula_elements, dtype=torch.float32
+            )
         norm_vec_formula_elements = norm_vec_formula_elements[:formula_length].float()
 
         if not isinstance(max_dbe_val, torch.Tensor):
@@ -72,7 +86,7 @@ class SpectralEncoder(nn.Module):
             formula_length=formula_length,
             norm_vec_formula_elements=norm_vec_formula_elements,
             max_dbe_val=max_dbe_val,
-            include_dbe=True
+            include_dbe=True,
         )
 
         # Determine passthrough node dims (intensity, energy, ion_mode one-hot, etc.)
@@ -88,7 +102,9 @@ class SpectralEncoder(nn.Module):
         # Edge featurizer (formula only) unless all_to_all
         if config.graph_type == "undirected_tree":
             self.edge_has_direction = False
-            edge_formula_len = config.edge_feature_dim  # equals formula_length per config
+            edge_formula_len = (
+                config.edge_feature_dim
+            )  # equals formula_length per config
         elif config.graph_type == "anti_directed_tree":
             self.edge_has_direction = True
             # edge_feature_dim = direction(1) + formula_length
@@ -101,18 +117,26 @@ class SpectralEncoder(nn.Module):
             self.edge_featurizer = None
             edge_feature_dim = 0
         else:
-            self.edge_featurizer = get_graph_featurizer(
-                featurizer_type=config.edge_featurizer_type,
-                formula_length=edge_formula_len,
-                norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_len],
-                max_dbe_val=max_dbe_val,
-                include_dbe=False
-            ) if edge_formula_len > 0 and config.edge_featurizer_type != "none" else get_graph_featurizer(
-                featurizer_type="none",
-                formula_length=edge_formula_len,
-                norm_vec_formula_elements=norm_vec_formula_elements[:edge_formula_len],
-                max_dbe_val=max_dbe_val,
-                include_dbe=False
+            self.edge_featurizer = (
+                get_graph_featurizer(
+                    featurizer_type=config.edge_featurizer_type,
+                    formula_length=edge_formula_len,
+                    norm_vec_formula_elements=norm_vec_formula_elements[
+                        :edge_formula_len
+                    ],
+                    max_dbe_val=max_dbe_val,
+                    include_dbe=False,
+                )
+                if edge_formula_len > 0 and config.edge_featurizer_type != "none"
+                else get_graph_featurizer(
+                    featurizer_type="none",
+                    formula_length=edge_formula_len,
+                    norm_vec_formula_elements=norm_vec_formula_elements[
+                        :edge_formula_len
+                    ],
+                    max_dbe_val=max_dbe_val,
+                    include_dbe=False,
+                )
             )
             core_dim = self.edge_featurizer.get_output_dim()
             dir_dim = 2 if self.edge_has_direction else 0
@@ -124,45 +148,68 @@ class SpectralEncoder(nn.Module):
         convs = []
         layer_out_dims = []  # Track output dimension of each layer
         current_in_dim = node_feature_dim
-        
+
         for i in range(config.depth):
             if config.conv_type == "GCN":
                 convs.append(gnn.GCNConv(current_in_dim, config.hidden_dim))
                 out_dim = config.hidden_dim
             elif config.conv_type == "GAT":
-                convs.append(gnn.GATConv(current_in_dim, config.hidden_dim,
-                                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None))
+                convs.append(
+                    gnn.GATConv(
+                        current_in_dim,
+                        config.hidden_dim,
+                        edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
+                    )
+                )
                 out_dim = config.hidden_dim
             elif config.conv_type == "GIN":
                 nn_seq = nn.Sequential(
                     nn.Linear(current_in_dim, config.hidden_dim),
                     nn.ReLU(),
-                    nn.Linear(config.hidden_dim, config.hidden_dim)
+                    nn.Linear(config.hidden_dim, config.hidden_dim),
                 )
                 convs.append(gnn.GINConv(nn_seq))
                 out_dim = config.hidden_dim
             elif config.conv_type == "Transformer":
                 heads = config.transformer_heads
                 concat = config.transformer_concat_heads
-                convs.append(gnn.TransformerConv(
-                    current_in_dim, 
-                    config.hidden_dim,  # Each head has this many features
-                    heads=heads, 
-                    dropout=config.dropout,
-                    edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
-                    concat=concat
-                ))
+                convs.append(
+                    gnn.TransformerConv(
+                        current_in_dim,
+                        config.hidden_dim,  # Each head has this many features
+                        heads=heads,
+                        dropout=config.transformer_dropout
+                        if config.transformer_dropout is not None
+                        else config.dropout,
+                        edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
+                        concat=concat,
+                    )
+                )
                 # Output dimension depends on concat setting
                 out_dim = config.hidden_dim * heads if concat else config.hidden_dim
             elif config.conv_type in ("GraphSAGE", "SAGE"):
                 convs.append(gnn.SAGEConv(current_in_dim, config.hidden_dim))
                 out_dim = config.hidden_dim
+            elif config.conv_type == "GTConv":
+                convs.append(
+                    GTConv(
+                        in_channels=current_in_dim,
+                        out_channels=config.hidden_dim,
+                        edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
+                        heads=config.gt_heads,
+                        gate=config.gt_gate,
+                        qkv_bias=config.gt_qkv_bias,
+                        dropout=config.gt_dropout if config.gt_dropout is not None else config.dropout,
+                        aggregators=config.gt_aggregators,
+                    )
+                )
+                out_dim = config.hidden_dim
             else:
                 raise ValueError(f"Unknown conv_type: {config.conv_type}")
-            
+
             layer_out_dims.append(out_dim)
             current_in_dim = out_dim  # Next layer's input is this layer's output
-            
+
         self.convs = nn.ModuleList(convs)
         # Create LayerNorms with correct dimensions for each layer
         self.norms = nn.ModuleList([nn.LayerNorm(dim) for dim in layer_out_dims])
@@ -174,58 +221,94 @@ class SpectralEncoder(nn.Module):
         elif config.pooling == "SAG":
             self.pool = SAGPool(final_dim)
         elif config.pooling == "Transformer":
-            self.pool = TransformerPool(final_dim)
+            # Transformer layer requires d_model (final_dim) to be divisible by nhead
+            if final_dim % config.pooling_transformer_heads != 0:
+                raise ValueError(
+                    f"TransformerPool error: final_dim ({final_dim}) must be divisible by "
+                    f"pooling_transformer_heads ({config.pooling_transformer_heads}). "
+                    f"Current final_dim is determined by hidden_dim={config.hidden_dim} "
+                    f"and transformer_concat_heads={config.transformer_concat_heads}. "
+                    f"Please adjust hidden_dim or pooling_transformer_heads in your config."
+                )
+            self.pool = TransformerPool(
+                in_channels=final_dim,
+                num_heads=config.pooling_transformer_heads,
+                dim_feedforward=config.pooling_transformer_dim_feedforward,
+                dropout_rate=config.pooling_transformer_dropout
+                if config.pooling_transformer_dropout is not None
+                else config.dropout,
+            )
         else:
             raise ValueError(f"Unknown pooling: {config.pooling}")
 
         self.dropout = nn.Dropout(config.dropout)
-        
+
         # Save output dimension for heads
         self.output_dim = final_dim
 
     def _one_hot_direction(self, dir_vals: torch.Tensor) -> torch.Tensor:
         # dir_vals shape (E,1) with +1/-1
-        indices = ((dir_vals.squeeze(-1) + 1) / 2).long().clamp(0,1)
+        indices = ((dir_vals.squeeze(-1) + 1) / 2).long().clamp(0, 1)
         return F.one_hot(indices, num_classes=2).float()
 
     def forward(self, batch: Data) -> torch.Tensor:
-        x_raw: Tensor = batch.x #type: ignore
-        edge_index: Tensor = batch.edge_index #type: ignore
-        batch_idx: Tensor = batch.batch #type: ignore
-        edge_attr_raw: Tensor | None = getattr(batch, "edge_attr", None) 
+        x_raw: Tensor = batch.x  # type: ignore
+        edge_index: Tensor = batch.edge_index  # type: ignore
+        batch_idx: Tensor = batch.batch  # type: ignore
+        edge_attr_raw: Tensor | None = getattr(batch, "edge_attr", None)
 
         # Node split
-        formula = x_raw[:, :self.node_featurizer.formula_length]
-        dbe = x_raw[:, self.node_featurizer.formula_length:self.node_featurizer.formula_length+1]
+        formula = x_raw[:, : self.node_featurizer.formula_length]
+        dbe = x_raw[
+            :,
+            self.node_featurizer.formula_length : self.node_featurizer.formula_length
+            + 1,
+        ]
         core_feats = torch.cat([formula, dbe], dim=1)
         core_emb = self.node_featurizer(core_feats)
-        passthrough = x_raw[:, self.node_featurizer.formula_length+1:]
+        passthrough = x_raw[:, self.node_featurizer.formula_length + 1 :]
         x = torch.cat([core_emb, passthrough], dim=1)
 
         if x.shape[1] != self.expected_input_dim:
-            raise RuntimeError(f"Node dim mismatch: got {x.shape[1]}, expected {self.expected_input_dim}")
+            raise RuntimeError(
+                f"Node dim mismatch: got {x.shape[1]}, expected {self.expected_input_dim}"
+            )
 
         # Edge features
-        if self.edge_featurizer is not None and edge_attr_raw is not None and edge_attr_raw.numel() > 0:
+        if (
+            self.edge_featurizer is not None
+            and edge_attr_raw is not None
+            and edge_attr_raw.numel() > 0
+        ):
             if self.edge_has_direction:
                 direction = edge_attr_raw[:, :1]
-                formula_e = edge_attr_raw[:, 1:1+self.edge_featurizer.formula_length]
+                formula_e = edge_attr_raw[
+                    :, 1 : 1 + self.edge_featurizer.formula_length
+                ]
                 dir_one_hot = self._one_hot_direction(direction).to(formula_e.device)
                 edge_core = self.edge_featurizer(formula_e)
                 edge_attr = torch.cat([dir_one_hot, edge_core], dim=1)
             else:
-                formula_e = edge_attr_raw[:, :self.edge_featurizer.formula_length]
+                formula_e = edge_attr_raw[:, : self.edge_featurizer.formula_length]
                 edge_attr = self.edge_featurizer(formula_e)
         else:
             edge_attr = None
 
         # GNN stack
         for conv, norm in zip(self.convs, self.norms):
-            if edge_attr is not None and isinstance(conv, (gnn.GATConv, gnn.TransformerConv)):
+            if edge_attr is not None and isinstance(
+                conv, (gnn.GATConv, gnn.TransformerConv)
+            ):
                 x = conv(x, edge_index, edge_attr=edge_attr)
+            elif isinstance(conv, GTConv):
+                res = conv(x, edge_index, edge_attr=edge_attr)
+                if isinstance(res, tuple):
+                    x, edge_attr = res
+                else:
+                    x = res
             else:
                 x = conv(x, edge_index)
-            
+
             x = norm(x)
             x = self.dropout(x)
 

@@ -106,7 +106,7 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    conv_type: Literal["GCN", "GAT", "GIN", "Transformer", "GraphSAGE"] = "GCN"
+    conv_type: Literal["GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv"] = "GCN"
     node_featurizer_type: Literal[
         "onehot",
         "learned",
@@ -145,6 +145,19 @@ class ModelConfig:
     transformer_concat_heads: bool = (
         False  # If True, output = hidden_dim * heads; if False, output = hidden_dim
     )
+    transformer_dropout: Optional[float] = None
+
+    # GTConv-specific configuration
+    gt_heads: int = 4
+    gt_gate: bool = True
+    gt_qkv_bias: bool = False
+    gt_dropout: Optional[float] = None
+    gt_aggregators: List[str] = field(default_factory=lambda: ["sum"])
+
+    # Transformer pooling configuration
+    pooling_transformer_heads: int = 4
+    pooling_transformer_dim_feedforward: int = 32
+    pooling_transformer_dropout: Optional[float] = None
 
     # MLP Head Configuration
     head_num_layers: int = 2  # Number of layers in the unfolding MLP head
@@ -265,6 +278,8 @@ class TuningConfig:
     
     # Transformer-specific tuning
     transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8, 16])
+    pooling_transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8])
+    pooling_transformer_dim_feedforward_choices: List[int] = field(default_factory=lambda: [32, 64])
 
     # Legacy field retained for backward compatibility (ignored if new ones provided)
     featurizer_type_choices: List[str] = field(default_factory=list)
