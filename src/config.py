@@ -262,6 +262,10 @@ class TuningConfig:
     # Updated: separate node / edge featurizer choices
     node_featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])
     edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
+    
+    # Transformer-specific tuning
+    transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8, 16])
+
     # Legacy field retained for backward compatibility (ignored if new ones provided)
     featurizer_type_choices: List[str] = field(default_factory=list)
 
