@@ -81,6 +81,8 @@ class DataConfig:
     )
     class_name: str = "amphetamine"  # Specific class to fine-tune on
     target_classes: Optional[List[str]] = None  # Classes to compute loss on when mol_annotation="all_classes"
+    per_class_elemental_bounds: Optional[dict[str, dict[str, Any]]] = None # Manually defined elemental bounds to override automatically generated ones
+    per_class_max_mass: Optional[dict[str, float]] = None # Maximum precursor mass per class (e.g., {"amphetamine": 300.0, "cathinone": 350.0})
     fingerprint_params: Optional[FingerprintParams] = None
     fingerprint_bits: Optional[int] = None
     sort_by_mass: bool = False
@@ -124,7 +126,7 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    conv_type: Literal["GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv"] = "GCN"
+    conv_type: Literal["GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv", "TGTConv"] = "GCN"
     node_featurizer_type: Literal[
         "onehot",
         "learned",
@@ -149,7 +151,7 @@ class ModelConfig:
     ] = "none"
     hidden_dim: int = 16
     depth: int = 2
-    pooling: Literal["TopK", "SAG", "Transformer", "GTPool"] = "TopK"
+    pooling: Literal["TopK", "SAG", "Transformer", "GTPool", "TGTPool"] = "TopK"
     formula_length: int = 7
     node_feature_dim: int = -1
     edge_feature_dim: int = -1
@@ -169,6 +171,12 @@ class ModelConfig:
     gt_qkv_bias: bool = False
     gt_aggregators: List[str] = field(default_factory=lambda: ["sum"])
     gt_pooling_aggregators: List[str] = field(default_factory=lambda: ["sum"])
+
+    # TGTConv-specific configuration
+    tgt_gate: bool = True
+    tgt_bias: bool = True
+    tgt_qkv_bias: bool = False
+    tgt_pair_hidden_dim: int = 64
 
     # Transformer pooling configuration
     pooling_transformer_heads: int = 4
@@ -213,6 +221,7 @@ class TrainingConfig:
     false_negative_penalty_factor: float = 1.0
     positive_threshold: float = 0.5
     early_stop_patience: int = 5
+    min_delta: float = 0.0
     batch_size: int = 256
 
     # Stage 2 / Fine-tuning specific (classification metrics)
@@ -226,6 +235,7 @@ class TrainingConfig:
     ssl_weight: float = 1.0
     ssl_start_epoch: int = 0
     fingerprint_weight: float = 1.0
+    fingerprint_loss_type: Literal["bce", "tanimoto", "cosine"] = "bce"
     aug_prob: float = 0.5
     aug_noise_std: float = 0.05
     freeze_encoder: bool = False
@@ -290,6 +300,11 @@ class TuningConfig:
     batch_size_choices: List[int] = field(default_factory=lambda: [256])
     false_neg_penalty_min: float = 0.5
     false_neg_penalty_max: float = 5.0
+
+    # TGT specific choices
+    tgt_gate_choices: List[bool] = field(default_factory=lambda: [True, False])
+    tgt_bias_choices: List[bool] = field(default_factory=lambda: [True, False])
+    tgt_pair_hidden_dim_choices: List[int] = field(default_factory=lambda: [32, 64])
 
     # Updated: separate node / edge featurizer choices
     node_featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])

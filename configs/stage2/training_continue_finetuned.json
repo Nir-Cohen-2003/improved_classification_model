@@ -5,6 +5,7 @@
   "optimizer": "adam",
   "batch_size": 128,
   "early_stop_patience": 10,
+  "min_delta": 0,
   "false_negative_penalty_factor": 1.0,
   "positive_threshold": 0.5,
   "fbeta_beta": 4.0,

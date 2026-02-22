@@ -9,6 +9,33 @@ from ..config import TrainingConfig, ModelConfig, DataConfig
 from ..model.stage1_model import SpectralFingerprintRegressor
 from ..data.augmentation import SpectralAugmenter
 
+class CosineLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        probs = torch.sigmoid(logits)
+        cos_sim = F.cosine_similarity(probs, targets.float(), dim=1)
+        return (1.0 - cos_sim).mean()
+
+class TanimotoLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        # Expected logits, convert to probabilities
+        probs = torch.sigmoid(logits)
+        
+        # Tanimoto Similarity (Continuous)
+        dot_prod = (probs * targets).sum(dim=1)
+        a_sq = (probs * probs).sum(dim=1)
+        b_sq = (targets * targets).sum(dim=1)
+        
+        denom = a_sq + b_sq - dot_prod
+        tanimoto = dot_prod / (denom + 1e-6)
+        
+        return (1.0 - tanimoto).mean()
+
 class BarlowTwinsLoss(nn.Module):
     def __init__(self, lambda_coeff: float = 0.005):
         super().__init__()
@@ -189,7 +216,13 @@ class Stage1LitModule(L.LightningModule):
         # Using MSE or BCEWithLogits. If fingerprints are bits, BCEWithLogits is good.
         # If fingerprints are counts or similar, MSE.
         # RDKit fingerprints are usually bit vectors.
-        self.fp_criterion = nn.BCEWithLogitsLoss() 
+        loss_type = getattr(training_config, 'fingerprint_loss_type', 'bce')
+        if loss_type == 'tanimoto':
+            self.fp_criterion = TanimotoLoss()
+        elif loss_type == 'cosine':
+            self.fp_criterion = CosineLoss()
+        else:
+            self.fp_criterion = nn.BCEWithLogitsLoss() 
 
     def configure_optimizers(self):
         optimizer_cls = getattr(torch.optim, self.training_config.optimizer.capitalize())

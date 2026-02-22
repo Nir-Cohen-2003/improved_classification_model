@@ -77,38 +77,49 @@ def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
 
 def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
     """
-    Filters an inference dataframe based on pre-calculated formula and DBE bounds.
+    Filters an inference dataframe based on pre-calculated formula, DBE, and mass bounds.
     If multiple top-level bounds are given (from 'all_classes'), it keeps the union.
     """
     if "global" in bounds:
         min_formula, max_formula = bounds["global"].get("min_formula"), bounds["global"].get("max_formula")
         min_dbe, max_dbe = bounds["global"].get("min_dbe"), bounds["global"].get("max_dbe")
+        max_mass = bounds["global"].get("max_mass")
         
         if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
             print("[WARNING] Invalid global bounds provided for inference; skipping filter.")
             return df
             
         initial_rows = df.height
-        filtered_df = df.filter(
+        cond = (
             pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_formula, max_formula), return_dtype=pl.Boolean) &
             pl.col("DBE").is_between(min_dbe, max_dbe)
         )
+        if max_mass is not None:
+            cond = cond & (pl.col("precursor_mass") <= max_mass)
+        
+        filtered_df = df.filter(cond)
         print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
         return filtered_df
         
     else:
-        # Union across all valid classes
         initial_rows = df.height
         is_valid = None
         
         for class_name, cbounds in bounds.items():
             min_f, max_f = cbounds.get("min_formula"), cbounds.get("max_formula")
             min_d, max_d = cbounds.get("min_dbe"), cbounds.get("max_dbe")
+            max_m = cbounds.get("max_mass")
             
             if any(b is None for b in [min_f, max_f, min_d, max_d]):
                 continue
                 
-            cond = pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean) & pl.col("DBE").is_between(min_d, max_d)
+            cond = (
+                pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean) &
+                pl.col("DBE").is_between(min_d, max_d)
+            )
+            if max_m is not None:
+                cond = cond & (pl.col("precursor_mass") <= max_m)
+            
             if is_valid is None:
                 is_valid = cond
             else:

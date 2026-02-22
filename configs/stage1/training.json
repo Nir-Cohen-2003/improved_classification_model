@@ -3,6 +3,7 @@
   "epochs": 100,
   "lr": 0.001,
   "optimizer": "adam",
+  "fingerprint_loss_type": "cosine",
   "ssl_method": "contrastive",
   "ssl_weight": 1.0,
   "fingerprint_weight": 1.0,
@@ -10,6 +11,7 @@
   "batch_size": 64,
   "aug_noise_std": 0.05,
   "early_stop_patience": 10,
+  "min_delta": 0,
   "use_ssl": false,
   "positive_mode": "both"
 }

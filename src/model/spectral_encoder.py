@@ -8,6 +8,7 @@ from torch_geometric.data import Batch, Data
 from ..config import ModelConfig
 from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurizer
 from .GTConv import GTConv
+from .TGTConv import TGTConv
 
 
 class TransformerPool(nn.Module):
@@ -88,6 +89,42 @@ class GTPool(nn.Module):
 
     def forward(self, x, edge_index, batch, edge_attr=None):
         x = self.gt_conv(x, edge_index, edge_attr=edge_attr)
+        if isinstance(x, tuple):
+            x = x[0]
+        return gnn.global_mean_pool(x, batch)
+
+
+class TGTPool(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        num_heads,
+        dropout_rate,
+        gate,
+        bias,
+        qkv_bias,
+        ffn_expansion,
+        concat: bool = False,
+        tgt_pair_hidden_dim: int = 64,
+    ):
+        super().__init__()
+        self.tgt_conv = TGTConv(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            edge_dim=None,  # Pooling usually doesn't have edge features unless specified
+            heads=num_heads,
+            gate=gate,
+            bias=bias,
+            qkv_bias=qkv_bias,
+            dropout=dropout_rate,
+            ffn_expansion=ffn_expansion,
+            concat=concat,
+            tgt_pair_hidden_dim=tgt_pair_hidden_dim,
+        )
+
+    def forward(self, x, edge_index, batch, edge_attr=None):
+        x = self.tgt_conv(x, edge_index, edge_attr=edge_attr, batch=batch)
         if isinstance(x, tuple):
             x = x[0]
         return gnn.global_mean_pool(x, batch)
@@ -240,6 +277,23 @@ class SpectralEncoder(nn.Module):
                     )
                 )
                 out_dim = config.hidden_dim * config.gnn_heads if config.gnn_concat_heads else config.hidden_dim
+            elif config.conv_type == "TGTConv":
+                convs.append(
+                    TGTConv(
+                        in_channels=current_in_dim,
+                        out_channels=config.hidden_dim,
+                        edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
+                        heads=config.gnn_heads,
+                        gate=config.tgt_gate,
+                        bias=config.tgt_bias,
+                        qkv_bias=config.tgt_qkv_bias,
+                        dropout=config.gnn_dropout if config.gnn_dropout is not None else config.dropout,
+                        ffn_expansion=config.gnn_ffn_expansion,
+                        concat=config.gnn_concat_heads,
+                        tgt_pair_hidden_dim=config.tgt_pair_hidden_dim,
+                    )
+                )
+                out_dim = config.hidden_dim * config.gnn_heads if config.gnn_concat_heads else config.hidden_dim
             else:
                 raise ValueError(f"Unknown conv_type: {config.conv_type}")
 
@@ -293,6 +347,29 @@ class SpectralEncoder(nn.Module):
                 ffn_expansion=config.pooling_gt_ffn_expansion,
                 aggregators=config.gt_pooling_aggregators,
                 concat=config.pooling_gt_concat_heads,
+            )
+            if config.pooling_gt_concat_heads:
+                final_dim = final_dim * config.pooling_transformer_heads
+        elif config.pooling == "TGTPool":
+            if final_dim % config.pooling_transformer_heads != 0:
+                raise ValueError(
+                    f"TGTPool error: final_dim ({final_dim}) must be divisible by "
+                    f"pooling_transformer_heads ({config.pooling_transformer_heads}). "
+                    f"Please adjust hidden_dim or pooling_transformer_heads in your config."
+                )
+            self.pool = TGTPool(
+                in_channels=final_dim,
+                out_channels=final_dim,
+                num_heads=config.pooling_transformer_heads,
+                dropout_rate=config.pooling_transformer_dropout
+                if config.pooling_transformer_dropout is not None
+                else config.dropout,
+                gate=config.tgt_gate,
+                bias=config.tgt_bias,
+                qkv_bias=config.tgt_qkv_bias,
+                ffn_expansion=config.pooling_gt_ffn_expansion,
+                concat=config.pooling_gt_concat_heads,
+                tgt_pair_hidden_dim=config.tgt_pair_hidden_dim,
             )
             if config.pooling_gt_concat_heads:
                 final_dim = final_dim * config.pooling_transformer_heads
@@ -360,6 +437,12 @@ class SpectralEncoder(nn.Module):
                 x = conv(x, edge_index, edge_attr=edge_attr)
             elif isinstance(conv, GTConv):
                 res = conv(x, edge_index, edge_attr=edge_attr)
+                if isinstance(res, tuple):
+                    x, edge_attr = res
+                else:
+                    x = res
+            elif isinstance(conv, TGTConv):
+                res = conv(x, edge_index, edge_attr=edge_attr, batch=batch_idx)
                 if isinstance(res, tuple):
                     x, edge_attr = res
                 else:

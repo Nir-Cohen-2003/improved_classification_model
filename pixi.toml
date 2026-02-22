@@ -11,6 +11,7 @@ preview = ["pixi-build"]
 cuda = "12.8"
 
 [tasks]
+test_drug_classes = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet"
 check = "pyrefly check ./src"
 test-graphs = "PYTHONPATH=. python tests/test_graph_correctness.py"
 # file = "python "

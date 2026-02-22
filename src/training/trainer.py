@@ -929,7 +929,7 @@ def train_from_configs(
         monitor=monitor_metric,
         patience=training_cfg.early_stop_patience,
         mode=monitor_mode,
-        min_delta=0.001,
+        min_delta=training_cfg.min_delta,
         verbose=True
     )
     epoch_metrics_cb = EpochMetricsLogger()

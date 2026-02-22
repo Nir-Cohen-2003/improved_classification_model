@@ -333,6 +333,10 @@ def get_graphs(
         present_columns = data.collect_schema().names()
     else:
         present_columns = data.columns
+
+    if not inference and "possible_targets" in present_columns:
+        required_columns.append("possible_targets")
+
     missing_columns = [col for col in required_columns if col not in present_columns]
     if missing_columns:
         raise ValueError(f"Missing required columns in dataframe: {missing_columns}")
@@ -368,9 +372,13 @@ def get_graphs(
 
     mol_annotations = None
     mol_labels = None
+    all_possible_targets = None
     if not inference:
         mol_annotations = data["mol_annotation"].to_list()
         mol_labels = data["mol_label"].to_numpy()
+        
+        if "possible_targets" in data.columns:
+            all_possible_targets = [np.array(pt, dtype=np.float32).reshape(1, -1) for pt in data["possible_targets"].to_list()]
     end_extraction = time()
 
     # ------------------------------------------------------------------

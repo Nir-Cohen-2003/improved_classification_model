@@ -800,6 +800,28 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     bounds[top_level] = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
 
         bounds_path = self.lmdb_dir / "bounds_meta.json"
+        
+        # Override with manually defined bounds if any
+        if getattr(self.data_config, "per_class_elemental_bounds", None):
+            for class_name, custom_bounds in self.data_config.per_class_elemental_bounds.items():
+                if class_name in bounds:
+                    print(f"[SpectralLightningDataModule] Overriding bounds for '{class_name}' with custom values.")
+                    bounds[class_name].update(custom_bounds)
+                else:
+                    print(f"[SpectralLightningDataModule] Adding custom bounds for '{class_name}'.")
+                    bounds[class_name] = custom_bounds
+
+        # Add per-class max_mass to bounds
+        per_class_max_mass = getattr(self.data_config, "per_class_max_mass", None)
+        if per_class_max_mass:
+            for class_name, max_mass in per_class_max_mass.items():
+                if class_name in bounds:
+                    bounds[class_name]["max_mass"] = max_mass
+                    print(f"[SpectralLightningDataModule] Adding max_mass={max_mass} to bounds for '{class_name}'.")
+                else:
+                    bounds[class_name] = {"max_mass": max_mass}
+                    print(f"[SpectralLightningDataModule] Creating bounds entry for '{class_name}' with max_mass={max_mass}.")
+
         with open(bounds_path, "w") as f:
             json.dump(bounds, f, indent=2)
         elapsed = perf_counter() - t0
@@ -823,6 +845,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             max_formula = glob_bounds.get("max_formula")
             min_dbe = glob_bounds.get("min_dbe")
             max_dbe = glob_bounds.get("max_dbe")
+            max_mass = glob_bounds.get("max_mass")
             
             if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
                 df = df.with_columns(pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))).alias("possible_targets"))
@@ -833,6 +856,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 lambda arr: np.all(arr >= min_formula) and np.all(arr <= max_formula),
                 return_dtype=pl.Boolean,
             ) & pl.col("DBE").is_between(min_dbe, max_dbe)
+            
+            if max_mass is not None:
+                is_in_bounds = is_in_bounds & (pl.col("precursor_mass") <= max_mass)
             
             filtered_df = df.filter(is_pos | is_in_bounds)
             
@@ -847,7 +873,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             return filtered_df
             
         elif self.data_config.mol_annotation == "all_classes":
-            def get_possible_targets(arr, dbe):
+            def get_possible_targets(arr, dbe, mass):
                 pt = [0.0] * len(FLAT_CLASSES)
                 for i, class_name in enumerate(FLAT_CLASSES):
                     top_level = CLASS_TO_TOPLEVEL.get(class_name)
@@ -859,13 +885,19 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         max_f = cbounds["max_formula"]
                         min_d = cbounds["min_dbe"]
                         max_d = cbounds["max_dbe"]
-                        if np.all(arr >= min_f) and np.all(arr <= max_f) and min_d <= dbe <= max_d:
+                        max_m = cbounds.get("max_mass")
+                        
+                        in_formula_bounds = np.all(arr >= min_f) and np.all(arr <= max_f)
+                        in_dbe_bounds = min_d <= dbe <= max_d
+                        in_mass_bounds = max_m is None or mass <= max_m
+                        
+                        if in_formula_bounds and in_dbe_bounds and in_mass_bounds:
                             pt[i] = 1.0
                 return pt
 
             df = df.with_columns(
-                pl.struct(["Formula_array", "DBE"]).map_batches(
-                    lambda x: pl.Series([get_possible_targets(row["Formula_array"], row["DBE"]) for row in x]),
+                pl.struct(["Formula_array", "DBE", "precursor_mass"]).map_batches(
+                    lambda x: pl.Series([get_possible_targets(row["Formula_array"], row["DBE"], row["precursor_mass"]) for row in x]),
                     return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
                     is_elementwise=True
                 )

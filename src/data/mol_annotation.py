@@ -32,7 +32,42 @@ NESTED_PATTERNS = {
     "phenethylamine": {
         "general": "[NH,NH2][CH2;R0][CH2;R0]c1ccccc1",
     },
+    "lysergamide": {
+        "general": "CN(C)C(=O)[CH]1[CH2]N([CH]2[CH2]c3c[n]c4c3c(ccc4)C2=C1)[C;H2+]",
+    },
+    "phenmetrazine": {
+        "common": "C1COC([H])(C([H,CH3,CH2CH3])N1)c2ccccc2",
+        "phenmetrazol_like": "C1COC([OH])(C([H,CH3,CH2CH3])N1)c2ccccc2",
+    },
+    "piprazine": {
+        "benzyl": "[CH2](N2[CH2][CH2]N[CH2][CH2]2)c1ccccc1",
+        "phenyl": "c1ccccc1N2[CH2][CH2]N[CH2][CH2]2",
+        "benzoyl": "C(=O)(N2[CH2][CH2]N[CH2][CH2]2)c1ccccc1",
+    },
+    "phenidate": {
+        "common": "COC(=O)[CH](c1ccccc1)[CH]1[CH2][CH2][CH2][CH2][NH]1",
+        "piparadol_like": "[OH,H]C(c1ccccc1)(c2ccccc2)[CH1]3[NH][CH2][CH2,CH2CH2][CH2]3",
+    },
+    "phencyclidine": {"general": "c1ccccc1C2(CCCCC2)N"},
+    "orphine": {
+        "common": "CC(c1ccccc1)N2CCC(CC2)N3c4ccccc4NC3=O",
+        "spirorphine": "CC(c1ccccc1)N2CCC3(CC2)C(=O)NCN3c4ccccc4",
+    },
+    "nitazene": {"general": "CCN([H,C])[CH2][CH2]N1c2ccccc2N=C1[CH,CH2]c3ccccc3"},
+    "fentanyl": {
+        "common": "CC(N(c1ccccc1)[CH]2CCN([CH2,CH][CH2,CH](c3ccccc3))CC2)=O",
+        "all_tails": "CC(N(c1ccccc1)[CH]2CCN([CH2,CH][CH2,CH])CC2)=O",
+        "car_oct_remi": "CC(N(c1ccccc1)C([C])2CCN([CH2,CH][CH2,CH])CC2)=O",
+        "benzyl": "CC(N(c1ccccc1)C2CCN([CH2,CH](c3ccccc3))CC2)=O",
+    },
+    "cannabinoid": {
+        "classical": "CCCCCc1cc(c2c(c1)OC([CH]3[CH]2C=C(CC3)C)(C)C)",
+        "non_classical": "CCCCCc1ccc(c(c1)O)[CH]2CCC[CH](C2)O",
+        "aminoalkylindole": "CCCn3cc(cc3)C(=O)c1cccc2ccccc12",
+    },
+    # "benzodiazepine": {"imidazo": "", "1,5": "", "2,3": "", "thein": "", "oxa": ""},
 }
+
 
 def get_all_classes_patterns():
     flat_classes = []
@@ -40,11 +75,14 @@ def get_all_classes_patterns():
     patterns_flat = {}
     for top_level, subclasses in NESTED_PATTERNS.items():
         for subclass, smarts in subclasses.items():
-            flat_name = top_level if subclass == "general" else f"{top_level}_{subclass}"
+            flat_name = (
+                top_level if subclass == "general" else f"{top_level}_{subclass}"
+            )
             flat_classes.append(flat_name)
             class_to_toplevel[flat_name] = top_level
             patterns_flat[flat_name] = smarts
     return flat_classes, class_to_toplevel, patterns_flat
+
 
 FLAT_CLASSES, CLASS_TO_TOPLEVEL, PATTERNS_FLAT = get_all_classes_patterns()
 
@@ -167,7 +205,9 @@ def is_all_classes_polars(
 
     flattened = list(chain(*batch_results))
     n_classes = len(FLAT_CLASSES)
-    return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(n_classes,)))
+    return pl.Series(
+        values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(n_classes,))
+    )
 
 
 def _is_all_classes_batch(args) -> List[List[float]]:
@@ -187,12 +227,13 @@ def _is_all_classes_batch(args) -> List[List[float]]:
             if mol is None:
                 results.append([0.0] * n_classes)
                 continue
-            
+
             res = [1.0 if mol.HasSubstructMatch(p) else 0.0 for p in mol_patterns]
             results.append(res)
         except Exception:
             results.append([0.0] * n_classes)
     return results
+
 
 def _get_fingerprint_batch(args) -> List[List[int]]:
     """

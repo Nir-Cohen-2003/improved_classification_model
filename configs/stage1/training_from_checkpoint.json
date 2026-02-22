@@ -10,6 +10,7 @@
   "batch_size": 96,
   "aug_noise_std": 0.05,
   "early_stop_patience": 10,
+  "min_delta": 0,
   "use_ssl": false,
   "positive_mode": "both",
   "load_mode": "encoder_only",
