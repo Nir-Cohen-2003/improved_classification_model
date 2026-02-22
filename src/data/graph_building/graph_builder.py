@@ -612,6 +612,8 @@ def get_graphs(
                 mol_label=torch.tensor(all_mol_labels[i], dtype=torch.int64),
                 mass=torch.tensor(all_masses[i], dtype=x.dtype),
             )
+            if all_possible_targets is not None:
+                g.possible_targets = torch.from_numpy(all_possible_targets[i])
         graphs.append(g)
 
     end_graph_gen = time()

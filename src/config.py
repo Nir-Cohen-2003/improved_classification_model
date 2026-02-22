@@ -8,44 +8,61 @@ from hrms_utils.rdkit import FingerprintParams
 
 
 def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
+    """
+    Construct FingerprintParams from a dictionary, handling key mapping
+    from common config names to internal dataclass field names.
+    """
     raw_params = dict(params)
-    try:
-        inst = FingerprintParams(**raw_params)
-    except TypeError as exc:
-        if "n_bits" in raw_params and "nBits" not in raw_params:
-            mapped_params = dict(raw_params)
-            mapped_params["nBits"] = mapped_params.pop("n_bits")
-            try:
-                inst = FingerprintParams(**mapped_params)
-            except TypeError as exc2:
-                raise TypeError(
-                    "Failed to construct FingerprintParams from config after mapping n_bits to nBits. "
-                    f"raw_keys={list(raw_params.keys())}, mapped_keys={list(mapped_params.keys())}, "
-                    f"error_raw={exc}, error_mapped={exc2}"
-                ) from exc2
+    
+    # Map common aliases to FingerprintParams fields
+    # n_bits / nBits -> fpSize
+    # fingerprint_type / type -> fp_type
+    mapping = {
+        "n_bits": "fpSize",
+        "nBits": "fpSize",
+        "fingerprint_bits": "fpSize",
+        "fingerprint_type": "fp_type",
+        "type": "fp_type"
+    }
+    
+    mapped_params = {}
+    for k, v in raw_params.items():
+        if k in mapping:
+            target_key = mapping[k]
+            # Don't overwrite if the target key is already present in raw_params
+            if target_key not in mapped_params:
+                mapped_params[target_key] = v
         else:
-            raise TypeError(
-                "Failed to construct FingerprintParams from config. "
-                f"raw_keys={list(raw_params.keys())}, error={exc}"
-            ) from exc
+            mapped_params[k] = v
 
-    if not hasattr(inst, "n_bits") and hasattr(inst, "nBits"):
+    try:
+        # Use from_dict if available, otherwise standard constructor
+        if hasattr(FingerprintParams, "from_dict"):
+            inst = FingerprintParams.from_dict(mapped_params)
+        else:
+            # Filter keys to only include valid dataclass fields
+            valid_keys = {f.name for f in dataclass_fields(FingerprintParams)}
+            filtered_params = {k: v for k, v in mapped_params.items() if k in valid_keys}
+            inst = FingerprintParams(**filtered_params)
+    except Exception as exc:
+        raise TypeError(
+            "Failed to construct FingerprintParams from config. "
+            f"raw_keys={list(raw_params.keys())}, mapped_keys={list(mapped_params.keys())}, "
+            f"error={exc}"
+        ) from exc
+
+    # Ensure compatibility with code expecting n_bits or fingerprint_type attributes
+    if not hasattr(inst, "n_bits") and hasattr(inst, "fpSize"):
         try:
-            setattr(inst, "n_bits", getattr(inst, "nBits"))
-        except Exception as exc:
-            raise TypeError(
-                "FingerprintParams missing n_bits attribute and aliasing from nBits failed. "
-                f"type={type(inst)}, nBits={getattr(inst, 'nBits', None)}, error={exc}"
-            ) from exc
+            object.__setattr__(inst, "n_bits", inst.fpSize)
+        except Exception:
+            pass
 
     if not hasattr(inst, "fingerprint_type") and hasattr(inst, "fp_type"):
         try:
-            setattr(inst, "fingerprint_type", getattr(inst, "fp_type"))
-        except Exception as exc:
-            raise TypeError(
-                "FingerprintParams missing fingerprint_type attribute and aliasing from fp_type failed. "
-                f"type={type(inst)}, fp_type={getattr(inst, 'fp_type', None)}, error={exc}"
-            ) from exc
+            object.__setattr__(inst, "fingerprint_type", inst.fp_type)
+        except Exception:
+            pass
 
     return inst
 
@@ -59,10 +76,11 @@ class DataConfig:
     positional_encoding_type: Optional[str] = None
     positional_encoding_dim: Optional[int] = None
     num_edge_features: int = 7
-    mol_annotation: Literal["fingerprint", "class"] = (
+    mol_annotation: Literal["fingerprint", "class", "all_classes"] = (
         "class"  # Changed from "amphetamine" to generic "class"
     )
     class_name: str = "amphetamine"  # Specific class to fine-tune on
+    target_classes: Optional[List[str]] = None  # Classes to compute loss on when mol_annotation="all_classes"
     fingerprint_params: Optional[FingerprintParams] = None
     fingerprint_bits: Optional[int] = None
     sort_by_mass: bool = False
@@ -131,7 +149,7 @@ class ModelConfig:
     ] = "none"
     hidden_dim: int = 16
     depth: int = 2
-    pooling: Literal["TopK", "SAG", "Transformer"] = "TopK"
+    pooling: Literal["TopK", "SAG", "Transformer", "GTPool"] = "TopK"
     formula_length: int = 7
     node_feature_dim: int = -1
     edge_feature_dim: int = -1
@@ -140,28 +158,29 @@ class ModelConfig:
     )
     dropout: float = 0.1
 
-    # Transformer-specific configuration
-    transformer_heads: int = 4
-    transformer_concat_heads: bool = (
-        False  # If True, output = hidden_dim * heads; if False, output = hidden_dim
-    )
-    transformer_dropout: Optional[float] = None
+    # GNN/Transformer shared configuration
+    gnn_heads: int = 4
+    gnn_dropout: Optional[float] = None
+    gnn_ffn_expansion: int = 4  # Expansion factor for FFN hidden dim
+    gnn_concat_heads: bool = False # For TransformerConv: output = hidden_dim * heads if True
 
     # GTConv-specific configuration
-    gt_heads: int = 4
     gt_gate: bool = True
     gt_qkv_bias: bool = False
-    gt_dropout: Optional[float] = None
     gt_aggregators: List[str] = field(default_factory=lambda: ["sum"])
+    gt_pooling_aggregators: List[str] = field(default_factory=lambda: ["sum"])
 
     # Transformer pooling configuration
     pooling_transformer_heads: int = 4
     pooling_transformer_dim_feedforward: int = 32
     pooling_transformer_dropout: Optional[float] = None
+    pooling_gt_ffn_expansion: int = 4  # Expansion factor for GTPool FFN
+    pooling_gt_concat_heads: bool = False  # For GTPool: output = hidden_dim * heads if True
 
     # MLP Head Configuration
     head_num_layers: int = 2  # Number of layers in the unfolding MLP head
     head_use_layer_norm: bool = True
+    head_output_dim: int = 2
     projection_dim: int = 128  # Dimension of projection head output for SSL
 
     def __post_init__(self):
@@ -276,10 +295,15 @@ class TuningConfig:
     node_featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])
     edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
     
-    # Transformer-specific tuning
-    transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8, 16])
+    # GNN/Transformer shared tuning
+    gnn_heads_choices: List[int] = field(default_factory=lambda: [4, 8, 16])
     pooling_transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8])
     pooling_transformer_dim_feedforward_choices: List[int] = field(default_factory=lambda: [32, 64])
+    pooling_gt_ffn_expansion_choices: List[int] = field(default_factory=lambda: [2, 4, 8])
+    pooling_gt_concat_heads_choices: List[bool] = field(default_factory=lambda: [True, False])
+    gt_pooling_aggregators_choices: List[List[str]] = field(
+        default_factory=lambda: [["sum"], ["sum", "mean", "max"]]
+    )
 
     # Legacy field retained for backward compatibility (ignored if new ones provided)
     featurizer_type_choices: List[str] = field(default_factory=list)

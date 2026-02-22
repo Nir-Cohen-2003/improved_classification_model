@@ -21,7 +21,7 @@ from .data_preprocessing import apply_bounds_filter, prepare_spectral_library
 from .dataset_splitting import split_by_given_column_balanced_positives
 from .graph_building.graph_builder import get_graphs
 from .graph_dataloader import LMDBGraphDataset
-from .mol_annotation import get_fingerprint_polars, is_class_polars
+from .mol_annotation import get_fingerprint_polars, is_class_polars, is_all_classes_polars, FLAT_CLASSES, CLASS_TO_TOPLEVEL
 
 DEBUG = False
 if DEBUG:
@@ -690,6 +690,19 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"[SpectralLightningDataModule] add_annotation: Applied class annotation for '{class_name}'"
             )
 
+        elif self.data_config.mol_annotation == "all_classes":
+            df = df.with_columns(
+                pl.col("smiles")
+                .map_batches(
+                    function=lambda x: is_all_classes_polars(x),
+                    return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+                    is_elementwise=True,
+                )
+                .alias("mol_annotation")
+            )
+            print(
+                f"[SpectralLightningDataModule] add_annotation: Applied 'all_classes' annotation for {len(FLAT_CLASSES)} classes"
+            )
         elif self.data_config.mol_annotation == "fingerprint":
             params = self.data_config.fingerprint_params
             # Determine output shape
@@ -740,49 +753,51 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         return df
 
     def _calculate_and_save_bounds(self, df: pl.DataFrame) -> dict:
-        """
-        Calculates formula and DBE bounds from the positive class and saves them to a JSON file.
-        Returns the bounds dictionary.
-        """
         t0 = perf_counter()
         print("[SpectralLightningDataModule] Calculating and saving bounds...")
 
+        bounds = {}
         if self.data_config.mol_annotation == "fingerprint":
-            print(
-                "[SpectralLightningDataModule] mol_annotation='fingerprint': Using full dataset for bounds calculation."
-            )
+            print("[SpectralLightningDataModule] mol_annotation='fingerprint': Using full dataset for bounds calculation.")
             pos_class = df
-        else:
-            print(
-                "[SpectralLightningDataModule] mol_annotation='class': Using positive class for bounds calculation."
-            )
-            pos_class = df.filter(pl.col("mol_annotation").arr.get(index=-1) == 0.0)
-
-        if pos_class.height == 0:
-            print(
-                "[WARNING] No examples found to calculate bounds. Bounds will not be restrictive."
-            )
-            bounds = {
-                "min_formula": None,
-                "max_formula": None,
-                "min_dbe": None,
-                "max_dbe": None,
-            }
-        else:
-            bounds = {
-                "min_formula": pos_class.select(pl.col("Formula_array"))
-                .to_series()
-                .to_numpy()
-                .min(axis=0)
-                .tolist(),
-                "max_formula": pos_class.select(pl.col("Formula_array"))
-                .to_series()
-                .to_numpy()
-                .max(axis=0)
-                .tolist(),
+            bounds["global"] = {
+                "min_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().min(axis=0).tolist(),
+                "max_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).tolist(),
                 "min_dbe": pos_class.select(pl.col("DBE")).min().item(),
                 "max_dbe": pos_class.select(pl.col("DBE")).max().item(),
             }
+        elif self.data_config.mol_annotation == "class":
+            print("[SpectralLightningDataModule] mol_annotation='class': Using positive class for bounds calculation.")
+            pos_class = df.filter(pl.col("mol_annotation").arr.get(0) == 1.0)
+            if pos_class.height > 0:
+                bounds["global"] = {
+                    "min_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().min(axis=0).tolist(),
+                    "max_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).tolist(),
+                    "min_dbe": pos_class.select(pl.col("DBE")).min().item(),
+                    "max_dbe": pos_class.select(pl.col("DBE")).max().item(),
+                }
+            else:
+                bounds["global"] = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
+        elif self.data_config.mol_annotation == "all_classes":
+            print("[SpectralLightningDataModule] mol_annotation='all_classes': Calculating bounds per top-level class.")
+            top_levels = set(CLASS_TO_TOPLEVEL.values())
+            for top_level in top_levels:
+                general_class_name = top_level
+                try:
+                    idx = FLAT_CLASSES.index(general_class_name)
+                except ValueError:
+                    continue
+                
+                pos_class = df.filter(pl.col("mol_annotation").arr.get(idx) == 1.0)
+                if pos_class.height > 0:
+                    bounds[top_level] = {
+                        "min_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().min(axis=0).tolist(),
+                        "max_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).tolist(),
+                        "min_dbe": pos_class.select(pl.col("DBE")).min().item(),
+                        "max_dbe": pos_class.select(pl.col("DBE")).max().item(),
+                    }
+                else:
+                    bounds[top_level] = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
 
         bounds_path = self.lmdb_dir / "bounds_meta.json"
         with open(bounds_path, "w") as f:
@@ -796,43 +811,79 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def restrict_negatives_to_positive_bounds(
         self, df: pl.DataFrame, bounds: dict
     ) -> pl.DataFrame:
-        """
-        Compute per-position min/max of 'Formula_array' and min/max 'DBE' across positive-class rows,
-        then filter the negative-class rows to only those whose Formula_array (per-position) and DBE
-        fall within those positive-class bounds. Returns a new dataframe containing all positive rows
-        plus the filtered negative rows.
-        """
         t0 = perf_counter()
-        print(
-            "[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: START"
-        )
+        print("[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: START")
 
-        min_formula, max_formula = bounds.get("min_formula"), bounds.get("max_formula")
-        min_dbe, max_dbe = bounds.get("min_dbe"), bounds.get("max_dbe")
-
-        # If bounds are not valid, return the original dataframe
-        if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
-            print("[WARNING] Invalid bounds provided; skipping restriction.")
+        if self.data_config.mol_annotation == "fingerprint":
             return df
 
-        # This filter effectively applies only to the negative class, since the positive class defines the bounds.
-        filtered_df = df.filter(
-            (pl.col("mol_annotation").arr.get(-1) == 0.0)  # Keep all positive examples
-            | (
-                pl.col("Formula_array").map_elements(
-                    lambda arr: (
-                        np.all(arr >= min_formula) and np.all(arr <= max_formula)
-                    ),
-                    return_dtype=pl.Boolean,
-                )
-                & pl.col("DBE").is_between(min_dbe, max_dbe)
+        if self.data_config.mol_annotation == "class":
+            glob_bounds = bounds.get("global", {})
+            min_formula = glob_bounds.get("min_formula")
+            max_formula = glob_bounds.get("max_formula")
+            min_dbe = glob_bounds.get("min_dbe")
+            max_dbe = glob_bounds.get("max_dbe")
+            
+            if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
+                df = df.with_columns(pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))).alias("possible_targets"))
+                return df
+
+            is_pos = pl.col("mol_annotation").arr.get(0) == 1.0
+            is_in_bounds = pl.col("Formula_array").map_elements(
+                lambda arr: np.all(arr >= min_formula) and np.all(arr <= max_formula),
+                return_dtype=pl.Boolean,
+            ) & pl.col("DBE").is_between(min_dbe, max_dbe)
+            
+            filtered_df = df.filter(is_pos | is_in_bounds)
+            
+            filtered_df = filtered_df.with_columns(
+                pl.when(is_in_bounds)
+                .then(pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))))
+                .otherwise(pl.lit([0.0, 0.0], dtype=pl.Array(pl.Float32, shape=(2,))))
+                .alias("possible_targets")
             )
-        )
-        elapsed = perf_counter() - t0
-        print(
-            f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s"
-        )
-        return filtered_df
+            elapsed = perf_counter() - t0
+            print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s")
+            return filtered_df
+            
+        elif self.data_config.mol_annotation == "all_classes":
+            def get_possible_targets(arr, dbe):
+                pt = [0.0] * len(FLAT_CLASSES)
+                for i, class_name in enumerate(FLAT_CLASSES):
+                    top_level = CLASS_TO_TOPLEVEL.get(class_name)
+                    cbounds = bounds.get(top_level, {})
+                    if not cbounds or cbounds.get("min_formula") is None:
+                        pt[i] = 1.0 # If no bounds, assume possible
+                    else:
+                        min_f = cbounds["min_formula"]
+                        max_f = cbounds["max_formula"]
+                        min_d = cbounds["min_dbe"]
+                        max_d = cbounds["max_dbe"]
+                        if np.all(arr >= min_f) and np.all(arr <= max_f) and min_d <= dbe <= max_d:
+                            pt[i] = 1.0
+                return pt
+
+            df = df.with_columns(
+                pl.struct(["Formula_array", "DBE"]).map_batches(
+                    lambda x: pl.Series([get_possible_targets(row["Formula_array"], row["DBE"]) for row in x]),
+                    return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+                    is_elementwise=True
+                )
+                .alias("possible_targets")
+            )
+            
+            filtered_df = df.filter(
+                (pl.col("possible_targets").arr.sum() > 0) | (pl.col("mol_annotation").arr.sum() > 0)
+            )
+            
+            for i, class_name in enumerate(FLAT_CLASSES):
+                pos_count = filtered_df.filter(pl.col("mol_annotation").arr.get(i) == 1.0).height
+                in_bounds = filtered_df.filter(pl.col("possible_targets").arr.get(i) == 1.0).height
+                print(f"  Class {class_name}: {pos_count} positive, {in_bounds} in bounds")
+                
+            elapsed = perf_counter() - t0
+            print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s")
+            return filtered_df
 
     # @staticmethod
     # def is_in_bounds(formula_arrays, min_arr, max_arr):

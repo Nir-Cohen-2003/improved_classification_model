@@ -17,7 +17,7 @@ class SimpleGNNClassifier(nn.Module):
         
         self.classifier = create_mlp_head(
             input_dim=self.encoder.output_dim,
-            output_dim=2,
+            output_dim=config.head_output_dim if hasattr(config, 'head_output_dim') else 2,
             num_layers=config.head_num_layers,
             dropout_rate=config.dropout,
             use_layer_norm=config.head_use_layer_norm,

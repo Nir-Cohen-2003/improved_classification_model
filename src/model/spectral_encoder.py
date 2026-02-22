@@ -59,6 +59,40 @@ class TopKPool(nn.Module):
         return gnn.global_mean_pool(x, batch)
 
 
+class GTPool(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        num_heads,
+        dropout_rate,
+        gate,
+        qkv_bias,
+        ffn_expansion,
+        aggregators,
+        concat: bool = False,
+    ):
+        super().__init__()
+        self.gt_conv = GTConv(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            edge_dim=None,  # Pooling usually doesn't have edge features unless specified
+            heads=num_heads,
+            gate=gate,
+            qkv_bias=qkv_bias,
+            dropout=dropout_rate,
+            ffn_expansion=ffn_expansion,
+            aggregators=aggregators,
+            concat=concat,
+        )
+
+    def forward(self, x, edge_index, batch, edge_attr=None):
+        x = self.gt_conv(x, edge_index, edge_attr=edge_attr)
+        if isinstance(x, tuple):
+            x = x[0]
+        return gnn.global_mean_pool(x, batch)
+
+
 class SpectralEncoder(nn.Module):
     def __init__(
         self,
@@ -171,15 +205,15 @@ class SpectralEncoder(nn.Module):
                 convs.append(gnn.GINConv(nn_seq))
                 out_dim = config.hidden_dim
             elif config.conv_type == "Transformer":
-                heads = config.transformer_heads
-                concat = config.transformer_concat_heads
+                heads = config.gnn_heads
+                concat = config.gnn_concat_heads
                 convs.append(
                     gnn.TransformerConv(
                         current_in_dim,
                         config.hidden_dim,  # Each head has this many features
                         heads=heads,
-                        dropout=config.transformer_dropout
-                        if config.transformer_dropout is not None
+                        dropout=config.gnn_dropout
+                        if config.gnn_dropout is not None
                         else config.dropout,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
                         concat=concat,
@@ -196,14 +230,16 @@ class SpectralEncoder(nn.Module):
                         in_channels=current_in_dim,
                         out_channels=config.hidden_dim,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
-                        heads=config.gt_heads,
+                        heads=config.gnn_heads,
                         gate=config.gt_gate,
                         qkv_bias=config.gt_qkv_bias,
-                        dropout=config.gt_dropout if config.gt_dropout is not None else config.dropout,
+                        dropout=config.gnn_dropout if config.gnn_dropout is not None else config.dropout,
+                        ffn_expansion=config.gnn_ffn_expansion,
                         aggregators=config.gt_aggregators,
+                        concat=config.gnn_concat_heads,
                     )
                 )
-                out_dim = config.hidden_dim
+                out_dim = config.hidden_dim * config.gnn_heads if config.gnn_concat_heads else config.hidden_dim
             else:
                 raise ValueError(f"Unknown conv_type: {config.conv_type}")
 
@@ -227,7 +263,7 @@ class SpectralEncoder(nn.Module):
                     f"TransformerPool error: final_dim ({final_dim}) must be divisible by "
                     f"pooling_transformer_heads ({config.pooling_transformer_heads}). "
                     f"Current final_dim is determined by hidden_dim={config.hidden_dim} "
-                    f"and transformer_concat_heads={config.transformer_concat_heads}. "
+                    f"and gnn_concat_heads={config.gnn_concat_heads}. "
                     f"Please adjust hidden_dim or pooling_transformer_heads in your config."
                 )
             self.pool = TransformerPool(
@@ -238,6 +274,28 @@ class SpectralEncoder(nn.Module):
                 if config.pooling_transformer_dropout is not None
                 else config.dropout,
             )
+        elif config.pooling == "GTPool":
+            if final_dim % config.pooling_transformer_heads != 0:
+                raise ValueError(
+                    f"GTPool error: final_dim ({final_dim}) must be divisible by "
+                    f"pooling_transformer_heads ({config.pooling_transformer_heads}). "
+                    f"Please adjust hidden_dim or pooling_transformer_heads in your config."
+                )
+            self.pool = GTPool(
+                in_channels=final_dim,
+                out_channels=final_dim,
+                num_heads=config.pooling_transformer_heads,
+                dropout_rate=config.pooling_transformer_dropout
+                if config.pooling_transformer_dropout is not None
+                else config.dropout,
+                gate=config.gt_gate,
+                qkv_bias=config.gt_qkv_bias,
+                ffn_expansion=config.pooling_gt_ffn_expansion,
+                aggregators=config.gt_pooling_aggregators,
+                concat=config.pooling_gt_concat_heads,
+            )
+            if config.pooling_gt_concat_heads:
+                final_dim = final_dim * config.pooling_transformer_heads
         else:
             raise ValueError(f"Unknown pooling: {config.pooling}")
 

@@ -89,89 +89,103 @@ class FocalLoss(nn.Module):
 
 
 class GNNLitModule(pl.LightningModule):
-    def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32):
+    def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32, target_classes: list = None, flat_classes: list = None):
         super().__init__()
         self.model = model
         self.training_config = training_config
+        self.target_classes = target_classes
+        self.flat_classes = flat_classes
+        
+        self.is_multilabel = self.flat_classes is not None
+        
         if class_weight is not None:
             class_weight = class_weight.float()
-            # register_buffer keeps the tensor on the module's device automatically
             self.register_buffer("class_weight", class_weight)
             print(f"[GNNLitModule] Using provided class weights: {self.class_weight}")
         else:
             self.class_weight = None
             print("[GNNLitModule] No class weights provided; using unweighted loss.")
-        self.loss_fn = None  # lazy init in forward/step to ensure device-correct weights
-        # use provided/defined batch size for logging to avoid ambiguous inference warnings
+            
+        self.loss_fn = None  
         self.batch_size = int(batch_size)
 
-        # Focal loss gamma scheduling
         self.current_gamma = 0.0
         self._using_focal_loss = False
 
-        # Binary metrics over the derived task: positive = any class except the last (negative index).
-        # We accumulate states across steps and compute once per epoch to ensure correct epoch metrics.
         self.fbeta_beta = float(self.training_config.fbeta_beta)
         self.fbeta_metric_name = f"fbeta_{self.fbeta_beta:.1f}"
         
         print(f"[GNNLitModule] Using F-beta score with beta={self.fbeta_beta} (metric name: {self.fbeta_metric_name})")
         
         def metric_set(threshold: float, beta: float):
-            return nn.ModuleDict(
-                dict(
-                    precision=tm.Precision(task="binary", threshold=threshold),
-                    recall=tm.Recall(task="binary", threshold=threshold),
-                    auroc=tm.AUROC(task="binary"),
-                    specificity=tm.Specificity(task="binary", threshold=threshold),
-                    f1=tm.F1Score(task="binary", threshold=threshold),
-                    fbeta=tm.FBetaScore(beta=beta, task="binary", threshold=threshold),
-                )
-            )
+            return nn.ModuleDict({
+                "precision": tm.Precision(task="binary", threshold=threshold),
+                "recall": tm.Recall(task="binary", threshold=threshold),
+                "auroc": tm.AUROC(task="binary"),
+                "specificity": tm.Specificity(task="binary", threshold=threshold),
+                "f1": tm.F1Score(task="binary", threshold=threshold),
+                "fbeta": tm.FBetaScore(beta=beta, task="binary", threshold=threshold),
+            })
+            
+        def multi_metric_set(threshold: float, beta: float):
+            return nn.ModuleDict({
+                "precision": tm.Precision(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
+                "recall": tm.Recall(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
+                "auroc": tm.AUROC(task="multilabel", num_labels=len(self.flat_classes), average="none"),
+                "specificity": tm.Specificity(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
+                "f1": tm.F1Score(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
+                "fbeta": tm.FBetaScore(beta=beta, task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
+            })
 
         thr = float(self.training_config.positive_threshold)
-        # Avoid clashing with nn.Module.train attribute by using non-reserved keys.
-        self.metrics = nn.ModuleDict({
-            "train_split": metric_set(thr, self.fbeta_beta),
-            "val_split": metric_set(thr, self.fbeta_beta),
-            "test_split": metric_set(thr, self.fbeta_beta),
-        })
-        # Centralized mapping keeps call sites clean and prevents typos drifting.
+        
+        if self.is_multilabel:
+            self.metrics = nn.ModuleDict({
+                "train_split": multi_metric_set(thr, self.fbeta_beta),
+                "val_split": multi_metric_set(thr, self.fbeta_beta),
+                "test_split": multi_metric_set(thr, self.fbeta_beta),
+            })
+        else:
+            self.metrics = nn.ModuleDict({
+                "train_split": metric_set(thr, self.fbeta_beta),
+                "val_split": metric_set(thr, self.fbeta_beta),
+                "test_split": metric_set(thr, self.fbeta_beta),
+            })
+            
         self._split_key = {"train": "train_split", "val": "val_split", "test": "test_split"}
 
-        # Track label presence to fail fast when a split lacks positives/negatives in an epoch.
         self._label_counts: Dict[str, Dict[str, int]] = {
             "train": {"pos": 0, "neg": 0},
             "val": {"pos": 0, "neg": 0},
             "test": {"pos": 0, "neg": 0},
         }
 
-        # Hold last computed epoch metrics for JSON writer callback.
         self.last_epoch_metrics: Dict[str, Dict[str, float]] = {"train": {}, "val": {}, "test": {}}
-
-        # Buffer for test predictions
         self.test_step_outputs = []
 
     def _get_loss(self):
         if self.loss_fn is None:
-            cfg = self.training_config
-            if cfg.use_focal_loss and cfg.stage == "finetune":
-                # Use focal loss with dynamic gamma
-                self.loss_fn = FocalLoss(
-                    alpha=self.class_weight,
-                    gamma=self.current_gamma,
-                    reduction="mean"
-                )
-                self._using_focal_loss = True
-                print(f"[GNNLitModule] Using FocalLoss (hard example mining) with gamma={self.current_gamma:.4f}")
-            else:
-                # Standard cross-entropy loss
-                if self.class_weight is not None:
-                    self.loss_fn = nn.CrossEntropyLoss(weight=self.class_weight)
-                else:
-                    self.loss_fn = nn.CrossEntropyLoss()
+            if self.is_multilabel:
+                weight = self.class_weight if self.class_weight is not None else None
+                self.loss_fn = nn.BCEWithLogitsLoss(pos_weight=weight, reduction='none')
                 self._using_focal_loss = False
-        elif self._using_focal_loss:
-            # Update gamma in existing focal loss if gamma changed
+            else:
+                cfg = self.training_config
+                if cfg.use_focal_loss and cfg.stage == "finetune":
+                    self.loss_fn = FocalLoss(
+                        alpha=self.class_weight,
+                        gamma=self.current_gamma,
+                        reduction="mean"
+                    )
+                    self._using_focal_loss = True
+                    print(f"[GNNLitModule] Using FocalLoss with gamma={self.current_gamma:.4f}")
+                else:
+                    if self.class_weight is not None:
+                        self.loss_fn = nn.CrossEntropyLoss(weight=self.class_weight)
+                    else:
+                        self.loss_fn = nn.CrossEntropyLoss()
+                    self._using_focal_loss = False
+        elif self._using_focal_loss and not self.is_multilabel:
             self.loss_fn.gamma = self.current_gamma
         return self.loss_fn
 
@@ -179,76 +193,74 @@ class GNNLitModule(pl.LightningModule):
         return self.model(batch)
 
     def on_save_checkpoint(self, checkpoint):
-        # Exclude loss_fn from checkpoint since it's lazily initialized
-        # This prevents mismatch errors when resuming with different loss configs
         state_dict = checkpoint.get("state_dict", {})
         loss_fn_keys = [k for k in state_dict.keys() if k.startswith("loss_fn.")]
         for key in loss_fn_keys:
             del state_dict[key]
 
     def on_load_checkpoint(self, checkpoint):
-        # Handle mismatched loss_fn keys when resuming training with different loss configurations
-        # loss_fn is lazily initialized, so we can safely remove any loss_fn keys from state_dict
-        # and reset loss_fn to None so it gets re-created with the correct type on first use
         state_dict = checkpoint.get("state_dict", {})
         loss_fn_keys = [k for k in state_dict.keys() if k.startswith("loss_fn.")]
         if loss_fn_keys:
-            print(f"[GNNLitModule] Removing mismatched loss_fn keys from checkpoint: {loss_fn_keys}")
             for key in loss_fn_keys:
                 del state_dict[key]
-        # Reset loss_fn to force lazy re-initialization with current config
         self.loss_fn = None
 
-    def _update_metrics(self, split: str, logits: torch.Tensor, y: torch.Tensor):
-        """
-        Convert multiclass (last index = negative) into binary targets, and update TorchMetrics.
-        Using 1 - P(negative) as the positive probability avoids assuming a single positive class.
-        """
-        probs = torch.softmax(logits, dim=1)
-        neg_idx = probs.size(1) - 1
-        probs_pos = 1.0 - probs[:, neg_idx]
-
-        # y may be class indices or one-hot; normalize to index then to binary {0,1}.
-        if y.dim() > 1 and y.size(1) > 1:
-            y_idx = y.argmax(dim=1)
-        else:
-            y_idx = y.view(-1).long()
-            
-        y_bin = (y_idx != neg_idx).to(torch.int)
-
-        # Count labels to detect degenerate epochs that would yield undefined metrics.
-        self._label_counts[split]["pos"] += int(y_bin.sum().item())
-        self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
-
+    def _update_metrics(self, split: str, logits: torch.Tensor, y: torch.Tensor, possible_targets: torch.Tensor = None):
         m = self.metrics[self._split_key[split]]
         
-        # Use .update() to accumulate state without computing the batch-level metric.
-        # This avoids "No positive samples" warnings on unlucky batches and improves speed.
-        m["precision"].update(probs_pos, y_bin)
-        m["recall"].update(probs_pos, y_bin)
-        m["auroc"].update(probs_pos, y_bin)
-        m["specificity"].update(probs_pos, y_bin)
-        m["f1"].update(probs_pos, y_bin)
-        m["fbeta"].update(probs_pos, y_bin)
+        if self.is_multilabel:
+            probs = torch.sigmoid(logits)
+            y_bin = y.int()
+            
+            self._label_counts[split]["pos"] += int(y_bin.sum().item())
+            self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
+            
+            m["precision"].update(probs, y_bin)
+            m["recall"].update(probs, y_bin)
+            try:
+                m["auroc"].update(probs, y_bin)
+            except Exception:
+                pass 
+            m["specificity"].update(probs, y_bin)
+            m["f1"].update(probs, y_bin)
+            m["fbeta"].update(probs, y_bin)
+            
+        else:
+            probs = torch.softmax(logits, dim=1)
+            neg_idx = probs.size(1) - 1
+            probs_pos = 1.0 - probs[:, neg_idx]
+
+            if y.dim() > 1 and y.size(1) > 1:
+                y_idx = y.argmax(dim=1)
+            else:
+                y_idx = y.view(-1).long()
+                
+            y_bin = (y_idx != neg_idx).to(torch.int)
+
+            self._label_counts[split]["pos"] += int(y_bin.sum().item())
+            self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
+
+            m["precision"].update(probs_pos, y_bin)
+            m["recall"].update(probs_pos, y_bin)
+            m["auroc"].update(probs_pos, y_bin)
+            m["specificity"].update(probs_pos, y_bin)
+            m["f1"].update(probs_pos, y_bin)
+            m["fbeta"].update(probs_pos, y_bin)
 
     def on_train_epoch_start(self):
-        """Update focal loss gamma at the start of each training epoch."""
         cfg = self.training_config
-        if cfg.use_focal_loss and cfg.stage == "finetune":
+        if cfg.use_focal_loss and cfg.stage == "finetune" and not self.is_multilabel:
             start_epoch = cfg.start_focal_loss
             target_gamma = cfg.focal_gamma
             total_epochs = cfg.epochs
             current_epoch = self.current_epoch
 
             if current_epoch < start_epoch:
-                # Before start epoch: gamma = 0 (standard cross-entropy)
                 self.current_gamma = 0.0
             elif current_epoch >= total_epochs - 1:
-                # At or after last epoch: use full gamma
                 self.current_gamma = target_gamma
             else:
-                # Linear ramp from 0 to target_gamma
-                # Epochs remaining after start: (total_epochs - 1) - start_epoch
                 epochs_in_ramp = (total_epochs - 1) - start_epoch
                 if epochs_in_ramp <= 0:
                     self.current_gamma = target_gamma
@@ -258,11 +270,45 @@ class GNNLitModule(pl.LightningModule):
 
             self.log("train/focal_gamma", self.current_gamma, on_step=False, on_epoch=True, prog_bar=False)
 
+    def _compute_loss(self, logits, y, possible_targets=None):
+        if self.is_multilabel:
+            loss = self._get_loss()(logits, y.float())
+            
+            if possible_targets is not None:
+                loss = loss * possible_targets.float()
+                
+            if self.target_classes is not None and self.flat_classes is not None:
+                target_mask = torch.zeros_like(logits[0])
+                for t in self.target_classes:
+                    if t in self.flat_classes:
+                        target_mask[self.flat_classes.index(t)] = 1.0
+                loss = loss * target_mask.unsqueeze(0)
+                
+                valid_elements = (possible_targets.float() * target_mask.unsqueeze(0)).sum() if possible_targets is not None else target_mask.sum() * logits.size(0)
+                if valid_elements > 0:
+                    loss = loss.sum() / valid_elements
+                else:
+                    loss = loss.sum() * 0.0
+            else:
+                if possible_targets is not None:
+                    valid_elements = possible_targets.sum()
+                    if valid_elements > 0:
+                        loss = loss.sum() / valid_elements
+                    else:
+                        loss = loss.sum() * 0.0
+                else:
+                    loss = loss.mean()
+            return loss
+        else:
+            return self._get_loss()(logits, y)
+
     def training_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
-        loss = self._get_loss()(logits, y)
-        self._update_metrics("train", logits, y)
+        pt = getattr(batch, "possible_targets", None)
+        if pt is not None: pt = pt.to(logits.device)
+        loss = self._compute_loss(logits, y, pt)
+        self._update_metrics("train", logits, y, pt)
         bs = self.batch_size
         self.log("train/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
         return loss
@@ -273,8 +319,10 @@ class GNNLitModule(pl.LightningModule):
     def validation_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
-        loss = self._get_loss()(logits, y)
-        self._update_metrics("val", logits, y)
+        pt = getattr(batch, "possible_targets", None)
+        if pt is not None: pt = pt.to(logits.device)
+        loss = self._compute_loss(logits, y, pt)
+        self._update_metrics("val", logits, y, pt)
         bs = self.batch_size
         self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
 
@@ -284,12 +332,13 @@ class GNNLitModule(pl.LightningModule):
     def test_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
-        loss = self._get_loss()(logits, y)
-        self._update_metrics("test", logits, y)
+        pt = getattr(batch, "possible_targets", None)
+        if pt is not None: pt = pt.to(logits.device)
+        loss = self._compute_loss(logits, y, pt)
+        self._update_metrics("test", logits, y, pt)
         bs = self.batch_size
         self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
 
-        # Collect predictions
         if not hasattr(batch, "spectrum_id"):
             raise RuntimeError("Batch missing 'spectrum_id'. Ensure DataModule provides it for test output.")
         
@@ -309,7 +358,6 @@ class GNNLitModule(pl.LightningModule):
         if not self.test_step_outputs:
             return
 
-        # Aggregate results
         all_logits = torch.cat([x["logits"] for x in self.test_step_outputs])
         all_y = torch.cat([x["y"] for x in self.test_step_outputs])
         
@@ -319,22 +367,32 @@ class GNNLitModule(pl.LightningModule):
         else:
             all_ids = [item for x in self.test_step_outputs for item in x["ids"]]
 
-        probs = torch.softmax(all_logits, dim=1).numpy()
-        preds = all_logits.argmax(dim=1).numpy()
-        
-        # Normalize targets
-        if all_y.dim() > 1 and all_y.size(1) > 1:
-            targets = all_y.argmax(dim=1).numpy()
+        if self.is_multilabel:
+            probs = torch.sigmoid(all_logits).numpy()
+            preds = (probs > self.training_config.positive_threshold).astype(int)
+            targets = all_y.numpy()
         else:
-            targets = all_y.view(-1).long().numpy()
+            probs = torch.softmax(all_logits, dim=1).numpy()
+            preds = all_logits.argmax(dim=1).numpy()
+            if all_y.dim() > 1 and all_y.size(1) > 1:
+                targets = all_y.argmax(dim=1).numpy()
+            else:
+                targets = all_y.view(-1).long().numpy()
 
         data = {
             "spectrum_id": all_ids,
-            "target": targets,
-            "prediction": preds
         }
-        for i in range(probs.shape[1]):
-            data[f"prob_class_{i}"] = probs[:, i]
+        
+        if self.is_multilabel:
+            for i, c in enumerate(self.flat_classes):
+                data[f"target_{c}"] = targets[:, i]
+                data[f"pred_{c}"] = preds[:, i]
+                data[f"prob_{c}"] = probs[:, i]
+        else:
+            data["target"] = targets
+            data["prediction"] = preds
+            for i in range(probs.shape[1]):
+                data[f"prob_class_{i}"] = probs[:, i]
             
         df = polars.DataFrame(data)
         
@@ -346,46 +404,70 @@ class GNNLitModule(pl.LightningModule):
         self.test_step_outputs.clear()
 
     def _finalize_epoch_split(self, split: str):
-        """
-        Compute and log epoch metrics, fail fast if split lacked both classes, and reset state.
-        Crashing early prevents silently writing misleading metrics downstream.
-        """
         counts = self._label_counts[split]
-        if counts["pos"] == 0 or counts["neg"] == 0:
-            # If training, maybe just warn? For now stick to strict.
-            # actually if batch size is small, we might miss one class in an epoch if dataset is tiny.
-            # but for real runs it indicates issue.
-            pass
-            # raise RuntimeError(f"{split} epoch {self.current_epoch}: needs both positive and negative samples; got {counts}.")
-
         m = self.metrics[self._split_key[split]]
-        # Compute even if empty, might be 0.
+        
+        out = {}
         try:
-            precision = m["precision"].compute().item()
-            recall = m["recall"].compute().item()
-            auroc = m["auroc"].compute().item()
-            specificity = m["specificity"].compute().item()
-            f1 = m["f1"].compute().item()
-            fbeta = m["fbeta"].compute().item()
+            if self.is_multilabel:
+                precisions = m["precision"].compute()
+                recalls = m["recall"].compute()
+                try:
+                    aurocs = m["auroc"].compute()
+                except Exception:
+                    aurocs = torch.zeros_like(precisions)
+                specificities = m["specificity"].compute()
+                f1s = m["f1"].compute()
+                fbetas = m["fbeta"].compute()
+                
+                valid_indices = []
+                if self.target_classes is not None:
+                    for t in self.target_classes:
+                        if t in self.flat_classes:
+                            valid_indices.append(self.flat_classes.index(t))
+                else:
+                    valid_indices = list(range(len(self.flat_classes)))
+                    
+                if valid_indices:
+                    vi = torch.tensor(valid_indices)
+                    
+                    def safe_mean(tensor):
+                        valid = tensor[~torch.isnan(tensor)]
+                        if len(valid) == 0: return 0.0
+                        return valid.mean().item()
+                        
+                    out["precision"] = safe_mean(precisions[vi])
+                    out["recall"] = safe_mean(recalls[vi])
+                    out["auroc"] = safe_mean(aurocs[vi])
+                    out["fpr"] = 1.0 - safe_mean(specificities[vi])
+                    out["f1"] = safe_mean(f1s[vi])
+                    out[self.fbeta_metric_name] = safe_mean(fbetas[vi])
+                    
+                    for idx in valid_indices:
+                        cname = self.flat_classes[idx]
+                        v = f1s[idx].item() if not torch.isnan(f1s[idx]) else 0.0
+                        self.log(f"{split}/f1_{cname}", v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                else:
+                    out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
+            else:
+                out = {
+                    "precision": m["precision"].compute().item(),
+                    "recall": m["recall"].compute().item(),
+                    "auroc": m["auroc"].compute().item(),
+                    "fpr": float(1.0 - m["specificity"].compute().item()),
+                    "f1": m["f1"].compute().item(),
+                    self.fbeta_metric_name: m["fbeta"].compute().item(),
+                }
         except Exception as e:
             print(f"[Warning] Metric computation failed for {split}: {e}")
-            precision = recall = auroc = specificity = f1 = fbeta = 0.0
-
-        out = {
-            "precision": precision,
-            "recall": recall,
-            "auroc": auroc,
-            "fpr": float(1.0 - specificity),
-            "f1": f1,
-            self.fbeta_metric_name: fbeta,
-        }
+            out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
 
         for k, v in out.items():
+            # Prog bar true for macro avg, false for per class (handled above)
             self.log(f"{split}/{k}", v, on_step=False, on_epoch=True, prog_bar=(split != "train"), sync_dist=True)
 
         self.last_epoch_metrics[split] = out
 
-        # Reset states to avoid leakage into next epoch.
         for metric in m.values():
             metric.reset()
         self._label_counts[split] = {"pos": 0, "neg": 0}
@@ -696,6 +778,12 @@ def train_from_configs(
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{training_cfg.stage}'")
     
+    if data_cfg.mol_annotation == "all_classes":
+        from src.data.mol_annotation import FLAT_CLASSES
+        model_cfg.head_output_dim = len(FLAT_CLASSES)
+    else:
+        model_cfg.head_output_dim = 2
+
     if training_cfg.stage == "pretrain":
         # Stage 1: Pre-training (Fingerprints / SSL)
         
@@ -793,7 +881,12 @@ def train_from_configs(
             for param in model.encoder.parameters():
                 param.requires_grad = False
 
-        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
+        if data_cfg.mol_annotation == "all_classes":
+            from src.data.mol_annotation import FLAT_CLASSES
+            target_classes = model_cfg.target_classes if model_cfg.target_classes else FLAT_CLASSES
+            lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_classes=target_classes, flat_classes=FLAT_CLASSES)
+        else:
+            lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
         
         # Use the configured F-beta metric for model selection
         fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"

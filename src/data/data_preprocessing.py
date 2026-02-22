@@ -78,26 +78,49 @@ def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
 def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
     """
     Filters an inference dataframe based on pre-calculated formula and DBE bounds.
-    Args:
-        df: The inference dataframe. Must have 'Formula_array' and 'DBE' columns.
-        bounds: A dictionary with 'min_formula', 'max_formula', 'min_dbe', 'max_dbe'.
-    Returns:
-        A filtered Polars DataFrame.
+    If multiple top-level bounds are given (from 'all_classes'), it keeps the union.
     """
-    min_formula, max_formula = bounds.get("min_formula"), bounds.get("max_formula")
-    min_dbe, max_dbe = bounds.get("min_dbe"), bounds.get("max_dbe")
-
-    if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
-        print("[WARNING] Invalid bounds provided for inference; skipping filter.")
-        return df
-
-    initial_rows = df.height
-    filtered_df = df.filter(
-        pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_formula, max_formula), return_dtype=pl.Boolean) &
-        pl.col("DBE").is_between(min_dbe, max_dbe)
-    )
-    print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
-    return filtered_df
+    if "global" in bounds:
+        min_formula, max_formula = bounds["global"].get("min_formula"), bounds["global"].get("max_formula")
+        min_dbe, max_dbe = bounds["global"].get("min_dbe"), bounds["global"].get("max_dbe")
+        
+        if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
+            print("[WARNING] Invalid global bounds provided for inference; skipping filter.")
+            return df
+            
+        initial_rows = df.height
+        filtered_df = df.filter(
+            pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_formula, max_formula), return_dtype=pl.Boolean) &
+            pl.col("DBE").is_between(min_dbe, max_dbe)
+        )
+        print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
+        return filtered_df
+        
+    else:
+        # Union across all valid classes
+        initial_rows = df.height
+        is_valid = None
+        
+        for class_name, cbounds in bounds.items():
+            min_f, max_f = cbounds.get("min_formula"), cbounds.get("max_formula")
+            min_d, max_d = cbounds.get("min_dbe"), cbounds.get("max_dbe")
+            
+            if any(b is None for b in [min_f, max_f, min_d, max_d]):
+                continue
+                
+            cond = pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean) & pl.col("DBE").is_between(min_d, max_d)
+            if is_valid is None:
+                is_valid = cond
+            else:
+                is_valid = is_valid | cond
+                
+        if is_valid is None:
+            print("[WARNING] No valid bounds found; skipping filter.")
+            return df
+            
+        filtered_df = df.filter(is_valid)
+        print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
+        return filtered_df
 
 
 def is_in_bounds(formula_arrays, min_arr, max_arr):
