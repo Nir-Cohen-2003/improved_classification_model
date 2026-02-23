@@ -425,72 +425,94 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             first_write = True
 
             # accumulate label counts across batches so we can save metadata and avoid rescanning LMDB
-            counts = {}
+            # For multi-label, counts will be a numpy array of shape (n_classes,)
+            # For binary, it will be a dict of index -> count
+            is_multilabel = (self.data_config.mol_annotation == "all_classes")
+            if is_multilabel:
+                # We'll initialize properly on first valid graph if we don't know n_classes yet,
+                # but if we can't even get one graph, we need something.
+                counts = None 
+            else:
+                counts = {}
             total = 0
 
-            start_idx = 0
-            while start_idx < num_rows:
-                end = min(start_idx + batch_size, num_rows)
-                batch = split_df.slice(start_idx, end - start_idx)
-                try:
-                    graphs = get_graphs(batch, self.data_config, False)
-                except Exception as exc:
-                    print(
-                        f"[SpectralLightningDataModule] prepare_data: Error building graphs for "
-                        f"split={split_name} batch_start={start_idx}: {exc}"
-                    )
-                    raise
-
-                # update counts from returned graphs
+            first_write = True
+            for start_idx in range(0, len(split_df), batch_size):
+                end = min(start_idx + batch_size, len(split_df))
+                batch = split_df[start_idx:end]
+                
+                # generate graphs for this batch
+                graphs = get_graphs(batch, self.data_config)
+                
+                # Filter out None graphs and update counts
+                valid_graphs = []
                 for g in graphs:
-                    y = None
-                    for attr in ("y", "label", "labels", "target"):
-                        if hasattr(g, attr):
-                            y = getattr(g, attr)
-                            break
+                    if g is None:
+                        continue
+                    
+                    y = getattr(g, "y", None)
                     if y is None:
                         continue
-                    class_idx = self._class_idx_from_y(y)
-                    if class_idx is None:
-                        continue
-                    counts[class_idx] = counts.get(class_idx, 0) + 1
+                        
+                    y_np = y.numpy() if hasattr(y, "numpy") else np.array(y)
+                    
+                    if is_multilabel:
+                        if counts is None:
+                            counts = np.zeros_like(y_np, dtype=np.int64)
+                        counts += y_np.astype(np.int64)
+                    else:
+                        class_idx = self._class_idx_from_y(y)
+                        if class_idx is not None:
+                            counts[class_idx] = counts.get(class_idx, 0) + 1
+                    
                     total += 1
+                    valid_graphs.append(g)
 
                 # write this batch to LMDB (append after the first write)
-                LMDBGraphDataset.from_graphs(graphs, path_str, append=not first_write)
-                print(
-                    f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
-                    f"wrote {len(graphs)} graphs (batch_start={start_idx}) to {path_str}"
-                )
-                first_write = False
-
-                # free memory for graphs and batch
+                if valid_graphs:
+                    LMDBGraphDataset.from_graphs(valid_graphs, path_str, append=not first_write)
+                    print(
+                        f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
+                        f"wrote {len(valid_graphs)} graphs (batch_start={start_idx}) to {path_str}"
+                    )
+                    first_write = False
+                
+                # free memory
                 del graphs
+                del valid_graphs
                 del batch
                 gc.collect()
-
-                start_idx = end
 
             print(
                 f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'"
             )
 
             # write metadata for this split (counts, totals, computed positive/negative)
-            meta = {"counts": counts, "total": total}
+            # If multi-label, we store counts as a list
+            meta_counts = counts.tolist() if isinstance(counts, np.ndarray) else counts
+            meta = {"counts": meta_counts, "total": total, "is_multilabel": is_multilabel}
+            
             if total > 0:
-                max_idx = max(counts.keys())
-                num_classes = max_idx + 1
-                neg_idx = num_classes - 1
-                neg_count = counts.get(neg_idx, 0)
-                pos_count = total - neg_count
-                meta.update(
-                    {
+                if is_multilabel:
+                    num_classes = len(meta_counts)
+                    meta.update({
                         "num_classes": num_classes,
-                        "neg_idx": neg_idx,
-                        "neg_count": neg_count,
-                        "pos_count": pos_count,
-                    }
-                )
+                    })
+                else:
+                    max_idx = max(counts.keys())
+                    num_classes = max_idx + 1
+                    neg_idx = num_classes - 1
+                    neg_count = counts.get(neg_idx, 0)
+                    pos_count = total - neg_count
+                    meta.update(
+                        {
+                            "num_classes": num_classes,
+                            "neg_idx": neg_idx,
+                            "neg_count": neg_count,
+                            "pos_count": pos_count,
+                        }
+                    )
+            
             meta_path = self.lmdb_dir / f"{split_name}_meta.json"
             try:
                 with open(meta_path, "w") as fh:
@@ -675,6 +697,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Determine annotation type
         if self.data_config.mol_annotation == "class":
+            # If mol_annotation is "class" but no class_name is provided, we default to amphetamine
+            # though this mode is now deprecated in favor of "all_classes" + training-time slicing.
             class_name = getattr(self.data_config, "class_name", "amphetamine")
             df = df.with_columns(
                 pl.col("smiles")
