@@ -3,10 +3,10 @@
   "epochs": 50,
   "lr": 0.001,
   "optimizer": "adam",
-  "batch_size": 128,
+  "batch_size": 64,
   "early_stop_patience": 10,
   "min_delta": 0,
-  "false_negative_penalty_factor": 1.0,
+  "false_negative_penalty_factor": 1.5,
   "positive_threshold": 0.5,
   "fbeta_beta": 4.0,
   "use_ssl": false,
@@ -14,6 +14,6 @@
   "freeze_encoder": false,
 
   "load_mode": "encoder_only",
-  "checkpoint_path": "PATH/TO/STAGE1/best_model.ckpt",
+  "checkpoint_path": "logs/gnn_pretrain/version_3/best_model.ckpt",
   "note": "freeze_encoder: Set to true to freeze encoder weights, false to fine-tune. Encoder architecture is locked to match checkpoint."
 }

@@ -20,6 +20,7 @@ from src.model.stage1_model import SpectralFingerprintRegressor
 from src.training.stage1_module import Stage1LitModule
 from src.config import DataConfig, ModelConfig, TrainingConfig
 import json
+import csv
 from dataclasses import asdict
 import torchmetrics as tm
 import polars as polars
@@ -102,10 +103,15 @@ class GNNLitModule(pl.LightningModule):
             # If we are slicing, we ALWAYS use multi-label (BCEWithLogitsLoss) logic
             # even if num_targets == 1, for consistency and simpler code.
             self.is_multilabel = True
+            if flat_classes is not None:
+                self.target_names = [flat_classes[i] for i in target_indices]
+            else:
+                self.target_names = [f"class_{i}" for i in range(self.num_targets)]
         else:
             self.target_indices = None
             self.num_targets = 0
             self.is_multilabel = self.flat_classes is not None
+            self.target_names = self.flat_classes
         
         if class_weight is not None:
             class_weight = class_weight.float()
@@ -403,10 +409,7 @@ class GNNLitModule(pl.LightningModule):
         
         if self.is_multilabel:
             # If we had target_indices, then flat_classes should be filtered to match
-            if self.target_indices is not None and self.flat_classes is not None:
-                current_classes = [self.flat_classes[i] for i in self.target_indices.cpu().numpy()]
-            else:
-                current_classes = self.flat_classes if self.flat_classes is not None else [f"class_{i}" for i in range(targets.shape[1])]
+            current_classes = self.target_names if self.target_names is not None else [f"class_{i}" for i in range(targets.shape[1])]
                 
             for i, c in enumerate(current_classes):
                 data[f"target_{c}"] = targets[:, i]
@@ -463,17 +466,28 @@ class GNNLitModule(pl.LightningModule):
                     out["f1"] = safe_mean(f1s[vi])
                     out[self.fbeta_metric_name] = safe_mean(fbetas[vi])
                     
-                    # If we have class names, log per-class F1
-                    if self.flat_classes is not None:
-                        if self.target_indices is not None:
-                            target_names = [self.flat_classes[i] for i in self.target_indices.cpu().numpy()]
-                        else:
-                            target_names = self.flat_classes
+                    # If we have class names, log per-class metrics
+                    if self.target_names is not None:
+                        target_names = self.target_names
                             
                         for idx, cname in enumerate(target_names):
                             if idx < n_classes:
-                                v = f1s[idx].item() if not torch.isnan(f1s[idx]) else 0.0
-                                self.log(f"{split}/f1_{cname}", v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                # Safe item conversion helper
+                                def get_val(tensor_list, i):
+                                    val = tensor_list[i].item()
+                                    return val if not torch.isnan(tensor_list[i]) else 0.0
+
+                                f1_v = get_val(f1s, idx)
+                                prec_v = get_val(precisions, idx)
+                                rec_v = get_val(recalls, idx)
+                                fb_v = get_val(fbetas, idx)
+                                fpr_v = 1.0 - get_val(specificities, idx)
+
+                                self.log(f"{split}/f1_{cname}", f1_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                self.log(f"{split}/precision_{cname}", prec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                self.log(f"{split}/recall_{cname}", rec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                self.log(f"{split}/fpr_{cname}", fpr_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                self.log(f"{split}/{self.fbeta_metric_name}_{cname}", fb_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
                 else:
                     out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
             else:
@@ -512,13 +526,15 @@ class GNNLitModule(pl.LightningModule):
 # Persist final metrics next to metrics.csv for robust, script-friendly reading.
 class EpochMetricsLogger(Callback):
     """
-    Callback to log per-epoch metrics to a separate CSV file (one row per epoch).
-    This provides an easier way to track training progress compared to metrics.csv
-    which logs per-batch values.
+    Callback to log per-epoch metrics to CSV files.
+    - epoch_metrics.csv: General metrics (macro averages, loss)
+    - per_class_metrics/*.csv: Metrics for each individual class
     """
     def __init__(self):
         self.epoch_metrics = []
+        self.per_class_metrics = {} # {classname: [ {epoch: 1, train_precision: ...}, ... ]}
         self.csv_path = None
+        self.per_class_dir = None
         
     def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         # Get the log directory from the logger
@@ -528,44 +544,83 @@ class EpochMetricsLogger(Callback):
         log_dir = Path(trainer.logger.log_dir)
         if self.csv_path is None:
             self.csv_path = log_dir / "epoch_metrics.csv"
+            # For finetuning, we also want per-class metrics
+            training_cfg = getattr(pl_module, "training_config", None)
+            if training_cfg and getattr(training_cfg, "stage", None) == "finetune":
+                self.per_class_dir = log_dir / "per_class_metrics"
+                self.per_class_dir.mkdir(parents=True, exist_ok=True)
         
         # Collect metrics for this epoch
-        epoch_data = {"epoch": trainer.current_epoch + 1}  # Use 1-based epoch numbering
+        epoch = trainer.current_epoch + 1
+        general_data = {"epoch": epoch}
+        
+        target_names = getattr(pl_module, "target_names", []) or []
+        fbeta_name = getattr(pl_module, "fbeta_metric_name", "fbeta")
+        per_class_metric_bases = ["recall", "fpr", "precision", "f1", fbeta_name]
+        
+        # Initialize per-class data for this epoch
+        this_epoch_per_class = {c: {"epoch": epoch} for c in target_names}
         
         # Extract train and val metrics from callback_metrics
         for key, value in trainer.callback_metrics.items():
-            # Only include train and val metrics (not test)
-            if key.startswith("train/") or key.startswith("val/"):
-                metric_name = key.replace("/", "_")
-                # Handle both tensor and float values
-                if hasattr(value, 'item'):
-                    epoch_data[metric_name] = value.item()
-                else:
-                    epoch_data[metric_name] = float(value)
-        
-        self.epoch_metrics.append(epoch_data)
-        
-        # Write to CSV immediately (append mode for resilience)
-        if self.csv_path is not None:
-            import csv
+            if not (key.startswith("train/") or key.startswith("val/")):
+                continue
             
-            # Determine fieldnames from accumulated data
-            if self.epoch_metrics:
-                fieldnames = ["epoch"]
-                # Collect all unique metric names across all epochs
-                all_metrics = set()
-                for row in self.epoch_metrics:
-                    all_metrics.update(row.keys())
-                # Sort metrics: train first, then val, alphabetically within each
-                train_metrics = sorted([m for m in all_metrics if m.startswith("train_")])
-                val_metrics = sorted([m for m in all_metrics if m.startswith("val_")])
-                fieldnames.extend(train_metrics + val_metrics)
+            split, full_name = key.split("/", 1)
+            val = value.item() if hasattr(value, 'item') else float(value)
+            
+            # Identify if it's per-class
+            is_per_class = False
+            if self.per_class_dir and target_names:
+                for cname in target_names:
+                    if full_name.endswith(f"_{cname}"):
+                        base = full_name[:-(len(cname)+1)]
+                        if base in per_class_metric_bases:
+                            this_epoch_per_class[cname][f"{split}_{base}"] = val
+                            is_per_class = True
+                            break
+            
+            if not is_per_class:
+                # Add to general metrics
+                general_data[f"{split}_{full_name}"] = val
+        
+        self.epoch_metrics.append(general_data)
+        
+        # Write general CSV
+        self._write_csv(self.csv_path, self.epoch_metrics)
+        
+        # Handle per-class
+        if self.per_class_dir and target_names:
+            for cname, data in this_epoch_per_class.items():
+                if cname not in self.per_class_metrics:
+                    self.per_class_metrics[cname] = []
+                self.per_class_metrics[cname].append(data)
                 
-                # Write CSV
-                with open(self.csv_path, 'w', newline='') as f:
-                    writer = csv.DictWriter(f, fieldnames=fieldnames)
-                    writer.writeheader()
-                    writer.writerows(self.epoch_metrics)
+                # Only write if we actually have metrics for this class this epoch
+                if len(data) > 1: # more than just 'epoch'
+                    safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
+                    class_csv_path = self.per_class_dir / f"{safe_cname}.csv"
+                    self._write_csv(class_csv_path, self.per_class_metrics[cname])
+
+    def _write_csv(self, path, data_list):
+        if not data_list: return
+        
+        # Determine fieldnames
+        fieldnames = ["epoch"]
+        all_metrics = set()
+        for row in data_list:
+            all_metrics.update(row.keys())
+        all_metrics.discard("epoch")
+        
+        # Sort: train_ then val_
+        train_metrics = sorted([m for m in all_metrics if m.startswith("train_")])
+        val_metrics = sorted([m for m in all_metrics if m.startswith("val_")])
+        fieldnames.extend(train_metrics + val_metrics)
+        
+        with open(path, 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(data_list)
 
 
 class FinalMetricsWriter(Callback):
@@ -637,16 +692,31 @@ def compute_class_weight_from_meta(
     eps = 1e-6
 
     if total == 0:
-        return torch.tensor([1.0] * max(2, num_classes), dtype=torch.float32)
+        actual_num_classes = max(2, num_classes)
+        if is_multilabel and class_names:
+            actual_num_classes = max(actual_num_classes, len(class_names))
+        return torch.tensor([1.0] * actual_num_classes, dtype=torch.float32)
 
     if is_multilabel:
         # For multi-label, counts is a list of positive counts per class
         # We return a pos_weight vector for BCEWithLogitsLoss
         pos_counts = np.array(counts, dtype=np.float64).ravel()
+        num_classes_from_counts = len(pos_counts)
+        
+        # Robustness: use the actual length of counts if num_classes in meta is wrong or missing
+        if num_classes <= 0 or (num_classes_from_counts > 0 and num_classes != num_classes_from_counts):
+            num_classes = num_classes_from_counts
+            
+        if num_classes == 0 and class_names:
+            num_classes = len(class_names)
+            
         weights = np.ones(num_classes, dtype=np.float32)
         
         for i in range(num_classes):
-            pos_c = pos_counts[i]
+            if i < len(pos_counts):
+                pos_c = pos_counts[i]
+            else:
+                pos_c = 0 # fallback if counts is shorter than expected
             neg_c = total - pos_c
             
             # Base weight: ratio of negative to positive

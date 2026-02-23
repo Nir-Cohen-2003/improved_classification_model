@@ -15,5 +15,10 @@
   "load_mode": "from_scratch",
   "use_focal_loss": false,
   "start_focal_loss": 25,
-  "focal_gamma": 2.0
+  "focal_gamma": 2.0,
+  "target_classes": [
+    "amphetamine",
+    "fentanyl_common",
+    "cannabinoid_aminoalkylindole"
+  ]
 }

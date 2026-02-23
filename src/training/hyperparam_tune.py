@@ -11,6 +11,7 @@ from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig, load
 from .trainer import compute_class_weight_from_meta, GNNLitModule, load_weights
 from .tuning_logger import TuningStudyLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
+from ..data.mol_annotation import FLAT_CLASSES
 from ..model.simple_gnn import SimpleGNNClassifier
 
 
@@ -65,7 +66,7 @@ def build_objective(dm: SpectralLightningDataModule,
             pooling = base_model_cfg.pooling
             node_featurizer_type = base_model_cfg.node_featurizer_type
             edge_featurizer_type = base_model_cfg.edge_featurizer_type
-            transformer_heads = base_model_cfg.transformer_heads
+            gnn_heads = base_model_cfg.gnn_heads
             pooling_transformer_heads = base_model_cfg.pooling_transformer_heads
             pooling_transformer_dim_feedforward = base_model_cfg.pooling_transformer_dim_feedforward
         else:
@@ -83,15 +84,15 @@ def build_objective(dm: SpectralLightningDataModule,
                 list(tuning_cfg.edge_featurizer_type_choices)
             )
 
-            # Sample transformer heads ONLY if Transformer is among conv_type choices
+            # Sample gnn_heads ONLY if Transformer is among conv_type choices
             # and validate it's only given when conv_type is Transformer
             if conv_type == "Transformer":
-                transformer_heads = trial.suggest_categorical(
-                    "transformer_heads", 
-                    list(tuning_cfg.transformer_heads_choices)
+                gnn_heads = trial.suggest_categorical(
+                    "gnn_heads", 
+                    list(tuning_cfg.gnn_heads_choices)
                 )
             else:
-                transformer_heads = base_model_cfg.transformer_heads
+                gnn_heads = base_model_cfg.gnn_heads
 
             # Sample pooling transformer parameters
             if pooling == "Transformer":
@@ -119,7 +120,7 @@ def build_objective(dm: SpectralLightningDataModule,
             formula_length=data_cfg.formula_length,
             graph_type=data_cfg.graph_type,
             dropout=dropout,
-            transformer_heads=transformer_heads,
+            gnn_heads=gnn_heads,
             pooling_transformer_heads=pooling_transformer_heads if not loading_from_checkpoint else base_model_cfg.pooling_transformer_heads,
             pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward if not loading_from_checkpoint else base_model_cfg.pooling_transformer_dim_feedforward
         )
@@ -144,7 +145,8 @@ def build_objective(dm: SpectralLightningDataModule,
             fbeta_beta=fbeta_beta,
             freeze_encoder=freeze_encoder,
             checkpoint_path=str(checkpoint_path) if checkpoint_path else None,
-            load_mode=validated_load_mode
+            load_mode=validated_load_mode,
+            target_classes=base_training_cfg.target_classes
         )
 
         # Ensure reproducibility per trial
@@ -160,11 +162,39 @@ def build_objective(dm: SpectralLightningDataModule,
         model_cfg.formula_length = data_cfg.formula_length
         model_cfg.graph_type = data_cfg.graph_type
 
+        target_indices = None
+        if training_cfg.target_classes is not None:
+            target_indices = []
+            for t in training_cfg.target_classes:
+                if t in FLAT_CLASSES:
+                    target_indices.append(FLAT_CLASSES.index(t))
+                else:
+                    raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
+            class_names = training_cfg.target_classes
+            model_cfg.head_output_dim = len(target_indices)
+        elif data_cfg.mol_annotation == "all_classes":
+            class_names = FLAT_CLASSES
+            model_cfg.head_output_dim = len(FLAT_CLASSES)
+        else:
+            class_name = "amphetamine"
+            class_names = [class_name, "negative"]
+            model_cfg.head_output_dim = 2
+
         train_meta = dm.split_meta["train"]
-        class_weight = compute_class_weight_from_meta(
-            train_meta,
-            false_negative_penalty=training_cfg.false_negative_penalty_factor
-        )
+        if target_indices is not None and train_meta.get("is_multilabel"):
+            full_weights = compute_class_weight_from_meta(
+                train_meta,
+                false_negative_penalty=false_neg_penalty,
+                class_names=FLAT_CLASSES
+            )
+            class_weight = full_weights[target_indices]
+        else:
+            class_weight = compute_class_weight_from_meta(
+                train_meta,
+                false_negative_penalty=false_neg_penalty,
+                class_names=class_names
+            )
+
 
         norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
         max_dbe = dm.featurizer_meta.get("max_dbe_val")
@@ -179,7 +209,7 @@ def build_objective(dm: SpectralLightningDataModule,
             for param in model.encoder.parameters():
                 param.requires_grad = False
         
-        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
+        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_indices=target_indices, flat_classes=FLAT_CLASSES if data_cfg.mol_annotation == "all_classes" else None)
 
         # Create checkpoint callback for this trial
         trial_ckpt_dir = study_logger.get_log_dir() / f"trial_{trial.number}"
@@ -216,24 +246,14 @@ def build_objective(dm: SpectralLightningDataModule,
         # Extract all validation metrics from both val_results and callback_metrics
         val_metrics: Dict[str, float] = {}
         
-        # Metrics to extract
-        metric_keys = [
-            "val/loss",
-            "val/precision", 
-            "val/recall",
-            "val/auroc",
-            "val/f1",
-            val_fbeta_key,
-        ]
+        # Combine both sources
+        combined_sources = {}
+        combined_sources.update(trainer.callback_metrics)
+        combined_sources.update(val_metrics_raw)
         
-        for key in metric_keys:
-            # Try val_results first
-            value = val_metrics_raw.get(key)
-            # Fall back to callback_metrics
-            if value is None:
-                value = trainer.callback_metrics.get(key)
-            if value is not None:
-                val_metrics[key] = float(value.item()) if isinstance(value, torch.Tensor) else float(value)
+        for key, value in combined_sources.items():
+            if key.startswith("val/") or key.startswith("test/"):
+                val_metrics[key] = float(value.item()) if hasattr(value, "item") else float(value)
 
         # Get the objective value (fbeta) for optuna
         fbeta_value = val_metrics.get(val_fbeta_key, float("-inf"))
@@ -256,7 +276,7 @@ def build_objective(dm: SpectralLightningDataModule,
                 "pooling": pooling,
                 "node_featurizer_type": node_featurizer_type,
                 "edge_featurizer_type": edge_featurizer_type,
-                "transformer_heads": transformer_heads,
+                "gnn_heads": gnn_heads,
                 "pooling_transformer_heads": pooling_transformer_heads,
                 "pooling_transformer_dim_feedforward": pooling_transformer_dim_feedforward,
             })
@@ -322,7 +342,7 @@ def run_test_evaluation(
         formula_length=data_cfg.formula_length,
         graph_type=data_cfg.graph_type,
         dropout=best_params.get("dropout", base_model_cfg.dropout),
-        transformer_heads=best_params.get("transformer_heads", base_model_cfg.transformer_heads),
+        gnn_heads=best_params.get("gnn_heads", base_model_cfg.gnn_heads),
         pooling_transformer_heads=best_params.get("pooling_transformer_heads", base_model_cfg.pooling_transformer_heads),
         pooling_transformer_dim_feedforward=best_params.get("pooling_transformer_dim_feedforward", base_model_cfg.pooling_transformer_dim_feedforward),
     )
@@ -338,6 +358,7 @@ def run_test_evaluation(
         batch_size=best_params.get("batch_size", base_training_cfg.batch_size),
         fbeta_beta=base_training_cfg.fbeta_beta,
         freeze_encoder=False,  # Don't freeze for evaluation
+        target_classes=base_training_cfg.target_classes
     )
 
     # Ensure datamodule has correct batch size
@@ -348,11 +369,38 @@ def run_test_evaluation(
     model_cfg.formula_length = data_cfg.formula_length
     model_cfg.graph_type = data_cfg.graph_type
     
+    target_indices = None
+    if training_cfg.target_classes is not None:
+        target_indices = []
+        for t in training_cfg.target_classes:
+            if t in FLAT_CLASSES:
+                target_indices.append(FLAT_CLASSES.index(t))
+            else:
+                raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
+        class_names = training_cfg.target_classes
+        model_cfg.head_output_dim = len(target_indices)
+    elif data_cfg.mol_annotation == "all_classes":
+        class_names = FLAT_CLASSES
+        model_cfg.head_output_dim = len(FLAT_CLASSES)
+    else:
+        class_name = "amphetamine"
+        class_names = [class_name, "negative"]
+        model_cfg.head_output_dim = 2
+
     train_meta = dm.split_meta["train"]
-    class_weight = compute_class_weight_from_meta(
-        train_meta,
-        false_negative_penalty=training_cfg.false_negative_penalty_factor
-    )
+    if target_indices is not None and train_meta.get("is_multilabel"):
+        full_weights = compute_class_weight_from_meta(
+            train_meta,
+            false_negative_penalty=training_cfg.false_negative_penalty_factor,
+            class_names=FLAT_CLASSES
+        )
+        class_weight = full_weights[target_indices]
+    else:
+        class_weight = compute_class_weight_from_meta(
+            train_meta,
+            false_negative_penalty=training_cfg.false_negative_penalty_factor,
+            class_names=class_names
+        )
     
     norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
     max_dbe = dm.featurizer_meta.get("max_dbe_val")
@@ -378,7 +426,7 @@ def run_test_evaluation(
         return
 
     # Create lightning module
-    lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
+    lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_indices=target_indices, flat_classes=FLAT_CLASSES if data_cfg.mol_annotation == "all_classes" else None)
 
     # Create trainer for testing
     test_trainer = pl.Trainer(

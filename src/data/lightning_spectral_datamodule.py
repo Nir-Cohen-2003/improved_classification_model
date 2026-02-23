@@ -495,9 +495,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             
             if total > 0:
                 if is_multilabel:
-                    # counts is now 1D
-                    num_classes = len(counts)
+                    # ensure counts is 1D and num_classes is correct
+                    if isinstance(counts, np.ndarray):
+                        counts_flat = counts.ravel()
+                        num_classes = counts_flat.size
+                        meta_counts = counts_flat.tolist()
+                    else:
+                        num_classes = len(counts)
+                        meta_counts = counts
+
                     meta.update({
+                        "counts": meta_counts,
                         "num_classes": num_classes,
                     })
                 else:

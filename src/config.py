@@ -2,7 +2,7 @@ import json
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
-from typing import Any, List, Literal, Mapping, Optional, Type, TypeVar
+from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union
 
 from hrms_utils.rdkit import FingerprintParams
 
@@ -79,8 +79,6 @@ class DataConfig:
     mol_annotation: Literal["fingerprint", "class", "all_classes"] = (
         "class"  # Changed from "amphetamine" to generic "class"
     )
-    class_name: str = "amphetamine"  # Specific class to fine-tune on
-    target_classes: Optional[List[str]] = None  # Classes to compute loss on when mol_annotation="all_classes"
     per_class_elemental_bounds: Optional[dict[str, dict[str, Any]]] = None # Manually defined elemental bounds to override automatically generated ones
     per_class_max_mass: Optional[dict[str, float]] = None # Maximum precursor mass per class (e.g., {"amphetamine": 300.0, "cathinone": 350.0})
     fingerprint_params: Optional[FingerprintParams] = None
@@ -218,11 +216,12 @@ class TrainingConfig:
     lr: float = 1e-3
     optimizer: str = "adam"
     scheduler: Optional[str] = None
-    false_negative_penalty_factor: float = 1.0
+    false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
     positive_threshold: float = 0.5
     early_stop_patience: int = 5
     min_delta: float = 0.0
     batch_size: int = 256
+    target_classes: Optional[List[str]] = None  # Specific classes to fine-tune on
 
     # Stage 2 / Fine-tuning specific (classification metrics)
     fbeta_beta: float = (
