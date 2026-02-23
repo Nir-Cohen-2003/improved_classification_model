@@ -4,6 +4,6 @@
   "mol_annotation": "all_classes",
   "sort_by_mass": false,
   "ion_mode": "P",
-  "splitting_method": "random",
+  "splitting_method": "multilabel_stratified",
   "splitting_seed": 42
 }

@@ -32,6 +32,8 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
         raw["y"] = graph.y.cpu().numpy()
     if hasattr(graph, "mol_label"):
         raw["ml"] = int(_to_scalar(graph.mol_label))
+    if hasattr(graph, "possible_targets"):
+        raw["pt"] = graph.possible_targets.cpu().numpy()
 
     return raw
 
@@ -49,12 +51,18 @@ class LMDBGraphDataset(Dataset):
     reconstructed into torch_geometric.data.Data at load time. This avoids the
     large pickle overhead of serializing Data objects directly.
     """
-    def __init__(self, lmdb_path, readonly=True):
+    def __init__(self, lmdb_path, readonly=True, possible_targets_path: str | None = None):
         super().__init__()
         # keep path/flags for lazy open; do NOT keep env handle across process boundaries
         self.lmdb_path = lmdb_path
         self.readonly = readonly
         self.env = None  # will be opened lazily in the current process
+        self.possible_targets_path = possible_targets_path
+        self.pt_array = None
+        if self.possible_targets_path is not None:
+            import numpy as np
+            self.pt_array = np.load(self.possible_targets_path, mmap_mode='r')
+        
         # read length once (open temporary env and close immediately)
         tmp_env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, readonly=readonly, lock=not readonly)
         with tmp_env.begin() as txn:
@@ -99,6 +107,10 @@ class LMDBGraphDataset(Dataset):
                 g.y = torch.from_numpy(raw["y"])
             if "ml" in raw:
                 g.mol_label = torch.tensor(raw["ml"], dtype=torch.int64)
+            if "pt" in raw:
+                g.possible_targets = torch.from_numpy(raw["pt"])
+            elif self.pt_array is not None:
+                g.possible_targets = torch.from_numpy(self.pt_array[idx])
 
             return g
 
@@ -109,11 +121,16 @@ class LMDBGraphDataset(Dataset):
         """
         state = self.__dict__.copy()
         state["env"] = None
+        state["pt_array"] = None
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.env = None
+        self.pt_array = None
+        if self.possible_targets_path is not None:
+            import numpy as np
+            self.pt_array = np.load(self.possible_targets_path, mmap_mode='r')
 
     @staticmethod
     def from_graphs(graphs, lmdb_path, append=False):

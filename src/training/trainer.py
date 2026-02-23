@@ -134,22 +134,22 @@ class GNNLitModule(pl.LightningModule):
         
         def metric_set(threshold: float, beta: float):
             return nn.ModuleDict({
-                "precision": tm.Precision(task="binary", threshold=threshold),
-                "recall": tm.Recall(task="binary", threshold=threshold),
-                "auroc": tm.AUROC(task="binary"),
-                "specificity": tm.Specificity(task="binary", threshold=threshold),
-                "f1": tm.F1Score(task="binary", threshold=threshold),
-                "fbeta": tm.FBetaScore(beta=beta, task="binary", threshold=threshold),
+                "precision": tm.Precision(task="binary", threshold=threshold, ignore_index=-1),
+                "recall": tm.Recall(task="binary", threshold=threshold, ignore_index=-1),
+                "auroc": tm.AUROC(task="binary", ignore_index=-1),
+                "specificity": tm.Specificity(task="binary", threshold=threshold, ignore_index=-1),
+                "f1": tm.F1Score(task="binary", threshold=threshold, ignore_index=-1),
+                "fbeta": tm.FBetaScore(beta=beta, task="binary", threshold=threshold, ignore_index=-1),
             })
             
         def multi_metric_set(threshold: float, beta: float, num_labels: int):
             return nn.ModuleDict({
-                "precision": tm.Precision(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
-                "recall": tm.Recall(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
-                "auroc": tm.AUROC(task="multilabel", num_labels=num_labels, average="none"),
-                "specificity": tm.Specificity(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
-                "f1": tm.F1Score(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
-                "fbeta": tm.FBetaScore(beta=beta, task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
+                "precision": tm.Precision(task="multilabel", num_labels=num_labels, threshold=threshold, average="none", ignore_index=-1),
+                "recall": tm.Recall(task="multilabel", num_labels=num_labels, threshold=threshold, average="none", ignore_index=-1),
+                "auroc": tm.AUROC(task="multilabel", num_labels=num_labels, average="none", ignore_index=-1),
+                "specificity": tm.Specificity(task="multilabel", num_labels=num_labels, threshold=threshold, average="none", ignore_index=-1),
+                "f1": tm.F1Score(task="multilabel", num_labels=num_labels, threshold=threshold, average="none", ignore_index=-1),
+                "fbeta": tm.FBetaScore(beta=beta, task="multilabel", num_labels=num_labels, threshold=threshold, average="none", ignore_index=-1),
             })
 
         thr = float(self.training_config.positive_threshold)
@@ -229,8 +229,19 @@ class GNNLitModule(pl.LightningModule):
             probs = torch.sigmoid(logits)
             y_bin = y.int()
             
-            self._label_counts[split]["pos"] += int(y_bin.sum().item())
-            self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
+            # Apply possible_targets mask: set impossible labels to -1 (ignored)
+            if possible_targets is not None:
+                # -1 tells torchmetrics to ignore this label
+                y_bin = torch.where(possible_targets.bool(), y_bin, torch.tensor(-1, dtype=torch.int32, device=y_bin.device))
+            
+            # Update label counts (only for possible targets)
+            if possible_targets is not None:
+                valid_mask = possible_targets.bool()
+                self._label_counts[split]["pos"] += int((y_bin[valid_mask] == 1).sum().item())
+                self._label_counts[split]["neg"] += int((y_bin[valid_mask] == 0).sum().item())
+            else:
+                self._label_counts[split]["pos"] += int((y_bin == 1).sum().item())
+                self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
             
             m["precision"].update(probs, y_bin)
             m["recall"].update(probs, y_bin)
@@ -290,11 +301,14 @@ class GNNLitModule(pl.LightningModule):
         if self.is_multilabel:
             loss = self._get_loss()(logits, y.float())
             
-            if possible_targets is not None:
+            # Apply mask if enabled
+            if (possible_targets is not None and 
+                getattr(self.training_config, 'use_formula_to_mask_loss', True)):
                 loss = loss * possible_targets.float()
                 
             # Average over non-masked elements
-            if possible_targets is not None:
+            if (possible_targets is not None and 
+                getattr(self.training_config, 'use_formula_to_mask_loss', True)):
                 valid_elements = possible_targets.sum()
                 if valid_elements > 0:
                     loss = loss.sum() / valid_elements
@@ -424,7 +438,11 @@ class GNNLitModule(pl.LightningModule):
         df = polars.DataFrame(data)
         
         if self.logger and self.logger.log_dir:
-            out_path = Path(self.logger.log_dir) / "test_predictions.parquet"
+            if getattr(self, "test_focus_class", None) is not None:
+                safe_cname = self.test_focus_class.replace("/", "_").replace(" ", "_").replace(":", "_")
+                out_path = Path(self.logger.log_dir) / "per_class_metrics" / f"test_predictions_{safe_cname}.parquet"
+            else:
+                out_path = Path(self.logger.log_dir) / "test_predictions.parquet"
             df.write_parquet(out_path)
             print(f"[GNNLitModule] Saved test predictions to {out_path}")
         
@@ -469,8 +487,12 @@ class GNNLitModule(pl.LightningModule):
                     # If we have class names, log per-class metrics
                     if self.target_names is not None:
                         target_names = self.target_names
+                        focus_class = getattr(self, "test_focus_class", None) if split == "test" else None
                             
                         for idx, cname in enumerate(target_names):
+                            if focus_class is not None and cname != focus_class:
+                                continue
+                            
                             if idx < n_classes:
                                 # Safe item conversion helper
                                 def get_val(tensor_list, i):
@@ -483,11 +505,25 @@ class GNNLitModule(pl.LightningModule):
                                 fb_v = get_val(fbetas, idx)
                                 fpr_v = 1.0 - get_val(specificities, idx)
 
-                                self.log(f"{split}/f1_{cname}", f1_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
-                                self.log(f"{split}/precision_{cname}", prec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
-                                self.log(f"{split}/recall_{cname}", rec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
-                                self.log(f"{split}/fpr_{cname}", fpr_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
-                                self.log(f"{split}/{self.fbeta_metric_name}_{cname}", fb_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                if focus_class is not None:
+                                    self.log(f"{split}_best_{cname}/f1", f1_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}_best_{cname}/precision", prec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}_best_{cname}/recall", rec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}_best_{cname}/fpr", fpr_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}_best_{cname}/{self.fbeta_metric_name}", fb_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    out = {
+                                        "precision": prec_v,
+                                        "recall": rec_v,
+                                        "fpr": fpr_v,
+                                        "f1": f1_v,
+                                        self.fbeta_metric_name: fb_v
+                                    }
+                                else:
+                                    self.log(f"{split}/f1_{cname}", f1_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}/precision_{cname}", prec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}/recall_{cname}", rec_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}/fpr_{cname}", fpr_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                                    self.log(f"{split}/{self.fbeta_metric_name}_{cname}", fb_v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
                 else:
                     out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
             else:
@@ -503,9 +539,10 @@ class GNNLitModule(pl.LightningModule):
             print(f"[Warning] Metric computation failed for {split}: {e}")
             out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
 
-        for k, v in out.items():
-            # Prog bar true for macro avg, false for per class (handled above)
-            self.log(f"{split}/{k}", v, on_step=False, on_epoch=True, prog_bar=(split != "train"), sync_dist=True)
+        if getattr(self, "test_focus_class", None) is None or split != "test":
+            for k, v in out.items():
+                # Prog bar true for macro avg, false for per class (handled above)
+                self.log(f"{split}/{k}", v, on_step=False, on_epoch=True, prog_bar=(split != "train"), sync_dist=True)
 
         self.last_epoch_metrics[split] = out
 
@@ -668,7 +705,14 @@ class FinalMetricsWriter(Callback):
             "test": metrics,
             "epoch": pl_module.current_epoch,
         }
-        (log_dir / "final_test_metrics.json").write_text(json.dumps(payload, indent=2))
+        
+        if getattr(pl_module, "test_focus_class", None) is not None:
+            safe_cname = pl_module.test_focus_class.replace("/", "_").replace(" ", "_").replace(":", "_")
+            out_path = log_dir / "per_class_metrics" / f"final_test_metrics_{safe_cname}.json"
+        else:
+            out_path = log_dir / "final_test_metrics.json"
+
+        out_path.write_text(json.dumps(payload, indent=2))
 
 def compute_class_weight_from_meta(
     meta: dict, 
@@ -1095,6 +1139,24 @@ def train_from_configs(
     )
     epoch_metrics_cb = EpochMetricsLogger()
     final_metrics_cb = FinalMetricsWriter()
+    
+    callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
+
+    per_class_cbs = {}
+    if training_cfg.stage == "finetune" and getattr(lit, "target_names", None) is not None:
+        per_class_dir = ckpt_dir / "per_class_metrics"
+        per_class_dir.mkdir(parents=True, exist_ok=True)
+        for cname in (lit.target_names or []):
+            safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
+            cb = ModelCheckpoint(
+                dirpath=str(per_class_dir),
+                monitor=f"val/{lit.fbeta_metric_name}_{cname}",
+                mode="max",
+                save_top_k=1,
+                filename=f"best_model_{safe_cname}",
+            )
+            callbacks.append(cb)
+            per_class_cbs[cname] = cb
 
     # Handle Resume logic - when resuming, we load weights but start fresh training
     # based on current config only (epoch 0, gamma scheduling from scratch, etc.)
@@ -1111,7 +1173,7 @@ def train_from_configs(
         max_epochs=max_epochs,
         accelerator="auto",
         devices="auto",
-        callbacks=[ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb],
+        callbacks=callbacks,
         logger=logger,
         log_every_n_steps=10,
         enable_progress_bar=True,
@@ -1126,5 +1188,14 @@ def train_from_configs(
     else:
         print("[train_from_configs] No best checkpoint recorded; testing with current weights.")
         trainer.test(lit, datamodule=dm)
+
+    if training_cfg.stage == "finetune" and per_class_cbs:
+        print("\n[train_from_configs] Testing per-class best models")
+        for cname, cb in per_class_cbs.items():
+            if cb.best_model_path:
+                print(f"[train_from_configs] Testing per-class best model for {cname} at {cb.best_model_path}")
+                lit.test_focus_class = cname
+                trainer.test(lit, datamodule=dm, ckpt_path=cb.best_model_path)
+        lit.test_focus_class = None
 
     return trainer, lit, dm
