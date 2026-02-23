@@ -457,9 +457,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     y_np = y.numpy() if hasattr(y, "numpy") else np.array(y)
                     
                     if is_multilabel:
+                        y_np_flat = y_np.ravel() # ensure 1D
                         if counts is None:
-                            counts = np.zeros_like(y_np, dtype=np.int64)
-                        counts += y_np.astype(np.int64)
+                            counts = np.zeros_like(y_np_flat, dtype=np.int64)
+                        counts += y_np_flat.astype(np.int64)
                     else:
                         class_idx = self._class_idx_from_y(y)
                         if class_idx is not None:
@@ -494,7 +495,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             
             if total > 0:
                 if is_multilabel:
-                    num_classes = len(meta_counts)
+                    # counts is now 1D
+                    num_classes = len(counts)
                     meta.update({
                         "num_classes": num_classes,
                     })

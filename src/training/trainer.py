@@ -10,19 +10,20 @@ except Exception:
 import torch.nn as nn
 import numpy as np
 from pathlib import Path
-from typing import Tuple, Dict
+from typing import Tuple, Dict, List, Union, Optional
 import lightning as pl
 from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping, Callback
 from lightning.pytorch.loggers import CSVLogger
-from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
-from ..model.simple_gnn import SimpleGNNClassifier
-from ..model.stage1_model import SpectralFingerprintRegressor
-from ..training.stage1_module import Stage1LitModule
-from ..config import DataConfig, ModelConfig, TrainingConfig
+from src.data.lightning_spectral_datamodule import SpectralLightningDataModule
+from src.model.simple_gnn import SimpleGNNClassifier
+from src.model.stage1_model import SpectralFingerprintRegressor
+from src.training.stage1_module import Stage1LitModule
+from src.config import DataConfig, ModelConfig, TrainingConfig
 import json
 from dataclasses import asdict
 import torchmetrics as tm
 import polars as polars
+from src.data.mol_annotation import CLASS_TO_TOPLEVEL, FLAT_CLASSES
 
 class FocalLoss(nn.Module):
     """
@@ -89,14 +90,22 @@ class FocalLoss(nn.Module):
 
 
 class GNNLitModule(pl.LightningModule):
-    def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32, target_classes: list = None, flat_classes: list = None):
+    def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32, target_indices: list[int] | None = None, flat_classes: list[str] | None = None):
         super().__init__()
         self.model = model
         self.training_config = training_config
-        self.target_classes = target_classes
         self.flat_classes = flat_classes
         
-        self.is_multilabel = self.flat_classes is not None
+        if target_indices is not None:
+            self.register_buffer("target_indices", torch.tensor(target_indices, dtype=torch.long))
+            self.num_targets = len(target_indices)
+            # If we are slicing, we ALWAYS use multi-label (BCEWithLogitsLoss) logic
+            # even if num_targets == 1, for consistency and simpler code.
+            self.is_multilabel = True
+        else:
+            self.target_indices = None
+            self.num_targets = 0
+            self.is_multilabel = self.flat_classes is not None
         
         if class_weight is not None:
             class_weight = class_weight.float()
@@ -127,23 +136,24 @@ class GNNLitModule(pl.LightningModule):
                 "fbeta": tm.FBetaScore(beta=beta, task="binary", threshold=threshold),
             })
             
-        def multi_metric_set(threshold: float, beta: float):
+        def multi_metric_set(threshold: float, beta: float, num_labels: int):
             return nn.ModuleDict({
-                "precision": tm.Precision(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "recall": tm.Recall(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "auroc": tm.AUROC(task="multilabel", num_labels=len(self.flat_classes), average="none"),
-                "specificity": tm.Specificity(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "f1": tm.F1Score(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "fbeta": tm.FBetaScore(beta=beta, task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
+                "precision": tm.Precision(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
+                "recall": tm.Recall(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
+                "auroc": tm.AUROC(task="multilabel", num_labels=num_labels, average="none"),
+                "specificity": tm.Specificity(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
+                "f1": tm.F1Score(task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
+                "fbeta": tm.FBetaScore(beta=beta, task="multilabel", num_labels=num_labels, threshold=threshold, average="none"),
             })
 
         thr = float(self.training_config.positive_threshold)
         
         if self.is_multilabel:
+            n_labels = self.num_targets if self.num_targets > 0 else (len(self.flat_classes) if self.flat_classes is not None else 0)
             self.metrics = nn.ModuleDict({
-                "train_split": multi_metric_set(thr, self.fbeta_beta),
-                "val_split": multi_metric_set(thr, self.fbeta_beta),
-                "test_split": multi_metric_set(thr, self.fbeta_beta),
+                "train_split": multi_metric_set(thr, self.fbeta_beta, n_labels),
+                "val_split": multi_metric_set(thr, self.fbeta_beta, n_labels),
+                "test_split": multi_metric_set(thr, self.fbeta_beta, n_labels),
             })
         else:
             self.metrics = nn.ModuleDict({
@@ -277,27 +287,15 @@ class GNNLitModule(pl.LightningModule):
             if possible_targets is not None:
                 loss = loss * possible_targets.float()
                 
-            if self.target_classes is not None and self.flat_classes is not None:
-                target_mask = torch.zeros_like(logits[0])
-                for t in self.target_classes:
-                    if t in self.flat_classes:
-                        target_mask[self.flat_classes.index(t)] = 1.0
-                loss = loss * target_mask.unsqueeze(0)
-                
-                valid_elements = (possible_targets.float() * target_mask.unsqueeze(0)).sum() if possible_targets is not None else target_mask.sum() * logits.size(0)
+            # Average over non-masked elements
+            if possible_targets is not None:
+                valid_elements = possible_targets.sum()
                 if valid_elements > 0:
                     loss = loss.sum() / valid_elements
                 else:
                     loss = loss.sum() * 0.0
             else:
-                if possible_targets is not None:
-                    valid_elements = possible_targets.sum()
-                    if valid_elements > 0:
-                        loss = loss.sum() / valid_elements
-                    else:
-                        loss = loss.sum() * 0.0
-                else:
-                    loss = loss.mean()
+                loss = loss.mean()
             return loss
         else:
             return self._get_loss()(logits, y)
@@ -307,6 +305,14 @@ class GNNLitModule(pl.LightningModule):
         y = batch.y.to(logits.device)
         pt = getattr(batch, "possible_targets", None)
         if pt is not None: pt = pt.to(logits.device)
+
+        # Apply target slicing if configured
+        if self.target_indices is not None:
+            # y is [B, N_all_classes], slice to [B, N_targets]
+            y = y[:, self.target_indices]
+            if pt is not None:
+                pt = pt[:, self.target_indices]
+
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("train", logits, y, pt)
         bs = self.batch_size
@@ -321,6 +327,12 @@ class GNNLitModule(pl.LightningModule):
         y = batch.y.to(logits.device)
         pt = getattr(batch, "possible_targets", None)
         if pt is not None: pt = pt.to(logits.device)
+
+        if self.target_indices is not None:
+            y = y[:, self.target_indices]
+            if pt is not None:
+                pt = pt[:, self.target_indices]
+
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("val", logits, y, pt)
         bs = self.batch_size
@@ -334,6 +346,12 @@ class GNNLitModule(pl.LightningModule):
         y = batch.y.to(logits.device)
         pt = getattr(batch, "possible_targets", None)
         if pt is not None: pt = pt.to(logits.device)
+
+        if self.target_indices is not None:
+            y = y[:, self.target_indices]
+            if pt is not None:
+                pt = pt[:, self.target_indices]
+
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("test", logits, y, pt)
         bs = self.batch_size
@@ -384,7 +402,13 @@ class GNNLitModule(pl.LightningModule):
         }
         
         if self.is_multilabel:
-            for i, c in enumerate(self.flat_classes):
+            # If we had target_indices, then flat_classes should be filtered to match
+            if self.target_indices is not None and self.flat_classes is not None:
+                current_classes = [self.flat_classes[i] for i in self.target_indices.cpu().numpy()]
+            else:
+                current_classes = self.flat_classes if self.flat_classes is not None else [f"class_{i}" for i in range(targets.shape[1])]
+                
+            for i, c in enumerate(current_classes):
                 data[f"target_{c}"] = targets[:, i]
                 data[f"pred_{c}"] = preds[:, i]
                 data[f"prob_{c}"] = probs[:, i]
@@ -420,16 +444,12 @@ class GNNLitModule(pl.LightningModule):
                 f1s = m["f1"].compute()
                 fbetas = m["fbeta"].compute()
                 
-                valid_indices = []
-                if self.target_classes is not None:
-                    for t in self.target_classes:
-                        if t in self.flat_classes:
-                            valid_indices.append(self.flat_classes.index(t))
-                else:
-                    valid_indices = list(range(len(self.flat_classes)))
+                # If we have target_indices, then the metrics already have the correct size
+                n_classes = precisions.size(0)
+                valid_indices = list(range(n_classes))
                     
-                if valid_indices:
-                    vi = torch.tensor(valid_indices)
+                if n_classes > 0:
+                    vi = torch.tensor(valid_indices, device=precisions.device)
                     
                     def safe_mean(tensor):
                         valid = tensor[~torch.isnan(tensor)]
@@ -443,10 +463,17 @@ class GNNLitModule(pl.LightningModule):
                     out["f1"] = safe_mean(f1s[vi])
                     out[self.fbeta_metric_name] = safe_mean(fbetas[vi])
                     
-                    for idx in valid_indices:
-                        cname = self.flat_classes[idx]
-                        v = f1s[idx].item() if not torch.isnan(f1s[idx]) else 0.0
-                        self.log(f"{split}/f1_{cname}", v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+                    # If we have class names, log per-class F1
+                    if self.flat_classes is not None:
+                        if self.target_indices is not None:
+                            target_names = [self.flat_classes[i] for i in self.target_indices.cpu().numpy()]
+                        else:
+                            target_names = self.flat_classes
+                            
+                        for idx, cname in enumerate(target_names):
+                            if idx < n_classes:
+                                v = f1s[idx].item() if not torch.isnan(f1s[idx]) else 0.0
+                                self.log(f"{split}/f1_{cname}", v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
                 else:
                     out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
             else:
@@ -588,72 +615,101 @@ class FinalMetricsWriter(Callback):
         }
         (log_dir / "final_test_metrics.json").write_text(json.dumps(payload, indent=2))
 
-def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1.0):
+def compute_class_weight_from_meta(
+    meta: dict, 
+    false_negative_penalty: Union[float, Dict[str, float]] = 1.0,
+    class_names: Optional[List[str]] = None
+):
     """
-    Compute class weights from metadata written by the datamodule (meta contains 'counts' or explicit fields).
+    Compute class weights from metadata written by the datamodule.
+    Handles both binary/multi-class (returns weights for CrossEntropy)
+    and multi-label (returns pos_weight for BCEWithLogitsLoss).
     """
     if not meta:
         return torch.tensor([1.0, 1.0], dtype=torch.float32)
 
-    counts = meta.get("counts", {})
-    # counts keys might be strings; normalize to ints
-    norm_counts = {}
-    max_idx = -1
-    total = meta.get("total", None)
-    if isinstance(counts, dict) and counts:
-        for k, v in counts.items():
-            try:
-                ik = int(k)
-            except Exception:
-                continue
-            norm_counts[ik] = int(v)
-            max_idx = max(max_idx, ik)
-    # If meta provides num_classes or neg_count directly, use those
-    if max_idx == -1:
-        num_classes = meta.get("num_classes")
-        if num_classes is None:
-            # fallback: assume binary with last index = 1
-            num_classes = 2
-        max_idx = num_classes - 1
+    is_multilabel = meta.get("is_multilabel", False)
+    counts = meta.get("counts")
+    if counts is None:
+        counts = [] if is_multilabel else {}
+    total = meta.get("total", 0)
+    num_classes = meta.get("num_classes", 0)
+    eps = 1e-6
 
-    num_classes = meta.get("num_classes", max_idx + 1)
-    neg_idx = num_classes - 1
-
-    # build count array
-    count_arr = np.zeros(num_classes, dtype=np.float64)
-    for idx, c in norm_counts.items():
-        if 0 <= idx < num_classes:
-            count_arr[idx] = c
-
-    # if total not provided, sum counts
-    if total is None:
-        total = int(count_arr.sum())
-
-    # safe defaults
     if total == 0:
         return torch.tensor([1.0] * max(2, num_classes), dtype=torch.float32)
 
-    neg_count = meta.get("neg_count", None)
-    if neg_count is None:
-        neg_count = int(count_arr[neg_idx]) if 0 <= neg_idx < len(count_arr) else 0
-
-    weights = np.ones(num_classes, dtype=np.float32)
-    eps = 1e-6
-
-    if neg_count <= 0:
-        for c in range(num_classes - 1):
-            weights[c] = float(10.0 * false_negative_penalty)
-        weights[neg_idx] = 1.0
+    if is_multilabel:
+        # For multi-label, counts is a list of positive counts per class
+        # We return a pos_weight vector for BCEWithLogitsLoss
+        pos_counts = np.array(counts, dtype=np.float64).ravel()
+        weights = np.ones(num_classes, dtype=np.float32)
+        
+        for i in range(num_classes):
+            pos_c = pos_counts[i]
+            neg_c = total - pos_c
+            
+            # Base weight: ratio of negative to positive
+            if pos_c <= 0:
+                w = 10.0 # fallback for extremely rare classes
+            else:
+                w = neg_c / (pos_c + eps)
+            
+            # Apply penalty
+            penalty = 1.0
+            if class_names and i < len(class_names):
+                cname = class_names[i]
+                top_level = CLASS_TO_TOPLEVEL.get(cname, cname)
+                if isinstance(false_negative_penalty, dict):
+                    penalty = false_negative_penalty.get(top_level, 1.0)
+                else:
+                    penalty = false_negative_penalty
+            else:
+                if not isinstance(false_negative_penalty, dict):
+                    penalty = false_negative_penalty
+            
+            weights[i] = float(w * penalty)
+            
         return torch.tensor(weights, dtype=torch.float32)
 
-    for c in range(num_classes - 1):
-        if count_arr[c] <= 0:
-            weights[c] = float(10.0 * false_negative_penalty)
+    else:
+        # Binary or standard multi-class (CrossEntropy)
+        # counts is a dict of {str(idx): count}
+        if isinstance(counts, dict):
+            norm_counts = {int(k): int(v) for k, v in counts.items()}
         else:
-            weights[c] = float((neg_count / (count_arr[c] + eps)) * false_negative_penalty)
-
-    weights[neg_idx] = 1.0
-    return torch.tensor(weights, dtype=torch.float32)
+            norm_counts = {}
+            
+        neg_idx = meta.get("neg_idx", num_classes - 1)
+        neg_count = meta.get("neg_count", norm_counts.get(neg_idx, 0))
+        
+        weights = np.ones(num_classes, dtype=np.float32)
+        for i in range(num_classes):
+            if i == neg_idx:
+                weights[i] = 1.0
+                continue
+            
+            c_count = norm_counts.get(i, 0)
+            if c_count <= 0:
+                w = 10.0
+            else:
+                w = neg_count / (c_count + eps)
+                
+            penalty = 1.0
+            if class_names and i < len(class_names):
+                cname = class_names[i]
+                top_level = CLASS_TO_TOPLEVEL.get(cname, cname)
+                if isinstance(false_negative_penalty, dict):
+                    penalty = false_negative_penalty.get(top_level, 1.0)
+                else:
+                    penalty = false_negative_penalty
+            else:
+                if not isinstance(false_negative_penalty, dict):
+                    penalty = false_negative_penalty
+            
+            weights[i] = float(w * penalty)
+            
+        return torch.tensor(weights, dtype=torch.float32)
 
 def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     """
@@ -778,11 +834,16 @@ def train_from_configs(
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{training_cfg.stage}'")
     
-    if data_cfg.mol_annotation == "all_classes":
-        from src.data.mol_annotation import FLAT_CLASSES
-        model_cfg.head_output_dim = len(FLAT_CLASSES)
+    if training_cfg.stage == "finetune":
+        if training_cfg.target_classes is not None:
+            model_cfg.head_output_dim = len(training_cfg.target_classes)
+        elif data_cfg.mol_annotation == "all_classes":
+            model_cfg.head_output_dim = len(FLAT_CLASSES)
+        else:
+            model_cfg.head_output_dim = 2
     else:
-        model_cfg.head_output_dim = 2
+        # Pretrain output dim is usually fingerprint dim, handled by SpectralFingerprintRegressor
+        pass
 
     if training_cfg.stage == "pretrain":
         # Stage 1: Pre-training (Fingerprints / SSL)
@@ -834,12 +895,42 @@ def train_from_configs(
         
     else:
         # Stage 2: Fine-tuning / Classification
+        target_indices = None
+        if training_cfg.target_classes is not None:
+            # Slicing mode: we assume LMDB has all_classes labels
+            target_indices = []
+            for t in training_cfg.target_classes:
+                if t in FLAT_CLASSES:
+                    target_indices.append(FLAT_CLASSES.index(t))
+                else:
+                    raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
+            
+            class_names = training_cfg.target_classes
+            model_cfg.head_output_dim = len(target_indices)
+        else:
+            # Standard mode (legacy fallback if mol_annotation="class")
+            class_name = "amphetamine"
+            class_names = [class_name, "negative"]
+            model_cfg.head_output_dim = 2
+
         train_meta = dm.split_meta["train"]
-        class_weight = compute_class_weight_from_meta(
-            train_meta,
-            false_negative_penalty=training_cfg.false_negative_penalty_factor
-        )
-        print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
+        
+        # If we have target_indices, we need to extract the specific weights for those classes
+        if target_indices is not None and train_meta.get("is_multilabel"):
+            full_weights = compute_class_weight_from_meta(
+                train_meta,
+                false_negative_penalty=training_cfg.false_negative_penalty_factor,
+                class_names=FLAT_CLASSES
+            )
+            class_weight = full_weights[target_indices]
+        else:
+            class_weight = compute_class_weight_from_meta(
+                train_meta,
+                false_negative_penalty=training_cfg.false_negative_penalty_factor,
+                class_names=class_names
+            )
+            
+        print(f"[train_from_configs] Using class weights computed from datamodule metadata (train split). Classes: {class_names}")
 
         model = SimpleGNNClassifier(
             model_cfg,
@@ -881,10 +972,10 @@ def train_from_configs(
             for param in model.encoder.parameters():
                 param.requires_grad = False
 
-        if data_cfg.mol_annotation == "all_classes":
-            from src.data.mol_annotation import FLAT_CLASSES
-            target_classes = model_cfg.target_classes if model_cfg.target_classes else FLAT_CLASSES
-            lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_classes=target_classes, flat_classes=FLAT_CLASSES)
+        if target_indices is not None:
+            lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_indices=target_indices, flat_classes=FLAT_CLASSES)
+        elif data_cfg.mol_annotation == "all_classes":
+            lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, flat_classes=FLAT_CLASSES)
         else:
             lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
         
