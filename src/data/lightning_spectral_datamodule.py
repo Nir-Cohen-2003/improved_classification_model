@@ -559,16 +559,26 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             total = meta.get("total", 0)
             pos = meta.get("pos_count")
             neg = meta.get("neg_count")
-            if pos is None or neg is None:
+            is_multilabel = meta.get("is_multilabel", False)
+
+            if not is_multilabel and (pos is None or neg is None):
                 # fallback to compute pos/neg from counts if available
                 counts = meta.get("counts", {})
-                if counts:
-                    max_idx = max(int(k) for k in counts.keys())
-                    num_classes = max_idx + 1
-                    neg_idx = num_classes - 1
-                    # counts keys might be strings or ints
-                    neg = counts.get(str(neg_idx), counts.get(neg_idx, 0))
-                    pos = total - neg
+                if isinstance(counts, dict) and counts:
+                    try:
+                        max_idx = max(int(k) for k in counts.keys())
+                        num_classes = max_idx + 1
+                        neg_idx = num_classes - 1
+                        # counts keys might be strings or ints
+                        neg = counts.get(str(neg_idx), counts.get(neg_idx, 0))
+                        pos = total - neg
+                    except Exception:
+                        pass
+            
+            if is_multilabel:
+                pos = "N/A (multilabel)"
+                neg = "N/A (multilabel)"
+
             if total == 0:
                 print(
                     f"[SpectralLightningDataModule] setup: split='{split}' - no labeled examples found (metadata)."
