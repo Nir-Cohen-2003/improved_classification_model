@@ -1243,11 +1243,18 @@ def train_from_configs(
         # Stage 1: Pre-training (Fingerprints / SSL)
 
         # Check fingerprint dims
-        fp_dim = 2048  # default
-        if data_cfg.fingerprint_params:
-            fp_dim = getattr(data_cfg.fingerprint_params, "n_bits", 2048)
-            if getattr(data_cfg.fingerprint_params, "fingerprint_type", "") == "maccs":
-                fp_dim = 167
+        if not data_cfg.fingerprint_params:
+            raise ValueError(
+                "data_cfg.fingerprint_params must be defined for Stage 1 pretraining to determine fingerprint dimensions. "
+                "Ensure that fingerprint_params is configured in your DataConfig."
+            )
+
+        fp_dim = getattr(data_cfg.fingerprint_params, "n_bits", None)
+        if fp_dim is None:
+            raise ValueError(
+                "data_cfg.fingerprint_params must expose an 'n_bits' attribute to determine fingerprint dimensions. "
+                f"Got fingerprint_params: {data_cfg.fingerprint_params}"
+            )
 
         model = SpectralFingerprintRegressor(
             config=model_cfg,

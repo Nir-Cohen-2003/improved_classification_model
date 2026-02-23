@@ -839,9 +839,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         elif self.data_config.mol_annotation == "fingerprint":
             params = self.data_config.fingerprint_params
             # Determine output shape
-            n_bits = getattr(params, "n_bits", 2048)
-            if getattr(params, "fingerprint_type", "") == "maccs":
-                n_bits = 167
+            n_bits = getattr(params, "n_bits", None)
+            if n_bits is None:
+                raise ValueError(
+                    f"fingerprint_params must expose an 'n_bits' attribute when mol_annotation='fingerprint'. "
+                    f"Got fingerprint_params: {params}"
+                )
 
             df = df.with_columns(
                 pl.col("smiles")
