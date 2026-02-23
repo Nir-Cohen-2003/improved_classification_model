@@ -85,8 +85,10 @@ class DataConfig:
     fingerprint_bits: Optional[int] = None
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
-    splitting_method: Literal["random", "mces"] = "random"
+    splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
+    stratify_by_classes: bool = False
+    existing_split_dir: Optional[str] = None
 
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
@@ -222,6 +224,7 @@ class TrainingConfig:
     min_delta: float = 0.0
     batch_size: int = 256
     target_classes: Optional[List[str]] = None  # Specific classes to fine-tune on
+    use_formula_to_mask_loss: bool = True  # Whether to use possible_targets mask for loss
 
     # Stage 2 / Fine-tuning specific (classification metrics)
     fbeta_beta: float = (
