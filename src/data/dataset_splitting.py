@@ -94,6 +94,8 @@ def split_by_given_column_balanced_positives(
     rnd = random.Random(random_seed)
 
     groups = list(frame.group_by(column).__iter__())
+    # Sort for determinism across identical datasets
+    groups.sort(key=lambda x: str(x[0]))
 
     # helpers
     def group_positive_count(group: pl.DataFrame) -> int:

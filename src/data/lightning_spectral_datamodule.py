@@ -406,20 +406,29 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             stratify_col = "mol_annotation"
             dropped_cols = []
             
-            if getattr(self.data_config, "stratify_by_classes", False) and self.data_config.mol_annotation == "fingerprint":
-                print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Computing temporary class annotations for stratification.")
-                # We need to map the dataframe to have all_classes in a temporary column
-                temp_df = temp_df.with_columns(
-                    pl.col("smiles")
-                    .map_batches(
-                        function=lambda x: is_all_classes_polars(x),
-                        return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
-                        is_elementwise=True,
+            # Use explicit stratify_by_classes from config to determine stratification target
+            if getattr(self.data_config, "stratify_by_classes", False):
+                if self.data_config.mol_annotation != "all_classes":
+                    print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Computing temporary class annotations for stratification.")
+                    temp_df = temp_df.with_columns(
+                        pl.col("smiles")
+                        .map_batches(
+                            function=lambda x: is_all_classes_polars(x),
+                            return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+                            is_elementwise=True,
+                        )
+                        .alias("_temp_class_annotation")
                     )
-                    .alias("_temp_class_annotation")
-                )
-                stratify_col = "_temp_class_annotation"
-                dropped_cols.append("_temp_class_annotation")
+                    stratify_col = "_temp_class_annotation"
+                    dropped_cols.append("_temp_class_annotation")
+                else:
+                    print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Using 'all_classes' from mol_annotation for stratification.")
+            else:
+                # If False, we use fingerprints if available (Stage 1) or fall back to whatever mol_annotation is (Stage 2)
+                if self.data_config.mol_annotation == "fingerprint":
+                    print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by fingerprints.")
+                else:
+                    print(f"[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by {self.data_config.mol_annotation}.")
 
             train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
                 temp_df,

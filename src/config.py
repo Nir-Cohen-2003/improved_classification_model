@@ -13,7 +13,7 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
     from common config names to internal dataclass field names.
     """
     raw_params = dict(params)
-    
+
     # Map common aliases to FingerprintParams fields
     # n_bits / nBits -> fpSize
     # fingerprint_type / type -> fp_type
@@ -22,9 +22,9 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
         "nBits": "fpSize",
         "fingerprint_bits": "fpSize",
         "fingerprint_type": "fp_type",
-        "type": "fp_type"
+        "type": "fp_type",
     }
-    
+
     mapped_params = {}
     for k, v in raw_params.items():
         if k in mapping:
@@ -42,7 +42,9 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
         else:
             # Filter keys to only include valid dataclass fields
             valid_keys = {f.name for f in dataclass_fields(FingerprintParams)}
-            filtered_params = {k: v for k, v in mapped_params.items() if k in valid_keys}
+            filtered_params = {
+                k: v for k, v in mapped_params.items() if k in valid_keys
+            }
             inst = FingerprintParams(**filtered_params)
     except Exception as exc:
         raise TypeError(
@@ -79,15 +81,19 @@ class DataConfig:
     mol_annotation: Literal["fingerprint", "class", "all_classes"] = (
         "class"  # Changed from "amphetamine" to generic "class"
     )
-    per_class_elemental_bounds: Optional[dict[str, dict[str, Any]]] = None # Manually defined elemental bounds to override automatically generated ones
-    per_class_max_mass: Optional[dict[str, float]] = None # Maximum precursor mass per class (e.g., {"amphetamine": 300.0, "cathinone": 350.0})
+    per_class_elemental_bounds: Optional[dict[str, dict[str, Any]]] = (
+        None  # Manually defined elemental bounds to override automatically generated ones
+    )
+    per_class_max_mass: Optional[dict[str, float]] = (
+        None  # Maximum precursor mass per class (e.g., {"amphetamine": 300.0, "cathinone": 350.0})
+    )
     fingerprint_params: Optional[FingerprintParams] = None
     fingerprint_bits: Optional[int] = None
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
     splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
-    stratify_by_classes: bool = False
+    stratify_by_classes: bool = True
     existing_split_dir: Optional[str] = None
 
     def __post_init__(self):
@@ -126,7 +132,9 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    conv_type: Literal["GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv", "TGTConv"] = "GCN"
+    conv_type: Literal[
+        "GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv", "TGTConv"
+    ] = "GCN"
     node_featurizer_type: Literal[
         "onehot",
         "learned",
@@ -164,7 +172,9 @@ class ModelConfig:
     gnn_heads: int = 4
     gnn_dropout: Optional[float] = None
     gnn_ffn_expansion: int = 4  # Expansion factor for FFN hidden dim
-    gnn_concat_heads: bool = False # For TransformerConv: output = hidden_dim * heads if True
+    gnn_concat_heads: bool = (
+        False  # For TransformerConv: output = hidden_dim * heads if True
+    )
 
     # GTConv-specific configuration
     gt_gate: bool = True
@@ -183,7 +193,9 @@ class ModelConfig:
     pooling_transformer_dim_feedforward: int = 32
     pooling_transformer_dropout: Optional[float] = None
     pooling_gt_ffn_expansion: int = 4  # Expansion factor for GTPool FFN
-    pooling_gt_concat_heads: bool = False  # For GTPool: output = hidden_dim * heads if True
+    pooling_gt_concat_heads: bool = (
+        False  # For GTPool: output = hidden_dim * heads if True
+    )
 
     # MLP Head Configuration
     head_num_layers: int = 2  # Number of layers in the unfolding MLP head
@@ -224,7 +236,9 @@ class TrainingConfig:
     min_delta: float = 0.0
     batch_size: int = 256
     target_classes: Optional[List[str]] = None  # Specific classes to fine-tune on
-    use_formula_to_mask_loss: bool = True  # Whether to use possible_targets mask for loss
+    use_formula_to_mask_loss: bool = (
+        True  # Whether to use possible_targets mask for loss
+    )
 
     # Stage 2 / Fine-tuning specific (classification metrics)
     fbeta_beta: float = (
@@ -311,13 +325,19 @@ class TuningConfig:
     # Updated: separate node / edge featurizer choices
     node_featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])
     edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
-    
+
     # GNN/Transformer shared tuning
     gnn_heads_choices: List[int] = field(default_factory=lambda: [4, 8, 16])
     pooling_transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8])
-    pooling_transformer_dim_feedforward_choices: List[int] = field(default_factory=lambda: [32, 64])
-    pooling_gt_ffn_expansion_choices: List[int] = field(default_factory=lambda: [2, 4, 8])
-    pooling_gt_concat_heads_choices: List[bool] = field(default_factory=lambda: [True, False])
+    pooling_transformer_dim_feedforward_choices: List[int] = field(
+        default_factory=lambda: [32, 64]
+    )
+    pooling_gt_ffn_expansion_choices: List[int] = field(
+        default_factory=lambda: [2, 4, 8]
+    )
+    pooling_gt_concat_heads_choices: List[bool] = field(
+        default_factory=lambda: [True, False]
+    )
     gt_pooling_aggregators_choices: List[List[str]] = field(
         default_factory=lambda: [["sum"], ["sum", "mean", "max"]]
     )

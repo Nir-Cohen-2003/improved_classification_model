@@ -8,6 +8,6 @@
   },
   "ion_mode": "P",
   "splitting_method": "multilabel_stratified",
-  "startify_by_classes": true,
+  "stratify_by_classes": true,
   "splitting_seed": 42
 }
