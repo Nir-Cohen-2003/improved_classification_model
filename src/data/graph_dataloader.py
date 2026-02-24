@@ -193,7 +193,7 @@ if __name__ == "__main__":
     dataset = LMDBGraphDataset(lmdb_path, readonly=True)
 
     # Create PyG DataLoader
-    loader = DataLoader(dataset, batch_size=4, shuffle=True, num_workers=2)
+    loader = DataLoader(dataset, batch_size=4, shuffle=True, num_workers=0)
 
     # Iterate over batches
     for batch in loader:

@@ -731,6 +731,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 num_workers=4,
                 prefetch_factor=4,
                 persistent_workers=True,
+                pin_memory=True,
+                multiprocessing_context="forkserver",
             )
         else:
             shuffle = True
@@ -745,10 +747,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 self.datasets["train"],
                 batch_size=effective_batch_size,
                 shuffle=shuffle,
-                num_workers=4,  # use >0 after confirming worker-safety
-                prefetch_factor=4,  # prefetch batches to speed up training
+                num_workers=4,
+                prefetch_factor=4,
                 # collate_fn=Batch.from_data_list,
                 persistent_workers=True,
+                pin_memory=True,
+                multiprocessing_context="forkserver",
             )
         elapsed = perf_counter() - t0
         print(
@@ -766,10 +770,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             self.datasets["val"],
             batch_size=batch_size or self.batch_size,
             shuffle=False,
-            num_workers=2,
-            prefetch_factor=4,
+            num_workers=0,
+            prefetch_factor=None,
             # collate_fn=Batch.from_data_list,
-            persistent_workers=True,
+            persistent_workers=False,
         )
         elapsed = perf_counter() - t0
         print(
@@ -787,10 +791,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             self.datasets["test"],
             batch_size=batch_size or self.batch_size,
             shuffle=False,
-            num_workers=2,
-            prefetch_factor=4,
+            num_workers=0,
+            prefetch_factor=None,
             # collate_fn=Batch.from_data_list,
-            persistent_workers=True,
+            persistent_workers=False,
         )
         elapsed = perf_counter() - t0
         print(
@@ -1037,7 +1041,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
             df = df.with_columns(
                 pl.struct(["Formula_array", "DBE", "precursor_mass"]).map_batches(
-                    lambda x: pl.Series([get_possible_targets(row["Formula_array"], row["DBE"], row["precursor_mass"]) for row in x]),
+                    lambda x: pl.Series(
+                        [get_possible_targets(row["Formula_array"], row["DBE"], row["precursor_mass"]) for row in x],
+                        dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),))
+                    ),
                     return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
                     is_elementwise=True
                 )

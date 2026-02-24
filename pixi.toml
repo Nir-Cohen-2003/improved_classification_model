@@ -11,22 +11,25 @@ preview = ["pixi-build"]
 cuda = "12.8"
 
 [tasks]
-test_drug_classes = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet"
-check = "pyrefly check ./src"
-test-graphs = "PYTHONPATH=. python tests/test_graph_correctness.py"
+test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet", env = { MKL_THREADING_LAYER = "GNU" } }
+check = { cmd = "pyrefly check ./src", env = { MKL_THREADING_LAYER = "GNU" } }
+test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py", env = { MKL_THREADING_LAYER = "GNU" } }
 # file = "python "
-data = "python -m src.data.main"
-train = {cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
+data = { cmd = "python -m src.data.main", env = { MKL_THREADING_LAYER = "GNU" } }
+train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json", env = { MKL_THREADING_LAYER = "GNU" } }
 
 [tasks.train-stage1]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --stage pretrain"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 [tasks.train-stage2-from-scratch]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --stage finetune --load-mode from_scratch"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 # Transfer learning: Load encoder from Stage 1 pretrain checkpoint, train new classifier head
 [tasks.train-stage2-from-checkpoint]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_checkpoint.json --stage finetune"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 # Resume training: Load full model state (weights + optimizer + epoch) from a checkpoint
 [tasks.train-stage2-resume]
@@ -34,15 +37,19 @@ args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
 ]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_continue_finetuned.json --stage finetune --checkpoint-path {{ checkpoint_path }} --load-mode resume"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 [tasks.tune-stage1]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --tuning-config configs/stage1/tuning.json"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 [tasks.tune-stage2]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --tuning-config configs/stage2/tuning.json"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 [tasks.tune-stage2-from-checkpoint]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_checkpoint.json --tuning-config configs/stage2/tuning.json --checkpoint-path PATH/TO/STAGE1/best_model.ckpt --load-mode encoder_only"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
@@ -53,6 +60,7 @@ args = [
   { "arg" = "output_path", "default" = "inference_results" },
 ]
 cmd = "python -m src.inference.main --checkpoint-dir logs/{{checkpoint}} --input {{ input_path }} --output {{ output_path }}"
+env = { MKL_THREADING_LAYER = "GNU" }
 
 [dependencies]
 python = "3.12.*"
@@ -76,7 +84,7 @@ pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
 pytorch_geometric = ">=2.6.1"
 
-hrms_utils = {path = "../HRMS_utils"}
+hrms_utils = "==0.9.0"
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"
 numba= "*"
