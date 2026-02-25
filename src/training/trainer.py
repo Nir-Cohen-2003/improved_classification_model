@@ -929,8 +929,53 @@ class FinalMetricsWriter(Callback):
                 "No logger configured; cannot determine output directory for final metrics."
             )
 
-        # Handle different modules
-        if hasattr(pl_module, "last_epoch_metrics"):
+        # Try to find the best metrics from EpochMetricsLogger and ModelCheckpoint
+        best_metrics = None
+        best_epoch = pl_module.current_epoch
+        
+        ckpt_cb = None
+        for cb in trainer.callbacks:
+            if isinstance(cb, ModelCheckpoint) and cb.filename == "best_model":
+                ckpt_cb = cb
+                break
+        
+        metrics_logger = None
+        for cb in trainer.callbacks:
+            if isinstance(cb, EpochMetricsLogger):
+                metrics_logger = cb
+                break
+        
+        if ckpt_cb and metrics_logger and metrics_logger.epoch_metrics:
+            monitor = ckpt_cb.monitor
+            mode = ckpt_cb.mode
+            # Map 'val/metric' to 'val_metric' as used in EpochMetricsLogger
+            monitor_key = monitor.replace("/", "_")
+            
+            best_val = float('inf') if mode == 'min' else float('-inf')
+            best_epoch_data = None
+            
+            for epoch_data in metrics_logger.epoch_metrics:
+                val = epoch_data.get(monitor_key)
+                if val is not None:
+                    if (mode == 'min' and val < best_val) or (mode == 'max' and val > best_val):
+                        best_val = val
+                        best_epoch_data = epoch_data
+            
+            if best_epoch_data:
+                train_metrics = {}
+                val_metrics = {}
+                for k, v in best_epoch_data.items():
+                    if k.startswith("train_"):
+                        train_metrics[k.replace("train_", "")] = v
+                    elif k.startswith("val_"):
+                        val_metrics[k.replace("val_", "")] = v
+                best_metrics = {"train": train_metrics, "val": val_metrics}
+                best_epoch = best_epoch_data["epoch"] - 1
+                print(f"[FinalMetricsWriter] Identified best epoch {best_epoch+1} using {monitor}={best_val:.4f}")
+
+        if best_metrics:
+            metrics = best_metrics
+        elif hasattr(pl_module, "last_epoch_metrics"):
             metrics = pl_module.last_epoch_metrics
         else:
             # Fallback for Stage 1 or others
@@ -946,7 +991,7 @@ class FinalMetricsWriter(Callback):
             "train": metrics.get("train"),
             "val": metrics.get("val"),
             "hparams": dict(pl_module.training_config.__dict__),
-            "epoch": pl_module.current_epoch,
+            "epoch": best_epoch,
         }
         (log_dir / "final_metrics.json").write_text(json.dumps(payload, indent=2))
 
@@ -1106,7 +1151,7 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     print(f"[load_weights] Loading weights from {checkpoint_path} with mode='{mode}'")
 
     # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     state_dict = checkpoint.get("state_dict")
     if state_dict is None:
         raise ValueError(
@@ -1228,17 +1273,6 @@ def train_from_configs(
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{training_cfg.stage}'")
 
-    if training_cfg.stage == "finetune":
-        if training_cfg.target_classes is not None:
-            model_cfg.head_output_dim = len(training_cfg.target_classes)
-        elif data_cfg.mol_annotation == "all_classes":
-            model_cfg.head_output_dim = len(FLAT_CLASSES)
-        else:
-            model_cfg.head_output_dim = 2
-    else:
-        # Pretrain output dim is usually fingerprint dim, handled by SpectralFingerprintRegressor
-        pass
-
     if training_cfg.stage == "pretrain":
         # Stage 1: Pre-training (Fingerprints / SSL)
 
@@ -1313,6 +1347,10 @@ def train_from_configs(
 
             class_names = training_cfg.target_classes
             model_cfg.head_output_dim = len(target_indices)
+        elif data_cfg.mol_annotation == "all_classes":
+            # Multi-label mode: predict all 25 classes from FLAT_CLASSES
+            class_names = FLAT_CLASSES
+            model_cfg.head_output_dim = len(FLAT_CLASSES)
         else:
             # Standard mode (legacy fallback if mol_annotation="class")
             class_name = "amphetamine"

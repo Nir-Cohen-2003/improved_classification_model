@@ -31,17 +31,46 @@ def columns_by_set(df: pl.DataFrame) -> Dict[str, List[str]]:
 
 
 def last_epoch_values(df: pl.DataFrame, cols: List[str]) -> Dict[str, float]:
-    # We only want the final epoch for stability; earlier epochs are intermediate and bias aggregates.
+    # Prioritized list of metrics to determine "best" epoch
+    # (metric_name, mode)
+    monitor_candidates = [
+        ("val/fbeta_3.0", "max"),
+        ("val/fbeta_1.0", "max"),
+        ("val/loss_fp", "min"),
+        ("val/loss", "min"),
+    ]
+
+    # Filter rows that have some metrics
     df_set = df.filter(pl.any_horizontal([pl.col(c).is_not_null() for c in cols]))
     if df_set.height == 0:
         raise ValueError("No rows contain any of the expected columns for this set.")
-    last_epoch = df_set.select(pl.max("epoch")).item()
-    if last_epoch is None:
-        raise ValueError("Could not determine last epoch; 'epoch' is missing for rows with metrics.")
 
-    # Take the last non-null per column within the last epoch to avoid mixed row layouts.
+    best_epoch = None
+
+    # Try to find the best epoch based on candidates
+    for monitor, mode in monitor_candidates:
+        if monitor in df.columns:
+            # Find the epoch with best value for this monitor
+            monitor_df = df.filter(pl.col(monitor).is_not_null())
+            if monitor_df.height > 0:
+                if mode == "max":
+                    best_row = monitor_df.sort(monitor, descending=True).limit(1)
+                else:
+                    best_row = monitor_df.sort(monitor, descending=False).limit(1)
+                best_epoch = best_row.select("epoch").item()
+                break
+
+    if best_epoch is None:
+        # Fallback to last epoch if no monitor found or no rows with monitor
+        last_epoch = df_set.select(pl.max("epoch")).item()
+        best_epoch = last_epoch
+
+    if best_epoch is None:
+        raise ValueError("Could not determine best or last epoch; 'epoch' is missing.")
+
+    # Take the last non-null per column within the chosen epoch to avoid mixed row layouts.
     df_epoch = (
-        df_set.filter(pl.col("epoch") == last_epoch)
+        df_set.filter(pl.col("epoch") == best_epoch)
         .with_row_count()  # preserve row order for forward-fill
         .sort("row_nr")
     )
