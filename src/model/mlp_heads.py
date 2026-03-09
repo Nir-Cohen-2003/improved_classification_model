@@ -37,7 +37,7 @@ class UnfoldingMLP(nn.Module):
 
         self.mlp = gnn.MLP(
             channel_list=layer_sizes,
-            dropout=dropout_rate,
+            dropout=float(dropout_rate),
             norm='layer_norm' if use_layer_norm else None
         )
 

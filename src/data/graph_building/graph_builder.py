@@ -327,15 +327,14 @@ def get_graphs(
         "Ion_mode",
     ]
     if not inference:
-        required_columns.extend(["mol_annotation", "mol_label"])
+        # We no longer bake annotations into the graph Data object,
+        # but we still need mol_label for SSL/molecule identity.
+        required_columns.extend(["mol_label"])
 
     if isinstance(data, pl.LazyFrame):
         present_columns = data.collect_schema().names()
     else:
         present_columns = data.columns
-
-    if not inference and "possible_targets" in present_columns:
-        required_columns.append("possible_targets")
 
     missing_columns = [col for col in required_columns if col not in present_columns]
     if missing_columns:
@@ -370,15 +369,9 @@ def get_graphs(
     masses = data["precursor_mass"].to_numpy()
     spectrum_ids = data["spectrum_id"].to_numpy()
 
-    mol_annotations = None
     mol_labels = None
-    all_possible_targets = None
     if not inference:
-        mol_annotations = data["mol_annotation"].to_list()
         mol_labels = data["mol_label"].to_numpy()
-        
-        if "possible_targets" in data.columns:
-            all_possible_targets = [np.array(pt, dtype=np.float32).reshape(1, -1) for pt in data["possible_targets"].to_list()]
     end_extraction = time()
 
     # ------------------------------------------------------------------
@@ -400,9 +393,7 @@ def get_graphs(
 
     # Shared config values for the build function
     node_dim = formula_length + 5  # formula + dbe + intensity + energy + ion_mode(2)
-    target_dtype = np.float32
-    if not inference and data_config.mol_annotation == "fingerprint":
-        target_dtype = np.int8
+    # target_dtype is no longer needed as annotations are handled externally
 
     if graph_type == "undirected_tree":
         per_edge_len = 2 + formula_length
@@ -423,33 +414,53 @@ def get_graphs(
                 f"(graph_type='{graph_type}', formula_length={formula_length}). "
                 f"This indicates corrupted edge data for this spectrum."
             )
-    edges_per_spectrum = np.array([edges.shape[0] // per_edge_len for edges in edges_list], dtype=np.int64)
+    edges_per_spectrum = np.array(
+        [edges.shape[0] // per_edge_len for edges in edges_list], dtype=np.int64
+    )
     edge_offsets = np.concatenate([[0], np.cumsum(edges_per_spectrum)])
-    
+
     # Concatenate all edges into single array
-    all_edges_concatenated = np.concatenate(edges_list) if edges_list else np.empty(0, dtype=np.int64)
-    
+    all_edges_concatenated = (
+        np.concatenate(edges_list) if edges_list else np.empty(0, dtype=np.int64)
+    )
+
     # Reshape to (total_edges, per_edge_len) if there are edges
     if all_edges_concatenated.size > 0:
         all_edges_concatenated = all_edges_concatenated.reshape(-1, per_edge_len)
     else:
         all_edges_concatenated = all_edges_concatenated.reshape(0, per_edge_len)
-    
+
     # Concatenate formulas into single array
-    all_formulas_concatenated = np.vstack(formula_arrays) if formula_arrays else np.empty((0, formula_length), dtype=np.int64)
-    
+    all_formulas_concatenated = (
+        np.vstack(formula_arrays)
+        if formula_arrays
+        else np.empty((0, formula_length), dtype=np.int64)
+    )
+
     # Concatenate intensities and DBE
-    all_intensities_concatenated = np.concatenate([np.array(lst, dtype=np.float32) for lst in intensity_lists]) if intensity_lists else np.empty(0, dtype=np.float32)
-    all_dbe_concatenated = np.concatenate([np.array(lst, dtype=np.float32) for lst in dbe_lists]) if dbe_lists else np.empty(0, dtype=np.float32)
-    
+    all_intensities_concatenated = (
+        np.concatenate([np.array(lst, dtype=np.float32) for lst in intensity_lists])
+        if intensity_lists
+        else np.empty(0, dtype=np.float32)
+    )
+    all_dbe_concatenated = (
+        np.concatenate([np.array(lst, dtype=np.float32) for lst in dbe_lists])
+        if dbe_lists
+        else np.empty(0, dtype=np.float32)
+    )
+
     # Compute node offsets
     node_offsets = np.concatenate([[0], np.cumsum(num_peaks)])
-    
+
     # Encode ion modes as uint8 for efficient storage
-    ion_modes_encoded = np.array([0 if m == "P" else 1 if m == "N" else 2 for m in ion_modes], dtype=np.uint8)
+    ion_modes_encoded = np.array(
+        [0 if m == "P" else 1 if m == "N" else 2 for m in ion_modes], dtype=np.uint8
+    )
     if np.any(ion_modes_encoded == 2):
         invalid_modes = [ion_modes[i] for i in np.where(ion_modes_encoded == 2)[0]]
-        raise ValueError(f"Invalid ion mode values found: {set(invalid_modes)}. Expected 'P' or 'N'.")
+        raise ValueError(
+            f"Invalid ion mode values found: {set(invalid_modes)}. Expected 'P' or 'N'."
+        )
 
     # Parallelism threshold: only worth spawning processes for large batches
     PARALLEL_THRESHOLD = 1_000
@@ -469,11 +480,11 @@ def get_graphs(
             spectrum_ids=spectrum_ids,
             ion_modes=ion_modes_encoded,
             mol_labels=mol_labels,
-            mol_annotations=mol_annotations,
+            mol_annotations=None,
             formula_length=formula_length,
             node_dim=node_dim,
             per_edge_len=per_edge_len,
-            target_dtype=target_dtype,
+            target_dtype=np.float32,
             inference=inference,
         )
         chunk_results = [chunk_result]
@@ -481,20 +492,20 @@ def get_graphs(
         # Multi-process: chunk the data using vectorized arrays
         max_workers = min(os.cpu_count() or 16, 16)
         num_chunks = math.ceil(num_spectra / VECTORIZED_CHUNK_SIZE)
-        
+
         chunk_args = []
         for chunk_idx in range(num_chunks):
             start = chunk_idx * VECTORIZED_CHUNK_SIZE
             end = min(start + VECTORIZED_CHUNK_SIZE, num_spectra)
-            
+
             # Slice offsets to get boundaries for this chunk
-            chunk_node_offsets = node_offsets[start:end+1] - node_offsets[start]
-            chunk_edge_offsets = edge_offsets[start:end+1] - edge_offsets[start]
-            
+            chunk_node_offsets = node_offsets[start : end + 1] - node_offsets[start]
+            chunk_edge_offsets = edge_offsets[start : end + 1] - edge_offsets[start]
+
             # Slice concatenated arrays
             n_start, n_end = node_offsets[start], node_offsets[end]
             e_start, e_end = edge_offsets[start], edge_offsets[end]
-            
+
             chunk_args.append(
                 (
                     all_formulas_concatenated[n_start:n_end],
@@ -508,11 +519,11 @@ def get_graphs(
                     spectrum_ids[start:end],
                     ion_modes_encoded[start:end],
                     mol_labels[start:end] if mol_labels is not None else None,
-                    mol_annotations[start:end] if mol_annotations is not None else None,
+                    None,  # mol_annotations
                     formula_length,
                     node_dim,
                     per_edge_len,
-                    target_dtype,
+                    np.float32,
                     inference,
                 )
             )
@@ -525,17 +536,21 @@ def get_graphs(
     # ------------------------------------------------------------------
     # Phase D: Build PyG Data objects in parent process using offsets
     # ------------------------------------------------------------------
-    
+
     # Combine all chunks into single concatenated arrays with global offsets
-    all_nodes = np.concatenate([r['nodes'] for r in chunk_results])
+    all_nodes = np.concatenate([r["nodes"] for r in chunk_results])
     adjusted_edge_indices = []
     edge_node_offset_base = 0
     for r in chunk_results:
-        adjusted_edge_indices.append(r['edge_index'] + edge_node_offset_base)
-        edge_node_offset_base = edge_node_offset_base + r['node_offsets'][-1]
+        adjusted_edge_indices.append(r["edge_index"] + edge_node_offset_base)
+        edge_node_offset_base = edge_node_offset_base + r["node_offsets"][-1]
     all_edge_index = np.concatenate(adjusted_edge_indices, axis=1)
-    all_edge_attr = np.concatenate([r['edge_attr'] for r in chunk_results]) if chunk_results[0]['edge_attr'] is not None else None
-    
+    all_edge_attr = (
+        np.concatenate([r["edge_attr"] for r in chunk_results])
+        if chunk_results[0]["edge_attr"] is not None
+        else None
+    )
+
     # Build per-spectrum global offsets from chunk offsets
     # Each chunk result contains node_offsets and edge_offsets that are local to that chunk
     # We need to concatenate them and add the cumulative offset
@@ -543,51 +558,47 @@ def get_graphs(
     global_edge_offsets_list = []
     node_offset_base = 0
     edge_offset_base = 0
-    
+
     for r in chunk_results:
-        chunk_node_offsets = r['node_offsets'][:-1] + node_offset_base  # Exclude last element, add base
-        chunk_edge_offsets = r['edge_offsets'][:-1] + edge_offset_base
+        chunk_node_offsets = (
+            r["node_offsets"][:-1] + node_offset_base
+        )  # Exclude last element, add base
+        chunk_edge_offsets = r["edge_offsets"][:-1] + edge_offset_base
         global_node_offsets_list.append(chunk_node_offsets)
         global_edge_offsets_list.append(chunk_edge_offsets)
         # Update base for next chunk
-        node_offset_base = node_offset_base + r['node_offsets'][-1]
-        edge_offset_base = edge_offset_base + r['edge_offsets'][-1]
-    
+        node_offset_base = node_offset_base + r["node_offsets"][-1]
+        edge_offset_base = edge_offset_base + r["edge_offsets"][-1]
+
     # Concatenate all offsets and add final offset
-    global_node_offsets = np.concatenate(global_node_offsets_list + [np.array([node_offset_base])])
-    global_edge_offsets = np.concatenate(global_edge_offsets_list + [np.array([edge_offset_base])])
-    
+    global_node_offsets = np.concatenate(
+        global_node_offsets_list + [np.array([node_offset_base])]
+    )
+    global_edge_offsets = np.concatenate(
+        global_edge_offsets_list + [np.array([edge_offset_base])]
+    )
+
     # Concatenate per-spectrum metadata
-    all_energies = np.concatenate([r['energies'] for r in chunk_results])
-    all_masses = np.concatenate([r['masses'] for r in chunk_results])
-    all_spectrum_ids = np.concatenate([r['spectrum_ids'] for r in chunk_results])
+    all_energies = np.concatenate([r["energies"] for r in chunk_results])
+    all_masses = np.concatenate([r["masses"] for r in chunk_results])
+    all_spectrum_ids = np.concatenate([r["spectrum_ids"] for r in chunk_results])
     all_mol_labels = None
-    all_mol_annotations = None
     if not inference:
-        all_mol_labels = np.concatenate([r['mol_labels'] for r in chunk_results])
-        all_mol_annotations = [ann for r in chunk_results for ann in r['mol_annotations']]
-    
+        all_mol_labels = np.concatenate([r["mol_labels"] for r in chunk_results])
+
     if all_spectrum_ids is None:
         raise RuntimeError("Spectrum IDs missing while building graphs.")
-    if not inference and (all_mol_annotations is None or all_mol_labels is None):
-        raise RuntimeError(
-            f"Missing training labels while building graphs. "
-            f"mol_annotations={type(all_mol_annotations)}, mol_labels={type(all_mol_labels)}"
-        )
-    if not inference:
-        all_mol_annotations = cast(List[np.ndarray], all_mol_annotations)
-        all_mol_labels = cast(np.ndarray, all_mol_labels)
 
     graphs: List[Data] = []
     for i in range(num_spectra):
         # Get slice boundaries using per-spectrum global offsets
         n_start, n_end = int(global_node_offsets[i]), int(global_node_offsets[i + 1])
         e_start, e_end = int(global_edge_offsets[i]), int(global_edge_offsets[i + 1])
-        
+
         # Slice arrays for this spectrum
         x = torch.from_numpy(all_nodes[n_start:n_end])
         edge_index = torch.from_numpy(all_edge_index[:, e_start:e_end] - n_start)
-        
+
         if edge_index.numel() > 0 and edge_index.max().item() >= x.shape[0]:
             raise ValueError(
                 f"Graph {i} (spectrum_id={all_spectrum_ids[i]}): edge_index max={edge_index.max().item()} "
@@ -597,8 +608,8 @@ def get_graphs(
         if all_edge_attr is not None:
             edge_attr = torch.from_numpy(all_edge_attr[e_start:e_end])
         else:
-            edge_attr = torch.empty((edge_index.shape[1], 0), dtype=torch.float32)
-        
+            edge_attr = torch.empty((edge_index.shape[1], max(0, per_edge_len - 2)), dtype=torch.float32)
+
         if inference:
             g = Data(
                 x=x,
@@ -609,10 +620,8 @@ def get_graphs(
                 spectrum_id=torch.tensor(all_spectrum_ids[i], dtype=torch.int64),
             )
         else:
-            mol_annotation = torch.from_numpy(all_mol_annotations[i])
             g = Data(
                 x=x,
-                y=mol_annotation,
                 edge_index=edge_index,
                 edge_attr=edge_attr,
                 energy=torch.tensor(all_energies[i], dtype=x.dtype),
@@ -620,9 +629,8 @@ def get_graphs(
                 mol_label=torch.tensor(all_mol_labels[i], dtype=torch.int64),
                 mass=torch.tensor(all_masses[i], dtype=x.dtype),
             )
-            if all_possible_targets is not None:
-                g.possible_targets = torch.from_numpy(all_possible_targets[i])
         graphs.append(g)
+
 
     end_graph_gen = time()
 
