@@ -757,20 +757,16 @@ def train_from_configs(
     if use_exclusive_batches:
         print(f"[train_from_configs] Using molecule-exclusive batches for Barlow Twins pretraining")
     
-    dm = SpectralLightningDataModule(
+    # Extract metadata using the new method without doing full setup yet
+    meta_info = SpectralLightningDataModule.get_metadata(
         spectral_library_path=spectral_library,
         data_config=data_cfg,
         training_config=training_cfg,
-        batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
-        barlow_exclusive_batches=use_exclusive_batches,
     )
 
-    dm.prepare_data()
-    dm.setup()
-    
     # featurizer meta -> model
-    meta = dm.featurizer_meta
+    meta = meta_info["featurizer_meta"]
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
 
@@ -807,7 +803,8 @@ def train_from_configs(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             fingerprint_dim=out_dim,
-            projection_dim=model_cfg.projection_dim
+            projection_dim=model_cfg.projection_dim,
+            apply_sigmoid=(training_cfg.train_annotation == "fingerprint")
         )
 
         # Load weights if requested (for Stage 1 pretraining)
@@ -842,12 +839,22 @@ def train_from_configs(
         
     else:
         # Stage 2: Fine-tuning / Classification
-        train_meta = dm.split_meta["train"]
-        class_weight = compute_class_weight_from_meta(
-            train_meta,
-            false_negative_penalty=training_cfg.false_negative_penalty_factor
-        )
-        print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
+        train_meta = meta_info["train_meta"]
+        
+        if training_cfg.train_annotation == "all_classes":
+            print("[train_from_configs] Multilabel task detected. Bypassing multiclass weight computation.")
+            from src.data.mol_annotation import FLAT_CLASSES
+            if training_cfg.false_negative_penalty_factor != 1.0:
+                 class_weight = torch.full((len(FLAT_CLASSES),), float(training_cfg.false_negative_penalty_factor))
+                 print(f"[train_from_configs] Using fixed false_negative_penalty_factor={training_cfg.false_negative_penalty_factor} for all classes.")
+            else:
+                 class_weight = None
+        else:
+            class_weight = compute_class_weight_from_meta(
+                train_meta,
+                false_negative_penalty=training_cfg.false_negative_penalty_factor
+            )
+            print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
 
         model = SimpleGNNClassifier(
             model_cfg,
@@ -912,7 +919,7 @@ def train_from_configs(
     target_bounds_path = ckpt_dir / "bounds_meta.json"
     if not target_bounds_path.exists():
         with open(target_bounds_path, "w") as fh:
-            json.dump(dm.bounds, fh, indent=2)
+            json.dump(meta_info["bounds"], fh, indent=2)
     
     configs_path = ckpt_dir / "configs_used.json"
     cfg_payload = {
@@ -953,6 +960,15 @@ def train_from_configs(
         load_weights(lit.model, training_cfg.checkpoint_path, mode="finetuned_full")
         print(f"[train_from_configs] Loaded weights from {training_cfg.checkpoint_path}")
         print(f"[train_from_configs] Starting fresh training for {training_cfg.epochs} epochs based on current config")
+
+    dm = SpectralLightningDataModule(
+        spectral_library_path=spectral_library,
+        data_config=data_cfg,
+        training_config=training_cfg,
+        batch_size=training_cfg.batch_size,
+        lmdb_dir=lmdb_dir,
+        barlow_exclusive_batches=use_exclusive_batches,
+    )
 
     trainer = pl.Trainer(
         max_epochs=max_epochs,
