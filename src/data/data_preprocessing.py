@@ -6,7 +6,7 @@ import numpy as np
 
 ####################################### Data preprocessing for training purposes ############################
 
-def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem_path: Path | str | None) -> pl.DataFrame:
+def prepare_spectral_library(spectral_library: pl.DataFrame) -> pl.DataFrame:
     '''formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens'''
 
     REQUIRED_INPUT_COLUMNS = [
@@ -31,13 +31,7 @@ def prepare_spectral_library(spectral_library: pl.DataFrame, pubchem_path: Path 
     spectral_library = filter_metadata(spectral_library) # here you control the data you want to keep
     spectral_library = filter_spectra(spectral_library) # here you control the data you want to keep
     print(f'after filtering {spectral_library.height=} rows')
-    if "mol_label" not in spectral_library.columns:
-        if pubchem_path is not None:
-            pubchem = pl.scan_parquet(Path(pubchem_path))
-            spectral_library = label_mols(spectral_library,pubchem) # this is the CID from pubchem, and the base InChIKey
-        else:
-            raise ValueError("PubChem data is required for molecular labeling if 'mol_label' is not present.")
-    print(f'after adding cid, {spectral_library.unique(subset=['mol_label']).height=} unique labels') 
+
     # assure there are no rows missing the mol_label
     spectral_library = spectral_library.filter(pl.col('mol_label').is_not_null())
     print(f'after removing missing mol_label, {spectral_library.height=} rows, should remain the sames')
@@ -319,15 +313,6 @@ def add_spectrum_entropy(spectral_library: pl.DataFrame ) -> pl.DataFrame:
     )
     return spectral_library
 
-def label_mols(spectral_library: pl.DataFrame, pubchem: pl.LazyFrame) -> pl.DataFrame:
-    '''labels the molecules with their CID from pubchem, and the base InChIKey'''
 
-    pubchem = pubchem = pubchem.with_columns(
-    base_inchikey = pl.col("InChIKey").str.split("-").list.first()).sort(by="CID",descending=False).unique(subset=["base_inchikey"],keep="first").select(["base_inchikey", "CID","smiles"])
-    spectral_library_lf = spectral_library.lazy()
-    spectral_library_lf = spectral_library_lf.with_columns(
-        base_inchikey = pl.col("InChIKey").str.split("-").list.first())
-    spectral_library_lf = spectral_library_lf.join(pubchem, on="base_inchikey", how="left").rename({"CID": "mol_label"})
-    return spectral_library_lf.collect(engine='streaming')
 
 

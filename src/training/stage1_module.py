@@ -317,17 +317,21 @@ class Stage1LitModule(L.LightningModule):
         if targets is not None and targets.shape == fp_probs.shape:
             # Cosine Similarity
             cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
-            self.log("val/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
             
-            # Tanimoto Similarity (Continuous)
-            # T(A, B) = (A . B) / (|A|^2 + |B|^2 - A . B)
-            dot_prod = (fp_probs * targets).sum(dim=1)
-            a_sq = (fp_probs * fp_probs).sum(dim=1)
-            b_sq = (targets * targets).sum(dim=1)
-            
-            denom = a_sq + b_sq - dot_prod
-            tanimoto = dot_prod / (denom + 1e-6)
-            self.log("val/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+            if getattr(self.training_config, 'train_annotation', None) == 'fingerprint':
+                # Tanimoto Similarity (Continuous)
+                # T(A, B) = (A . B) / (|A|^2 + |B|^2 - A . B)
+                dot_prod = (fp_probs * targets).sum(dim=1)
+                a_sq = (fp_probs * fp_probs).sum(dim=1)
+                b_sq = (targets * targets).sum(dim=1)
+                
+                denom = a_sq + b_sq - dot_prod
+                tanimoto = dot_prod / (denom + 1e-6)
+                
+                self.log("val/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+                self.log("val/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+            else:
+                self.log("val/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
             
             # Loss - get logits from forward for BCEWithLogitsLoss
             fp_logits, _ = self.model(batch)
@@ -342,16 +346,20 @@ class Stage1LitModule(L.LightningModule):
         if targets is not None and targets.shape == fp_probs.shape:
             # Cosine Similarity
             cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
-            self.log("test/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
             
-            # Tanimoto Similarity (Continuous)
-            dot_prod = (fp_probs * targets).sum(dim=1)
-            a_sq = (fp_probs * fp_probs).sum(dim=1)
-            b_sq = (targets * targets).sum(dim=1)
-            
-            denom = a_sq + b_sq - dot_prod
-            tanimoto = dot_prod / (denom + 1e-6)
-            self.log("test/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+            if getattr(self.training_config, 'train_annotation', None) == 'fingerprint':
+                # Tanimoto Similarity (Continuous)
+                dot_prod = (fp_probs * targets).sum(dim=1)
+                a_sq = (fp_probs * fp_probs).sum(dim=1)
+                b_sq = (targets * targets).sum(dim=1)
+                
+                denom = a_sq + b_sq - dot_prod
+                tanimoto = dot_prod / (denom + 1e-6)
+                
+                self.log("test/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+                self.log("test/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+            else:
+                self.log("test/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
             
             # Loss - get logits from forward for BCEWithLogitsLoss
             fp_logits, _ = self.model(batch)

@@ -1,6 +1,164 @@
 import polars as pl
 import random
-from typing import Optional, Iterable, Set, Literal
+import numpy as np
+from typing import Optional, Iterable, Set, Literal, List, Dict
+
+
+def split_class_aware(
+    frame: pl.DataFrame,
+    column: str = "base_inchikey",
+    annotation_column: str = "mol_annotation_all_classes",
+    annotation_type: str = "all_classes",
+    test_fraction: float = 0.1,
+    validate_fraction: float = 0.1,
+    random_seed: int = 42,
+) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
+    """
+    Split by `column` while ensuring representation of all classes in all splits
+    using a multi-label stratification strategy.
+    """
+    from .mol_annotation import FLAT_CLASSES
+
+    pl.set_random_seed(random_seed)
+    rnd = random.Random(random_seed)
+
+    # Group by the split column (molecule-disjoint)
+    groups = list(frame.group_by(column).__iter__())
+
+    if annotation_type != "all_classes":
+        # Fallback to simple balanced split if not multi-label
+        # We can reuse the existing balanced_positives logic with a single index
+        return split_by_given_column_balanced_positives(
+            frame,
+            column=column,
+            test_fraction=test_fraction,
+            validate_fraction=validate_fraction,
+            positive_column=annotation_column,
+            positive_index=0,
+            random_seed=random_seed,
+        )
+
+    # For multi-label (all_classes), we use iterative stratification
+    # 1. Compute per-group membership matrix
+    # Shape: (num_groups, num_classes)
+    group_keys = []
+    group_dfs = []
+    membership = []
+
+    for key, grp in groups:
+        # Get max across all rows in group for each class
+        # (if any spectrum in molecule group is positive for a class, the group is positive)
+        ann_arrays = grp[annotation_column].to_list()
+        if not ann_arrays:
+            member_vec = np.zeros(len(FLAT_CLASSES))
+        else:
+            member_vec = np.max(np.array(ann_arrays), axis=0)
+
+        membership.append(member_vec)
+        group_keys.append(key)
+        group_dfs.append(grp)
+
+    membership = np.array(membership)
+    num_groups, num_classes = membership.shape
+
+    # 2. Iterative Stratification (Greedy)
+    # Order classes by rarity
+    class_counts = np.sum(membership > 0.5, axis=0)
+    rarest_classes_idx = np.argsort(class_counts)
+
+    # Desired counts per split
+    target_fractions = np.array(
+        [1.0 - test_fraction - validate_fraction, validate_fraction, test_fraction]
+    )
+    if validate_fraction <= 0:
+        target_fractions = np.array([1.0 - test_fraction, 0.0, test_fraction])
+
+    # Track assigned rows per split
+    split_assignments = [[] for _ in range(3)]  # 0: train, 1: val, 2: test
+    split_row_counts = np.zeros(3)
+    split_class_counts = np.zeros((3, num_classes))
+
+    assigned_groups = np.zeros(num_groups, dtype=bool)
+
+    # Process classes from rarest to most common
+    for c_idx in rarest_classes_idx:
+        # Find unassigned groups that belong to this class
+        candidate_groups = np.where((membership[:, c_idx] > 0.5) & (~assigned_groups))[0]
+        if len(candidate_groups) == 0:
+            continue
+
+        # Shuffle candidates for randomness within class
+        rnd.shuffle(candidate_groups)
+
+        for g_idx in candidate_groups:
+            # Decide split for this group
+            probs = []
+            for s in range(3):
+                if target_fractions[s] <= 0:
+                    probs.append(-1e12)
+                    continue
+                # Score based on both overall row count and specific class count
+                # Prioritize class representation
+                c_score = split_class_counts[s, c_idx] / (
+                    target_fractions[s] * class_counts[c_idx] + 1e-6
+                )
+                r_score = split_row_counts[s] / (
+                    target_fractions[s] * frame.height + 1e-6
+                )
+                probs.append(-(c_score + 0.1 * r_score))  # negative because we want the minimum
+
+            best_split = np.argmax(probs)
+
+            # Assign
+            split_assignments[best_split].append(g_idx)
+            split_row_counts[best_split] += group_dfs[g_idx].height
+            split_class_counts[best_split] += membership[g_idx]
+            assigned_groups[g_idx] = True
+
+    # Assign remaining groups (negative for all classes) based on row counts
+    remaining_groups = np.where(~assigned_groups)[0]
+    rnd.shuffle(remaining_groups)
+
+    for g_idx in remaining_groups:
+        probs = []
+        for s in range(3):
+            if target_fractions[s] <= 0:
+                probs.append(-1e12)
+                continue
+            r_score = split_row_counts[s] / (target_fractions[s] * frame.height + 1e-6)
+            probs.append(-r_score)
+
+        best_split = np.argmax(probs)
+        split_assignments[best_split].append(g_idx)
+        split_row_counts[best_split] += group_dfs[g_idx].height
+        assigned_groups[g_idx] = True
+
+    # 3. Concatenate and return
+    train_df = pl.concat([group_dfs[i] for i in split_assignments[0]])
+    val_df = (
+        pl.concat([group_dfs[i] for i in split_assignments[1]])
+        if (validate_fraction > 0 and split_assignments[1])
+        else None
+    )
+    test_df = pl.concat([group_dfs[i] for i in split_assignments[2]])
+
+    # Print summary of class representation
+    print(
+        f"[split_class_aware] Split summary (rows): train={len(train_df)}, val={len(val_df) if val_df is not None else 0}, test={len(test_df)}"
+    )
+
+    # Check if any class is missing from any split
+    for s_name, s_idx in [("train", 0), ("val", 1), ("test", 2)]:
+        if target_fractions[s_idx] <= 0:
+            continue
+        missing = np.where(split_class_counts[s_idx] == 0)[0]
+        if len(missing) > 0:
+            missing_names = [FLAT_CLASSES[m] for m in missing]
+            print(
+                f"Warning: split='{s_name}' is missing examples for classes: {missing_names}"
+            )
+
+    return train_df, val_df, test_df
 
 
 

@@ -1,7 +1,16 @@
 {
   "formula_length": 7,
   "graph_type": "undirected_tree",
-  "mol_annotation": "class",
+  "annotations_to_generate": [
+    "all_classes",
+    "fingerprint",
+    "chemberta-v1",
+    "chemberta-v2",
+    "chemberta-v3",
+    "cddd",
+    "chemformer"
+  ],
+  "train_annotation": "all_classes",
   "class_name": "amphetamine",
   "sort_by_mass": false,
   "ion_mode": "P",

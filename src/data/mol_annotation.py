@@ -1,15 +1,87 @@
 """this file holds functions relevant to molecular labeling- taking a smiles and adding some label, be it fingerprint, amphetamine or not, or any other molecular label."""
 
+import os
 from concurrent.futures import ProcessPoolExecutor
 from itertools import batched, chain
-from typing import Any, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
 
 import numpy as np
 import polars as pl
 from rdkit import Chem, RDLogger
 from rdkit.Chem import AllChem
 
+# Try to import mol_embed_service
+try:
+    from mol_embed_service.models import (
+        CDDDEmbedder,
+        ChemBERTaEmbedder,
+        ChemformerEmbedder,
+    )
+
+    HAS_EMBED_SERVICE = True
+except ImportError:
+    HAS_EMBED_SERVICE = False
+
 RDLogger.DisableLog("rdApp.*")
+
+# Define mapping for supported embedding models and their dimensions
+EMBEDDING_MODELS = {
+    "chemberta-v1": 768,
+    "chemberta-v2": 384,
+    "chemberta-v3": 384,
+    "cddd": 512,
+    "chemformer": 384,
+}
+
+
+def annotation_column_name(annotation_type: str) -> str:
+    """Standardize column names for different annotation types."""
+    # Special case: "class" used to mean "amphetamine" or current DataConfig.class_name
+    # We now prefer explicit "class_{name}"
+    if annotation_type == "class":
+        return "mol_annotation_class"
+    return "mol_annotation_" + annotation_type.replace("-", "_")
+
+
+def get_embedding_polars(
+    smiles_series: pl.Series,
+    model_name: str,
+    batch_size: int = 32,
+    device: str = "cuda",
+) -> pl.Series:
+    """Generate molecular embeddings for a series of SMILES using mol_embed_service."""
+    if not HAS_EMBED_SERVICE:
+        raise ImportError(
+            "mol_embed_service is not installed or available. "
+            "Please ensure it is in your path or installed in the environment."
+        )
+
+    smiles_list = smiles_series.to_list()
+    # Replace None/NaN with empty string or handle properly
+    valid_smiles = [s if s is not None else "" for s in smiles_list]
+
+    if model_name.startswith("chemberta"):
+        embedder = ChemBERTaEmbedder(version=model_name, device=device)
+    elif model_name == "cddd":
+        embedder = CDDDEmbedder(device=device)
+    elif model_name == "chemformer":
+        embedder = ChemformerEmbedder(device=device)
+    else:
+        raise ValueError(f"Unknown embedding model: {model_name}")
+
+    embeddings = embedder.embed(valid_smiles, batch_size=batch_size)
+    dim = EMBEDDING_MODELS[model_name]
+
+    # Check shape
+    if embeddings.shape != (len(smiles_list), dim):
+        raise ValueError(
+            f"Expected embedding shape {(len(smiles_list), dim)}, got {embeddings.shape}"
+        )
+
+    # Convert to list of arrays for Polars
+    flattened = [list(e) for e in embeddings]
+    return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(dim,)))
+    return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(dim,)))
 
 
 # Define nested SMARTS patterns for supported classes and subclasses
@@ -144,8 +216,8 @@ def is_class_polars(
     # Use functools.partial or just a tuple arg.
     batch_args = [(b, class_name) for b in batches]
 
-    with ProcessPoolExecutor() as executor:
-        batch_results = list(executor.map(_is_class_batch, batch_args))
+    # Run sequentially since Polars handles its own threading/chunking in map_batches
+    batch_results = [_is_class_batch(args) for args in batch_args]
 
     flattened = list(chain(*batch_results))
     return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(2,)))
@@ -200,8 +272,8 @@ def is_all_classes_polars(
 
     batch_args = [(b,) for b in batches]
 
-    with ProcessPoolExecutor() as executor:
-        batch_results = list(executor.map(_is_all_classes_batch, batch_args))
+    # Run sequentially since Polars handles its own threading/chunking in map_batches
+    batch_results = [_is_all_classes_batch(args) for args in batch_args]
 
     flattened = list(chain(*batch_results))
     n_classes = len(FLAT_CLASSES)
@@ -293,8 +365,13 @@ def get_fingerprint_polars(
     # Create args for each batch
     batch_args = [(b, params) for b in batches]
 
-    with ProcessPoolExecutor() as executor:
-        batch_results = list(executor.map(_get_fingerprint_batch, batch_args))
+    # Run sequentially since Polars handles its own threading/chunking in map_batches
+    import tqdm
+
+    batch_results = [
+        _get_fingerprint_batch(args)
+        for args in tqdm.tqdm(batch_args, desc="Computing fingerprints")
+    ]
 
     flattened = list(chain(*batch_results))
 

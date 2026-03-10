@@ -17,6 +17,7 @@ test-graphs = "PYTHONPATH=. python tests/test_graph_correctness.py"
 # file = "python "
 data = "python -m src.data.main"
 train = {cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
+generate-data = {cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --generate-data-only"}
 
 [tasks.train-stage1]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --stage pretrain"
@@ -76,7 +77,11 @@ pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
 pytorch_geometric = ">=2.6.1"
 
-hrms_utils = {path = "../HRMS_utils"}
+hrms_utils = "==0.9.0"
+mol-embed-service = {path="./mol_embed_service"}
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"
 numba= "*"
+pytest = ">=9.0.2,<10"
+[pypi-dependencies]
+cddd-onnx = ">=0.1.0"

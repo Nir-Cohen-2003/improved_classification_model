@@ -20,7 +20,8 @@ class MoleculeExclusiveSampler(Sampler):
         batch_size: int,
         mol_label_attr: str = 'mol_label',
         shuffle: bool = True,
-        drop_last: bool = False
+        drop_last: bool = False,
+        mol_labels: Optional[List[int]] = None
     ):
         super().__init__()
         self.dataset = dataset
@@ -31,20 +32,29 @@ class MoleculeExclusiveSampler(Sampler):
         
         # Group indices by molecule label
         self.mol_to_indices = {}
-        for idx in range(len(dataset)):
-            try:
-                data = dataset[idx]
-                mol_label = getattr(data, mol_label_attr, None)
+        
+        if mol_labels is not None:
+            for idx, mol_label in enumerate(mol_labels):
                 if mol_label is not None:
-                    if isinstance(mol_label, torch.Tensor):
-                        mol_label = mol_label.item()
                     mol_label = int(mol_label)
                     if mol_label not in self.mol_to_indices:
                         self.mol_to_indices[mol_label] = []
                     self.mol_to_indices[mol_label].append(idx)
-            except Exception:
-                # If we can't get mol_label, skip this sample
-                continue
+        else:
+            for idx in range(len(dataset)):
+                try:
+                    data = dataset[idx]
+                    mol_label = getattr(data, mol_label_attr, None)
+                    if mol_label is not None:
+                        if isinstance(mol_label, torch.Tensor):
+                            mol_label = mol_label.item()
+                        mol_label = int(mol_label)
+                        if mol_label not in self.mol_to_indices:
+                            self.mol_to_indices[mol_label] = []
+                        self.mol_to_indices[mol_label].append(idx)
+                except Exception:
+                    # If we can't get mol_label, skip this sample
+                    continue
         
         self.num_unique_molecules = len(self.mol_to_indices)
         
@@ -99,6 +109,7 @@ def create_molecule_exclusive_batch(
     batch_size: int,
     mol_label_attr: str = 'mol_label',
     shuffle: bool = True,
+    mol_labels: Optional[List[int]] = None,
 ) -> List[List[int]]:
     """
     Creates batch indices ensuring no duplicate molecules per batch.
@@ -108,25 +119,34 @@ def create_molecule_exclusive_batch(
         batch_size: Target batch size (may be smaller if unique molecules < batch_size)
         mol_label_attr: Name of the molecule label attribute
         shuffle: Whether to shuffle molecules and their spectra
+        mol_labels: Optional list of pre-extracted molecule labels to avoid reading from dataset
         
     Returns:
         List of batches, where each batch is a list of dataset indices.
     """
     # Group indices by molecule label
     mol_to_indices = {}
-    for idx in range(len(dataset)):
-        try:
-            data = dataset[idx]
-            mol_label = getattr(data, mol_label_attr, None)
+    if mol_labels is not None:
+        for idx, mol_label in enumerate(mol_labels):
             if mol_label is not None:
-                if isinstance(mol_label, torch.Tensor):
-                    mol_label = mol_label.item()
                 mol_label = int(mol_label)
                 if mol_label not in mol_to_indices:
                     mol_to_indices[mol_label] = []
                 mol_to_indices[mol_label].append(idx)
-        except Exception:
-            continue
+    else:
+        for idx in range(len(dataset)):
+            try:
+                data = dataset[idx]
+                mol_label = getattr(data, mol_label_attr, None)
+                if mol_label is not None:
+                    if isinstance(mol_label, torch.Tensor):
+                        mol_label = mol_label.item()
+                    mol_label = int(mol_label)
+                    if mol_label not in mol_to_indices:
+                        mol_to_indices[mol_label] = []
+                    mol_to_indices[mol_label].append(idx)
+            except Exception:
+                continue
     
     mol_labels = list(mol_to_indices.keys())
     

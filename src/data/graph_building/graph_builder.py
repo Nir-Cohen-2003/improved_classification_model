@@ -346,7 +346,7 @@ def get_graphs(
         data = data.collect()
 
     start_data_prep = time()
-    data = data.sort(pl.col("precursor_mass"))
+    # Removed sort to maintain exact order from the split_df
     data = data.with_columns(pl.col("precursor_mass").round(4))
     num_spectra = data.height
     if num_spectra == 0:

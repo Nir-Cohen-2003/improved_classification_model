@@ -186,7 +186,6 @@ def test_small_batch_graphs_by_hand():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
     )
 
     graphs = get_graphs(df, data_config, inference=False)
@@ -274,7 +273,6 @@ def test_parallel_matches_sequential():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
     )
     ref_graphs = get_graphs(df_small, data_config, inference=False)
     ref_summaries = graphs_to_summary(ref_graphs)
@@ -387,7 +385,6 @@ def test_single_graph_repeated():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
     )
 
     print("\n" + "=" * 70)
@@ -447,7 +444,6 @@ def test_random_parallel_sampling():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
     )
 
     ref_graphs = {}

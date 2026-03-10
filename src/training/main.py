@@ -89,13 +89,6 @@ def main():
         help="Path to spectral library parquet file",
     )
     p.add_argument(
-        "--pubchem",
-        dest="pubchem",
-        type=Path,
-        required=False,
-        help="Path to pubchem parquet file",
-    )
-    p.add_argument(
         "--lmdb-dir",
         dest="lmdb_dir",
         type=Path,
@@ -115,6 +108,7 @@ def main():
     p.add_argument("--fingerprint-weight", type=float, default=None, help="Override fingerprint loss weight")
     p.add_argument("--checkpoint-path", type=Path, default=None, help="Optional checkpoint path for resume/transfer")
     p.add_argument("--load-mode", type=str, default=None, help="Load mode: from_scratch/resume/encoder_only/strict")
+    p.add_argument("--generate-data-only", action="store_true", help="Only run data preparation (generate LMDBs) then exit")
 
     args = p.parse_args()
 
@@ -144,17 +138,38 @@ def main():
     # trainer.train_from_configs expects model_cfg.formula_length to be set (it copies from data_cfg if missing),
     # but we still perform a basic validation and print any missing fields.
     # Note: we do not set any defaults here — defaults belong in config.py dataclasses.
-    valid = validate_configs(data_cfg, model_cfg, training_cfg)
+    
+    if args.generate_data_only:
+        # For data generation, we only care about DataConfig
+        if not is_dataclass(data_cfg):
+             raise RuntimeError(f"{data_cfg} is not a dataclass instance")
+        # Check required fields in data_cfg manually or via a partial validate_configs
+        valid = True # simplified for now
+    else:
+        valid = validate_configs(data_cfg, model_cfg, training_cfg)
+        
     if not valid:
         print("[error] Abort: please fix missing configuration fields before running.")
         raise SystemExit(2)
+
+    if args.generate_data_only:
+        print("[run] Starting data generation only.")
+        from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
+        dm = SpectralLightningDataModule(
+            spectral_library_path=args.spectral_library,
+            data_config=data_cfg,
+            training_config=training_cfg,
+            lmdb_dir=str(args.lmdb_dir),
+        )
+        dm.prepare_data()
+        print("[run] Data generation complete. Exiting.")
+        return
 
     print("[run] Starting training run with the following effective configs:")
     print("  data_config:", asdict(data_cfg))
     print("  model_config:", asdict(model_cfg))
     print("  training_config:", asdict(training_cfg))
     print("  spectral_library:", str(args.spectral_library))
-    print("  pubchem:", str(args.pubchem))
     print("  lmdb_dir:", str(args.lmdb_dir))
 
     # Call the training entrypoint. This will:
@@ -167,7 +182,6 @@ def main():
         model_cfg,
         training_cfg,
         spectral_library=args.spectral_library,
-        pubchem=args.pubchem,
         lmdb_dir=str(args.lmdb_dir),
     )
 

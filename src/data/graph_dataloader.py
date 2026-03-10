@@ -139,14 +139,10 @@ class LMDBGraphDataset(Dataset):
     def from_graphs(graphs, lmdb_path, append=False):
         """Save a list of PyG Data objects to LMDB."""
         num_graphs = len(graphs)
-        SERIALIZE_PARALLEL_THRESHOLD = 500
 
-        if num_graphs > SERIALIZE_PARALLEL_THRESHOLD:
-            max_workers = min(os.cpu_count() or 4, 8)
-            with ProcessPoolExecutor(max_workers=max_workers) as executor:
-                serialized = list(executor.map(_serialize_graph_to_bytes, graphs))
-        else:
-            serialized = [_serialize_graph_to_bytes(g) for g in graphs]
+        # Sequentially serialize. Parallelizing this with ProcessPoolExecutor sends PyTorch
+        # tensors over IPC queues, which exhausts OS file descriptors and is slower due to overhead.
+        serialized = [_serialize_graph_to_bytes(g) for g in graphs]
 
         env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, lock=True)
         with env.begin(write=True) as txn:

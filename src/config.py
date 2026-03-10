@@ -76,15 +76,27 @@ class DataConfig:
     positional_encoding_type: Optional[str] = None
     positional_encoding_dim: Optional[int] = None
     num_edge_features: int = 7
-    mol_annotation: Literal["fingerprint", "class", "all_classes"] = (
-        "class"  # Changed from "amphetamine" to generic "class"
+    # New annotation configuration
+    annotations_to_generate: List[str] = field(
+        default_factory=lambda: ["all_classes", "fingerprint"]
     )
-    class_name: str = "amphetamine"  # Specific class to fine-tune on
-    target_classes: Optional[List[str]] = None  # Classes to compute loss on when mol_annotation="all_classes"
-    per_class_elemental_bounds: Optional[dict[str, dict[str, Any]]] = None # Manually defined elemental bounds to override automatically generated ones
-    per_class_max_mass: Optional[dict[str, float]] = None # Maximum precursor mass per class (e.g., {"amphetamine": 300.0, "cathinone": 350.0})
+
+    # Parameters for individual annotation types
+    class_name: str = "amphetamine"  # Specific class to fine-tune on (legacy/helper)
+    per_class_elemental_bounds: Optional[
+        dict[str, dict[str, Any]]
+    ] = None  # Manually defined elemental bounds to override automatically generated ones
+    per_class_max_mass: Optional[
+        dict[str, float]
+    ] = None  # Maximum precursor mass per class (e.g., {"amphetamine": 300.0, "cathinone": 350.0})
     fingerprint_params: Optional[FingerprintParams] = None
     fingerprint_bits: Optional[int] = None
+
+    # Embedding generation params
+    embedding_batch_size: int = 32
+    embedding_device: str = "cuda"
+
+    # Data/Split params
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
     splitting_method: Literal["random", "mces"] = "random"
@@ -93,35 +105,15 @@ class DataConfig:
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
-        if self.mol_annotation == "fingerprint":
+
+        if self.fingerprint_bits is not None:
             if self.fingerprint_params is None:
-                if self.fingerprint_bits is not None:
-                    self.fingerprint_params = _build_fingerprint_params(
-                        {"n_bits": self.fingerprint_bits}
-                    )
-                else:
-                    self.fingerprint_params = _build_fingerprint_params({})
-            elif not isinstance(self.fingerprint_params, FingerprintParams):
-                raise ValueError(
-                    "fingerprint_params must be a FingerprintParams instance or a dict when mol_annotation='fingerprint'"
-                )
-            if self.fingerprint_bits is not None:
+                self.fingerprint_params = _build_fingerprint_params({"n_bits": self.fingerprint_bits})
+            else:
                 params_bits = getattr(self.fingerprint_params, "n_bits", None)
-                if params_bits is None:
-                    raise ValueError(
-                        "fingerprint_bits was provided but fingerprint_params does not expose n_bits; "
-                        f"fingerprint_bits={self.fingerprint_bits}, fingerprint_params={self.fingerprint_params}"
-                    )
-                if int(params_bits) != int(self.fingerprint_bits):
-                    raise ValueError(
-                        "fingerprint_bits does not match fingerprint_params.n_bits; "
-                        f"fingerprint_bits={self.fingerprint_bits}, fingerprint_params.n_bits={params_bits}"
-                    )
-        elif self.fingerprint_bits is not None:
-            raise ValueError(
-                "fingerprint_bits was provided but mol_annotation is not 'fingerprint'; "
-                f"mol_annotation={self.mol_annotation}, fingerprint_bits={self.fingerprint_bits}"
-            )
+                if params_bits is not None and int(params_bits) != int(self.fingerprint_bits):
+                    raise ValueError("fingerprint_bits does not match fingerprint_params.n_bits")
+
 
 
 @dataclass
@@ -224,6 +216,11 @@ class TrainingConfig:
     min_delta: float = 0.0
     batch_size: int = 256
 
+    # Training target annotation
+    train_annotation: str = "all_classes"
+    target_classes: Optional[List[str]] = None
+    mol_annotation: Optional[str] = None  # Deprecated alias for train_annotation
+
     # Stage 2 / Fine-tuning specific (classification metrics)
     fbeta_beta: float = (
         3.0  # Beta value for F-beta score (F1=1.0, F2=2.0, F3=3.0, etc.)
@@ -232,7 +229,7 @@ class TrainingConfig:
     # Stage 1 / Pre-training specific
     stage: Literal["pretrain", "finetune"] = "finetune"
     ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
-    ssl_weight: float = 1.0
+    ssl_weight: float = 0.0
     ssl_start_epoch: int = 0
     fingerprint_weight: float = 1.0
     fingerprint_loss_type: Literal["bce", "tanimoto", "cosine"] = "bce"
@@ -241,7 +238,7 @@ class TrainingConfig:
     freeze_encoder: bool = False
     temperature: float = 0.1  # For contrastive loss
     use_ssl: bool = (
-        True  # Set to False to completely disable SSL (saves memory/compute)
+        False  # Set to False to completely disable SSL (saves memory/compute)
     )
     positive_mode: Literal["augmentation", "same_molecule", "both"] = (
         "both"  # For NT-Xent: which pairs are positive
@@ -264,6 +261,12 @@ class TrainingConfig:
     ] = "from_scratch"
 
     def __post_init__(self):
+        # Handle legacy mol_annotation mapping
+        if self.mol_annotation is not None:
+            self.train_annotation = self.mol_annotation
+        else:
+            self.mol_annotation = self.train_annotation
+
         # SSL is only supported during pretraining, not finetuning
         if self.stage == "finetune" and (self.use_ssl):
             raise ValueError(

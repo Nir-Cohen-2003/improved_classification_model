@@ -20,7 +20,6 @@ def run_stage(
     model_config_path: Path,
     training_config_path: Path,
     spectral_library: Path,
-    pubchem: Path,
     lmdb_dir: Path,
     checkpoint_path: Optional[str] = None,
     load_mode: Optional[Literal["from_scratch", "resume", "encoder_only", "strict"]] = None,
@@ -58,7 +57,6 @@ def run_stage(
         model_cfg=model_cfg,
         training_cfg=training_cfg,
         spectral_library=spectral_library,
-        pubchem=pubchem,
         lmdb_dir=str(lmdb_dir)
     )
 
@@ -70,7 +68,6 @@ def run_stage(
 def main():
     p = argparse.ArgumentParser(description="Run High-Level Multi-Stage Pipeline")
     p.add_argument("--spectral-library", type=Path, required=True)
-    p.add_argument("--pubchem", type=Path, required=True)
     p.add_argument("--lmdb-dir", type=Path, default=Path("data/lmdb_pipeline"))
     p.add_argument("--configs-dir", type=Path, default=Path("configs"), help="Directory containing config files")
     p.add_argument(
@@ -129,7 +126,6 @@ def main():
             model_config_path=stage1_model,
             training_config_path=stage1_training,
             spectral_library=args.spectral_library,
-            pubchem=args.pubchem,
             lmdb_dir=args.lmdb_dir,
             load_mode="from_scratch",
         )
@@ -141,7 +137,6 @@ def main():
             model_config_path=stage2_model,
             training_config_path=stage2_training,
             spectral_library=args.spectral_library,
-            pubchem=args.pubchem,
             lmdb_dir=args.lmdb_dir,
             checkpoint_path=ckpt_stage1,
             load_mode="encoder_only",
@@ -154,7 +149,6 @@ def main():
             model_config_path=stage2_model,
             training_config_path=stage2_training,
             spectral_library=args.spectral_library,
-            pubchem=args.pubchem,
             lmdb_dir=args.lmdb_dir,
             load_mode="from_scratch",
         )

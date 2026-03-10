@@ -741,7 +741,6 @@ def train_from_configs(
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
     spectral_library: Path,
-    pubchem: Path,
     lmdb_dir: str = "data/lmdb_splits",
 ) -> Tuple[pl.Trainer, pl.LightningModule, SpectralLightningDataModule]:
     """
@@ -760,8 +759,8 @@ def train_from_configs(
     
     dm = SpectralLightningDataModule(
         spectral_library_path=spectral_library,
-        pubchem_path=pubchem,
         data_config=data_cfg,
+        training_config=training_cfg,
         batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
         barlow_exclusive_batches=use_exclusive_batches,
@@ -778,27 +777,36 @@ def train_from_configs(
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{training_cfg.stage}'")
     
-    if data_cfg.mol_annotation == "all_classes":
+    if training_cfg.train_annotation == "all_classes":
         from src.data.mol_annotation import FLAT_CLASSES
         model_cfg.head_output_dim = len(FLAT_CLASSES)
-    else:
+    elif training_cfg.train_annotation.startswith("class_") or training_cfg.train_annotation == "class":
         model_cfg.head_output_dim = 2
-
-    if training_cfg.stage == "pretrain":
-        # Stage 1: Pre-training (Fingerprints / SSL)
-        
-        # Check fingerprint dims
+    elif training_cfg.train_annotation == "fingerprint":
         fp_dim = 2048 # default
         if data_cfg.fingerprint_params:
             fp_dim = getattr(data_cfg.fingerprint_params, "n_bits", 2048)
             if getattr(data_cfg.fingerprint_params, "fingerprint_type", "") == "maccs":
                 fp_dim = 167
+        model_cfg.head_output_dim = fp_dim
+    elif training_cfg.train_annotation in ["chemberta-v1", "chemberta-v2", "chemberta-v3", "cddd", "chemformer"]:
+        from src.data.mol_annotation import EMBEDDING_MODELS
+        model_cfg.head_output_dim = EMBEDDING_MODELS[training_cfg.train_annotation]
+    else:
+        # Fallback
+        model_cfg.head_output_dim = 2
+
+    if training_cfg.stage == "pretrain":
+        # Stage 1: Pre-training (Fingerprints / SSL)
+        
+        # Check output dims for Stage 1 model (usually fingerprint or embedding)
+        out_dim = model_cfg.head_output_dim
 
         model = SpectralFingerprintRegressor(
             config=model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            fingerprint_dim=fp_dim,
+            fingerprint_dim=out_dim,
             projection_dim=model_cfg.projection_dim
         )
 
@@ -825,7 +833,7 @@ def train_from_configs(
             data_config=data_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            fingerprint_dim=fp_dim,
+            fingerprint_dim=out_dim,
             model=model,
         )
         
@@ -881,9 +889,9 @@ def train_from_configs(
             for param in model.encoder.parameters():
                 param.requires_grad = False
 
-        if data_cfg.mol_annotation == "all_classes":
+        if training_cfg.train_annotation == "all_classes":
             from src.data.mol_annotation import FLAT_CLASSES
-            target_classes = model_cfg.target_classes if model_cfg.target_classes else FLAT_CLASSES
+            target_classes = training_cfg.target_classes if training_cfg.target_classes else FLAT_CLASSES
             lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_classes=target_classes, flat_classes=FLAT_CLASSES)
         else:
             lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
