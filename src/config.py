@@ -1,4 +1,3 @@
-import json
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
@@ -330,23 +329,24 @@ class TuningConfig:
 T = TypeVar("T")
 
 
-def load_json_to_dataclass(path: Path | None, cls: Type[T]) -> T:
+def load_yaml_to_dataclass(path: Path | None, cls: Type[T]) -> T:
     """
-    Load a JSON object and apply keys to a dataclass instance.
+    Load a YAML object and apply keys to a dataclass instance.
     Only sets keys that already exist on the dataclass.
 
-    Handles both flat JSON and nested JSON where the config is under a key
+    Handles both flat YAML and nested YAML where the config is under a key
     matching the dataclass name (e.g. DataConfig -> data_config).
 
     Crucially, this creates the dataclass instance using keyword arguments
-    extracted from the JSON, so that __post_init__ runs with the correct
+    extracted from the YAML, so that __post_init__ runs with the correct
     configuration values (instead of default values).
     """
     if path is None:
         return cls()
 
     try:
-        data = json.loads(Path(path).read_text())
+        import yaml
+        data = yaml.safe_load(Path(path).read_text())
     except Exception as e:
         print(f"[error] Failed to read config file {path}: {e}")
         return cls()

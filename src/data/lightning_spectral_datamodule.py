@@ -1,6 +1,7 @@
+import json
 import gc
 import hashlib
-import json
+import yaml
 import os
 import uuid
 from dataclasses import asdict, is_dataclass
@@ -163,9 +164,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             batch_size=1, # arbitrary, won't load data
         )
         
-        featurizer_meta_path = dm.lmdb_dir / "featurizer_meta.json"
-        train_meta_path = dm.lmdb_dir / "train_meta.json"
-        bounds_path = dm.lmdb_dir / "bounds_meta.json"
+        featurizer_meta_path = dm.lmdb_dir / "featurizer_meta.yaml"
+        train_meta_path = dm.lmdb_dir / "train_meta.yaml"
+        bounds_path = dm.lmdb_dir / "bounds_meta.yaml"
         
         # We need these files to exist
         if force_rebuild or not featurizer_meta_path.exists() or not train_meta_path.exists():
@@ -173,17 +174,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             dm.prepare_data()
             
         with open(featurizer_meta_path, "r") as fh:
-            featurizer_meta = json.load(fh)
+            featurizer_meta = yaml.safe_load(fh)
             
         train_meta = {}
         if train_meta_path.exists():
             with open(train_meta_path, "r") as fh:
-                train_meta = json.load(fh)
+                train_meta = yaml.safe_load(fh)
                 
         bounds = {}
         if bounds_path.exists():
             with open(bounds_path, "r") as fh:
-                bounds = json.load(fh)
+                bounds = yaml.safe_load(fh)
                 
         return {
             "featurizer_meta": featurizer_meta,
@@ -329,14 +330,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # STAGE 3: Bounds Filtering & Featurizer Metadata
         # -------------------------------------------------------------
         full_dataset_path = self.lmdb_dir / "full_dataset.parquet"
-        bounds_path = self.lmdb_dir / "bounds_meta.json"
-        featurizer_meta_path = self.lmdb_dir / "featurizer_meta.json"
+        bounds_path = self.lmdb_dir / "bounds_meta.yaml"
+        featurizer_meta_path = self.lmdb_dir / "featurizer_meta.yaml"
 
         if full_dataset_path.exists() and bounds_path.exists() and featurizer_meta_path.exists() and not self.force_rebuild:
             print("[SpectralLightningDataModule] prepare_data: Loading full_dataset.parquet")
             df = pl.read_parquet(full_dataset_path)
             with open(bounds_path, "r") as f:
-                self.bounds = json.load(f)
+                self.bounds = yaml.safe_load(f)
         else:
             if self.training_config.train_annotation == "all_classes" or self.training_config.train_annotation.startswith("class_"):
                 self.bounds = self._calculate_and_save_bounds(df)
@@ -347,13 +348,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             else:
                 self.bounds = {}
                 with open(bounds_path, "w") as fh:
-                    json.dump({}, fh)
+                    yaml.dump({}, fh)
 
             df.write_parquet(full_dataset_path)
 
             featurizer_meta = self.compute_featurizer_meta(df, self.data_config.formula_length)
             with open(featurizer_meta_path, "w") as fh:
-                json.dump(featurizer_meta, fh)
+                yaml.dump(featurizer_meta, fh)
 
         # -------------------------------------------------------------
         # STAGE 4: Splitting
@@ -403,7 +404,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 continue
                 
             lmdb_path_str = str(self.lmdb_paths[split_name])
-            meta_path = self.lmdb_dir / f"{split_name}_meta.json"
+            meta_path = self.lmdb_dir / f"{split_name}_meta.yaml"
             
             # Check length to see if we can skip
             needs_rebuild = True
@@ -475,17 +476,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             neg_count = counts.get(neg_idx, counts.get(str(neg_idx), 0))
             meta.update({"num_classes": max_idx + 1, "neg_idx": neg_idx, "neg_count": neg_count, "pos_count": total - neg_count})
         
-        with open(self.lmdb_dir / f"{split_name}_meta.json", "w") as fh:
-            json.dump(meta, fh)
+        with open(self.lmdb_dir / f"{split_name}_meta.yaml", "w") as fh:
+            yaml.dump(meta, fh)
 
 
     def setup(self, stage=None):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] setup: START (stage={stage})")
         
-        meta_path = self.lmdb_dir / "featurizer_meta.json"
+        meta_path = self.lmdb_dir / "featurizer_meta.yaml"
         with open(meta_path, "r") as fh:
-            self.featurizer_meta = json.load(fh)
+            self.featurizer_meta = yaml.safe_load(fh)
 
         for split in ["train", "val", "test"]:
             if not self.lmdb_paths[split].exists():
@@ -511,15 +512,15 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             else:
                 self.datasets[split] = lmdb_ds
 
-            meta_path = self.lmdb_dir / f"{split}_meta.json"
+            meta_path = self.lmdb_dir / f"{split}_meta.yaml"
             if meta_path.exists():
                 with open(meta_path, "r") as fh:
-                    self.split_meta[split] = json.load(fh)
+                    self.split_meta[split] = yaml.safe_load(fh)
 
-        bounds_path = self.lmdb_dir / "bounds_meta.json"
+        bounds_path = self.lmdb_dir / "bounds_meta.yaml"
         if bounds_path.exists():
             with open(bounds_path, "r") as fh:
-                self.bounds = json.load(fh)
+                self.bounds = yaml.safe_load(fh)
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] setup: END — took {elapsed:.3f}s")
@@ -734,6 +735,52 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             # Save the generated annotation
             print(f"[SpectralLightningDataModule]   - Saving '{annotation_type}' to {ann_file}")
             df.select(["spectrum_id", col_name]).write_parquet(ann_file)
+            
+            # --- Dump compound info to CSV for classes ---
+            if annotation_type == "all_classes" or annotation_type.startswith("class_"):
+                class_csv_dir = self.lmdb_dir / "class_annotations_csv"
+                class_csv_dir.mkdir(exist_ok=True, parents=True)
+                
+                cols_to_select = ["smiles", col_name]
+                if "name" in df.columns: cols_to_select.append("name")
+                elif "Name" in df.columns: cols_to_select.append("Name")
+                
+                if "precursor_mass" in df.columns: cols_to_select.append("precursor_mass")
+                elif "exact_mass" in df.columns: cols_to_select.append("exact_mass")
+                
+                if "molecular_formula" in df.columns: cols_to_select.append("molecular_formula")
+                elif "Formula" in df.columns: cols_to_select.append("Formula")
+                
+                compounds_df = df.select(cols_to_select).unique(subset=["smiles"])
+                
+                rename_map = {}
+                if "Name" in compounds_df.columns: rename_map["Name"] = "name"
+                if "precursor_mass" in compounds_df.columns: rename_map["precursor_mass"] = "mass"
+                elif "exact_mass" in compounds_df.columns: rename_map["exact_mass"] = "mass"
+                if "molecular_formula" in compounds_df.columns: rename_map["molecular_formula"] = "formula"
+                elif "Formula" in compounds_df.columns: rename_map["Formula"] = "formula"
+                
+                if rename_map:
+                    compounds_df = compounds_df.rename(rename_map)
+                
+                for req_col in ["name", "smiles", "mass", "formula"]:
+                    if req_col not in compounds_df.columns:
+                        compounds_df = compounds_df.with_columns(pl.lit(None).alias(req_col))
+                        
+                final_cols = ["name", "smiles", "mass", "formula"]
+                
+                if annotation_type == "all_classes":
+                    for i, c_name in enumerate(FLAT_CLASSES):
+                        class_df = compounds_df.filter(pl.col(col_name).arr.get(i) == 1.0)
+                        if class_df.height > 0:
+                            csv_path = class_csv_dir / f"{c_name}.csv"
+                            class_df.select(final_cols).write_csv(csv_path)
+                elif annotation_type.startswith("class_"):
+                    c_name = annotation_type.replace("class_", "")
+                    class_df = compounds_df.filter(pl.col(col_name).arr.get(0) == 1.0)
+                    if class_df.height > 0:
+                        csv_path = class_csv_dir / f"{c_name}.csv"
+                        class_df.select(final_cols).write_csv(csv_path)
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] add_all_annotations: END — took {elapsed:.3f}s")
@@ -788,7 +835,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 except ValueError:
                     continue
 
-        bounds_path = self.lmdb_dir / "bounds_meta.json"
+        bounds_path = self.lmdb_dir / "bounds_meta.yaml"
 
         # Override with per_class_elemental_bounds from config if provided
         if self.data_config.per_class_elemental_bounds:
@@ -807,7 +854,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     bounds[cls_name] = target
 
         with open(bounds_path, "w") as f:
-            json.dump(bounds, f, indent=2)
+            yaml.dump(bounds, f, indent=2)
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] Saved bounds to {bounds_path} — took {elapsed:.3f}s")
         return bounds

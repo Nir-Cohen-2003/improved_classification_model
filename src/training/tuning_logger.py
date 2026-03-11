@@ -4,7 +4,6 @@ Only logs final validation metrics (not per-epoch), thread-safe for parallel tri
 """
 from pathlib import Path
 from dataclasses import asdict
-import json
 import fcntl
 import os
 import tempfile
@@ -59,19 +58,20 @@ class TuningStudyLogger:
             "base_model_config": asdict(model_cfg),
             "base_training_config": asdict(training_cfg),
         }
-        path = self.log_dir / "study_metadata.json"
+        path = self.log_dir / "study_metadata.yaml"
+        import yaml
         with open(path, "w") as f:
-            json.dump(metadata, f, indent=2)
+            yaml.dump(metadata, f, sort_keys=False)
     
     def append_trial_result(self, trial_number: int, 
                            params: Dict[str, Any],
                            val_metrics: Dict[str, float],
                            checkpoint_path: Optional[str] = None) -> None:
-        """Thread-safely append a trial result to trial_results.json.
+        """Thread-safely append a trial result to trial_results.yaml.
         
         Uses file locking to handle concurrent writes from parallel trials.
         """
-        results_path = self.log_dir / "trial_results.json"
+        results_path = self.log_dir / "trial_results.yaml"
         
         # Create result entry
         result_entry = {
@@ -89,12 +89,13 @@ class TuningStudyLogger:
                 # Read existing results
                 f.seek(0)
                 content = f.read().strip()
+                import yaml
                 if content:
                     try:
-                        results = json.loads(content)
+                        results = yaml.safe_load(content)
                         if not isinstance(results, list):
                             results = [results]
-                    except json.JSONDecodeError:
+                    except yaml.YAMLError:
                         results = []
                 else:
                     results = []
@@ -105,7 +106,7 @@ class TuningStudyLogger:
                 # Write back
                 f.seek(0)
                 f.truncate()
-                json.dump(results, f, indent=2)
+                yaml.dump(results, f, sort_keys=False)
                 f.flush()
                 os.fsync(f.fileno())
             finally:
@@ -128,9 +129,10 @@ class TuningStudyLogger:
                 "params": best_params,
             },
         }
-        path = self.log_dir / "study_summary.json"
+        path = self.log_dir / "study_summary.yaml"
+        import yaml
         with open(path, "w") as f:
-            json.dump(summary, f, indent=2)
+            yaml.dump(summary, f, sort_keys=False)
     
     def save_test_results(self, best_trial_number: int,
                          test_metrics: Dict[str, float]) -> None:
@@ -139,9 +141,10 @@ class TuningStudyLogger:
             "best_trial_number": best_trial_number,
             "test_metrics": test_metrics,
         }
-        path = self.log_dir / "test_results.json"
+        path = self.log_dir / "test_results.yaml"
+        import yaml
         with open(path, "w") as f:
-            json.dump(results, f, indent=2)
+            yaml.dump(results, f, sort_keys=False)
     
     def save_trial_config(self, trial_number: int,
                          data_cfg: DataConfig,
@@ -156,9 +159,10 @@ class TuningStudyLogger:
             "model_config": asdict(model_cfg),
             "training_config": asdict(training_cfg),
         }
-        path = trial_dir / "trial_config.json"
+        path = trial_dir / "trial_config.yaml"
+        import yaml
         with open(path, "w") as f:
-            json.dump(config, f, indent=2)
+            yaml.dump(config, f, sort_keys=False)
 
     def save_best_trial_config(self, trial_number: int,
                               data_cfg: DataConfig,
@@ -171,9 +175,10 @@ class TuningStudyLogger:
             "model_config": asdict(model_cfg),
             "training_config": asdict(training_cfg),
         }
-        path = self.log_dir / "best_trial_config.json"
+        path = self.log_dir / "best_trial_config.yaml"
+        import yaml
         with open(path, "w") as f:
-            json.dump(config, f, indent=2)
+            yaml.dump(config, f, sort_keys=False)
     
     def copy_checkpoint_to_study(self, trial_number: int, 
                                 trial_checkpoint_path: str) -> Optional[Path]:

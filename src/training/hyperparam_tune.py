@@ -1,5 +1,4 @@
 import argparse
-import json
 from pathlib import Path
 import optuna
 import torch
@@ -7,7 +6,7 @@ import lightning as pl
 from typing import Literal, Dict, Any
 from dataclasses import asdict
 from lightning.pytorch.callbacks import ModelCheckpoint
-from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig, load_json_to_dataclass
+from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig, load_yaml_to_dataclass
 from .trainer import compute_class_weight_from_meta, GNNLitModule, load_weights
 from .tuning_logger import TuningStudyLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
@@ -410,7 +409,7 @@ def run_test_evaluation(
         for key, value in test_metrics_converted.items():
             print(f"  {key}: {value:.4f}")
         print("-" * 40)
-        print(f"[Tuning] Test results saved to: {study_logger.get_log_dir() / 'test_results.json'}")
+        print(f"[Tuning] Test results saved to: {study_logger.get_log_dir() / 'test_results.yaml'}")
         
     except Exception as e:
         print(f"[Tuning] Error during test evaluation: {e}")
@@ -420,10 +419,10 @@ def run_test_evaluation(
 def main():
     args = parse_args()
 
-    data_cfg = load_json_to_dataclass(args.data_config, DataConfig)
-    model_cfg = load_json_to_dataclass(args.model_config, ModelConfig)
-    training_cfg = load_json_to_dataclass(args.training_config, TrainingConfig)
-    tuning_cfg = load_json_to_dataclass(args.tuning_config, TuningConfig)
+    data_cfg = load_yaml_to_dataclass(args.data_config, DataConfig)
+    model_cfg = load_yaml_to_dataclass(args.model_config, ModelConfig)
+    training_cfg = load_yaml_to_dataclass(args.training_config, TrainingConfig)
+    tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
 
     # Create study logger for versioning and structured output
     study_logger = TuningStudyLogger(study_name=tuning_cfg.study_name)
@@ -491,7 +490,7 @@ def main():
     else:
         print(f"[Tuning] Warning: Could not find best model checkpoint for trial {study.best_trial.number}")
 
-    # Also save legacy tuning_results.json for backwards compatibility
+    # Also save legacy tuning_results.yaml for backwards compatibility
     out = {
         "best_params": study.best_trial.params,
         f"best_val_{fbeta_metric_name}": study.best_value,
@@ -499,8 +498,10 @@ def main():
         "study_name": tuning_cfg.study_name,
         "log_dir": str(study_logger.get_log_dir()),
     }
-    out_path = Path("tuning_results.json")
-    out_path.write_text(json.dumps(out, indent=2))
+    out_path = Path("tuning_results.yaml")
+    import yaml
+    with open(out_path, "w") as f:
+        yaml.dump(out, f, sort_keys=False)
     print(f"[Tuning] Saved summary to {out_path}")
 
     # Run test evaluation with best model

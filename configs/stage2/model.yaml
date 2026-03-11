@@ -1,0 +1,17 @@
+conv_type: GTConv
+depth: 2
+dropout: 0.1
+edge_featurizer_type: none
+gnn_concat_heads: false
+gnn_ffn_expansion: 2
+gnn_heads: 8
+head_num_layers: 2
+head_use_layer_norm: true
+hidden_dim: 64
+node_featurizer_type: learned
+pooling: GTPool
+pooling_gt_concat_heads: true
+pooling_gt_ffn_expansion: 2
+pooling_transformer_dim_feedforward: 64
+pooling_transformer_heads: 8
+projection_dim: 64

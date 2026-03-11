@@ -1,0 +1,17 @@
+batch_size: 96
+checkpoint_path: logs/gnn_pretrain/version_12/best_model.ckpt
+early_stop_patience: 10
+epochs: 50
+false_negative_penalty_factor: 1.0
+fbeta_beta: 4.0
+freeze_encoder: false
+load_mode: encoder_only
+lr: 0.001
+min_delta: 0
+note: 'freeze_encoder: Set to true to freeze encoder weights, false to fine-tune.
+  Encoder architecture is locked to match checkpoint.'
+optimizer: adam
+positive_threshold: 0.5
+ssl_weight: 0.0
+stage: finetune
+use_ssl: false

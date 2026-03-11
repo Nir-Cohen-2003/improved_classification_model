@@ -1,0 +1,16 @@
+annotations_to_generate:
+- all_classes
+- fingerprint
+- chemberta-v1
+- chemberta-v2
+- chemberta-v3
+- chemformer
+embedding_batch_size: 256
+fingerprint_params:
+  fingerprint_type: morgan
+  n_bits: 2048
+formula_length: 7
+graph_type: undirected_tree
+ion_mode: P
+splitting_method: random
+splitting_seed: 42

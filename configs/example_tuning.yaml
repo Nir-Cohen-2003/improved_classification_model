@@ -1,0 +1,33 @@
+batch_size_choices:
+- 256
+conv_type_choices:
+- GCN
+- GIN
+- GraphSAGE
+depth_max: 3
+depth_min: 2
+direction: maximize
+dropout_max: 0.2
+dropout_min: 0.0
+edge_featurizer_type_choices:
+- none
+epochs_per_trial: 5
+false_neg_penalty_max: 2.0
+false_neg_penalty_min: 0.5
+hidden_dim_choices:
+- 8
+- 16
+- 32
+lr_max: 0.005
+lr_min: 1.0e-05
+n_jobs: 1
+node_featurizer_type_choices:
+- pos-cos
+- none
+optimizer_choices:
+- adam
+pooling_choices:
+- TopK
+- SAG
+study_name: amphetamines_f3_tuning
+trials: 5

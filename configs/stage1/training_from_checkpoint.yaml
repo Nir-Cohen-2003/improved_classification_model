@@ -1,0 +1,19 @@
+aug_noise_std: 0.05
+aug_prob: 0.5
+batch_size: 96
+checkpoint_path: PATH/TO/PREVIOUS_STAGE1/best_model.ckpt
+early_stop_patience: 10
+epochs: 100
+fingerprint_weight: 1.0
+load_mode: encoder_only
+lr: 0.001
+min_delta: 0
+note: Load encoder from previous pretraining checkpoint, train new fingerprint/projection
+  heads. Useful for continued pretraining or warm-starting with pretrained encoder
+  weights.
+optimizer: adam
+positive_mode: both
+ssl_method: contrastive
+ssl_weight: 1.0
+stage: pretrain
+use_ssl: false

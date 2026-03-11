@@ -9,7 +9,6 @@ try:
 except Exception:
     # older PyTorch / unsupported backends will raise — ignore safely
     pass
-import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Tuple
@@ -739,7 +738,8 @@ class FinalMetricsWriter(Callback):
             "hparams": dict(pl_module.training_config.__dict__),
             "epoch": pl_module.current_epoch,
         }
-        (log_dir / "final_metrics.json").write_text(json.dumps(payload, indent=2))
+        import yaml
+        (log_dir / "final_metrics.yaml").write_text(yaml.dump(payload, sort_keys=False))
 
     def on_test_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
@@ -760,7 +760,8 @@ class FinalMetricsWriter(Callback):
             "test": metrics,
             "epoch": pl_module.current_epoch,
         }
-        (log_dir / "final_test_metrics.json").write_text(json.dumps(payload, indent=2))
+        import yaml
+        (log_dir / "final_test_metrics.yaml").write_text(yaml.dump(payload, sort_keys=False))
 
 
 def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1.0):
@@ -1158,20 +1159,22 @@ def train_from_configs(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     # --- Save bounds + configs BEFORE training ---
-    target_bounds_path = ckpt_dir / "bounds_meta.json"
+    target_bounds_path = ckpt_dir / "bounds_meta.yaml"
     if not target_bounds_path.exists():
+        import yaml
         with open(target_bounds_path, "w") as fh:
-            json.dump(meta_info["bounds"], fh, indent=2)
+            yaml.dump(meta_info["bounds"], fh, sort_keys=False)
 
-    configs_path = ckpt_dir / "configs_used.json"
+    configs_path = ckpt_dir / "configs_used.yaml"
     cfg_payload = {
         "data_config": asdict(data_cfg),
         "model_config": asdict(model_cfg),
         "training_config": asdict(training_cfg),
     }
     if not configs_path.exists():
+        import yaml
         with open(configs_path, "w") as fh:
-            json.dump(cfg_payload, fh, indent=2)
+            yaml.dump(cfg_payload, fh, sort_keys=False)
 
     # Callbacks: save best model as best_model.ckpt next to metrics.csv
     ckpt_cb = ModelCheckpoint(

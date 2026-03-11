@@ -1,0 +1,17 @@
+batch_size: 128
+checkpoint_path: PATH/TO/STAGE2_MODEL/best_model.ckpt
+early_stop_patience: 10
+epochs: 50
+false_negative_penalty_factor: 1.0
+fbeta_beta: 4.0
+freeze_encoder: false
+load_mode: finetuned_encoder
+lr: 0.001
+min_delta: 0
+note: Transfer encoder from another finetuned model, train new classifier head. Useful
+  for transfer learning across different classification tasks while leveraging encoder
+  representations learned on similar data.
+optimizer: adam
+positive_threshold: 0.5
+stage: finetune
+use_ssl: false

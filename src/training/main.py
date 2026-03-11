@@ -2,7 +2,7 @@ import argparse
 from pathlib import Path
 from dataclasses import asdict, is_dataclass, fields as dataclass_fields, MISSING as DATACLASS_MISSING, Field
 from typing import get_origin, get_args, Union
-from ..config import DataConfig, ModelConfig, TrainingConfig, load_json_to_dataclass
+from ..config import DataConfig, ModelConfig, TrainingConfig, load_yaml_to_dataclass
 from .trainer import train_from_configs
 
 
@@ -113,9 +113,9 @@ def main():
     args = p.parse_args()
 
     # Load dataclass instances. If JSON paths provided, white-list keys will be applied.
-    data_cfg = load_json_to_dataclass(args.data_config, DataConfig)
-    model_cfg = load_json_to_dataclass(args.model_config, ModelConfig)
-    training_cfg = load_json_to_dataclass(args.training_config, TrainingConfig)
+    data_cfg = load_yaml_to_dataclass(args.data_config, DataConfig)
+    model_cfg = load_yaml_to_dataclass(args.model_config, ModelConfig)
+    training_cfg = load_yaml_to_dataclass(args.training_config, TrainingConfig)
 
     # Apply CLI overrides to training_cfg
     if args.stage is not None:

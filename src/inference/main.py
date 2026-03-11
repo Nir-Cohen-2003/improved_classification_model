@@ -1,5 +1,5 @@
 import argparse
-import json
+import yaml
 from pathlib import Path
 from typing import ChainMap, Optional
 
@@ -41,10 +41,11 @@ def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Pa
     return best
 
 
+import yaml
 def _load_configs(ckpt_dir: Path):
-    cfg_path = ckpt_dir / "configs_used.json"
+    cfg_path = ckpt_dir / "configs_used.yaml"
     with open(cfg_path, "r") as fh:
-        payload = json.load(fh)
+        payload = yaml.safe_load(fh)
     data_cfg = DataConfig(**payload["data_config"])
     model_cfg = ModelConfig(**payload["model_config"])
     training_cfg = TrainingConfig(**payload["training_config"])
@@ -55,9 +56,9 @@ def _load_configs(ckpt_dir: Path):
 
 
 def _load_bounds(ckpt_dir: Path) -> dict:
-    bounds_path = ckpt_dir / "bounds_meta.json"
+    bounds_path = ckpt_dir / "bounds_meta.yaml"
     with open(bounds_path, "r") as fh:
-        return json.load(fh)
+        return yaml.safe_load(fh)
 
 
 def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
@@ -93,8 +94,8 @@ def run_inference(
     Load model, configs, and bounds from checkpoint_dir and run inference.
 
     Required:
-      - configs_used.json
-      - bounds_meta.json
+      - configs_used.yaml
+      - bounds_meta.yaml
       - best_model.ckpt (unless checkpoint_name explicitly provided)
 
     We intentionally load only the bare model weights to avoid restoring Lightning
@@ -203,7 +204,7 @@ def _parse_args():
     p.add_argument(
         "--checkpoint-dir",
         required=True,
-        help="Directory containing best_model.ckpt and configs_used.json",
+        help="Directory containing best_model.ckpt and configs_used.yaml",
     )
     p.add_argument(
         "--input", required=True, help="Input chromatogram file (MSDIAL format)."

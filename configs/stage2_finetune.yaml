@@ -1,0 +1,15 @@
+data_config:
+  batch_size: 128
+  mol_annotation: amphetamine
+  sort_by_mass: false
+model_config:
+  depth: 3
+  dropout: 0.1
+  hidden_dim: 128
+  mlp_depth: 2
+training_config:
+  early_stop_patience: 10
+  epochs: 50
+  freeze_encoder: false
+  lr: 0.001
+  stage: finetune

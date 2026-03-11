@@ -1,0 +1,7 @@
+fingerprint_params: null
+formula_length: 7
+graph_type: all_to_all
+mol_annotation: amphetamine
+num_edge_features: 7
+positional_encoding_dim: null
+positional_encoding_type: null

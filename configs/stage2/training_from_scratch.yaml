@@ -1,0 +1,17 @@
+batch_size: 256
+early_stop_patience: 20
+epochs: 100
+false_negative_penalty_factor: 1.5
+fbeta_beta: 4.0
+focal_gamma: 2.0
+freeze_encoder: false
+load_mode: from_scratch
+lr: 0.001
+min_delta: 0
+optimizer: adam
+positive_threshold: 0.5
+ssl_weight: 0.0
+stage: finetune
+start_focal_loss: 25
+use_focal_loss: false
+use_ssl: false

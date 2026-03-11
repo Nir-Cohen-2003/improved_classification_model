@@ -1,0 +1,16 @@
+aug_noise_std: 0.05
+aug_prob: 0.5
+batch_size: 96
+early_stop_patience: 10
+epochs: 100
+fingerprint_loss_type: cosine
+fingerprint_weight: 1.0
+lr: 0.001
+min_delta: 0
+optimizer: adam
+positive_mode: both
+ssl_method: contrastive
+ssl_weight: 1.0
+stage: pretrain
+train_annotation: chemberta-v3
+use_ssl: false

@@ -1,0 +1,12 @@
+conv_type: GraphSAGE
+depth: 2
+dropout: 0
+edge_featurizer_type: none
+formula_length: 7
+graph_type: all_to_all
+hidden_dim: 8
+mlp_depth: 2
+node_featurizer_type: none
+pooling: TopK
+pooling_transformer_dim_feedforward: 32
+pooling_transformer_heads: 4
