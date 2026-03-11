@@ -140,6 +140,58 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             f"[SpectralLightningDataModule] Created new run directory: {self.lmdb_dir}"
         )
 
+    @classmethod
+    def get_metadata(
+        cls,
+        spectral_library_path: str | Path,
+        data_config,
+        training_config,
+        lmdb_dir: str = "data/lmdb_splits",
+        force_rebuild: bool = False,
+    ) -> dict:
+        """
+        Returns the needed metadata without fully initializing the datasets (which takes a while).
+        If the data is not prepared yet, it prepares it.
+        """
+        # Create a temporary instance to resolve paths and optionally prepare data
+        dm = cls(
+            spectral_library_path=spectral_library_path,
+            data_config=data_config,
+            training_config=training_config,
+            lmdb_dir=lmdb_dir,
+            force_rebuild=force_rebuild,
+            batch_size=1, # arbitrary, won't load data
+        )
+        
+        featurizer_meta_path = dm.lmdb_dir / "featurizer_meta.json"
+        train_meta_path = dm.lmdb_dir / "train_meta.json"
+        bounds_path = dm.lmdb_dir / "bounds_meta.json"
+        
+        # We need these files to exist
+        if force_rebuild or not featurizer_meta_path.exists() or not train_meta_path.exists():
+            print("[SpectralLightningDataModule] get_metadata: Metadata missing or rebuild forced. Calling prepare_data().")
+            dm.prepare_data()
+            
+        with open(featurizer_meta_path, "r") as fh:
+            featurizer_meta = json.load(fh)
+            
+        train_meta = {}
+        if train_meta_path.exists():
+            with open(train_meta_path, "r") as fh:
+                train_meta = json.load(fh)
+                
+        bounds = {}
+        if bounds_path.exists():
+            with open(bounds_path, "r") as fh:
+                bounds = json.load(fh)
+                
+        return {
+            "featurizer_meta": featurizer_meta,
+            "train_meta": train_meta,
+            "bounds": bounds,
+            "lmdb_dir": dm.lmdb_dir,
+        }
+
     def _normalize_data_config_for_cache(self, config_dict: dict) -> dict:
         """
         Normalize data config for hashing so fingerprints reflect dataset-defining parameters.

@@ -10,21 +10,23 @@ from ..model.stage1_model import SpectralFingerprintRegressor
 from ..data.augmentation import SpectralAugmenter
 
 class CosineLoss(nn.Module):
-    def __init__(self):
+    def __init__(self, apply_sigmoid: bool = True):
         super().__init__()
+        self.apply_sigmoid = apply_sigmoid
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        probs = torch.sigmoid(logits)
-        cos_sim = F.cosine_similarity(probs, targets.float(), dim=1)
+        preds = torch.sigmoid(logits) if self.apply_sigmoid else logits
+        cos_sim = F.cosine_similarity(preds, targets.float(), dim=1)
         return (1.0 - cos_sim).mean()
 
 class TanimotoLoss(nn.Module):
-    def __init__(self):
+    def __init__(self, apply_sigmoid: bool = True):
         super().__init__()
+        self.apply_sigmoid = apply_sigmoid
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         # Expected logits, convert to probabilities
-        probs = torch.sigmoid(logits)
+        probs = torch.sigmoid(logits) if self.apply_sigmoid else logits
         
         # Tanimoto Similarity (Continuous)
         dot_prod = (probs * targets).sum(dim=1)
@@ -187,6 +189,7 @@ class Stage1LitModule(L.LightningModule):
                 fingerprint_dim=fingerprint_dim,
                 projection_dim=model_config.projection_dim,
                 use_projection_head=self.use_ssl,
+                apply_sigmoid=(getattr(training_config, 'train_annotation', 'fingerprint') == 'fingerprint')
             )
         else:
             self.model = model
@@ -216,13 +219,16 @@ class Stage1LitModule(L.LightningModule):
         # Using MSE or BCEWithLogits. If fingerprints are bits, BCEWithLogits is good.
         # If fingerprints are counts or similar, MSE.
         # RDKit fingerprints are usually bit vectors.
+        self.apply_sigmoid = getattr(training_config, 'train_annotation', 'fingerprint') == 'fingerprint'
         loss_type = getattr(training_config, 'fingerprint_loss_type', 'bce')
         if loss_type == 'tanimoto':
-            self.fp_criterion = TanimotoLoss()
+            self.fp_criterion = TanimotoLoss(apply_sigmoid=self.apply_sigmoid)
         elif loss_type == 'cosine':
-            self.fp_criterion = CosineLoss()
+            self.fp_criterion = CosineLoss(apply_sigmoid=self.apply_sigmoid)
+        elif loss_type == 'mse':
+            self.fp_criterion = nn.MSELoss()
         else:
-            self.fp_criterion = nn.BCEWithLogitsLoss() 
+            self.fp_criterion = nn.BCEWithLogitsLoss() if self.apply_sigmoid else nn.MSELoss() 
 
     def configure_optimizers(self):
         optimizer_cls = getattr(torch.optim, self.training_config.optimizer.capitalize())

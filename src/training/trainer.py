@@ -1,5 +1,7 @@
 import argparse
+
 import torch
+
 # Enable Tensor Core mixed-precision matmul for better throughput.
 # Choose "medium" (safer) or "high" (faster, less precise).
 try:
@@ -7,34 +9,48 @@ try:
 except Exception:
     # older PyTorch / unsupported backends will raise — ignore safely
     pass
-import torch.nn as nn
-import numpy as np
+import json
+from dataclasses import asdict
 from pathlib import Path
-from typing import Tuple, Dict
+from typing import Dict, Tuple
+
 import lightning as pl
-from lightning.pytorch.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping, Callback
+import numpy as np
+import polars as polars
+import torch.nn as nn
+import torchmetrics as tm
+from lightning.pytorch.callbacks import (
+    Callback,
+    EarlyStopping,
+    LearningRateMonitor,
+    ModelCheckpoint,
+)
 from lightning.pytorch.loggers import CSVLogger
+
+from ..config import DataConfig, ModelConfig, TrainingConfig
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..model.stage1_model import SpectralFingerprintRegressor
 from ..training.stage1_module import Stage1LitModule
-from ..config import DataConfig, ModelConfig, TrainingConfig
-import json
-from dataclasses import asdict
-import torchmetrics as tm
-import polars as polars
+
 
 class FocalLoss(nn.Module):
     """
     Focal Loss for hard example mining with per-sample focusing.
-    
+
     This implementation focuses on samples where the model is confident but wrong
     (hard negatives/positives), helping to reduce false positives while maintaining recall.
-    
+
     The loss applies (1 - p_max)^gamma weighting to each sample based on the
     maximum predicted probability, down-weighting easy examples and focusing on hard ones.
     """
-    def __init__(self, alpha: torch.Tensor | None = None, gamma: float = 2.0, reduction: str = "mean"):
+
+    def __init__(
+        self,
+        alpha: torch.Tensor | None = None,
+        gamma: float = 2.0,
+        reduction: str = "mean",
+    ):
         super().__init__()
         self.gamma = gamma
         self.reduction = reduction
@@ -42,15 +58,15 @@ class FocalLoss(nn.Module):
             self.register_buffer("alpha", alpha.float())
         else:
             self.alpha = None
-    
+
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """
         Compute focal loss with per-sample hard example mining.
-        
+
         Args:
             logits: [batch_size, num_classes] raw model outputs
             targets: [batch_size] class indices or [batch_size, num_classes] one-hot
-        
+
         Returns:
             Scalar loss value
         """
@@ -59,27 +75,27 @@ class FocalLoss(nn.Module):
             targets = targets.argmax(dim=1)
         else:
             targets = targets.view(-1).long()
-        
+
         # Compute log probabilities for numerical stability
         log_probs = torch.log_softmax(logits, dim=1)
         probs = torch.exp(log_probs)
-        
+
         # Get probabilities of true classes
         batch_size = logits.size(0)
         p_t = probs[torch.arange(batch_size), targets]
         log_p_t = log_probs[torch.arange(batch_size), targets]
-        
+
         # Per-sample focal weight: (1 - p_t)^gamma
         # This down-weights easy examples (high p_t) and focuses on hard ones (low p_t)
         focal_weight = torch.pow(1.0 - p_t, self.gamma)
-        
+
         # Apply class weights (alpha) if provided for false negative penalty
         if self.alpha is not None:
             alpha_t = self.alpha[targets]
             focal_loss = -alpha_t * focal_weight * log_p_t
         else:
             focal_loss = -focal_weight * log_p_t
-        
+
         if self.reduction == "mean":
             return focal_loss.mean()
         elif self.reduction == "sum":
@@ -89,15 +105,23 @@ class FocalLoss(nn.Module):
 
 
 class GNNLitModule(pl.LightningModule):
-    def __init__(self, model: torch.nn.Module, training_config: TrainingConfig, class_weight: torch.Tensor | None = None, batch_size: int = 32, target_classes: list = None, flat_classes: list = None):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        training_config: TrainingConfig,
+        class_weight: torch.Tensor | None = None,
+        batch_size: int = 32,
+        target_classes: list = None,
+        flat_classes: list = None,
+    ):
         super().__init__()
         self.model = model
         self.training_config = training_config
         self.target_classes = target_classes
         self.flat_classes = flat_classes
-        
+
         self.is_multilabel = self.flat_classes is not None
-        
+
         if class_weight is not None:
             class_weight = class_weight.float()
             self.register_buffer("class_weight", class_weight)
@@ -105,8 +129,8 @@ class GNNLitModule(pl.LightningModule):
         else:
             self.class_weight = None
             print("[GNNLitModule] No class weights provided; using unweighted loss.")
-            
-        self.loss_fn = None  
+
+        self.loss_fn = None
         self.batch_size = int(batch_size)
 
         self.current_gamma = 0.0
@@ -114,45 +138,91 @@ class GNNLitModule(pl.LightningModule):
 
         self.fbeta_beta = float(self.training_config.fbeta_beta)
         self.fbeta_metric_name = f"fbeta_{self.fbeta_beta:.1f}"
-        
-        print(f"[GNNLitModule] Using F-beta score with beta={self.fbeta_beta} (metric name: {self.fbeta_metric_name})")
-        
+
+        print(
+            f"[GNNLitModule] Using F-beta score with beta={self.fbeta_beta} (metric name: {self.fbeta_metric_name})"
+        )
+
         def metric_set(threshold: float, beta: float):
-            return nn.ModuleDict({
-                "precision": tm.Precision(task="binary", threshold=threshold),
-                "recall": tm.Recall(task="binary", threshold=threshold),
-                "auroc": tm.AUROC(task="binary"),
-                "specificity": tm.Specificity(task="binary", threshold=threshold),
-                "f1": tm.F1Score(task="binary", threshold=threshold),
-                "fbeta": tm.FBetaScore(beta=beta, task="binary", threshold=threshold),
-            })
-            
+            return nn.ModuleDict(
+                {
+                    "precision": tm.Precision(task="binary", threshold=threshold),
+                    "recall": tm.Recall(task="binary", threshold=threshold),
+                    "auroc": tm.AUROC(task="binary"),
+                    "specificity": tm.Specificity(task="binary", threshold=threshold),
+                    "f1": tm.F1Score(task="binary", threshold=threshold),
+                    "fbeta": tm.FBetaScore(
+                        beta=beta, task="binary", threshold=threshold
+                    ),
+                }
+            )
+
         def multi_metric_set(threshold: float, beta: float):
-            return nn.ModuleDict({
-                "precision": tm.Precision(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "recall": tm.Recall(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "auroc": tm.AUROC(task="multilabel", num_labels=len(self.flat_classes), average="none"),
-                "specificity": tm.Specificity(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "f1": tm.F1Score(task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-                "fbeta": tm.FBetaScore(beta=beta, task="multilabel", num_labels=len(self.flat_classes), threshold=threshold, average="none"),
-            })
+            return nn.ModuleDict(
+                {
+                    "precision": tm.Precision(
+                        task="multilabel",
+                        num_labels=len(self.flat_classes),
+                        threshold=threshold,
+                        average="none",
+                    ),
+                    "recall": tm.Recall(
+                        task="multilabel",
+                        num_labels=len(self.flat_classes),
+                        threshold=threshold,
+                        average="none",
+                    ),
+                    "auroc": tm.AUROC(
+                        task="multilabel",
+                        num_labels=len(self.flat_classes),
+                        average="none",
+                    ),
+                    "specificity": tm.Specificity(
+                        task="multilabel",
+                        num_labels=len(self.flat_classes),
+                        threshold=threshold,
+                        average="none",
+                    ),
+                    "f1": tm.F1Score(
+                        task="multilabel",
+                        num_labels=len(self.flat_classes),
+                        threshold=threshold,
+                        average="none",
+                    ),
+                    "fbeta": tm.FBetaScore(
+                        beta=beta,
+                        task="multilabel",
+                        num_labels=len(self.flat_classes),
+                        threshold=threshold,
+                        average="none",
+                    ),
+                }
+            )
 
         thr = float(self.training_config.positive_threshold)
-        
+
         if self.is_multilabel:
-            self.metrics = nn.ModuleDict({
-                "train_split": multi_metric_set(thr, self.fbeta_beta),
-                "val_split": multi_metric_set(thr, self.fbeta_beta),
-                "test_split": multi_metric_set(thr, self.fbeta_beta),
-            })
+            self.metrics = nn.ModuleDict(
+                {
+                    "train_split": multi_metric_set(thr, self.fbeta_beta),
+                    "val_split": multi_metric_set(thr, self.fbeta_beta),
+                    "test_split": multi_metric_set(thr, self.fbeta_beta),
+                }
+            )
         else:
-            self.metrics = nn.ModuleDict({
-                "train_split": metric_set(thr, self.fbeta_beta),
-                "val_split": metric_set(thr, self.fbeta_beta),
-                "test_split": metric_set(thr, self.fbeta_beta),
-            })
-            
-        self._split_key = {"train": "train_split", "val": "val_split", "test": "test_split"}
+            self.metrics = nn.ModuleDict(
+                {
+                    "train_split": metric_set(thr, self.fbeta_beta),
+                    "val_split": metric_set(thr, self.fbeta_beta),
+                    "test_split": metric_set(thr, self.fbeta_beta),
+                }
+            )
+
+        self._split_key = {
+            "train": "train_split",
+            "val": "val_split",
+            "test": "test_split",
+        }
 
         self._label_counts: Dict[str, Dict[str, int]] = {
             "train": {"pos": 0, "neg": 0},
@@ -160,14 +230,18 @@ class GNNLitModule(pl.LightningModule):
             "test": {"pos": 0, "neg": 0},
         }
 
-        self.last_epoch_metrics: Dict[str, Dict[str, float]] = {"train": {}, "val": {}, "test": {}}
+        self.last_epoch_metrics: Dict[str, Dict[str, float]] = {
+            "train": {},
+            "val": {},
+            "test": {},
+        }
         self.test_step_outputs = []
 
     def _get_loss(self):
         if self.loss_fn is None:
             if self.is_multilabel:
                 weight = self.class_weight if self.class_weight is not None else None
-                self.loss_fn = nn.BCEWithLogitsLoss(pos_weight=weight, reduction='none')
+                self.loss_fn = nn.BCEWithLogitsLoss(pos_weight=weight, reduction="none")
                 self._using_focal_loss = False
             else:
                 cfg = self.training_config
@@ -175,10 +249,12 @@ class GNNLitModule(pl.LightningModule):
                     self.loss_fn = FocalLoss(
                         alpha=self.class_weight,
                         gamma=self.current_gamma,
-                        reduction="mean"
+                        reduction="mean",
                     )
                     self._using_focal_loss = True
-                    print(f"[GNNLitModule] Using FocalLoss with gamma={self.current_gamma:.4f}")
+                    print(
+                        f"[GNNLitModule] Using FocalLoss with gamma={self.current_gamma:.4f}"
+                    )
                 else:
                     if self.class_weight is not None:
                         self.loss_fn = nn.CrossEntropyLoss(weight=self.class_weight)
@@ -206,26 +282,32 @@ class GNNLitModule(pl.LightningModule):
                 del state_dict[key]
         self.loss_fn = None
 
-    def _update_metrics(self, split: str, logits: torch.Tensor, y: torch.Tensor, possible_targets: torch.Tensor = None):
+    def _update_metrics(
+        self,
+        split: str,
+        logits: torch.Tensor,
+        y: torch.Tensor,
+        possible_targets: torch.Tensor = None,
+    ):
         m = self.metrics[self._split_key[split]]
-        
+
         if self.is_multilabel:
             probs = torch.sigmoid(logits)
             y_bin = y.int()
-            
+
             self._label_counts[split]["pos"] += int(y_bin.sum().item())
             self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
-            
+
             m["precision"].update(probs, y_bin)
             m["recall"].update(probs, y_bin)
             try:
                 m["auroc"].update(probs, y_bin)
             except Exception:
-                pass 
+                pass
             m["specificity"].update(probs, y_bin)
             m["f1"].update(probs, y_bin)
             m["fbeta"].update(probs, y_bin)
-            
+
         else:
             probs = torch.softmax(logits, dim=1)
             neg_idx = probs.size(1) - 1
@@ -235,7 +317,7 @@ class GNNLitModule(pl.LightningModule):
                 y_idx = y.argmax(dim=1)
             else:
                 y_idx = y.view(-1).long()
-                
+
             y_bin = (y_idx != neg_idx).to(torch.int)
 
             self._label_counts[split]["pos"] += int(y_bin.sum().item())
@@ -268,23 +350,33 @@ class GNNLitModule(pl.LightningModule):
                     progress = (current_epoch - start_epoch) / epochs_in_ramp
                     self.current_gamma = target_gamma * min(1.0, progress)
 
-            self.log("train/focal_gamma", self.current_gamma, on_step=False, on_epoch=True, prog_bar=False)
+            self.log(
+                "train/focal_gamma",
+                self.current_gamma,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=False,
+            )
 
     def _compute_loss(self, logits, y, possible_targets=None):
         if self.is_multilabel:
             loss = self._get_loss()(logits, y.float())
-            
+
             if possible_targets is not None:
                 loss = loss * possible_targets.float()
-                
+
             if self.target_classes is not None and self.flat_classes is not None:
                 target_mask = torch.zeros_like(logits[0])
                 for t in self.target_classes:
                     if t in self.flat_classes:
                         target_mask[self.flat_classes.index(t)] = 1.0
                 loss = loss * target_mask.unsqueeze(0)
-                
-                valid_elements = (possible_targets.float() * target_mask.unsqueeze(0)).sum() if possible_targets is not None else target_mask.sum() * logits.size(0)
+
+                valid_elements = (
+                    (possible_targets.float() * target_mask.unsqueeze(0)).sum()
+                    if possible_targets is not None
+                    else target_mask.sum() * logits.size(0)
+                )
                 if valid_elements > 0:
                     loss = loss.sum() / valid_elements
                 else:
@@ -306,11 +398,20 @@ class GNNLitModule(pl.LightningModule):
         logits = self(batch)
         y = batch.y.to(logits.device)
         pt = getattr(batch, "possible_targets", None)
-        if pt is not None: pt = pt.to(logits.device)
+        if pt is not None:
+            pt = pt.to(logits.device)
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("train", logits, y, pt)
         bs = self.batch_size
-        self.log("train/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
+        self.log(
+            "train/loss",
+            loss,
+            prog_bar=True,
+            on_step=False,
+            on_epoch=True,
+            batch_size=bs,
+            sync_dist=True,
+        )
         return loss
 
     def on_train_epoch_end(self):
@@ -320,11 +421,20 @@ class GNNLitModule(pl.LightningModule):
         logits = self(batch)
         y = batch.y.to(logits.device)
         pt = getattr(batch, "possible_targets", None)
-        if pt is not None: pt = pt.to(logits.device)
+        if pt is not None:
+            pt = pt.to(logits.device)
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("val", logits, y, pt)
         bs = self.batch_size
-        self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
+        self.log(
+            "val/loss",
+            loss,
+            prog_bar=True,
+            on_step=False,
+            on_epoch=True,
+            batch_size=bs,
+            sync_dist=True,
+        )
 
     def on_validation_epoch_end(self):
         self._finalize_epoch_split("val")
@@ -333,34 +443,43 @@ class GNNLitModule(pl.LightningModule):
         logits = self(batch)
         y = batch.y.to(logits.device)
         pt = getattr(batch, "possible_targets", None)
-        if pt is not None: pt = pt.to(logits.device)
+        if pt is not None:
+            pt = pt.to(logits.device)
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("test", logits, y, pt)
         bs = self.batch_size
-        self.log("test/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bs, sync_dist=True)
+        self.log(
+            "test/loss",
+            loss,
+            prog_bar=True,
+            on_step=False,
+            on_epoch=True,
+            batch_size=bs,
+            sync_dist=True,
+        )
 
         if not hasattr(batch, "spectrum_id"):
-            raise RuntimeError("Batch missing 'spectrum_id'. Ensure DataModule provides it for test output.")
-        
+            raise RuntimeError(
+                "Batch missing 'spectrum_id'. Ensure DataModule provides it for test output."
+            )
+
         ids = batch.spectrum_id
         if isinstance(ids, torch.Tensor):
             ids = ids.cpu()
-            
-        self.test_step_outputs.append({
-            "logits": logits.detach().cpu(),
-            "y": y.detach().cpu(),
-            "ids": ids
-        })
+
+        self.test_step_outputs.append(
+            {"logits": logits.detach().cpu(), "y": y.detach().cpu(), "ids": ids}
+        )
 
     def on_test_epoch_end(self):
         self._finalize_epoch_split("test")
-        
+
         if not self.test_step_outputs:
             return
 
         all_logits = torch.cat([x["logits"] for x in self.test_step_outputs])
         all_y = torch.cat([x["y"] for x in self.test_step_outputs])
-        
+
         first_ids = self.test_step_outputs[0]["ids"]
         if isinstance(first_ids, torch.Tensor):
             all_ids = torch.cat([x["ids"] for x in self.test_step_outputs]).numpy()
@@ -382,7 +501,7 @@ class GNNLitModule(pl.LightningModule):
         data = {
             "spectrum_id": all_ids,
         }
-        
+
         if self.is_multilabel:
             for i, c in enumerate(self.flat_classes):
                 data[f"target_{c}"] = targets[:, i]
@@ -393,20 +512,20 @@ class GNNLitModule(pl.LightningModule):
             data["prediction"] = preds
             for i in range(probs.shape[1]):
                 data[f"prob_class_{i}"] = probs[:, i]
-            
+
         df = polars.DataFrame(data)
-        
+
         if self.logger and self.logger.log_dir:
             out_path = Path(self.logger.log_dir) / "test_predictions.parquet"
             df.write_parquet(out_path)
             print(f"[GNNLitModule] Saved test predictions to {out_path}")
-        
+
         self.test_step_outputs.clear()
 
     def _finalize_epoch_split(self, split: str):
         counts = self._label_counts[split]
         m = self.metrics[self._split_key[split]]
-        
+
         out = {}
         try:
             if self.is_multilabel:
@@ -419,7 +538,7 @@ class GNNLitModule(pl.LightningModule):
                 specificities = m["specificity"].compute()
                 f1s = m["f1"].compute()
                 fbetas = m["fbeta"].compute()
-                
+
                 valid_indices = []
                 if self.target_classes is not None:
                     for t in self.target_classes:
@@ -427,28 +546,61 @@ class GNNLitModule(pl.LightningModule):
                             valid_indices.append(self.flat_classes.index(t))
                 else:
                     valid_indices = list(range(len(self.flat_classes)))
-                    
+
                 if valid_indices:
                     vi = torch.tensor(valid_indices)
-                    
+
                     def safe_mean(tensor):
                         valid = tensor[~torch.isnan(tensor)]
-                        if len(valid) == 0: return 0.0
+                        if len(valid) == 0:
+                            return 0.0
                         return valid.mean().item()
-                        
+
                     out["precision"] = safe_mean(precisions[vi])
                     out["recall"] = safe_mean(recalls[vi])
                     out["auroc"] = safe_mean(aurocs[vi])
                     out["fpr"] = 1.0 - safe_mean(specificities[vi])
                     out["f1"] = safe_mean(f1s[vi])
                     out[self.fbeta_metric_name] = safe_mean(fbetas[vi])
-                    
-                    for idx in valid_indices:
-                        cname = self.flat_classes[idx]
-                        v = f1s[idx].item() if not torch.isnan(f1s[idx]) else 0.0
-                        self.log(f"{split}/f1_{cname}", v, on_step=False, on_epoch=True, prog_bar=False, sync_dist=True)
+
+                    if self.logger and self.logger.log_dir:
+                        import os
+                        import csv
+                        per_class_dir = os.path.join(self.logger.log_dir, "per_class")
+                        os.makedirs(per_class_dir, exist_ok=True)
+                        
+                        epoch = self.current_epoch
+                        
+                        for idx in valid_indices:
+                            cname = self.flat_classes[idx]
+                            
+                            class_metrics = {
+                                "epoch": epoch,
+                                "split": split,
+                                "precision": precisions[idx].item() if not torch.isnan(precisions[idx]) else 0.0,
+                                "recall": recalls[idx].item() if not torch.isnan(recalls[idx]) else 0.0,
+                                "auroc": aurocs[idx].item() if not torch.isnan(aurocs[idx]) else 0.0,
+                                "fpr": 1.0 - (specificities[idx].item() if not torch.isnan(specificities[idx]) else 0.0),
+                                "f1": f1s[idx].item() if not torch.isnan(f1s[idx]) else 0.0,
+                                self.fbeta_metric_name: fbetas[idx].item() if not torch.isnan(fbetas[idx]) else 0.0
+                            }
+                            
+                            csv_path = os.path.join(per_class_dir, f"{cname}.csv")
+                            file_exists = os.path.exists(csv_path)
+                            with open(csv_path, "a", newline="") as f:
+                                writer = csv.DictWriter(f, fieldnames=list(class_metrics.keys()))
+                                if not file_exists:
+                                    writer.writeheader()
+                                writer.writerow(class_metrics)
                 else:
-                    out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
+                    out = {
+                        "precision": 0.0,
+                        "recall": 0.0,
+                        "auroc": 0.0,
+                        "fpr": 0.0,
+                        "f1": 0.0,
+                        self.fbeta_metric_name: 0.0,
+                    }
             else:
                 out = {
                     "precision": m["precision"].compute().item(),
@@ -460,11 +612,25 @@ class GNNLitModule(pl.LightningModule):
                 }
         except Exception as e:
             print(f"[Warning] Metric computation failed for {split}: {e}")
-            out = {"precision": 0.0, "recall": 0.0, "auroc": 0.0, "fpr": 0.0, "f1": 0.0, self.fbeta_metric_name: 0.0}
+            out = {
+                "precision": 0.0,
+                "recall": 0.0,
+                "auroc": 0.0,
+                "fpr": 0.0,
+                "f1": 0.0,
+                self.fbeta_metric_name: 0.0,
+            }
 
         for k, v in out.items():
             # Prog bar true for macro avg, false for per class (handled above)
-            self.log(f"{split}/{k}", v, on_step=False, on_epoch=True, prog_bar=(split != "train"), sync_dist=True)
+            self.log(
+                f"{split}/{k}",
+                v,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=(split != "train"),
+                sync_dist=True,
+            )
 
         self.last_epoch_metrics[split] = out
 
@@ -482,6 +648,7 @@ class GNNLitModule(pl.LightningModule):
             opt = torch.optim.Adam(self.parameters(), lr=cfg.lr)
         return opt
 
+
 # Persist final metrics next to metrics.csv for robust, script-friendly reading.
 class EpochMetricsLogger(Callback):
     """
@@ -489,39 +656,40 @@ class EpochMetricsLogger(Callback):
     This provides an easier way to track training progress compared to metrics.csv
     which logs per-batch values.
     """
+
     def __init__(self):
         self.epoch_metrics = []
         self.csv_path = None
-        
+
     def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         # Get the log directory from the logger
         if trainer.logger is None:
             return
-            
+
         log_dir = Path(trainer.logger.log_dir)
         if self.csv_path is None:
             self.csv_path = log_dir / "epoch_metrics.csv"
-        
+
         # Collect metrics for this epoch
         epoch_data = {"epoch": trainer.current_epoch + 1}  # Use 1-based epoch numbering
-        
+
         # Extract train and val metrics from callback_metrics
         for key, value in trainer.callback_metrics.items():
             # Only include train and val metrics (not test)
             if key.startswith("train/") or key.startswith("val/"):
                 metric_name = key.replace("/", "_")
                 # Handle both tensor and float values
-                if hasattr(value, 'item'):
+                if hasattr(value, "item"):
                     epoch_data[metric_name] = value.item()
                 else:
                     epoch_data[metric_name] = float(value)
-        
+
         self.epoch_metrics.append(epoch_data)
-        
+
         # Write to CSV immediately (append mode for resilience)
         if self.csv_path is not None:
             import csv
-            
+
             # Determine fieldnames from accumulated data
             if self.epoch_metrics:
                 fieldnames = ["epoch"]
@@ -530,12 +698,14 @@ class EpochMetricsLogger(Callback):
                 for row in self.epoch_metrics:
                     all_metrics.update(row.keys())
                 # Sort metrics: train first, then val, alphabetically within each
-                train_metrics = sorted([m for m in all_metrics if m.startswith("train_")])
+                train_metrics = sorted(
+                    [m for m in all_metrics if m.startswith("train_")]
+                )
                 val_metrics = sorted([m for m in all_metrics if m.startswith("val_")])
                 fieldnames.extend(train_metrics + val_metrics)
-                
+
                 # Write CSV
-                with open(self.csv_path, 'w', newline='') as f:
+                with open(self.csv_path, "w", newline="") as f:
                     writer = csv.DictWriter(f, fieldnames=fieldnames)
                     writer.writeheader()
                     writer.writerows(self.epoch_metrics)
@@ -546,10 +716,12 @@ class FinalMetricsWriter(Callback):
         log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
         if log_dir is None:
             # Without a logger, downstream tools cannot locate results; fail fast.
-            raise RuntimeError("No logger configured; cannot determine output directory for final metrics.")
-        
+            raise RuntimeError(
+                "No logger configured; cannot determine output directory for final metrics."
+            )
+
         # Handle different modules
-        if hasattr(pl_module, 'last_epoch_metrics'):
+        if hasattr(pl_module, "last_epoch_metrics"):
             metrics = pl_module.last_epoch_metrics
         else:
             # Fallback for Stage 1 or others
@@ -572,13 +744,15 @@ class FinalMetricsWriter(Callback):
     def on_test_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
         log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
         if log_dir is None:
-            raise RuntimeError("No logger configured; cannot determine output directory for final test metrics.")
-        
-        if hasattr(pl_module, 'last_epoch_metrics'):
+            raise RuntimeError(
+                "No logger configured; cannot determine output directory for final test metrics."
+            )
+
+        if hasattr(pl_module, "last_epoch_metrics"):
             metrics = pl_module.last_epoch_metrics.get("test")
         else:
-             metrics = {}
-             for k, v in trainer.callback_metrics.items():
+            metrics = {}
+            for k, v in trainer.callback_metrics.items():
                 if k.startswith("test/"):
                     metrics[k.replace("test/", "")] = v.item()
 
@@ -587,6 +761,7 @@ class FinalMetricsWriter(Callback):
             "epoch": pl_module.current_epoch,
         }
         (log_dir / "final_test_metrics.json").write_text(json.dumps(payload, indent=2))
+
 
 def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1.0):
     """
@@ -650,10 +825,13 @@ def compute_class_weight_from_meta(meta: dict, false_negative_penalty: float = 1
         if count_arr[c] <= 0:
             weights[c] = float(10.0 * false_negative_penalty)
         else:
-            weights[c] = float((neg_count / (count_arr[c] + eps)) * false_negative_penalty)
+            weights[c] = float(
+                (neg_count / (count_arr[c] + eps)) * false_negative_penalty
+            )
 
     weights[neg_idx] = 1.0
     return torch.tensor(weights, dtype=torch.float32)
+
 
 def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     """
@@ -662,7 +840,7 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     print(f"[load_weights] Loading weights from {checkpoint_path} with mode='{mode}'")
 
     # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     state_dict = checkpoint.get("state_dict")
     if state_dict is None:
         raise ValueError(
@@ -689,7 +867,9 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     elif mode == "encoder_only":
         # Load only encoder weights from a pretraining checkpoint
         # Assumption: both source and target models have an 'encoder' attribute (SpectralEncoder)
-        encoder_dict = {k: v for k, v in new_state_dict.items() if k.startswith("encoder.")}
+        encoder_dict = {
+            k: v for k, v in new_state_dict.items() if k.startswith("encoder.")
+        }
 
         if not encoder_dict:
             raise ValueError(
@@ -706,7 +886,9 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
 
     elif mode == "finetuned_encoder":
         # Load only encoder weights from a finetuned model (Stage 2 checkpoint)
-        encoder_dict = {k: v for k, v in new_state_dict.items() if k.startswith("encoder.")}
+        encoder_dict = {
+            k: v for k, v in new_state_dict.items() if k.startswith("encoder.")
+        }
 
         if not encoder_dict:
             raise ValueError(
@@ -755,8 +937,10 @@ def train_from_configs(
         training_cfg.stage == "pretrain" and training_cfg.ssl_method == "barlow_twins"
     )
     if use_exclusive_batches:
-        print(f"[train_from_configs] Using molecule-exclusive batches for Barlow Twins pretraining")
-    
+        print(
+            f"[train_from_configs] Using molecule-exclusive batches for Barlow Twins pretraining"
+        )
+
     # Extract metadata using the new method without doing full setup yet
     meta_info = SpectralLightningDataModule.get_metadata(
         spectral_library_path=spectral_library,
@@ -772,21 +956,32 @@ def train_from_configs(
 
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{training_cfg.stage}'")
-    
+
     if training_cfg.train_annotation == "all_classes":
         from src.data.mol_annotation import FLAT_CLASSES
+
         model_cfg.head_output_dim = len(FLAT_CLASSES)
-    elif training_cfg.train_annotation.startswith("class_") or training_cfg.train_annotation == "class":
+    elif (
+        training_cfg.train_annotation.startswith("class_")
+        or training_cfg.train_annotation == "class"
+    ):
         model_cfg.head_output_dim = 2
     elif training_cfg.train_annotation == "fingerprint":
-        fp_dim = 2048 # default
+        fp_dim = 2048  # default
         if data_cfg.fingerprint_params:
             fp_dim = getattr(data_cfg.fingerprint_params, "n_bits", 2048)
             if getattr(data_cfg.fingerprint_params, "fingerprint_type", "") == "maccs":
                 fp_dim = 167
         model_cfg.head_output_dim = fp_dim
-    elif training_cfg.train_annotation in ["chemberta-v1", "chemberta-v2", "chemberta-v3", "cddd", "chemformer"]:
+    elif training_cfg.train_annotation in [
+        "chemberta-v1",
+        "chemberta-v2",
+        "chemberta-v3",
+        "cddd",
+        "chemformer",
+    ]:
         from src.data.mol_annotation import EMBEDDING_MODELS
+
         model_cfg.head_output_dim = EMBEDDING_MODELS[training_cfg.train_annotation]
     else:
         # Fallback
@@ -794,7 +989,7 @@ def train_from_configs(
 
     if training_cfg.stage == "pretrain":
         # Stage 1: Pre-training (Fingerprints / SSL)
-        
+
         # Check output dims for Stage 1 model (usually fingerprint or embedding)
         out_dim = model_cfg.head_output_dim
 
@@ -804,11 +999,14 @@ def train_from_configs(
             max_dbe_val=max_dbe,
             fingerprint_dim=out_dim,
             projection_dim=model_cfg.projection_dim,
-            apply_sigmoid=(training_cfg.train_annotation == "fingerprint")
+            apply_sigmoid=(training_cfg.train_annotation == "fingerprint"),
         )
 
         # Load weights if requested (for Stage 1 pretraining)
-        if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
+        if (
+            training_cfg.load_mode != "from_scratch"
+            and training_cfg.load_mode != "resume"
+        ):
             if not training_cfg.checkpoint_path:
                 raise ValueError(
                     f"load_mode='{training_cfg.load_mode}' requires checkpoint_path but none was provided. "
@@ -816,7 +1014,9 @@ def train_from_configs(
                 )
             # For Stage 1, only encoder loading makes sense (to initialize encoder from previous pretraining)
             if training_cfg.load_mode in ["encoder_only", "strict"]:
-                load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+                load_weights(
+                    model, training_cfg.checkpoint_path, training_cfg.load_mode
+                )
             else:
                 raise ValueError(
                     f"load_mode='{training_cfg.load_mode}' is not supported for Stage 1 (pretrain). "
@@ -833,37 +1033,48 @@ def train_from_configs(
             fingerprint_dim=out_dim,
             model=model,
         )
-        
+
         monitor_metric = "val/loss_fp"
         monitor_mode = "min"
-        
+
     else:
         # Stage 2: Fine-tuning / Classification
         train_meta = meta_info["train_meta"]
-        
+
         if training_cfg.train_annotation == "all_classes":
-            print("[train_from_configs] Multilabel task detected. Bypassing multiclass weight computation.")
+            print(
+                "[train_from_configs] Multilabel task detected. Bypassing multiclass weight computation."
+            )
             from src.data.mol_annotation import FLAT_CLASSES
+
             if training_cfg.false_negative_penalty_factor != 1.0:
-                 class_weight = torch.full((len(FLAT_CLASSES),), float(training_cfg.false_negative_penalty_factor))
-                 print(f"[train_from_configs] Using fixed false_negative_penalty_factor={training_cfg.false_negative_penalty_factor} for all classes.")
+                class_weight = torch.full(
+                    (len(FLAT_CLASSES),),
+                    float(training_cfg.false_negative_penalty_factor),
+                )
+                print(
+                    f"[train_from_configs] Using fixed false_negative_penalty_factor={training_cfg.false_negative_penalty_factor} for all classes."
+                )
             else:
-                 class_weight = None
+                class_weight = None
         else:
             class_weight = compute_class_weight_from_meta(
                 train_meta,
-                false_negative_penalty=training_cfg.false_negative_penalty_factor
+                false_negative_penalty=training_cfg.false_negative_penalty_factor,
             )
-            print("[train_from_configs] Using class weights computed from datamodule metadata (train split).")
+            print(
+                "[train_from_configs] Using class weights computed from datamodule metadata (train split)."
+            )
 
         model = SimpleGNNClassifier(
-            model_cfg,
-            norm_vec_formula_elements=norm_vec,
-            max_dbe_val=max_dbe
+            model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe
         )
 
         # Load weights if requested (for Stage 2 finetuning)
-        if training_cfg.load_mode != "from_scratch" and training_cfg.load_mode != "resume":
+        if (
+            training_cfg.load_mode != "from_scratch"
+            and training_cfg.load_mode != "resume"
+        ):
             if not training_cfg.checkpoint_path:
                 raise ValueError(
                     f"load_mode='{training_cfg.load_mode}' requires checkpoint_path but none was provided. "
@@ -874,18 +1085,30 @@ def train_from_configs(
             # - strict: Load full model strictly from compatible checkpoint
             # - finetuned_encoder: Load encoder from another Stage 2 finetuned model
             # - finetuned_full: Load full model from another Stage 2 finetuned model
-            valid_stage2_modes = ["encoder_only", "strict", "finetuned_encoder", "finetuned_full"]
+            valid_stage2_modes = [
+                "encoder_only",
+                "strict",
+                "finetuned_encoder",
+                "finetuned_full",
+            ]
             if training_cfg.load_mode in valid_stage2_modes:
-                load_weights(model, training_cfg.checkpoint_path, training_cfg.load_mode)
+                load_weights(
+                    model, training_cfg.checkpoint_path, training_cfg.load_mode
+                )
             else:
                 raise ValueError(
                     f"load_mode='{training_cfg.load_mode}' is not supported for Stage 2 (finetune). "
                     f"Stage 2 supports: {valid_stage2_modes}."
                 )
-             
+
         # Validate and apply encoder freezing
         if training_cfg.freeze_encoder:
-            allowed_modes = ["encoder_only", "strict", "finetuned_encoder", "finetuned_full"]
+            allowed_modes = [
+                "encoder_only",
+                "strict",
+                "finetuned_encoder",
+                "finetuned_full",
+            ]
             if training_cfg.load_mode not in allowed_modes:
                 raise ValueError(
                     f"Invalid configuration: freeze_encoder=True requires loading from a checkpoint. "
@@ -898,16 +1121,35 @@ def train_from_configs(
 
         if training_cfg.train_annotation == "all_classes":
             from src.data.mol_annotation import FLAT_CLASSES
-            target_classes = training_cfg.target_classes if training_cfg.target_classes else FLAT_CLASSES
-            lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_classes=target_classes, flat_classes=FLAT_CLASSES)
+
+            target_classes = (
+                training_cfg.target_classes
+                if training_cfg.target_classes
+                else FLAT_CLASSES
+            )
+            lit = GNNLitModule(
+                model,
+                training_cfg,
+                class_weight=class_weight,
+                batch_size=training_cfg.batch_size,
+                target_classes=target_classes,
+                flat_classes=FLAT_CLASSES,
+            )
         else:
-            lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size)
-        
+            lit = GNNLitModule(
+                model,
+                training_cfg,
+                class_weight=class_weight,
+                batch_size=training_cfg.batch_size,
+            )
+
         # Use the configured F-beta metric for model selection
         fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
         monitor_metric = f"val/{fbeta_metric_name}"
         monitor_mode = "max"
-        print(f"[train_from_configs] Model selection metric: {monitor_metric} (mode: {monitor_mode})")
+        print(
+            f"[train_from_configs] Model selection metric: {monitor_metric} (mode: {monitor_mode})"
+        )
 
     # --- Create logger first to lock in version so we can derive checkpoint dir early ---
     logger = CSVLogger(save_dir="logs", name=f"gnn_{training_cfg.stage}")
@@ -920,7 +1162,7 @@ def train_from_configs(
     if not target_bounds_path.exists():
         with open(target_bounds_path, "w") as fh:
             json.dump(meta_info["bounds"], fh, indent=2)
-    
+
     configs_path = ckpt_dir / "configs_used.json"
     cfg_payload = {
         "data_config": asdict(data_cfg),
@@ -945,7 +1187,7 @@ def train_from_configs(
         patience=training_cfg.early_stop_patience,
         mode=monitor_mode,
         min_delta=training_cfg.min_delta,
-        verbose=True
+        verbose=True,
     )
     epoch_metrics_cb = EpochMetricsLogger()
     final_metrics_cb = FinalMetricsWriter()
@@ -958,8 +1200,12 @@ def train_from_configs(
         # Load only model weights, not training state (optimizer, epoch counter, etc.)
         # This ensures we start completely fresh based on current config
         load_weights(lit.model, training_cfg.checkpoint_path, mode="finetuned_full")
-        print(f"[train_from_configs] Loaded weights from {training_cfg.checkpoint_path}")
-        print(f"[train_from_configs] Starting fresh training for {training_cfg.epochs} epochs based on current config")
+        print(
+            f"[train_from_configs] Loaded weights from {training_cfg.checkpoint_path}"
+        )
+        print(
+            f"[train_from_configs] Starting fresh training for {training_cfg.epochs} epochs based on current config"
+        )
 
     dm = SpectralLightningDataModule(
         spectral_library_path=spectral_library,
@@ -984,10 +1230,14 @@ def train_from_configs(
 
     # CHANGED: run test using the best saved checkpoint
     if ckpt_cb.best_model_path:
-        print(f"[train_from_configs] Testing with best model at {ckpt_cb.best_model_path}")
+        print(
+            f"[train_from_configs] Testing with best model at {ckpt_cb.best_model_path}"
+        )
         trainer.test(lit, datamodule=dm, ckpt_path=ckpt_cb.best_model_path)
     else:
-        print("[train_from_configs] No best checkpoint recorded; testing with current weights.")
+        print(
+            "[train_from_configs] No best checkpoint recorded; testing with current weights."
+        )
         trainer.test(lit, datamodule=dm)
 
     return trainer, lit, dm

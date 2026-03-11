@@ -14,9 +14,11 @@ class SpectralFingerprintRegressor(nn.Module):
         max_dbe_val: torch.Tensor,
         fingerprint_dim: int = 2048,
         projection_dim: int = 128,
-        use_projection_head: bool = True
+        use_projection_head: bool = True,
+        apply_sigmoid: bool = True
     ):
         super().__init__()
+        self.apply_sigmoid = apply_sigmoid
         self.encoder = SpectralEncoder(config, norm_vec_formula_elements, max_dbe_val)
         
         # Fingerprint head: MLP projecting latent dim -> fingerprint dim
@@ -62,9 +64,10 @@ class SpectralFingerprintRegressor(nn.Module):
     @torch.no_grad()
     def predict(self, batch: Data) -> torch.Tensor:
         """
-        Inference method that returns fingerprint predictions with sigmoid applied.
-        Output is in [0, 1] range suitable for binary fingerprint bits.
+        Inference method that returns predictions.
+        Output is in [0, 1] range suitable for binary fingerprint bits if apply_sigmoid is True.
+        Otherwise returns raw logits for embeddings.
         """
         self.eval()
         fp_logits, _ = self.forward(batch)
-        return torch.sigmoid(fp_logits)
+        return torch.sigmoid(fp_logits) if self.apply_sigmoid else fp_logits

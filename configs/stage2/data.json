@@ -1,19 +1,20 @@
 {
-  "formula_length": 7,
-  "graph_type": "undirected_tree",
-  "annotations_to_generate": [
-    "all_classes",
-    "fingerprint",
-    "chemberta-v1",
-    "chemberta-v2",
-    "chemberta-v3",
-    "cddd",
-    "chemformer"
-  ],
-  "train_annotation": "all_classes",
-  "class_name": "amphetamine",
-  "sort_by_mass": false,
-  "ion_mode": "P",
-  "splitting_method": "random",
-  "splitting_seed": 42
+    "formula_length": 7,
+    "graph_type": "undirected_tree",
+    "annotations_to_generate": [
+        "all_classes",
+        "fingerprint",
+        "chemberta-v1",
+        "chemberta-v2",
+        "chemberta-v3",
+        "chemformer"
+    ],
+    "embedding_batch_size": 256,
+    "fingerprint_params": {
+        "n_bits": 2048,
+        "fingerprint_type": "morgan"
+    },
+    "ion_mode": "P",
+    "splitting_method": "random",
+    "splitting_seed": 42
 }
