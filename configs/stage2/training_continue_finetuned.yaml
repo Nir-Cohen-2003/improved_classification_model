@@ -1,17 +1,18 @@
-batch_size: 128
-checkpoint_path: logs/gnn_finetune/version_7/best_model.ckpt
+batch_size: 96
+checkpoint_path: logs/gnn_finetune/version_6/best_model.ckpt
 early_stop_patience: 10
 epochs: 10
-false_negative_penalty_factor: 1.0
+false_negative_penalty_factor: 1.5
 fbeta_beta: 4.0
 focal_gamma: 2.5
 freeze_encoder: false
 load_mode: finetuned_full
 lr: 0.0001
 min_delta: 0
-note: Load full finetuned model (encoder + classifier) and continue training. Useful
-  for fine-tuning on new data or continuing interrupted training. With freeze_encoder=true,
-  only classifier is updated.
+note:
+    Load full finetuned model (encoder + classifier) and continue training. Useful
+    for fine-tuning on new data or continuing interrupted training. With freeze_encoder=true,
+    only classifier is updated.
 optimizer: adam
 positive_threshold: 0.5
 stage: finetune

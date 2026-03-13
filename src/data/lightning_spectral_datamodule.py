@@ -522,9 +522,88 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             with open(bounds_path, "r") as fh:
                 self.bounds = yaml.safe_load(fh)
 
+        if self.training_config.train_annotation == "all_classes" or self.training_config.train_annotation.startswith("class_"):
+            self._ensure_class_csvs()
+
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] setup: END — took {elapsed:.3f}s")
 
+    def _ensure_class_csvs(self):
+        class_csv_dir = self.lmdb_dir / "class_annotations_csv"
+        class_csv_dir.mkdir(exist_ok=True, parents=True)
+        
+        annotation_type = self.training_config.train_annotation
+        col_name = annotation_column_name(annotation_type)
+        
+        classes_to_check = []
+        if annotation_type == "all_classes":
+            classes_to_check = FLAT_CLASSES
+        elif annotation_type.startswith("class_"):
+            classes_to_check = [annotation_type.replace("class_", "")]
+            
+        missing_classes = [c for c in classes_to_check if not (class_csv_dir / f"{c}.csv").exists()]
+        
+        if not missing_classes:
+            return
+            
+        print(f"[SpectralLightningDataModule] setup: Generating missing class CSVs for {len(missing_classes)} classes...")
+        
+        parquet_path = self.lmdb_dir / "full_dataset.parquet"
+        if not parquet_path.exists():
+            parquet_path = self.lmdb_dir / "base_annotated.parquet"
+            
+        if not parquet_path.exists():
+            print(f"[SpectralLightningDataModule] setup: Could not find parquet file to generate class CSVs.")
+            return
+            
+        df = pl.read_parquet(parquet_path)
+        
+        if col_name not in df.columns:
+            print(f"[SpectralLightningDataModule] setup: Annotation column {col_name} not found in {parquet_path}.")
+            return
+            
+        cols_to_select = ["smiles", col_name]
+        if "name" in df.columns: cols_to_select.append("name")
+        elif "Name" in df.columns: cols_to_select.append("Name")
+        
+        if "precursor_mass" in df.columns: cols_to_select.append("precursor_mass")
+        elif "exact_mass" in df.columns: cols_to_select.append("exact_mass")
+        
+        if "molecular_formula" in df.columns: cols_to_select.append("molecular_formula")
+        elif "Formula" in df.columns: cols_to_select.append("Formula")
+        
+        compounds_df = df.select(cols_to_select).unique(subset=["smiles"])
+        
+        rename_map = {}
+        if "Name" in compounds_df.columns: rename_map["Name"] = "name"
+        if "precursor_mass" in compounds_df.columns: rename_map["precursor_mass"] = "mass"
+        elif "exact_mass" in compounds_df.columns: rename_map["exact_mass"] = "mass"
+        if "molecular_formula" in compounds_df.columns: rename_map["molecular_formula"] = "formula"
+        elif "Formula" in compounds_df.columns: rename_map["Formula"] = "formula"
+        
+        if rename_map:
+            compounds_df = compounds_df.rename(rename_map)
+            
+        for req_col in ["name", "smiles", "mass", "formula"]:
+            if req_col not in compounds_df.columns:
+                compounds_df = compounds_df.with_columns(pl.lit(None).alias(req_col))
+                
+        final_cols = ["name", "smiles", "mass", "formula"]
+        
+        if annotation_type == "all_classes":
+            for i, c_name in enumerate(FLAT_CLASSES):
+                if c_name in missing_classes:
+                    class_df = compounds_df.filter(pl.col(col_name).arr.get(i) == 1.0)
+                    if class_df.height > 0:
+                        csv_path = class_csv_dir / f"{c_name}.csv"
+                        class_df.select(final_cols).write_csv(csv_path)
+        elif annotation_type.startswith("class_"):
+            c_name = annotation_type.replace("class_", "")
+            if c_name in missing_classes:
+                class_df = compounds_df.filter(pl.col(col_name).arr.get(0) == 1.0)
+                if class_df.height > 0:
+                    csv_path = class_csv_dir / f"{c_name}.csv"
+                    class_df.select(final_cols).write_csv(csv_path)
 
     def train_dataloader(self, batch_size=None):
         t0 = perf_counter()
