@@ -3,7 +3,7 @@ from pathlib import Path
 from dataclasses import asdict, is_dataclass, fields as dataclass_fields, MISSING as DATACLASS_MISSING, Field
 from typing import get_origin, get_args, Union
 from ..config import DataConfig, ModelConfig, TrainingConfig, load_yaml_to_dataclass
-from .trainer import train_from_configs
+from .orchestrator import run_training
 
 
 
@@ -78,36 +78,59 @@ def field_is_optional(f:Field) -> bool:
     return False
 
 def main():
-    p = argparse.ArgumentParser(description="Run end-to-end training using dataclasses in src/config.py")
+    p = argparse.ArgumentParser(
+        description="Run end-to-end training using dataclasses in src/config.py. "
+                    "Supports three-stage training: pretrain, head_pretrain, finetune"
+    )
 
-    # Changed: make these required named arguments instead of positional args
+    # Data paths - spectral_library is optional for Stage 2 (head_pretrain)
     p.add_argument(
         "--spectral-library",
         dest="spectral_library",
         type=Path,
-        required=True,
-        help="Path to spectral library parquet file",
+        default=None,
+        help="Path to spectral library parquet file (required for Stage 1 & 3)",
+    )
+    p.add_argument(
+        "--embedding-file",
+        dest="embedding_file",
+        type=Path,
+        default=None,
+        help="Path to embedding parquet file (required for Stage 2 head_pretrain)",
     )
     p.add_argument(
         "--lmdb-dir",
         dest="lmdb_dir",
         type=Path,
-        required=True,
-        help="LMDB base directory (no defaults set here)",
+        default="data/lmdb_splits",
+        help="LMDB base directory (default: data/lmdb_splits)",
     )
 
-    p.add_argument("--data-config", type=Path, default=None, help="Optional JSON file to override DataConfig fields")
-    p.add_argument("--model-config", type=Path, default=None, help="Optional JSON file to override ModelConfig fields")
-    p.add_argument("--training-config", type=Path, default=None, help="Optional JSON file to override TrainingConfig fields")
+    p.add_argument("--data-config", type=Path, default=None, help="Optional YAML file to override DataConfig fields")
+    p.add_argument("--model-config", type=Path, default=None, help="Optional YAML file to override ModelConfig fields")
+    p.add_argument("--training-config", type=Path, default=None, help="Optional YAML file to override TrainingConfig fields")
     
-    # CLI Overrides for flexible Stage 1 configuration
-    p.add_argument("--stage", type=str, default=None, help="Override stage (pretrain/finetune)")
+    # Stage selection and overrides
+    p.add_argument("--stage", type=str, default=None, help="Override stage (pretrain/head_pretrain/finetune)")
+    
+    # CLI Overrides for flexible Stage 1 (pretrain) configuration
     p.add_argument("--ssl-method", type=str, default=None, help="Override SSL method (barlow_twins/contrastive)")
     p.add_argument("--ssl-weight", type=float, default=None, help="Override SSL weight")
     p.add_argument("--ssl-start-epoch", type=int, default=None, help="Override SSL start epoch")
     p.add_argument("--fingerprint-weight", type=float, default=None, help="Override fingerprint loss weight")
+    
+    # CLI Overrides for Stage 2 (head_pretrain) configuration
+    p.add_argument("--head-pretrain-epochs", type=int, default=None, help="Override head pretrain epochs")
+    p.add_argument("--head-pretrain-lr", type=float, default=None, help="Override head pretrain learning rate")
+    p.add_argument("--head-pretrain-batch-size", type=int, default=None, help="Override head pretrain batch size")
+    
+    # Checkpoint loading options
     p.add_argument("--checkpoint-path", type=Path, default=None, help="Optional checkpoint path for resume/transfer")
-    p.add_argument("--load-mode", type=str, default=None, help="Load mode: from_scratch/resume/encoder_only/strict")
+    p.add_argument("--encoder-checkpoint", type=Path, default=None, help="Path to Stage 1 encoder checkpoint (for Stage 3)")
+    p.add_argument("--head-checkpoint", type=Path, default=None, help="Path to Stage 2 head checkpoint (for Stage 3)")
+    p.add_argument("--load-mode", type=str, default=None, help="Load mode: from_scratch/resume/encoder_only/strict/finetuned_encoder/finetuned_full")
+    p.add_argument("--freeze-encoder", action="store_true", help="Freeze encoder during finetuning (requires --encoder-checkpoint)")
+    
     p.add_argument("--generate-data-only", action="store_true", help="Only run data preparation (generate LMDBs) then exit")
 
     args = p.parse_args()
@@ -130,21 +153,51 @@ def main():
         training_cfg.fingerprint_weight = args.fingerprint_weight
     if args.load_mode is not None:
         training_cfg.load_mode = args.load_mode
-
-    # Only apply checkpoint_path from CLI if NOT resuming (resume uses config file path)
-    if args.checkpoint_path is not None and training_cfg.load_mode != "resume":
+    
+    # Stage 2 (head_pretrain) overrides
+    if args.head_pretrain_epochs is not None:
+        training_cfg.head_pretrain_epochs = args.head_pretrain_epochs
+    if args.head_pretrain_lr is not None:
+        training_cfg.head_pretrain_lr = args.head_pretrain_lr
+    if args.head_pretrain_batch_size is not None:
+        training_cfg.head_pretrain_batch_size = args.head_pretrain_batch_size
+    
+    # Checkpoint paths
+    if args.checkpoint_path is not None:
         training_cfg.checkpoint_path = str(args.checkpoint_path)
+    if args.encoder_checkpoint is not None:
+        training_cfg.encoder_checkpoint = str(args.encoder_checkpoint)
+    if args.head_checkpoint is not None:
+        training_cfg.head_checkpoint = str(args.head_checkpoint)
+    if args.freeze_encoder:
+        training_cfg.freeze_encoder = True
 
-    # trainer.train_from_configs expects model_cfg.formula_length to be set (it copies from data_cfg if missing),
-    # but we still perform a basic validation and print any missing fields.
-    # Note: we do not set any defaults here — defaults belong in config.py dataclasses.
+    # Validate based on stage
+    stage = training_cfg.stage
+    
+    # Stage 2 (head_pretrain) doesn't need spectral_library
+    if stage == "head_pretrain":
+        if args.embedding_file is None and training_cfg.head_pretrain_embedding_file is None:
+            print("[error] Stage 2 (head_pretrain) requires --embedding-file or head_pretrain_embedding_file in config")
+            raise SystemExit(2)
+        if args.embedding_file is not None:
+            embedding_file = args.embedding_file
+        else:
+            embedding_file = Path(training_cfg.head_pretrain_embedding_file)
+        spectral_library = None
+    else:
+        # Stage 1 (pretrain) and Stage 3 (finetune) need spectral_library
+        if args.spectral_library is None:
+            print(f"[error] Stage '{stage}' requires --spectral-library")
+            raise SystemExit(2)
+        spectral_library = args.spectral_library
+        embedding_file = None
     
     if args.generate_data_only:
         # For data generation, we only care about DataConfig
         if not is_dataclass(data_cfg):
              raise RuntimeError(f"{data_cfg} is not a dataclass instance")
-        # Check required fields in data_cfg manually or via a partial validate_configs
-        valid = True # simplified for now
+        valid = True
     else:
         valid = validate_configs(data_cfg, model_cfg, training_cfg)
         
@@ -153,6 +206,9 @@ def main():
         raise SystemExit(2)
 
     if args.generate_data_only:
+        if stage == "head_pretrain":
+            print("[run] Data generation not applicable for Stage 2 (head_pretrain). Exiting.")
+            return
         print("[run] Starting data generation only.")
         from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
         dm = SpectralLightningDataModule(
@@ -166,22 +222,27 @@ def main():
         return
 
     print("[run] Starting training run with the following effective configs:")
+    print("  stage:", stage)
     print("  data_config:", asdict(data_cfg))
     print("  model_config:", asdict(model_cfg))
     print("  training_config:", asdict(training_cfg))
-    print("  spectral_library:", str(args.spectral_library))
+    if spectral_library:
+        print("  spectral_library:", str(spectral_library))
+    if embedding_file:
+        print("  embedding_file:", str(embedding_file))
     print("  lmdb_dir:", str(args.lmdb_dir))
 
     # Call the training entrypoint. This will:
-    #  - prepare data (build LMDBs)
+    #  - prepare data (build LMDBs or load embeddings)
     #  - setup datamodule
     #  - build the model and LightningModule
     #  - run trainer.fit and trainer.test
-    train_from_configs(
-        data_cfg,
-        model_cfg,
-        training_cfg,
-        spectral_library=args.spectral_library,
+    run_training(
+        data_cfg=data_cfg,
+        model_cfg=model_cfg,
+        training_cfg=training_cfg,
+        spectral_library=spectral_library,
+        embedding_file=embedding_file,
         lmdb_dir=str(args.lmdb_dir),
     )
 

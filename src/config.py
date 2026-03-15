@@ -225,8 +225,8 @@ class TrainingConfig:
         3.0  # Beta value for F-beta score (F1=1.0, F2=2.0, F3=3.0, etc.)
     )
 
-    # Stage 1 / Pre-training specific
-    stage: Literal["pretrain", "finetune"] = "finetune"
+    # Stage configuration - now includes head_pretrain
+    stage: Literal["pretrain", "head_pretrain", "finetune"] = "finetune"
     ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
     ssl_weight: float = 0.0
     ssl_start_epoch: int = 0
@@ -247,6 +247,38 @@ class TrainingConfig:
     use_focal_loss: bool = False
     start_focal_loss: int = 25  # Epoch to start focal loss (0-indexed)
     focal_gamma: float = 2.0  # Target gamma value for focal loss
+
+    # Stage 2 (Head Pretrain) Configuration
+    head_pretrain_epochs: int = 50
+    head_pretrain_lr: float = 1e-3
+    head_pretrain_batch_size: int = 256
+    head_pretrain_optimizer: str = "adam"
+
+    # Feature source configuration
+    head_pretrain_feature_source: Literal[
+        "embedding_file",      # Load precomputed embeddings from parquet file
+        "annotation_file"      # Load from spectral library annotations
+    ] = "embedding_file"
+
+    # Feature type - determines which embedding column to use
+    head_pretrain_feature_type: Literal[
+        "fingerprint",
+        "chemberta-v1",
+        "chemberta-v2",
+        "chemberta-v3",
+        "molformer",
+        "cddd",
+        "chemformer"
+    ] = "fingerprint"
+
+    # Path to embedding parquet file (when source is "embedding_file")
+    # Must contain: molecule_id, smiles, embedding (as list column or individual columns)
+    head_pretrain_embedding_file: Optional[str] = None
+
+    # Checkpoint paths for Stage 3 (finetune)
+    # Both are optional - can use either or both
+    encoder_checkpoint: Optional[str] = None   # Path to Stage 1 encoder
+    head_checkpoint: Optional[str] = None      # Path to Stage 2 head
 
     # Checkpoint / Loading
     checkpoint_path: Optional[str] = None
@@ -275,6 +307,33 @@ class TrainingConfig:
                 f"and is not used during finetuning. "
                 f"Please disable SSL by setting use_ssl=False and ssl_weight=0 in your config."
             )
+
+        # Stage 2 (Head Pretrain) validation
+        if self.stage == "head_pretrain":
+            # Must specify feature source
+            if self.head_pretrain_feature_source == "embedding_file":
+                if not self.head_pretrain_embedding_file:
+                    raise ValueError(
+                        f"head_pretrain with embedding_file requires head_pretrain_embedding_file path. "
+                        f"Current config: head_pretrain_embedding_file={self.head_pretrain_embedding_file}"
+                    )
+                # Validate embedding file exists
+                from pathlib import Path
+                if not Path(self.head_pretrain_embedding_file).exists():
+                    raise ValueError(
+                        f"Embedding file not found: {self.head_pretrain_embedding_file}. "
+                        f"Please provide a valid path to the embedding parquet file."
+                    )
+            elif self.head_pretrain_feature_source == "annotation_file":
+                # train_annotation must be a class type (not fingerprint/embedding)
+                embedding_types = ["fingerprint", "chemberta-v1", "chemberta-v2", 
+                                  "chemberta-v3", "molformer", "cddd", "chemformer"]
+                if self.train_annotation in embedding_types:
+                    raise ValueError(
+                        f"head_pretrain with annotation_file requires class target, "
+                        f"but train_annotation='{self.train_annotation}' is an embedding type. "
+                        f"Please use a class annotation like 'class_amphetamine' or 'all_classes'."
+                    )
 
 
 @dataclass

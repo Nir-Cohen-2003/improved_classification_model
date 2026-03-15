@@ -1,7 +1,6 @@
-import json
 import gc
 import hashlib
-import yaml
+import json
 import os
 import uuid
 from dataclasses import asdict, is_dataclass
@@ -14,24 +13,25 @@ import numpy as np
 import polars as pl
 import rdkit.Chem as Chem
 import torch
+import yaml
 from torch_geometric.data import Batch, Dataset
 from torch_geometric.loader import DataLoader as PyGDataLoader
 
 from .batch_utils import MoleculeExclusiveSampler
 from .data_preprocessing import apply_bounds_filter, prepare_spectral_library
-from .mol_annotation import (
-    get_fingerprint_polars,
-    is_class_polars,
-    is_all_classes_polars,
-    get_embedding_polars,
-    annotation_column_name,
-    FLAT_CLASSES,
-    CLASS_TO_TOPLEVEL,
-    EMBEDDING_MODELS,
-)
 from .dataset_splitting import split_class_aware
 from .graph_building.graph_builder import get_graphs
-from .graph_dataloader import LMDBGraphDataset, AnnotatedLMDBGraphDataset
+from .graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
+from .mol_annotation import (
+    CLASS_TO_TOPLEVEL,
+    EMBEDDING_MODELS,
+    FLAT_CLASSES,
+    annotation_column_name,
+    get_embedding_polars,
+    get_fingerprint_polars,
+    is_all_classes_polars,
+    is_class_polars,
+)
 
 DEBUG = False
 if DEBUG:
@@ -161,31 +161,37 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             training_config=training_config,
             lmdb_dir=lmdb_dir,
             force_rebuild=force_rebuild,
-            batch_size=1, # arbitrary, won't load data
+            batch_size=1,  # arbitrary, won't load data
         )
-        
+
         featurizer_meta_path = dm.lmdb_dir / "featurizer_meta.yaml"
         train_meta_path = dm.lmdb_dir / "train_meta.yaml"
         bounds_path = dm.lmdb_dir / "bounds_meta.yaml"
-        
+
         # We need these files to exist
-        if force_rebuild or not featurizer_meta_path.exists() or not train_meta_path.exists():
-            print("[SpectralLightningDataModule] get_metadata: Metadata missing or rebuild forced. Calling prepare_data().")
+        if (
+            force_rebuild
+            or not featurizer_meta_path.exists()
+            or not train_meta_path.exists()
+        ):
+            print(
+                "[SpectralLightningDataModule] get_metadata: Metadata missing or rebuild forced. Calling prepare_data()."
+            )
             dm.prepare_data()
-            
+
         with open(featurizer_meta_path, "r") as fh:
             featurizer_meta = yaml.safe_load(fh)
-            
+
         train_meta = {}
         if train_meta_path.exists():
             with open(train_meta_path, "r") as fh:
                 train_meta = yaml.safe_load(fh)
-                
+
         bounds = {}
         if bounds_path.exists():
             with open(bounds_path, "r") as fh:
                 bounds = yaml.safe_load(fh)
-                
+
         return {
             "featurizer_meta": featurizer_meta,
             "train_meta": train_meta,
@@ -243,16 +249,22 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # -------------------------------------------------------------
         base_processed_path = self.lmdb_dir / "base_processed.parquet"
         if base_processed_path.exists() and not self.force_rebuild:
-            print(f"[SpectralLightningDataModule] prepare_data: Loading base_processed.parquet")
+            print(
+                f"[SpectralLightningDataModule] prepare_data: Loading base_processed.parquet"
+            )
             df = pl.read_parquet(base_processed_path)
         else:
-            print("[SpectralLightningDataModule] prepare_data: Loading and preparing spectral library...")
+            print(
+                "[SpectralLightningDataModule] prepare_data: Loading and preparing spectral library..."
+            )
             t_prep = perf_counter()
             df = pl.read_parquet(self.spectral_library_path)
 
             # ... schema normalization ...
             if "molecular_formula_array" in df.columns:
-                print("[SpectralLightningDataModule] prepare_data: Detected nist_mspec schema, applying renames and transformations.")
+                print(
+                    "[SpectralLightningDataModule] prepare_data: Detected nist_mspec schema, applying renames and transformations."
+                )
                 df = df.rename(
                     {
                         "precursor_formula_array": "Formula_array",
@@ -267,7 +279,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 )
                 df = df.with_columns(
                     pl.col("base_inchikey").rle_id().alias("mol_label"),
-                    pl.col("clean_spectrum_intensity").list.len().alias("num_clean_peaks"),
+                    pl.col("clean_spectrum_intensity")
+                    .list.len()
+                    .alias("num_clean_peaks"),
                 )
                 if "spectrum_id" not in df.columns:
                     df = df.with_row_count("spectrum_id")
@@ -285,34 +299,50 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 ]
                 missing_cols = [col for col in required_cols if col not in df.columns]
                 if missing_cols:
-                    raise ValueError(f"Input dataframe missing required columns: {missing_cols}")
+                    raise ValueError(
+                        f"Input dataframe missing required columns: {missing_cols}"
+                    )
 
                 if "mol_label" not in df.columns:
-                    df = df.with_columns(pl.col("base_inchikey").rle_id().alias("mol_label"))
+                    df = df.with_columns(
+                        pl.col("base_inchikey").rle_id().alias("mol_label")
+                    )
                 if "num_clean_peaks" not in df.columns:
                     df = df.with_columns(
-                        pl.col("clean_spectrum_intensity").list.len().alias("num_clean_peaks")
+                        pl.col("clean_spectrum_intensity")
+                        .list.len()
+                        .alias("num_clean_peaks")
                     )
                 if "spectrum_id" not in df.columns:
                     df = df.with_row_count("spectrum_id")
 
             if "NIST_ID" in df.columns:
-                df = df.rename({"NIST_ID": "spectrum_id", "PrecursorMZ": "precursor_mass"})
+                df = df.rename(
+                    {"NIST_ID": "spectrum_id", "PrecursorMZ": "precursor_mass"}
+                )
 
             if "Ion_mode" in df.columns:
                 target_mode = self.data_config.ion_mode
-                print(f"[SpectralLightningDataModule] prepare_data: Filtering for Ion_mode='{target_mode}'")
+                print(
+                    f"[SpectralLightningDataModule] prepare_data: Filtering for Ion_mode='{target_mode}'"
+                )
                 initial_count = df.height
                 df = df.filter(pl.col("Ion_mode") == target_mode)
-                print(f"[SpectralLightningDataModule] prepare_data: Filtered from {initial_count} to {df.height} rows.")
+                print(
+                    f"[SpectralLightningDataModule] prepare_data: Filtered from {initial_count} to {df.height} rows."
+                )
 
             if DEBUG:
                 df = df.head(100000)
-                print(f"[SpectralLightningDataModule] prepare_data: Debug mode ON, using {df.height} rows.")
+                print(
+                    f"[SpectralLightningDataModule] prepare_data: Debug mode ON, using {df.height} rows."
+                )
 
             df = prepare_spectral_library(spectral_library=df)
             prep_elapsed = perf_counter() - t_prep
-            print(f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s")
+            print(
+                f"[SpectralLightningDataModule] prepare_data: Spectral library prepared (rows={len(df)}) — took {prep_elapsed:.3f}s"
+            )
             df.write_parquet(base_processed_path)
 
         # -------------------------------------------------------------
@@ -320,7 +350,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # -------------------------------------------------------------
         base_annotated_path = self.lmdb_dir / "base_annotated.parquet"
         if base_annotated_path.exists() and not self.force_rebuild:
-            print(f"[SpectralLightningDataModule] prepare_data: Loading base_annotated.parquet")
+            print(
+                f"[SpectralLightningDataModule] prepare_data: Loading base_annotated.parquet"
+            )
             df = pl.read_parquet(base_annotated_path)
         else:
             df = self.add_all_annotations(df)
@@ -333,16 +365,28 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         bounds_path = self.lmdb_dir / "bounds_meta.yaml"
         featurizer_meta_path = self.lmdb_dir / "featurizer_meta.yaml"
 
-        if full_dataset_path.exists() and bounds_path.exists() and featurizer_meta_path.exists() and not self.force_rebuild:
-            print("[SpectralLightningDataModule] prepare_data: Loading full_dataset.parquet")
+        if (
+            full_dataset_path.exists()
+            and bounds_path.exists()
+            and featurizer_meta_path.exists()
+            and not self.force_rebuild
+        ):
+            print(
+                "[SpectralLightningDataModule] prepare_data: Loading full_dataset.parquet"
+            )
             df = pl.read_parquet(full_dataset_path)
             with open(bounds_path, "r") as f:
                 self.bounds = yaml.safe_load(f)
         else:
-            if self.training_config.train_annotation == "all_classes" or self.training_config.train_annotation.startswith("class_"):
+            if (
+                self.training_config.train_annotation == "all_classes"
+                or self.training_config.train_annotation.startswith("class_")
+            ):
                 self.bounds = self._calculate_and_save_bounds(df)
                 df = apply_bounds_filter(df, self.bounds)
-                print(f"[SpectralLightningDataModule] prepare_data: Size after bounds filter: {df.shape}")
+                print(
+                    f"[SpectralLightningDataModule] prepare_data: Size after bounds filter: {df.shape}"
+                )
             elif self.training_config.train_annotation == "fingerprint":
                 self.bounds = self._calculate_and_save_bounds(df)
             else:
@@ -352,7 +396,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
             df.write_parquet(full_dataset_path)
 
-            featurizer_meta = self.compute_featurizer_meta(df, self.data_config.formula_length)
+            featurizer_meta = self.compute_featurizer_meta(
+                df, self.data_config.formula_length
+            )
             with open(featurizer_meta_path, "w") as fh:
                 yaml.dump(featurizer_meta, fh)
 
@@ -362,30 +408,40 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         train_path = self.lmdb_dir / "train.parquet"
         val_path = self.lmdb_dir / "val.parquet"
         test_path = self.lmdb_dir / "test.parquet"
-        
+
         splits_exist = train_path.exists() and test_path.exists()
         if self.val_fraction > 0:
             splits_exist = splits_exist and val_path.exists()
 
         if splits_exist and not self.force_rebuild:
-            print("[SpectralLightningDataModule] prepare_data: Splitting already done, loading parquets")
+            print(
+                "[SpectralLightningDataModule] prepare_data: Splitting already done, loading parquets"
+            )
             train_df = pl.read_parquet(train_path)
             val_df = pl.read_parquet(val_path) if self.val_fraction > 0 else None
             test_df = pl.read_parquet(test_path)
         else:
-            print("[SpectralLightningDataModule] prepare_data: Splitting data (class-aware)...")
+            print(
+                "[SpectralLightningDataModule] prepare_data: Splitting data (class-aware)..."
+            )
             train_df, val_df, test_df = split_class_aware(
                 df,
                 column=self.split_column,
-                annotation_column=annotation_column_name(self.training_config.train_annotation),
-                annotation_type="all_classes" if self.training_config.train_annotation == "all_classes" else "binary",
+                annotation_column=annotation_column_name(
+                    self.training_config.train_annotation
+                ),
+                annotation_type="all_classes"
+                if self.training_config.train_annotation == "all_classes"
+                else "binary",
                 test_fraction=self.test_fraction,
                 validate_fraction=self.val_fraction,
                 random_seed=self.data_config.splitting_seed,
             )
 
             if self.data_config.sort_by_mass:
-                print("[SpectralLightningDataModule] prepare_data: Sorting training data by mass")
+                print(
+                    "[SpectralLightningDataModule] prepare_data: Sorting training data by mass"
+                )
                 # Add spectrum_id to ensure determinism
                 train_df = train_df.sort(["precursor_mass", "mol_label", "spectrum_id"])
 
@@ -397,117 +453,151 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # -------------------------------------------------------------
         # STAGE 5: LMDB Building
         # -------------------------------------------------------------
-        print("[SpectralLightningDataModule] prepare_data: Building annotation-free graphs...")
+        print(
+            "[SpectralLightningDataModule] prepare_data: Building annotation-free graphs..."
+        )
 
-        for split_name, split_df in zip(["train", "val", "test"], [train_df, val_df, test_df]):
+        for split_name, split_df in zip(
+            ["train", "val", "test"], [train_df, val_df, test_df]
+        ):
             if split_df is None or len(split_df) == 0:
                 continue
-                
+
             lmdb_path_str = str(self.lmdb_paths[split_name])
             meta_path = self.lmdb_dir / f"{split_name}_meta.yaml"
-            
+
             # Check length to see if we can skip
             needs_rebuild = True
-            if not self.force_rebuild and self.lmdb_paths[split_name].exists() and meta_path.exists():
+            if (
+                not self.force_rebuild
+                and self.lmdb_paths[split_name].exists()
+                and meta_path.exists()
+            ):
                 try:
                     ds = LMDBGraphDataset(lmdb_path_str, readonly=True)
                     if len(ds) == len(split_df):
                         needs_rebuild = False
-                        print(f"[SpectralLightningDataModule] prepare_data: {split_name} LMDB complete, skipping.")
+                        print(
+                            f"[SpectralLightningDataModule] prepare_data: {split_name} LMDB complete, skipping."
+                        )
                     else:
-                        print(f"[SpectralLightningDataModule] prepare_data: {split_name} LMDB incomplete ({len(ds)} != {len(split_df)}). Rebuilding.")
+                        print(
+                            f"[SpectralLightningDataModule] prepare_data: {split_name} LMDB incomplete ({len(ds)} != {len(split_df)}). Rebuilding."
+                        )
                 except Exception as e:
-                    print(f"[SpectralLightningDataModule] prepare_data: Error reading {split_name} LMDB ({e}). Rebuilding.")
-            
+                    print(
+                        f"[SpectralLightningDataModule] prepare_data: Error reading {split_name} LMDB ({e}). Rebuilding."
+                    )
+
             if needs_rebuild:
                 import shutil
+
                 # Delete existing to be safe
                 if self.lmdb_paths[split_name].exists():
                     if self.lmdb_paths[split_name].is_dir():
                         shutil.rmtree(self.lmdb_paths[split_name])
                     else:
                         self.lmdb_paths[split_name].unlink()
-                
+
                 lock_file = Path(lmdb_path_str + "-lock")
                 if lock_file.exists():
                     lock_file.unlink()
 
                 # Build fully
-                print(f"[SpectralLightningDataModule] prepare_data: Generating {split_name} graphs...")
+                print(
+                    f"[SpectralLightningDataModule] prepare_data: Generating {split_name} graphs..."
+                )
                 self._build_graphs_for_split(split_name, split_df, lmdb_path_str)
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] prepare_data: END — took {elapsed:.3f}s")
 
-    def _build_graphs_for_split(self, split_name: str, split_df: pl.DataFrame, lmdb_path_str: str):
+    def _build_graphs_for_split(
+        self, split_name: str, split_df: pl.DataFrame, lmdb_path_str: str
+    ):
         num_rows = len(split_df)
         batch_size = min(100_000, num_rows)
         first_write = True
-        
+
         start_idx = 0
         while start_idx < num_rows:
             end = min(start_idx + batch_size, num_rows)
             batch = split_df.slice(start_idx, end - start_idx)
-            
+
             graphs = get_graphs(batch, self.data_config, inference=False)
             LMDBGraphDataset.from_graphs(graphs, lmdb_path_str, append=not first_write)
-            
+
             first_write = False
-            del graphs; del batch; import gc; gc.collect()
+            del graphs
+            del batch
+            import gc
+
+            gc.collect()
             start_idx = end
-            
+
         # Fast metadata computation directly from polars DataFrame
         ann_col = annotation_column_name(self.training_config.train_annotation)
         counts = {}
         total = num_rows
-        
+
         # If train_annotation is not embeddings/fingerprints, we can count the distribution
-        if self.training_config.train_annotation.startswith("class_") or self.training_config.train_annotation == "all_classes":
+        if (
+            self.training_config.train_annotation.startswith("class_")
+            or self.training_config.train_annotation == "all_classes"
+        ):
             y_lists = split_df[ann_col].to_list()
             for y_val in y_lists:
                 class_idx = self._class_idx_from_y(y_val)
                 if class_idx is not None:
                     counts[class_idx] = counts.get(class_idx, 0) + 1
-        
+
         meta = {"counts": counts, "total": total}
         if total > 0 and counts:
             max_idx = max(int(k) for k in counts.keys())
             neg_idx = max_idx
             neg_count = counts.get(neg_idx, counts.get(str(neg_idx), 0))
-            meta.update({"num_classes": max_idx + 1, "neg_idx": neg_idx, "neg_count": neg_count, "pos_count": total - neg_count})
-        
+            meta.update(
+                {
+                    "num_classes": max_idx + 1,
+                    "neg_idx": neg_idx,
+                    "neg_count": neg_count,
+                    "pos_count": total - neg_count,
+                }
+            )
+
         with open(self.lmdb_dir / f"{split_name}_meta.yaml", "w") as fh:
             yaml.dump(meta, fh)
-
 
     def setup(self, stage=None):
         t0 = perf_counter()
         print(f"[SpectralLightningDataModule] setup: START (stage={stage})")
-        
+
         meta_path = self.lmdb_dir / "featurizer_meta.yaml"
         with open(meta_path, "r") as fh:
             self.featurizer_meta = yaml.safe_load(fh)
 
         for split in ["train", "val", "test"]:
             if not self.lmdb_paths[split].exists():
-                if split != "val": # val might be None
-                    print(f"[SpectralLightningDataModule] setup: Warning: {self.lmdb_paths[split]} missing.")
+                if split != "val":  # val might be None
+                    print(
+                        f"[SpectralLightningDataModule] setup: Warning: {self.lmdb_paths[split]} missing."
+                    )
                 continue
 
             lmdb_ds = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
-            
+
             # Load parquet for annotations
             parquet_path = self.lmdb_dir / f"{split}.parquet"
             if parquet_path.exists():
                 df = pl.read_parquet(parquet_path)
                 # We also need possible_targets if applicable
                 possible_targets_df = df if "possible_targets" in df.columns else None
-                
+
                 self.datasets[split] = AnnotatedLMDBGraphDataset(
-                    lmdb_ds, 
-                    df, 
+                    lmdb_ds,
+                    df,
                     self.training_config.train_annotation,
-                    possible_targets_df=possible_targets_df
+                    possible_targets_df=possible_targets_df,
                 )
             else:
                 self.datasets[split] = lmdb_ds
@@ -522,7 +612,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             with open(bounds_path, "r") as fh:
                 self.bounds = yaml.safe_load(fh)
 
-        if self.training_config.train_annotation == "all_classes" or self.training_config.train_annotation.startswith("class_"):
+        if (
+            self.training_config.train_annotation == "all_classes"
+            or self.training_config.train_annotation.startswith("class_")
+        ):
             self._ensure_class_csvs()
 
         elapsed = perf_counter() - t0
@@ -531,79 +624,123 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def _ensure_class_csvs(self):
         class_csv_dir = self.lmdb_dir / "class_annotations_csv"
         class_csv_dir.mkdir(exist_ok=True, parents=True)
-        
+
         annotation_type = self.training_config.train_annotation
         col_name = annotation_column_name(annotation_type)
-        
+
         classes_to_check = []
         if annotation_type == "all_classes":
             classes_to_check = FLAT_CLASSES
         elif annotation_type.startswith("class_"):
             classes_to_check = [annotation_type.replace("class_", "")]
-            
-        missing_classes = [c for c in classes_to_check if not (class_csv_dir / f"{c}.csv").exists()]
-        
+
+        missing_classes = [
+            c for c in classes_to_check if not (class_csv_dir / f"{c}.csv").exists()
+        ]
+
         if not missing_classes:
+            print(
+                f"[SpectralLightningDataModule] _ensure_class_csvs: All {len(classes_to_check)} class CSVs already exist in {class_csv_dir}, skipping generation."
+            )
             return
-            
-        print(f"[SpectralLightningDataModule] setup: Generating missing class CSVs for {len(missing_classes)} classes...")
-        
+
+        print(
+            f"[SpectralLightningDataModule] setup: Generating missing class CSVs for {len(missing_classes)} classes..."
+        )
+
         parquet_path = self.lmdb_dir / "full_dataset.parquet"
         if not parquet_path.exists():
             parquet_path = self.lmdb_dir / "base_annotated.parquet"
-            
+
         if not parquet_path.exists():
-            print(f"[SpectralLightningDataModule] setup: Could not find parquet file to generate class CSVs.")
+            print(
+                "[SpectralLightningDataModule] setup: Could not find parquet file to generate class CSVs."
+            )
             return
-            
+
         df = pl.read_parquet(parquet_path)
-        
+
         if col_name not in df.columns:
-            print(f"[SpectralLightningDataModule] setup: Annotation column {col_name} not found in {parquet_path}.")
+            print(
+                f"[SpectralLightningDataModule] setup: Annotation column {col_name} not found in {parquet_path}."
+            )
             return
-            
+
         cols_to_select = ["smiles", col_name]
-        if "name" in df.columns: cols_to_select.append("name")
-        elif "Name" in df.columns: cols_to_select.append("Name")
-        
-        if "precursor_mass" in df.columns: cols_to_select.append("precursor_mass")
-        elif "exact_mass" in df.columns: cols_to_select.append("exact_mass")
-        
-        if "molecular_formula" in df.columns: cols_to_select.append("molecular_formula")
-        elif "Formula" in df.columns: cols_to_select.append("Formula")
-        
+        if "name" in df.columns:
+            cols_to_select.append("name")
+        elif "Name" in df.columns:
+            cols_to_select.append("Name")
+
+        if "precursor_mass" in df.columns:
+            cols_to_select.append("precursor_mass")
+        elif "exact_mass" in df.columns:
+            cols_to_select.append("exact_mass")
+
+        if "molecular_formula" in df.columns:
+            cols_to_select.append("molecular_formula")
+        elif "Formula" in df.columns:
+            cols_to_select.append("Formula")
+
         compounds_df = df.select(cols_to_select).unique(subset=["smiles"])
-        
+
         rename_map = {}
-        if "Name" in compounds_df.columns: rename_map["Name"] = "name"
-        if "precursor_mass" in compounds_df.columns: rename_map["precursor_mass"] = "mass"
-        elif "exact_mass" in compounds_df.columns: rename_map["exact_mass"] = "mass"
-        if "molecular_formula" in compounds_df.columns: rename_map["molecular_formula"] = "formula"
-        elif "Formula" in compounds_df.columns: rename_map["Formula"] = "formula"
-        
+        if "Name" in compounds_df.columns:
+            rename_map["Name"] = "name"
+        if "precursor_mass" in compounds_df.columns:
+            rename_map["precursor_mass"] = "mass"
+        elif "exact_mass" in compounds_df.columns:
+            rename_map["exact_mass"] = "mass"
+        if "molecular_formula" in compounds_df.columns:
+            rename_map["molecular_formula"] = "formula"
+        elif "Formula" in compounds_df.columns:
+            rename_map["Formula"] = "formula"
+
         if rename_map:
             compounds_df = compounds_df.rename(rename_map)
-            
+
         for req_col in ["name", "smiles", "mass", "formula"]:
             if req_col not in compounds_df.columns:
                 compounds_df = compounds_df.with_columns(pl.lit(None).alias(req_col))
-                
+
         final_cols = ["name", "smiles", "mass", "formula"]
-        
+
+        generated_count = 0
+        empty_count = 0
         if annotation_type == "all_classes":
             for i, c_name in enumerate(FLAT_CLASSES):
                 if c_name in missing_classes:
                     class_df = compounds_df.filter(pl.col(col_name).arr.get(i) == 1.0)
+                    csv_path = class_csv_dir / f"{c_name}.csv"
                     if class_df.height > 0:
-                        csv_path = class_csv_dir / f"{c_name}.csv"
-                        class_df.select(final_cols).write_csv(csv_path)
+                        class_df.select(final_cols).sort("mass").write_csv(csv_path)
+                        generated_count += 1
+                    else:
+                        # Create empty CSV with headers only
+                        empty_df = pl.DataFrame(
+                            {"name": [], "smiles": [], "mass": [], "formula": []}
+                        )
+                        empty_df.write_csv(csv_path)
+                        empty_count += 1
         elif annotation_type.startswith("class_"):
             c_name = annotation_type.replace("class_", "")
             if c_name in missing_classes:
                 class_df = compounds_df.filter(pl.col(col_name).arr.get(0) == 1.0)
+                csv_path = class_csv_dir / f"{c_name}.csv"
                 if class_df.height > 0:
-                    csv_path = class_csv_dir / f"{c_name}.csv"
-                    class_df.select(final_cols).write_csv(csv_path)
+                    class_df.select(final_cols).sort("mass").write_csv(csv_path)
+                    generated_count += 1
+                else:
+                    # Create empty CSV with headers only
+                    empty_df = pl.DataFrame(
+                        {"name": [], "smiles": [], "mass": [], "formula": []}
+                    )
+                    empty_df.write_csv(csv_path)
+                    empty_count += 1
+
+        print(
+            f"[SpectralLightningDataModule] _ensure_class_csvs: Generated {generated_count} missing class CSVs with data, {empty_count} empty CSVs with headers in {class_csv_dir}"
+        )
 
     def train_dataloader(self, batch_size=None):
         t0 = perf_counter()
@@ -618,7 +755,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] train_dataloader: Using MoleculeExclusiveSampler for Barlow Twins"
             )
-            
+
             mol_labels = None
             parquet_path = self.lmdb_dir / "train.parquet"
             if parquet_path.exists():
@@ -626,8 +763,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     train_df = pl.read_parquet(parquet_path, columns=["mol_label"])
                     mol_labels = train_df["mol_label"].to_list()
                 except Exception as e:
-                    print(f"[SpectralLightningDataModule] train_dataloader: Could not read mol_labels from parquet: {e}")
-            
+                    print(
+                        f"[SpectralLightningDataModule] train_dataloader: Could not read mol_labels from parquet: {e}"
+                    )
+
             sampler = MoleculeExclusiveSampler(
                 self.datasets["train"],
                 batch_size=effective_batch_size,
@@ -720,7 +859,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         Computes all annotation columns requested in data_config.annotations_to_generate.
         """
         t0 = perf_counter()
-        print(f"[SpectralLightningDataModule] add_all_annotations: START (count={len(self.data_config.annotations_to_generate)})")
+        print(
+            f"[SpectralLightningDataModule] add_all_annotations: START (count={len(self.data_config.annotations_to_generate)})"
+        )
 
         annotations_dir = self.lmdb_dir / "annotations"
         annotations_dir.mkdir(exist_ok=True, parents=True)
@@ -728,24 +869,30 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         for annotation_type in self.data_config.annotations_to_generate:
             col_name = annotation_column_name(annotation_type)
             ann_file = annotations_dir / f"{annotation_type}.parquet"
-            
+
             if col_name in df.columns:
-                print(f"[SpectralLightningDataModule]   - Skip '{annotation_type}' (already present)")
+                print(
+                    f"[SpectralLightningDataModule]   - Skip '{annotation_type}' (already present)"
+                )
                 continue
 
             if ann_file.exists():
-                print(f"[SpectralLightningDataModule]   - Skip '{annotation_type}' (loading from {ann_file})")
+                print(
+                    f"[SpectralLightningDataModule]   - Skip '{annotation_type}' (loading from {ann_file})"
+                )
                 ann_df = pl.read_parquet(ann_file)
                 # Ensure we only have spectrum_id and the annotation column to avoid duplicates
                 ann_df = ann_df.select(["spectrum_id", col_name])
                 df = df.join(ann_df, on="spectrum_id", how="left")
                 continue
-                
-            print(f"[SpectralLightningDataModule]   - Generating '{annotation_type}'...")
-            
+
+            print(
+                f"[SpectralLightningDataModule]   - Generating '{annotation_type}'..."
+            )
+
             # Extract unique SMILES for much faster annotation computation
             unique_smiles_df = df.select("smiles").unique()
-            
+
             # --- Branch 1: "class_{name}" ---
             if annotation_type.startswith("class_"):
                 class_name = annotation_type.replace("class_", "")
@@ -765,7 +912,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     pl.col("smiles")
                     .map_batches(
                         function=lambda x: is_all_classes_polars(x),
-                        return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+                        return_dtype=pl.Array(
+                            inner=pl.Float32, shape=(len(FLAT_CLASSES),)
+                        ),
                         is_elementwise=True,
                     )
                     .alias(col_name)
@@ -794,10 +943,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     pl.col("smiles")
                     .map_batches(
                         function=lambda x: get_embedding_polars(
-                            x, 
-                            annotation_type, 
-                            self.data_config.embedding_batch_size, 
-                            self.data_config.embedding_device
+                            x,
+                            annotation_type,
+                            self.data_config.embedding_batch_size,
+                            self.data_config.embedding_device,
                         ),
                         return_dtype=pl.Array(inner=pl.Float32, shape=(dim,)),
                         is_elementwise=True,
@@ -805,66 +954,107 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     .alias(col_name)
                 )
             else:
-                print(f"[SpectralLightningDataModule]   - Warning: Unknown annotation_type '{annotation_type}'")
+                print(
+                    f"[SpectralLightningDataModule]   - Warning: Unknown annotation_type '{annotation_type}'"
+                )
                 continue
 
             # Join results back to main dataframe
             df = df.join(unique_smiles_df, on="smiles", how="left")
 
             # Save the generated annotation
-            print(f"[SpectralLightningDataModule]   - Saving '{annotation_type}' to {ann_file}")
+            print(
+                f"[SpectralLightningDataModule]   - Saving '{annotation_type}' to {ann_file}"
+            )
             df.select(["spectrum_id", col_name]).write_parquet(ann_file)
-            
+
             # --- Dump compound info to CSV for classes ---
             if annotation_type == "all_classes" or annotation_type.startswith("class_"):
                 class_csv_dir = self.lmdb_dir / "class_annotations_csv"
                 class_csv_dir.mkdir(exist_ok=True, parents=True)
-                
+
                 cols_to_select = ["smiles", col_name]
-                if "name" in df.columns: cols_to_select.append("name")
-                elif "Name" in df.columns: cols_to_select.append("Name")
-                
-                if "precursor_mass" in df.columns: cols_to_select.append("precursor_mass")
-                elif "exact_mass" in df.columns: cols_to_select.append("exact_mass")
-                
-                if "molecular_formula" in df.columns: cols_to_select.append("molecular_formula")
-                elif "Formula" in df.columns: cols_to_select.append("Formula")
-                
+                if "name" in df.columns:
+                    cols_to_select.append("name")
+                elif "Name" in df.columns:
+                    cols_to_select.append("Name")
+
+                if "precursor_mass" in df.columns:
+                    cols_to_select.append("precursor_mass")
+                elif "exact_mass" in df.columns:
+                    cols_to_select.append("exact_mass")
+
+                if "molecular_formula" in df.columns:
+                    cols_to_select.append("molecular_formula")
+                elif "Formula" in df.columns:
+                    cols_to_select.append("Formula")
+
                 compounds_df = df.select(cols_to_select).unique(subset=["smiles"])
-                
+
                 rename_map = {}
-                if "Name" in compounds_df.columns: rename_map["Name"] = "name"
-                if "precursor_mass" in compounds_df.columns: rename_map["precursor_mass"] = "mass"
-                elif "exact_mass" in compounds_df.columns: rename_map["exact_mass"] = "mass"
-                if "molecular_formula" in compounds_df.columns: rename_map["molecular_formula"] = "formula"
-                elif "Formula" in compounds_df.columns: rename_map["Formula"] = "formula"
-                
+                if "Name" in compounds_df.columns:
+                    rename_map["Name"] = "name"
+                if "precursor_mass" in compounds_df.columns:
+                    rename_map["precursor_mass"] = "mass"
+                elif "exact_mass" in compounds_df.columns:
+                    rename_map["exact_mass"] = "mass"
+                if "molecular_formula" in compounds_df.columns:
+                    rename_map["molecular_formula"] = "formula"
+                elif "Formula" in compounds_df.columns:
+                    rename_map["Formula"] = "formula"
+
                 if rename_map:
                     compounds_df = compounds_df.rename(rename_map)
-                
+
                 for req_col in ["name", "smiles", "mass", "formula"]:
                     if req_col not in compounds_df.columns:
-                        compounds_df = compounds_df.with_columns(pl.lit(None).alias(req_col))
-                        
+                        compounds_df = compounds_df.with_columns(
+                            pl.lit(None).alias(req_col)
+                        )
+
                 final_cols = ["name", "smiles", "mass", "formula"]
-                
+
+                csv_generated_count = 0
+                empty_csv_count = 0
                 if annotation_type == "all_classes":
                     for i, c_name in enumerate(FLAT_CLASSES):
-                        class_df = compounds_df.filter(pl.col(col_name).arr.get(i) == 1.0)
+                        class_df = compounds_df.filter(
+                            pl.col(col_name).arr.get(i) == 1.0
+                        )
+                        csv_path = class_csv_dir / f"{c_name}.csv"
                         if class_df.height > 0:
-                            csv_path = class_csv_dir / f"{c_name}.csv"
-                            class_df.select(final_cols).write_csv(csv_path)
+                            class_df.select(final_cols).sort("mass").write_csv(csv_path)
+                            csv_generated_count += 1
+                        else:
+                            # Create empty CSV with headers only
+                            empty_df = pl.DataFrame(
+                                {"name": [], "smiles": [], "mass": [], "formula": []}
+                            )
+                            empty_df.write_csv(csv_path)
+                            empty_csv_count += 1
                 elif annotation_type.startswith("class_"):
                     c_name = annotation_type.replace("class_", "")
                     class_df = compounds_df.filter(pl.col(col_name).arr.get(0) == 1.0)
+                    csv_path = class_csv_dir / f"{c_name}.csv"
                     if class_df.height > 0:
-                        csv_path = class_csv_dir / f"{c_name}.csv"
-                        class_df.select(final_cols).write_csv(csv_path)
+                        class_df.select(final_cols).sort("mass").write_csv(csv_path)
+                        csv_generated_count += 1
+                    else:
+                        # Create empty CSV with headers only
+                        empty_df = pl.DataFrame(
+                            {"name": [], "smiles": [], "mass": [], "formula": []}
+                        )
+                        empty_df.write_csv(csv_path)
+                        empty_csv_count += 1
+                print(
+                    f"[SpectralLightningDataModule] add_all_annotations: Generated {csv_generated_count} class CSVs with data, {empty_csv_count} empty CSVs with headers in {class_csv_dir}"
+                )
 
         elapsed = perf_counter() - t0
-        print(f"[SpectralLightningDataModule] add_all_annotations: END — took {elapsed:.3f}s")
+        print(
+            f"[SpectralLightningDataModule] add_all_annotations: END — took {elapsed:.3f}s"
+        )
         return df
-
 
     def _calculate_and_save_bounds(self, df: pl.DataFrame) -> dict:
         t0 = perf_counter()
@@ -872,7 +1062,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         bounds = {}
         ann_col = annotation_column_name(self.training_config.train_annotation)
-        
+
         # --- fingerprint: global bounds over full dataset ---
         if self.training_config.train_annotation == "fingerprint":
             bounds["global"] = {
@@ -906,8 +1096,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     pos_class = df.filter(pl.col(ann_col).arr.get(idx) == 1.0)
                     if pos_class.height > 0:
                         bounds[top_level] = {
-                            "min_formula": pos_class["Formula_array"].arr.min().to_list()[0],
-                            "max_formula": pos_class["Formula_array"].arr.max().to_list()[0],
+                            "min_formula": pos_class["Formula_array"]
+                            .arr.min()
+                            .to_list()[0],
+                            "max_formula": pos_class["Formula_array"]
+                            .arr.max()
+                            .to_list()[0],
                             "min_dbe": pos_class["DBE"].min(),
                             "max_dbe": pos_class["DBE"].max(),
                         }
@@ -918,7 +1112,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Override with per_class_elemental_bounds from config if provided
         if self.data_config.per_class_elemental_bounds:
-            for cls_name, cls_bounds in self.data_config.per_class_elemental_bounds.items():
+            for (
+                cls_name,
+                cls_bounds,
+            ) in self.data_config.per_class_elemental_bounds.items():
                 if cls_name in bounds or cls_name == "global":
                     target = bounds.get(cls_name, {}) or {}
                     target.update(cls_bounds)
@@ -935,7 +1132,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         with open(bounds_path, "w") as f:
             yaml.dump(bounds, f, indent=2)
         elapsed = perf_counter() - t0
-        print(f"[SpectralLightningDataModule] Saved bounds to {bounds_path} — took {elapsed:.3f}s")
+        print(
+            f"[SpectralLightningDataModule] Saved bounds to {bounds_path} — took {elapsed:.3f}s"
+        )
         return bounds
 
     def restrict_negatives_to_positive_bounds(self, df, bounds) -> pl.DataFrame:
@@ -943,9 +1142,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         Wrapper around apply_bounds_filter that uses train_annotation logic.
         """
         t0 = perf_counter()
-        print("[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: START")
+        print(
+            "[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: START"
+        )
 
-        if self.training_config.train_annotation == "fingerprint" or self.training_config.train_annotation in EMBEDDING_MODELS:
+        if (
+            self.training_config.train_annotation == "fingerprint"
+            or self.training_config.train_annotation in EMBEDDING_MODELS
+        ):
             return df
 
         # Current apply_bounds_filter expects 'mol_annotation' but we now have specific columns.
@@ -953,14 +1157,15 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         ann_col = annotation_column_name(self.training_config.train_annotation)
         df_temp = df.with_columns(pl.col(ann_col).alias("mol_annotation"))
         df_filtered = apply_bounds_filter(df_temp, bounds)
-        
+
         # Remove alias
         df_filtered = df_filtered.drop("mol_annotation")
 
         elapsed = perf_counter() - t0
-        print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END — took {elapsed:.3f}s")
+        print(
+            f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END — took {elapsed:.3f}s"
+        )
         return df_filtered
-
 
         if self.training_config.train_annotation == "class":
             glob_bounds = bounds.get("global", {})
@@ -969,9 +1174,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             min_dbe = glob_bounds.get("min_dbe")
             max_dbe = glob_bounds.get("max_dbe")
             max_mass = glob_bounds.get("max_mass")
-            
+
             if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
-                df = df.with_columns(pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))).alias("possible_targets"))
+                df = df.with_columns(
+                    pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))).alias(
+                        "possible_targets"
+                    )
+                )
                 return df
 
             is_pos = pl.col("mol_annotation").arr.get(0) == 1.0
@@ -979,12 +1188,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 lambda arr: np.all(arr >= min_formula) and np.all(arr <= max_formula),
                 return_dtype=pl.Boolean,
             ) & pl.col("DBE").is_between(min_dbe, max_dbe)
-            
+
             if max_mass is not None:
                 is_in_bounds = is_in_bounds & (pl.col("precursor_mass") <= max_mass)
-            
+
             filtered_df = df.filter(is_pos | is_in_bounds)
-            
+
             filtered_df = filtered_df.with_columns(
                 pl.when(is_in_bounds)
                 .then(pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))))
@@ -992,52 +1201,74 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 .alias("possible_targets")
             )
             elapsed = perf_counter() - t0
-            print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s")
+            print(
+                f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s"
+            )
             return filtered_df
-            
+
         elif self.training_config.train_annotation == "all_classes":
+
             def get_possible_targets(arr, dbe, mass):
                 pt = [0.0] * len(FLAT_CLASSES)
                 for i, class_name in enumerate(FLAT_CLASSES):
                     top_level = CLASS_TO_TOPLEVEL.get(class_name)
                     cbounds = bounds.get(top_level, {})
                     if not cbounds or cbounds.get("min_formula") is None:
-                        pt[i] = 1.0 # If no bounds, assume possible
+                        pt[i] = 1.0  # If no bounds, assume possible
                     else:
                         min_f = cbounds["min_formula"]
                         max_f = cbounds["max_formula"]
                         min_d = cbounds["min_dbe"]
                         max_d = cbounds["max_dbe"]
                         max_m = cbounds.get("max_mass")
-                        
-                        in_formula_bounds = np.all(arr >= min_f) and np.all(arr <= max_f)
+
+                        in_formula_bounds = np.all(arr >= min_f) and np.all(
+                            arr <= max_f
+                        )
                         in_dbe_bounds = min_d <= dbe <= max_d
                         in_mass_bounds = max_m is None or mass <= max_m
-                        
+
                         if in_formula_bounds and in_dbe_bounds and in_mass_bounds:
                             pt[i] = 1.0
                 return pt
 
             df = df.with_columns(
-                pl.struct(["Formula_array", "DBE", "precursor_mass"]).map_batches(
-                    lambda x: pl.Series([get_possible_targets(row["Formula_array"], row["DBE"], row["precursor_mass"]) for row in x]),
+                pl.struct(["Formula_array", "DBE", "precursor_mass"])
+                .map_batches(
+                    lambda x: pl.Series(
+                        [
+                            get_possible_targets(
+                                row["Formula_array"], row["DBE"], row["precursor_mass"]
+                            )
+                            for row in x
+                        ]
+                    ),
                     return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
-                    is_elementwise=True
+                    is_elementwise=True,
                 )
                 .alias("possible_targets")
             )
-            
+
             filtered_df = df.filter(
-                (pl.col("possible_targets").arr.sum() > 0) | (pl.col("mol_annotation").arr.sum() > 0)
+                (pl.col("possible_targets").arr.sum() > 0)
+                | (pl.col("mol_annotation").arr.sum() > 0)
             )
-            
+
             for i, class_name in enumerate(FLAT_CLASSES):
-                pos_count = filtered_df.filter(pl.col("mol_annotation").arr.get(i) == 1.0).height
-                in_bounds = filtered_df.filter(pl.col("possible_targets").arr.get(i) == 1.0).height
-                print(f"  Class {class_name}: {pos_count} positive, {in_bounds} in bounds")
-                
+                pos_count = filtered_df.filter(
+                    pl.col("mol_annotation").arr.get(i) == 1.0
+                ).height
+                in_bounds = filtered_df.filter(
+                    pl.col("possible_targets").arr.get(i) == 1.0
+                ).height
+                print(
+                    f"  Class {class_name}: {pos_count} positive, {in_bounds} in bounds"
+                )
+
             elapsed = perf_counter() - t0
-            print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s")
+            print(
+                f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s"
+            )
             return filtered_df
 
     # @staticmethod
@@ -1083,7 +1314,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"Formula length mismatch! Config expects {formula_length}, but data has {prec_max.shape[0]} elements. "
                 f"Please update formula_length in your config (src/config.py or json configs) to {prec_max.shape[0]}."
             )
-        norm_vec = list(prec_max)
+        norm_vec = [float(x) for x in prec_max]
         max_dbe = df.select(pl.col("DBE")).max().item(row=0, column=0)
 
         # intensities are normalized in pipeline; keep diagnostic default 1.0

@@ -21,13 +21,16 @@ generate-data = {cmd = "python -m src.training.main --spectral-library data/proc
 
 [tasks.train-stage1]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.yaml --model-config configs/stage1/model.yaml --training-config configs/stage1/training.yaml --stage pretrain"
+env ={TOKENIZERS_PARALLELISM="false"}
 
 [tasks.train-stage2-from-scratch]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.yaml --model-config configs/stage2/model.yaml --training-config configs/stage2/training_from_scratch.yaml --stage finetune --load-mode from_scratch"
+env ={TOKENIZERS_PARALLELISM="false"}
 
 # Transfer learning: Load encoder from Stage 1 pretrain checkpoint, train new classifier head
 [tasks.train-stage2-from-checkpoint]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.yaml --model-config configs/stage2/model.yaml --training-config configs/stage2/training_from_checkpoint.yaml --stage finetune"
+env ={TOKENIZERS_PARALLELISM="false"}
 
 # Resume training: Load full model state (weights + optimizer + epoch) from a checkpoint
 [tasks.train-stage2-resume]
@@ -35,15 +38,18 @@ args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
 ]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.yaml --model-config configs/stage2/model.yaml --training-config configs/stage2/training_continue_finetuned.yaml --stage finetune --checkpoint-path {{ checkpoint_path }} --load-mode resume"
-
+env ={TOKENIZERS_PARALLELISM="false"}
 [tasks.tune-stage1]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.yaml --model-config configs/stage1/model.yaml --training-config configs/stage1/training.yaml --tuning-config configs/stage1/tuning.yaml"
+env ={TOKENIZERS_PARALLELISM="false"}
 
 [tasks.tune-stage2]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.yaml --model-config configs/stage2/model.yaml --training-config configs/stage2/training_from_scratch.yaml --tuning-config configs/stage2/tuning.yaml"
+env ={TOKENIZERS_PARALLELISM="false"}
 
 [tasks.tune-stage2-from-checkpoint]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.yaml --model-config configs/stage2/model.yaml --training-config configs/stage2/training_from_checkpoint.yaml --tuning-config configs/stage2/tuning.yaml --checkpoint-path PATH/TO/STAGE1/best_model.ckpt --load-mode encoder_only"
+env ={TOKENIZERS_PARALLELISM="false"}
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
