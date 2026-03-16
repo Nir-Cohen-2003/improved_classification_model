@@ -1,0 +1,32 @@
+# Stage 3: Finetuning - Training from Encoder Checkpoint
+# Load encoder from Stage 1, train new classifier head
+
+training_config:
+  # Basic training
+  epochs: 100
+  lr: 0.001
+  optimizer: adam
+  scheduler: null
+  batch_size: 256
+  early_stop_patience: 20
+  min_delta: 0.0
+  
+  # Classification-specific
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+  fbeta_beta: 4.0
+  
+  # Target annotation
+  train_annotation: all_classes
+  
+  # Focal loss
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+  
+  # Load encoder from Stage 1 checkpoint
+  load_mode: encoder_only
+  checkpoint_path: null  # Set if resuming
+  
+  # Output
+  output_dir: logs/finetune

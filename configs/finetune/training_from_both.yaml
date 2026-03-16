@@ -1,0 +1,32 @@
+# Stage 3: Finetuning - Training from Both Checkpoints
+# Load both encoder (Stage 1) and head (Stage 2)
+
+training_config:
+  # Basic training
+  epochs: 100
+  lr: 0.0005  # Lower LR when both are pretrained
+  optimizer: adam
+  scheduler: null
+  batch_size: 256
+  early_stop_patience: 20
+  min_delta: 0.0
+  
+  # Classification-specific
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+  fbeta_beta: 4.0
+  
+  # Target annotation
+  train_annotation: all_classes
+  
+  # Focal loss
+  use_focal_loss: true
+  start_focal_loss: 10  # Start earlier when pretrained
+  focal_gamma: 2.0
+  
+  # Load both encoder and head from checkpoints
+  load_mode: encoder_and_head
+  checkpoint_path: null  # Set if resuming
+  
+  # Output
+  output_dir: logs/finetune

@@ -1,0 +1,47 @@
+# Stage 1: Encoder Pretraining - Model Configuration
+# Defines the GNN encoder architecture for pretraining on spectra
+
+encoder_config:
+  # GNN Architecture (must match finetune stage if loading checkpoint)
+  architecture:
+    conv_type: GTConv
+    node_featurizer_type: learned
+    edge_featurizer_type: none
+    hidden_dim: 64
+    depth: 2
+    pooling: GTPool
+    formula_length: 7
+    graph_type: undirected_tree
+    dropout: 0.1
+    
+    # Transformer-specific
+    gnn_heads: 8
+    gnn_dropout: 0.1
+    gnn_ffn_expansion: 2
+    gnn_concat_heads: false
+    
+    # GTConv-specific
+    gt_gate: true
+    gt_qkv_bias: false
+    gt_aggregators: ["sum"]
+    gt_pooling_aggregators: ["sum"]
+    
+    # Pooling-specific
+    pooling_transformer_heads: 8
+    pooling_transformer_dim_feedforward: 64
+    pooling_gt_ffn_expansion: 2
+    pooling_gt_concat_heads: true
+  
+  # SSL projection head (for contrastive learning)
+  projection_dim: 64
+  projection_head:
+    num_layers: 2
+    use_layer_norm: true
+    dropout: 0.1
+  
+  # Fingerprint prediction head
+  fingerprint_dim: 2048
+  fingerprint_head:
+    num_layers: 2
+    use_layer_norm: true
+    dropout: 0.1

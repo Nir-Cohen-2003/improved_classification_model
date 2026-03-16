@@ -1,0 +1,37 @@
+# Stage 3: Finetuning - Training Configuration
+# Training modes:
+# - from_scratch: Train full model from random initialization
+# - resume: Resume interrupted training
+# - encoder_only: Load encoder from pretrain_encoder, train new head
+# - head_only: Load head from pretrain_head, train new encoder (rare)
+# - encoder_and_head: Load both from pretrain stages
+
+training_config:
+  # Basic training
+  epochs: 100
+  lr: 0.001
+  optimizer: adam
+  scheduler: null
+  batch_size: 256
+  early_stop_patience: 20
+  min_delta: 0.0
+  
+  # Classification-specific
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+  fbeta_beta: 4.0  # F4 score - emphasizes recall
+  
+  # Target annotation
+  train_annotation: all_classes
+  
+  # Focal loss for hard example mining
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+  
+  # Checkpoint handling
+  checkpoint_path: null  # For resuming training
+  load_mode: from_scratch  # Options: from_scratch, resume, encoder_only, head_only, encoder_and_head
+  
+  # Output
+  output_dir: logs/finetune

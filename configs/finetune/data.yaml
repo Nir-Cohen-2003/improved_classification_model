@@ -1,0 +1,37 @@
+# Stage 3: Finetuning - Data Configuration
+# Same structure as Stage 1 (must match if using Stage 1 encoder)
+
+data_config:
+  # Graph construction (must match pretrain_encoder config!)
+  formula_length: 7
+  graph_type: undirected_tree
+  positional_encoding_type: null
+  positional_encoding_dim: null
+  num_edge_features: 7
+  
+  # Annotations to generate
+  annotations_to_generate:
+    - all_classes
+    - fingerprint
+  
+  # Fingerprint parameters
+  fingerprint_params:
+    fingerprint_type: morgan
+    n_bits: 2048
+  fingerprint_bits: 2048
+  
+  # Class-specific filtering (for fine-tuning on specific class)
+  target_class: null  # e.g., "amphetamine" or null for all classes
+  per_class_elemental_bounds: null
+  per_class_max_mass: null
+  
+  # Data processing
+  embedding_batch_size: 256
+  embedding_device: cuda
+  sort_by_mass: false
+  ion_mode: P
+  splitting_method: random
+  splitting_seed: 42
+  
+  # Source data path
+  # spectral_library_path: data/processed_data/combined_library.parquet

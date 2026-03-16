@@ -1,0 +1,38 @@
+# Stage 1: Encoder Pretraining - Training Configuration
+# Pretrain the encoder using SSL and/or fingerprint prediction
+
+training_config:
+  # Basic training
+  epochs: 100
+  lr: 0.001
+  optimizer: adam
+  scheduler: null
+  batch_size: 96
+  early_stop_patience: 10
+  min_delta: 0.0
+  
+  # SSL configuration
+  ssl_method: contrastive
+  ssl_weight: 1.0
+  ssl_start_epoch: 0
+  temperature: 0.1
+  positive_mode: both
+  use_ssl: true
+  
+  # Fingerprint prediction
+  fingerprint_weight: 1.0
+  fingerprint_loss_type: cosine
+  
+  # Augmentation for SSL
+  aug_prob: 0.5
+  aug_noise_std: 0.05
+  
+  # Target annotation (what the encoder learns to predict)
+  train_annotation: fingerprint
+  
+  # Checkpoint handling
+  checkpoint_path: null  # Set to resume from checkpoint
+  load_mode: from_scratch  # or "resume"
+  
+  # Output
+  output_dir: logs/pretrain_encoder

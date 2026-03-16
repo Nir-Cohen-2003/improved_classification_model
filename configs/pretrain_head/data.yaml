@@ -1,0 +1,31 @@
+# Stage 2: Head Pretraining - Data Configuration
+# Handles source SMILES file and embeddings generation with caching
+
+data_config:
+  # Source data - molecules with labels
+  source_file: data/processed_data/head_training_data.parquet
+  smiles_column: smiles
+  label_column: label
+  
+  # Train/val split
+  splitting_method: random
+  splitting_seed: 42
+  train_ratio: 0.8
+  
+  # Embeddings to generate (cached on first run)
+  embeddings_to_generate:
+    - fingerprint
+    - chemberta-v3
+  
+  # Fingerprint parameters (if generating fingerprints)
+  fingerprint_params:
+    fingerprint_type: morgan
+    n_bits: 2048
+  
+  # Cache directory for generated embeddings
+  # Files will be named: {embedding_type}_{hash}.parquet
+  cache_dir: data/head_pretrain_cache
+  
+  # Batch processing for embedding generation
+  embedding_batch_size: 256
+  embedding_device: cuda

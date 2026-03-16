@@ -1,0 +1,24 @@
+# Stage 2: Head Pretraining - Model Configuration
+# Define the MLP head architecture for classification
+
+head_config:
+  # Input specification - determines input layer size
+  # Must match one of the embeddings generated in data config
+  embedding_type: fingerprint  # or chemberta-v3, molformer, etc.
+  
+  # Embedding dimensions (must match actual embedding sizes)
+  fingerprint_dim: 2048
+  chemberta_dim: 768
+  molformer_dim: 768
+  cddd_dim: 512
+  chemformer_dim: 512
+  
+  # MLP Head architecture
+  head:
+    num_layers: 2
+    use_layer_norm: true
+    hidden_dim: null  # null means use input_dim
+    dropout: 0.1
+  
+  # Output
+  num_classes: 2  # Binary classification

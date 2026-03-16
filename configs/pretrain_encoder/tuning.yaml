@@ -1,0 +1,46 @@
+# Hyperparameter Tuning Configuration
+# Shared across all stages
+
+tuning_config:
+  # Optuna study settings
+  trials: 20
+  direction: maximize
+  study_name: gnn_tuning
+  storage: null  # Set to sqlite:///path/to/study.db for persistence
+  n_jobs: 1
+  seed: 42
+  epochs_per_trial: 30
+  
+  # Search spaces
+  lr_min: 0.00001
+  lr_max: 0.01
+  hidden_dim_choices: [64, 128, 256]
+  depth_min: 2
+  depth_max: 5
+  dropout_min: 0.0
+  dropout_max: 0.3
+  optimizer_choices: [adam, sgd]
+  conv_type_choices: [GCN, GAT, GIN, GTConv]
+  pooling_choices: [TopK, SAG, GTPool]
+  batch_size_choices: [256]
+  false_neg_penalty_min: 0.5
+  false_neg_penalty_max: 5.0
+  
+  # TGT specific
+  tgt_gate_choices: [true, false]
+  tgt_bias_choices: [true, false]
+  tgt_pair_hidden_dim_choices: [32, 64]
+  
+  # Featurizer choices
+  node_featurizer_type_choices: [pos-cos, learned]
+  edge_featurizer_type_choices: [none]
+  
+  # GNN/Transformer tuning
+  gnn_heads_choices: [4, 8, 16]
+  pooling_transformer_heads_choices: [4, 8]
+  pooling_transformer_dim_feedforward_choices: [32, 64]
+  pooling_gt_ffn_expansion_choices: [2, 4, 8]
+  pooling_gt_concat_heads_choices: [true, false]
+  gt_pooling_aggregators_choices:
+    - [sum]
+    - [sum, mean, max]

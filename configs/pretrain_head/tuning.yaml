@@ -1,0 +1,22 @@
+# Hyperparameter Tuning Configuration for Head Pretraining
+
+tuning_config:
+  # Optuna study settings
+  trials: 20
+  direction: maximize
+  study_name: head_pretrain_tuning
+  storage: null
+  n_jobs: 1
+  seed: 42
+  epochs_per_trial: 30
+  
+  # Search spaces
+  lr_min: 0.00001
+  lr_max: 0.01
+  hidden_dim_choices: [64, 128, 256, 512]
+  dropout_min: 0.0
+  dropout_max: 0.5
+  optimizer_choices: [adam, sgd, adamw]
+  batch_size_choices: [256, 512]
+  false_neg_penalty_min: 0.5
+  false_neg_penalty_max: 5.0

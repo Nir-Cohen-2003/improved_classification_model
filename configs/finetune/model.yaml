@@ -1,0 +1,52 @@
+# Stage 3: Finetuning - Model Configuration
+# Combines encoder (from Stage 1) and head (from Stage 2 or new)
+
+model_config:
+  # Encoder architecture - MUST match the pretrain_encoder checkpoint being loaded
+  # These parameters must exactly match the Stage 1 config used to train the encoder
+  encoder_architecture:
+    conv_type: GTConv
+    node_featurizer_type: learned
+    edge_featurizer_type: none
+    hidden_dim: 64
+    depth: 2
+    pooling: GTPool
+    formula_length: 7
+    graph_type: undirected_tree
+    dropout: 0.1
+    
+    # Transformer-specific
+    gnn_heads: 8
+    gnn_dropout: 0.1
+    gnn_ffn_expansion: 2
+    gnn_concat_heads: false
+    
+    # GTConv-specific
+    gt_gate: true
+    gt_qkv_bias: false
+    gt_aggregators: ["sum"]
+    gt_pooling_aggregators: ["sum"]
+    
+    # Pooling-specific
+    pooling_transformer_heads: 8
+    pooling_transformer_dim_feedforward: 64
+    pooling_gt_ffn_expansion: 2
+    pooling_gt_concat_heads: true
+  
+  # Classification head (can be from Stage 2 or new)
+  head:
+    num_layers: 2
+    use_layer_norm: true
+    hidden_dim: null
+    dropout: 0.1
+  
+  # Output
+  num_classes: 2
+  
+  # Checkpoint sources (at least one should be provided)
+  # The system will load configs from these directories and validate compatibility
+  encoder_checkpoint_dir: null  # e.g., "logs/pretrain_encoder/version_0"
+  head_checkpoint_dir: null     # e.g., "logs/pretrain_head/version_0"
+  
+  # Loading behavior
+  freeze_encoder: false

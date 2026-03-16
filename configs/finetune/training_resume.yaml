@@ -1,0 +1,32 @@
+# Stage 3: Finetuning - Resume Training
+# Resume from a previous finetuning run
+
+training_config:
+  # Basic training (will be overridden by checkpoint)
+  epochs: 100
+  lr: 0.001
+  optimizer: adam
+  scheduler: null
+  batch_size: 256
+  early_stop_patience: 20
+  min_delta: 0.0
+  
+  # Classification-specific
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+  fbeta_beta: 4.0
+  
+  # Target annotation
+  train_annotation: all_classes
+  
+  # Focal loss
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+  
+  # Resume from checkpoint
+  load_mode: resume
+  # checkpoint_path: logs/finetune/version_0/best_model.ckpt
+  
+  # Output (will be same as original run)
+  output_dir: logs/finetune
