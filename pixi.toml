@@ -22,7 +22,7 @@ data = "python -m src.data.main"
 # =============================================================================
 
 [tasks.train-pretrain-encoder]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --stage pretrain"
+cmd = "python -m src.training.main --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --stage pretrain"
 env ={TOKENIZERS_PARALLELISM="false"}
 
 description = "Train Stage 1: Pretrain encoder using SSL and fingerprint prediction"
@@ -31,12 +31,12 @@ description = "Train Stage 1: Pretrain encoder using SSL and fingerprint predict
 args = [
   { "arg" = "checkpoint_path", "default" = "logs/pretrain_encoder/version_0/best_model.ckpt" },
 ]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --stage pretrain --checkpoint-path {{ checkpoint_path }} --load-mode resume"
+cmd = "python -m src.training.main --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --stage pretrain --checkpoint-path {{ checkpoint_path }} --load-mode resume"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Resume Stage 1 training from checkpoint"
 
 [tasks.tune-pretrain-encoder]
-cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --tuning-config configs/pretrain_encoder/tuning.yaml"
+cmd = "python -m src.training.hyperparam_tune --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --tuning-config configs/pretrain_encoder/tuning.yaml"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Hyperparameter tuning for Stage 1 encoder pretraining"
 
@@ -68,7 +68,7 @@ description = "Hyperparameter tuning for Stage 2 head pretraining"
 
 # Training from scratch (no pretrained components)
 [tasks.finetune-from-scratch]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --stage finetune"
+cmd = "python -m src.training.main --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --stage finetune"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Stage 3: Train full model from scratch (no pretraining)"
 
@@ -77,7 +77,7 @@ description = "Stage 3: Train full model from scratch (no pretraining)"
 args = [
   { "arg" = "encoder_dir", "default" = "logs/pretrain_encoder/version_0" },
 ]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --stage finetune --encoder-checkpoint-dir {{ encoder_dir }}"
+cmd = "python -m src.training.main --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --stage finetune --encoder-checkpoint-dir {{ encoder_dir }}"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Stage 3: Finetune using pretrained encoder + new head"
 
@@ -87,7 +87,7 @@ args = [
   { "arg" = "encoder_dir", "default" = "logs/pretrain_encoder/version_0" },
   { "arg" = "head_dir", "default" = "logs/pretrain_head/version_0" },
 ]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --stage finetune --encoder-checkpoint-dir {{ encoder_dir }} --head-checkpoint-dir {{ head_dir }}"
+cmd = "python -m src.training.main --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --stage finetune --encoder-checkpoint-dir {{ encoder_dir }} --head-checkpoint-dir {{ head_dir }}"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Stage 3: Finetune using both pretrained encoder and head"
 
@@ -96,7 +96,7 @@ description = "Stage 3: Finetune using both pretrained encoder and head"
 args = [
   { "arg" = "checkpoint_path", "default" = "logs/finetune/version_0/best_model.ckpt" },
 ]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --stage finetune --checkpoint-path {{ checkpoint_path }} --load-mode resume"
+cmd = "python -m src.training.main --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --stage finetune --checkpoint-path {{ checkpoint_path }} --load-mode resume"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Resume Stage 3 finetuning from checkpoint"
 

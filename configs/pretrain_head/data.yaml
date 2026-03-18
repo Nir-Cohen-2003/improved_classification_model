@@ -14,7 +14,7 @@
 #   - For custom labels: Set label_column to an existing column in source_file
 
 data_config:
-  # Source file for SMILES (CSV or parquet)
+  # Source file for SMILES (CSV or parquet) - REQUIRED, no default
   source_file: "data/smiles_library.parquet"
   smiles_column: "smiles"
   

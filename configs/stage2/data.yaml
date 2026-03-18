@@ -14,3 +14,6 @@ graph_type: undirected_tree
 ion_mode: P
 splitting_method: random
 splitting_seed: 42
+
+# Source data path (REQUIRED - no default, must be specified)
+spectral_library_path: data/processed_data/combined_library.parquet

@@ -336,8 +336,8 @@ class HeadPretrainDataConfig:
     2. What embeddings to generate
     3. Embeddings file caching (generated on-the-fly with hashing)
     """
-    # Source data - molecules with labels
-    source_file: Optional[str] = None  # Path to parquet/csv with SMILES and labels
+    # Source data - molecules with labels (REQUIRED, no default)
+    source_file: str  # Path to parquet/csv with SMILES and labels
     smiles_column: str = "smiles"
     label_column: str = "label"
     

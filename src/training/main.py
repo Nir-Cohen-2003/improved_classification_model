@@ -83,14 +83,6 @@ def main():
                     "Supports three-stage training: pretrain, head_pretrain, finetune"
     )
 
-    # Data paths - spectral_library now comes from data_config, not CLI
-    p.add_argument(
-        "--source-file",
-        dest="source_file",
-        type=Path,
-        default=None,
-        help="Path to SMILES file for Stage 2 head_pretrain (CSV or parquet)",
-    )
     p.add_argument(
         "--lmdb-dir",
         dest="lmdb_dir",
@@ -170,15 +162,8 @@ def main():
     
     # Stage 2 (head_pretrain) doesn't need spectral_library - uses source_file for SMILES
     if stage == "head_pretrain":
-        # source_file can come from CLI or data_config
-        if args.source_file is not None:
-            data_cfg.source_file = str(args.source_file)
-        
-        if data_cfg.source_file is None:
-            print("[error] Stage 2 (head_pretrain) requires --source-file or data_config.source_file")
-            print("[error] Provide a CSV or parquet file containing SMILES for embedding generation.")
-            raise SystemExit(2)
-        
+        # source_file is now a required field in the dataclass (no default)
+        # It must be specified in the data config file
         spectral_library = None
     else:
         # Stage 1 (pretrain) and Stage 3 (finetune) get spectral_library from data_config
