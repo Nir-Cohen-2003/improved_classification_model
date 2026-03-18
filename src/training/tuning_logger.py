@@ -8,7 +8,12 @@ import fcntl
 import os
 import tempfile
 from typing import Dict, Any, Optional
-from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig
+from ..configs.definitions import (
+    EncoderPretrainDataConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
+    TuningConfig,
+)
 
 
 class TuningStudyLogger:

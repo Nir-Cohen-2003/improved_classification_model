@@ -26,7 +26,11 @@ from lightning.pytorch.callbacks import (
 )
 from lightning.pytorch.loggers import CSVLogger
 
-from ..config import DataConfig, ModelConfig, TrainingConfig
+from ..configs.definitions import (
+    EncoderPretrainDataConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
+)
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..model.stage1_model import SpectralFingerprintRegressor

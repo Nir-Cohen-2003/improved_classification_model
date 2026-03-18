@@ -10,7 +10,9 @@ Three-Stage Architecture:
 3. Stage 3 (Finetune): Fine-tune full model (encoder + head) on spectra → classes
 
 Example usage:
-    from src.config import DataConfig, ModelConfig, TrainingConfig
+    from src.configs.definitions import (
+        EncoderPretrainDataConfig, PretrainEncoderConfig, PretrainEncoderTrainingConfig
+    )
     from src.training import run_training
     
     trainer, lit_module, datamodule = run_training(
@@ -21,17 +23,39 @@ Example usage:
 """
 
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Union, Any
 
 import lightning as pl
 
-from ..config import DataConfig, ModelConfig, TrainingConfig
+from ..configs.definitions import (
+    EncoderPretrainDataConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
+    HeadPretrainDataConfig,
+    PretrainHeadConfig,
+    PretrainHeadTrainingConfig,
+    FinetuneDataConfig,
+    FinetuneModelConfig,
+    FinetuneTrainingConfig,
+)
 
 
 def run_training(
-    data_cfg: DataConfig,
-    model_cfg: ModelConfig,
-    training_cfg: TrainingConfig,
+    data_cfg: Union[
+        EncoderPretrainDataConfig,
+        HeadPretrainDataConfig,
+        FinetuneDataConfig,
+    ],
+    model_cfg: Union[
+        PretrainEncoderConfig,
+        PretrainHeadConfig,
+        FinetuneModelConfig,
+    ],
+    training_cfg: Union[
+        PretrainEncoderTrainingConfig,
+        PretrainHeadTrainingConfig,
+        FinetuneTrainingConfig,
+    ],
     embedding_file: Optional[Path] = None,
     **kwargs
 ) -> Tuple[pl.Trainer, pl.LightningModule, pl.LightningDataModule]:
@@ -43,9 +67,9 @@ def run_training(
     configurations, datamodules, and checkpoints.
     
     Args:
-        data_cfg: Data configuration (includes spectral_library_path for Stage 1 & 3)
-        model_cfg: Model configuration  
-        training_cfg: Training configuration (stage determines routing)
+        data_cfg: Data configuration (stage-specific type)
+        model_cfg: Model configuration (stage-specific type)
+        training_cfg: Training configuration (stage-specific type)
         embedding_file: Path to embedding parquet (required for Stage 2)
         **kwargs: Additional arguments passed to stage trainers
     
@@ -60,11 +84,16 @@ def run_training(
     
     print(f"[orchestrator] Starting training stage: {stage}")
     print(f"[orchestrator] Data config: formula_length={data_cfg.formula_length}, graph_type={data_cfg.graph_type}")
-    print(f"[orchestrator] Model config: conv_type={model_cfg.conv_type}, hidden_dim={model_cfg.hidden_dim}")
+    
+    # Print model config fields that exist across all stages
+    if hasattr(model_cfg, 'conv_type'):
+        print(f"[orchestrator] Model config: conv_type={model_cfg.conv_type}, hidden_dim={model_cfg.hidden_dim}")
+    elif hasattr(model_cfg, 'encoder_architecture'):
+        print(f"[orchestrator] Model config: encoder_architecture provided")
+    
     print(f"[orchestrator] Training config: epochs={training_cfg.epochs}, batch_size={training_cfg.batch_size}, lr={training_cfg.lr}")
     
     if stage == "pretrain":
-        # spectral_library_path is now a required field in data_cfg
         from .stage1_pretrain.trainer import train_pretrain
         return train_pretrain(
             data_cfg=data_cfg,
@@ -91,7 +120,6 @@ def run_training(
         )
     
     elif stage == "finetune":
-        # spectral_library_path is now a required field in data_cfg
         from .stage3_finetune.trainer import train_finetune
         return train_finetune(
             data_cfg=data_cfg,
@@ -108,9 +136,9 @@ def run_training(
 
 # Convenience function for backward compatibility
 def train_from_configs(
-    data_cfg: DataConfig,
-    model_cfg: ModelConfig,
-    training_cfg: TrainingConfig,
+    data_cfg: Any,
+    model_cfg: Any,
+    training_cfg: Any,
     **kwargs
 ) -> Tuple[pl.Trainer, pl.LightningModule, pl.LightningDataModule]:
     """
@@ -118,8 +146,6 @@ def train_from_configs(
     
     Maintains compatibility with existing code that uses train_from_configs().
     Simply delegates to run_training().
-    
-    Note: spectral_library is now obtained from data_cfg.spectral_library_path
     """
     return run_training(
         data_cfg=data_cfg,

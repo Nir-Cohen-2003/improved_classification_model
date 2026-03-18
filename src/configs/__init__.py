@@ -44,11 +44,6 @@ from src.configs.definitions import (
     load_encoder_config_from_checkpoint,
     load_head_config_from_checkpoint,
     compute_config_hash,
-    
-    # Backward compatibility aliases
-    DataConfig,
-    ModelConfig,
-    TrainingConfig,
 )
 
 __all__ = [
@@ -79,9 +74,4 @@ __all__ = [
     "load_encoder_config_from_checkpoint",
     "load_head_config_from_checkpoint",
     "compute_config_hash",
-    
-    # Aliases
-    "DataConfig",
-    "ModelConfig",
-    "TrainingConfig",
 ]

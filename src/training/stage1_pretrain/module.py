@@ -7,7 +7,11 @@ import torch.nn as nn
 import lightning as L
 from typing import Optional
 
-from ...config import TrainingConfig, ModelConfig, DataConfig
+from ...configs.definitions import (
+    PretrainEncoderTrainingConfig,
+    PretrainEncoderConfig,
+    EncoderPretrainDataConfig,
+)
 from ...model.stage1_model import SpectralFingerprintRegressor
 from ...data.augmentation import SpectralAugmenter
 from .losses import BarlowTwinsLoss, NTXentLoss, CosineLoss, TanimotoLoss
@@ -23,9 +27,9 @@ class Stage1LitModule(L.LightningModule):
     
     def __init__(
         self,
-        model_config: ModelConfig,
-        training_config: TrainingConfig,
-        data_config: DataConfig,
+        model_config: PretrainEncoderConfig,
+        training_config: PretrainEncoderTrainingConfig,
+        data_config: EncoderPretrainDataConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         fingerprint_dim: int = 2048,

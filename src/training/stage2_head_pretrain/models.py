@@ -9,7 +9,7 @@ without requiring spectral data or the Stage 1 encoder.
 import torch
 import torch.nn as nn
 
-from ...config import ModelConfig
+from ...configs.definitions import PretrainHeadConfig
 from ...model.mlp_heads import create_mlp_head
 
 
@@ -24,14 +24,14 @@ class SimpleHeadClassifier(nn.Module):
     Args:
         input_dim: Dimension of input features (e.g., 768 for ChemBERTa, 2048 for fingerprints)
         output_dim: Number of output classes (2 for binary, N for multi-label)
-        config: ModelConfig containing head architecture parameters
+        config: PretrainHeadConfig containing head architecture parameters
     """
     
     def __init__(
         self,
         input_dim: int,
         output_dim: int,
-        config: ModelConfig
+        config: PretrainHeadConfig
     ):
         super().__init__()
         self.input_dim = input_dim
@@ -40,9 +40,9 @@ class SimpleHeadClassifier(nn.Module):
         self.classifier = create_mlp_head(
             input_dim=input_dim,
             output_dim=output_dim,
-            num_layers=config.head_num_layers,
-            dropout_rate=config.dropout,
-            use_layer_norm=config.head_use_layer_norm,
+            num_layers=config.head.num_layers,
+            dropout_rate=config.head.dropout,
+            use_layer_norm=config.head.use_layer_norm,
         )
     
     def forward(self, features: torch.Tensor) -> torch.Tensor:

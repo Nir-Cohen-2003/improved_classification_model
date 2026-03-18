@@ -14,7 +14,11 @@ from lightning.pytorch.callbacks import (
 )
 from lightning.pytorch.loggers import CSVLogger
 
-from ...config import DataConfig, ModelConfig, TrainingConfig
+from ...configs.definitions import (
+    EncoderPretrainDataConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
+)
 from ...data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ...model.stage1_model import SpectralFingerprintRegressor
 from ..callbacks import EpochMetricsLogger, FinalMetricsWriter
@@ -23,9 +27,9 @@ from .module import Stage1LitModule
 
 
 def train_pretrain(
-    data_cfg: DataConfig,
-    model_cfg: ModelConfig,
-    training_cfg: TrainingConfig,
+    data_cfg: EncoderPretrainDataConfig,
+    model_cfg: PretrainEncoderConfig,
+    training_cfg: PretrainEncoderTrainingConfig,
     lmdb_dir: str = "data/lmdb_splits",
 ) -> Tuple[pl.Trainer, Stage1LitModule, SpectralLightningDataModule]:
     """

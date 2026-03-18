@@ -14,7 +14,11 @@ from lightning.pytorch.callbacks import (
 )
 from lightning.pytorch.loggers import CSVLogger
 
-from ...config import DataConfig, ModelConfig, TrainingConfig
+from ...configs.definitions import (
+    FinetuneDataConfig,
+    FinetuneModelConfig,
+    FinetuneTrainingConfig,
+)
 from ...data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ...model.simple_gnn import SimpleGNNClassifier
 from ..callbacks import EpochMetricsLogger, FinalMetricsWriter
@@ -23,9 +27,9 @@ from .module import GNNLitModule
 
 
 def train_finetune(
-    data_cfg: DataConfig,
-    model_cfg: ModelConfig,
-    training_cfg: TrainingConfig,
+    data_cfg: FinetuneDataConfig,
+    model_cfg: FinetuneModelConfig,
+    training_cfg: FinetuneTrainingConfig,
     lmdb_dir: str = "data/lmdb_splits",
 ) -> Tuple[pl.Trainer, GNNLitModule, SpectralLightningDataModule]:
     """

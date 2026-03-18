@@ -10,7 +10,7 @@ import torch.nn as nn
 import torchmetrics as tm
 import lightning as pl
 
-from ...config import TrainingConfig
+from ...configs.definitions import FinetuneTrainingConfig
 from ...model.simple_gnn import SimpleGNNClassifier
 from ..base import FocalLoss
 
@@ -39,7 +39,7 @@ class GNNLitModule(pl.LightningModule):
     def __init__(
         self,
         model: SimpleGNNClassifier,
-        training_config: TrainingConfig,
+        training_config: FinetuneTrainingConfig,
         class_weight: torch.Tensor | None = None,
         batch_size: int = 32,
         target_classes: Optional[List[str]] = None,

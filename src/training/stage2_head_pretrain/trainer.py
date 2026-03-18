@@ -14,7 +14,11 @@ from lightning.pytorch.callbacks import (
 )
 from lightning.pytorch.loggers import CSVLogger
 
-from ...config import DataConfig, ModelConfig, TrainingConfig
+from ...configs.definitions import (
+    HeadPretrainDataConfig,
+    PretrainHeadConfig,
+    PretrainHeadTrainingConfig,
+)
 from ..callbacks import EpochMetricsLogger, FinalMetricsWriter
 from ..base import compute_class_weight_from_labels
 from .models import SimpleHeadClassifier
@@ -23,9 +27,9 @@ from .module import HeadPretrainLitModule
 
 
 def train_head_pretrain(
-    data_cfg: DataConfig,
-    model_cfg: ModelConfig,
-    training_cfg: TrainingConfig,
+    data_cfg: HeadPretrainDataConfig,
+    model_cfg: PretrainHeadConfig,
+    training_cfg: PretrainHeadTrainingConfig,
     **kwargs
 ) -> Tuple[pl.Trainer, HeadPretrainLitModule, EmbeddingDataModule]:
     """

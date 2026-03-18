@@ -6,7 +6,7 @@ import lightning as pl
 from typing import Literal, Dict, Any
 from dataclasses import asdict
 from lightning.pytorch.callbacks import ModelCheckpoint
-from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig, load_yaml_to_dataclass
+from ..configs.definitions import TuningConfig, load_yaml_to_dataclass
 from .trainer import compute_class_weight_from_meta, GNNLitModule, load_weights
 from .tuning_logger import TuningStudyLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
@@ -16,6 +16,8 @@ from ..model.simple_gnn import SimpleGNNClassifier
 
 def parse_args():
     p = argparse.ArgumentParser(description="Hyperparameter tuning (maximize val fbeta)")
+    p.add_argument("--stage", type=str, required=True, choices=["pretrain", "head_pretrain", "finetune"],
+                   help="Training stage (required). Determines which config classes to use.")
     p.add_argument("--lmdb-dir", dest="lmdb_dir", type=Path, required=True)
     p.add_argument("--data-config", type=Path, default=None)
     p.add_argument("--model-config", type=Path, default=None)
@@ -27,11 +29,11 @@ def parse_args():
     return p.parse_args()
 
 def build_objective(dm: SpectralLightningDataModule,
-                    base_data_cfg: DataConfig,
-                    base_model_cfg: ModelConfig,
-                    base_training_cfg: TrainingConfig,
-                    tuning_cfg: TuningConfig,
-                    study_logger: TuningStudyLogger,
+                    base_data_cfg: Any,
+                    base_model_cfg: Any,
+                    base_training_cfg: Any,
+                    tuning_cfg: Any,
+                    study_logger: Any,
                     checkpoint_path: Path | None = None,
                     load_mode: str | None = None):
 
@@ -282,12 +284,12 @@ def build_objective(dm: SpectralLightningDataModule,
 
 def run_test_evaluation(
     study: optuna.Study,
-    study_logger: TuningStudyLogger,
+    study_logger: Any,
     dm: SpectralLightningDataModule,
-    base_data_cfg: DataConfig,
-    base_model_cfg: ModelConfig,
-    base_training_cfg: TrainingConfig,
-    tuning_cfg: TuningConfig,
+    base_data_cfg: Any,
+    base_model_cfg: Any,
+    base_training_cfg: Any,
+    tuning_cfg: Any,
     checkpoint_path: Path | None,
 ) -> None:
     """Evaluate best model on test set and save results.
@@ -417,6 +419,32 @@ def run_test_evaluation(
 
 def main():
     args = parse_args()
+    stage = args.stage
+
+    # Import stage-specific config classes based on the stage
+    if stage == "finetune":
+        from ..configs.definitions import (
+            FinetuneDataConfig as DataConfig,
+            FinetuneModelConfig as ModelConfig,
+            FinetuneTrainingConfig as TrainingConfig,
+        )
+        print(f"[config] Using Stage 3 (finetune) config classes for tuning")
+    elif stage == "head_pretrain":
+        from ..configs.definitions import (
+            HeadPretrainDataConfig as DataConfig,
+            PretrainHeadConfig as ModelConfig,
+            PretrainHeadTrainingConfig as TrainingConfig,
+        )
+        print(f"[config] Using Stage 2 (head_pretrain) config classes for tuning")
+    elif stage == "pretrain":
+        from ..configs.definitions import (
+            EncoderPretrainDataConfig as DataConfig,
+            PretrainEncoderConfig as ModelConfig,
+            PretrainEncoderTrainingConfig as TrainingConfig,
+        )
+        print(f"[config] Using Stage 1 (pretrain) config classes for tuning")
+    else:
+        raise ValueError(f"Unknown stage: {stage}. Must be one of: pretrain, head_pretrain, finetune")
 
     data_cfg = load_yaml_to_dataclass(args.data_config, DataConfig)
     model_cfg = load_yaml_to_dataclass(args.model_config, ModelConfig)

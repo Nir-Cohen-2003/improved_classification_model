@@ -24,7 +24,7 @@ import polars as pl
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
-from ...config import DataConfig, TrainingConfig
+from ...configs.definitions import HeadPretrainDataConfig, PretrainHeadTrainingConfig
 from ...data.mol_annotation import (
     EMBEDDING_MODELS,
     FLAT_CLASSES,
@@ -59,8 +59,8 @@ class EmbeddingDataModule(ptl.LightningDataModule):
 
     def __init__(
         self,
-        data_config: DataConfig,
-        training_config: TrainingConfig,
+        data_config: HeadPretrainDataConfig,
+        training_config: PretrainHeadTrainingConfig,
         cache_dir: Optional[str] = None,
         force_rebuild: bool = False,
         num_workers: int = 4,
@@ -546,8 +546,8 @@ class EmbeddingDataModule(ptl.LightningDataModule):
     @classmethod
     def get_metadata(
         cls,
-        data_config: DataConfig,
-        training_config: TrainingConfig,
+        data_config: HeadPretrainDataConfig,
+        training_config: PretrainHeadTrainingConfig,
         cache_dir: Optional[str] = None,
         force_rebuild: bool = False,
     ) -> dict:

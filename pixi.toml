@@ -36,7 +36,7 @@ env ={TOKENIZERS_PARALLELISM="false"}
 description = "Resume Stage 1 training from checkpoint"
 
 [tasks.tune-pretrain-encoder]
-cmd = "python -m src.training.hyperparam_tune --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --tuning-config configs/pretrain_encoder/tuning.yaml"
+cmd = "python -m src.training.hyperparam_tune --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --tuning-config configs/pretrain_encoder/tuning.yaml"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Hyperparameter tuning for Stage 1 encoder pretraining"
 
@@ -58,7 +58,7 @@ env ={TOKENIZERS_PARALLELISM="false"}
 description = "Resume Stage 2 training from checkpoint"
 
 [tasks.tune-pretrain-head]
-cmd = "python -m src.training.hyperparam_tune --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --tuning-config configs/pretrain_head/tuning.yaml"
+cmd = "python -m src.training.hyperparam_tune --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --tuning-config configs/pretrain_head/tuning.yaml --lmdb-dir data/lmdb_splits"
 env ={TOKENIZERS_PARALLELISM="false"}
 description = "Hyperparameter tuning for Stage 2 head pretraining"
 

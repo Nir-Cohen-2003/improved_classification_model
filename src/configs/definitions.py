@@ -216,17 +216,22 @@ class EncoderPretrainDataConfig:
     splitting_method: Literal["random", "mces"] = "random"
     splitting_seed: int = 42
     
-    # Source data - REQUIRED, no default
-    spectral_library_path: str
-    
+    # Source data - REQUIRED, no default (checked in __post_init__)
+    spectral_library_path: Optional[str] = None
+
     def __post_init__(self):
+        if self.spectral_library_path is None:
+            raise ValueError(
+                f"spectral_library_path is required for EncoderPretrainDataConfig but was not provided. "
+                f"Please specify the path to your spectral library in the data config file."
+            )
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
-        
+
         if self.fingerprint_bits is not None:
             if self.fingerprint_params is None:
                 self.fingerprint_params = _build_fingerprint_params({"n_bits": self.fingerprint_bits})
-    
+
     def get_cache_key(self) -> str:
         """Generate cache key for LMDB directory naming."""
         config_dict = {
@@ -491,18 +496,23 @@ class FinetuneDataConfig:
     ion_mode: Literal["P", "N"] = "P"
     splitting_method: Literal["random", "mces"] = "random"
     splitting_seed: int = 42
-    
-    # Source data - REQUIRED, no default
-    spectral_library_path: str
-    
+
+    # Source data - REQUIRED, no default (checked in __post_init__)
+    spectral_library_path: Optional[str] = None
+
     def __post_init__(self):
+        if self.spectral_library_path is None:
+            raise ValueError(
+                f"spectral_library_path is required for FinetuneDataConfig but was not provided. "
+                f"Please specify the path to your spectral library in the data config file."
+            )
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
-        
+
         if self.fingerprint_bits is not None:
             if self.fingerprint_params is None:
                 self.fingerprint_params = _build_fingerprint_params({"n_bits": self.fingerprint_bits})
-    
+
     def get_cache_key(self) -> str:
         """Generate cache key for LMDB directory naming."""
         config_dict = {
@@ -729,13 +739,3 @@ def load_head_config_from_checkpoint(checkpoint_dir: str) -> PretrainHeadConfig:
         )
     
     return load_yaml_to_dataclass(config_path, PretrainHeadConfig)
-
-
-# =============================================================================
-# Backward Compatibility Aliases (for transition)
-# =============================================================================
-
-# These will be removed in future versions
-DataConfig = EncoderPretrainDataConfig
-ModelConfig = PretrainEncoderConfig
-TrainingConfig = PretrainEncoderTrainingConfig

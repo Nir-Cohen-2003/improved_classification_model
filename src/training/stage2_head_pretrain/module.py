@@ -10,7 +10,7 @@ import torch.nn as nn
 import torchmetrics as tm
 import lightning as pl
 
-from ...config import TrainingConfig
+from ...configs.definitions import PretrainHeadTrainingConfig
 from .models import SimpleHeadClassifier
 from ..base import FocalLoss
 
@@ -35,7 +35,7 @@ class HeadPretrainLitModule(pl.LightningModule):
     def __init__(
         self,
         model: SimpleHeadClassifier,
-        training_config: TrainingConfig,
+        training_config: PretrainHeadTrainingConfig,
         class_weight: torch.Tensor | None = None,
         is_multilabel: bool = False,
         flat_classes: Optional[List[str]] = None,
