@@ -1,31 +1,55 @@
 # Stage 2: Head Pretraining - Data Configuration
-# Handles source SMILES file and embeddings generation with caching
+# 
+# Stage 2 trains a classifier head on molecular embeddings generated from SMILES.
+# Unlike Stages 1 & 3 which use spectral data, Stage 2 can train on ANY molecule
+# with a SMILES string, enabling much larger training datasets.
+#
+# Required:
+#   - source_file: Path to CSV/parquet file containing SMILES
+#   - smiles_column: Column name containing SMILES strings (default: "smiles")
+#
+# Labels:
+#   - For class prediction: Set train_annotation to "class_{name}" or "all_classes"
+#     Labels are automatically generated using SMARTS patterns from mol_annotation.py
+#   - For custom labels: Set label_column to an existing column in source_file
 
 data_config:
-  # Source data - molecules with labels
-  source_file: data/processed_data/head_training_data.parquet
-  smiles_column: smiles
-  label_column: label
+  # Source file for SMILES (CSV or parquet)
+  source_file: "data/smiles_library.parquet"
+  smiles_column: "smiles"
   
-  # Train/val split
-  splitting_method: random
-  splitting_seed: 42
+  # Label configuration
+  # If using class annotations from SMARTS, leave label_column as null
+  # Labels will be generated from SMARTS patterns based on train_annotation
+  label_column: null
+  
+  # Train/val/test split ratios
   train_ratio: 0.8
+  val_ratio: 0.1
+  # test_ratio is implicit: 1.0 - train_ratio - val_ratio
   
-  # Embeddings to generate (cached on first run)
-  embeddings_to_generate:
-    - fingerprint
-    - chemberta-v3
+  # Embeddings to generate (for training data)
+  # These embeddings will be computed and cached
+  annotations_to_generate:
+    - fingerprint        # Morgan fingerprints
+    - chemberta-v3       # ChemBERTa v3 embeddings (384-dim)
+    # - chemberta-v1      # ChemBERTa v1 embeddings (768-dim)
+    # - cddd              # CDDD embeddings (512-dim)
+    # - all_classes       # Multi-label drug class classification
   
-  # Fingerprint parameters (if generating fingerprints)
+  # Fingerprint parameters (used if 'fingerprint' in annotations_to_generate)
   fingerprint_params:
     fingerprint_type: morgan
     n_bits: 2048
+    radius: 2
   
-  # Cache directory for generated embeddings
-  # Files will be named: {embedding_type}_{hash}.parquet
-  cache_dir: data/head_pretrain_cache
-  
-  # Batch processing for embedding generation
+  # Embedding generation settings
   embedding_batch_size: 256
   embedding_device: cuda
+  
+  # Cache directory for generated embeddings
+  # Embeddings are cached by hash of config, so rebuild only happens when config changes
+  embedding_cache_dir: "data/embedding_cache"
+  
+  # Random seed for reproducible splits
+  splitting_seed: 42

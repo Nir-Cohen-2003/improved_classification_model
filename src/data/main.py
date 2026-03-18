@@ -2,16 +2,17 @@ from pathlib import Path
 from ..config import DataConfig, ModelConfig, TrainingConfig
 from .lightning_spectral_datamodule import SpectralLightningDataModule
 
+
 def main():
     spectral_path = "/home/analytit_admin/dev/tidy_amphetamines/data/raw_data/NIST_hr_msms.parquet"
     lmdb_dir = "/home/analytit_admin/dev/tidy_amphetamines/data/lmdb_splits"
 
-    data_config = DataConfig()
+    data_config = DataConfig(spectral_library_path=spectral_path)
     model_config = ModelConfig()
     training_config = TrainingConfig(batch_size=64)
 
     dm = SpectralLightningDataModule(
-        spectral_library_path=spectral_path,
+        spectral_library_path=data_config.spectral_library_path,
         data_config=data_config,
         training_config=training_config,
         test_fraction=0.2,

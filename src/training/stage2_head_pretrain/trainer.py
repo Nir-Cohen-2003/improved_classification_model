@@ -3,7 +3,7 @@ Trainer for Stage 2: Head Pretrain
 """
 
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple
 
 import torch
 import lightning as pl
@@ -26,11 +26,10 @@ def train_head_pretrain(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
-    embedding_file: Optional[Path] = None,
     **kwargs
 ) -> Tuple[pl.Trainer, HeadPretrainLitModule, EmbeddingDataModule]:
     """
-    Stage 2: Train classification head on external molecular embeddings.
+    Stage 2: Train classification head on molecular embeddings.
     
     Unlike Stage 1 and 3, this does NOT use spectral data or the Stage 1 model.
     Instead, it uses precomputed embeddings from external models (ChemBERTa, 
@@ -43,10 +42,9 @@ def train_head_pretrain(
     3. Finetune: Fine-tune full model on spectral → classes (Stage 3)
     
     Args:
-        data_cfg: Data configuration (minimal - not used for spectral processing)
+        data_cfg: Data configuration (source_file is required for Stage 2)
         model_cfg: Model configuration (only head_num_layers, dropout, etc. used)
         training_cfg: Training configuration with head_pretrain_* parameters
-        embedding_file: Path to parquet file with embeddings and labels
         **kwargs: Additional arguments passed to EmbeddingDataModule
         
     Returns:
@@ -58,14 +56,21 @@ def train_head_pretrain(
             f"but expected stage='head_pretrain'"
         )
     
+    if not data_cfg.source_file:
+        raise ValueError(
+            f"Stage 2 (head_pretrain) requires data_config.source_file. "
+            f"Provide a CSV or parquet file containing SMILES."
+        )
+    
     # 1. Setup embedding datamodule
-    # No spectral_library needed - embeddings are standalone
+    # Embeddings are generated from SMILES file and cached
     dm = EmbeddingDataModule(
         data_config=data_cfg,
         training_config=training_cfg,
-        embedding_file=embedding_file or training_cfg.head_pretrain_embedding_file,
-        batch_size=training_cfg.head_pretrain_batch_size,
-        **kwargs
+        cache_dir=kwargs.get("cache_dir"),
+        force_rebuild=kwargs.get("force_rebuild", False),
+        num_workers=kwargs.get("num_workers", 4),
+        seed=kwargs.get("seed", 42),
     )
     dm.prepare_data()
     dm.setup()
@@ -125,7 +130,8 @@ def train_head_pretrain(
         with open(configs_path, "w") as fh:
             yaml.dump(cfg_payload, fh, sort_keys=False)
     
-    monitor_metric = f"val/{training_cfg.fbeta_beta:.1f}"
+    fbeta_metric_name = f"val/fbeta_{training_cfg.fbeta_beta:.1f}"
+    monitor_metric = f"val/{fbeta_metric_name}"
     monitor_mode = "max"
     
     callbacks = [

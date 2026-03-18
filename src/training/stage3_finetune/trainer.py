@@ -26,7 +26,6 @@ def train_finetune(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
-    spectral_library: Path,
     lmdb_dir: str = "data/lmdb_splits",
 ) -> Tuple[pl.Trainer, GNNLitModule, SpectralLightningDataModule]:
     """
@@ -39,10 +38,9 @@ def train_finetune(
     3. Finetune: Fine-tune complete model (Stage 3) <- This function
     
     Args:
-        data_cfg: Data configuration
+        data_cfg: Data configuration (includes spectral_library_path)
         model_cfg: Model configuration
         training_cfg: Training configuration (stage must be "finetune")
-        spectral_library: Path to spectral library parquet file
         lmdb_dir: Directory for LMDB cache
         
     Returns:
@@ -60,17 +58,17 @@ def train_finetune(
     
     # Extract metadata
     meta_info = SpectralLightningDataModule.get_metadata(
-        spectral_library_path=spectral_library,
+        spectral_library_path=data_cfg.spectral_library_path,
         data_config=data_cfg,
         training_config=training_cfg,
         lmdb_dir=lmdb_dir,
     )
-    
+
     # Featurizer meta -> model
     meta = meta_info["featurizer_meta"]
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
-    
+
     # Determine output dimension
     if training_cfg.train_annotation == "all_classes":
         from ...data.mol_annotation import FLAT_CLASSES
@@ -79,10 +77,10 @@ def train_finetune(
         model_cfg.head_output_dim = 2
     else:
         model_cfg.head_output_dim = 2
-    
+
     # 1. Setup datamodule
     dm = SpectralLightningDataModule(
-        spectral_library_path=spectral_library,
+        spectral_library_path=data_cfg.spectral_library_path,
         data_config=data_cfg,
         training_config=training_cfg,
         batch_size=training_cfg.batch_size,

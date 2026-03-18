@@ -12,7 +12,7 @@ cuda = "12.8"
 
 [tasks]
 test_drug_classes = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet"
-check = "pyrefly check ./src"
+check = "PYTHONPATH=./src pyrefly check ./src"
 test-graphs = "PYTHONPATH=. python tests/test_graph_correctness.py"
 # file = "python "
 data = "python -m src.data.main"
@@ -25,7 +25,7 @@ data = "python -m src.data.main"
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --stage pretrain"
 env ={TOKENIZERS_PARALLELISM="false"}
 
-desc = "Train Stage 1: Pretrain encoder using SSL and fingerprint prediction"
+description = "Train Stage 1: Pretrain encoder using SSL and fingerprint prediction"
 
 [tasks.resume-pretrain-encoder]
 args = [
@@ -33,12 +33,12 @@ args = [
 ]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --stage pretrain --checkpoint-path {{ checkpoint_path }} --load-mode resume"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Resume Stage 1 training from checkpoint"
+description = "Resume Stage 1 training from checkpoint"
 
 [tasks.tune-pretrain-encoder]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --tuning-config configs/pretrain_encoder/tuning.yaml"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Hyperparameter tuning for Stage 1 encoder pretraining"
+description = "Hyperparameter tuning for Stage 1 encoder pretraining"
 
 # =============================================================================
 # Stage 2: Head Pretraining
@@ -47,7 +47,7 @@ desc = "Hyperparameter tuning for Stage 1 encoder pretraining"
 [tasks.train-pretrain-head]
 cmd = "python -m src.training.main --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --stage head_pretrain"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Train Stage 2: Pretrain classification head on molecular embeddings"
+description = "Train Stage 2: Pretrain classification head on molecular embeddings (generated from SMILES)"
 
 [tasks.resume-pretrain-head]
 args = [
@@ -55,12 +55,12 @@ args = [
 ]
 cmd = "python -m src.training.main --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --stage head_pretrain --checkpoint-path {{ checkpoint_path }} --load-mode resume"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Resume Stage 2 training from checkpoint"
+description = "Resume Stage 2 training from checkpoint"
 
 [tasks.tune-pretrain-head]
 cmd = "python -m src.training.hyperparam_tune --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --tuning-config configs/pretrain_head/tuning.yaml"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Hyperparameter tuning for Stage 2 head pretraining"
+description = "Hyperparameter tuning for Stage 2 head pretraining"
 
 # =============================================================================
 # Stage 3: Finetuning
@@ -70,7 +70,7 @@ desc = "Hyperparameter tuning for Stage 2 head pretraining"
 [tasks.finetune-from-scratch]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --stage finetune"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Stage 3: Train full model from scratch (no pretraining)"
+description = "Stage 3: Train full model from scratch (no pretraining)"
 
 # Training with pretrained encoder only
 [tasks.finetune-from-encoder]
@@ -79,7 +79,7 @@ args = [
 ]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --stage finetune --encoder-checkpoint-dir {{ encoder_dir }}"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Stage 3: Finetune using pretrained encoder + new head"
+description = "Stage 3: Finetune using pretrained encoder + new head"
 
 # Training with both pretrained encoder and head
 [tasks.finetune-from-both]
@@ -89,7 +89,7 @@ args = [
 ]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --stage finetune --encoder-checkpoint-dir {{ encoder_dir }} --head-checkpoint-dir {{ head_dir }}"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Stage 3: Finetune using both pretrained encoder and head"
+description = "Stage 3: Finetune using both pretrained encoder and head"
 
 # Resume finetuning
 [tasks.finetune-resume]
@@ -98,7 +98,7 @@ args = [
 ]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --stage finetune --checkpoint-path {{ checkpoint_path }} --load-mode resume"
 env ={TOKENIZERS_PARALLELISM="false"}
-desc = "Resume Stage 3 finetuning from checkpoint"
+description = "Resume Stage 3 finetuning from checkpoint"
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]

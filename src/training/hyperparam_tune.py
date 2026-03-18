@@ -16,7 +16,6 @@ from ..model.simple_gnn import SimpleGNNClassifier
 
 def parse_args():
     p = argparse.ArgumentParser(description="Hyperparameter tuning (maximize val fbeta)")
-    p.add_argument("--spectral-library", dest="spectral_library", type=Path, required=True)
     p.add_argument("--lmdb-dir", dest="lmdb_dir", type=Path, required=True)
     p.add_argument("--data-config", type=Path, default=None)
     p.add_argument("--model-config", type=Path, default=None)
@@ -438,7 +437,7 @@ def main():
 
     # Build datamodule once
     dm = SpectralLightningDataModule(
-        spectral_library_path=args.spectral_library,
+        spectral_library_path=data_cfg.spectral_library_path,
         data_config=data_cfg,
         training_config=training_cfg,
         batch_size=training_cfg.batch_size,

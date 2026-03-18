@@ -1,20 +1,57 @@
 # Stage 2: Head Pretraining - Training Configuration
 # Pretrain the classification head on molecular embeddings
+#
+# Stage 2 trains a classifier head to predict drug classes from molecular
+# embeddings (fingerprints, ChemBERTa, etc.). This can be done on millions
+# of molecules, not just those with mass spectra.
 
 training_config:
-  # Basic training
+  # Stage selection (must be "head_pretrain")
+  stage: head_pretrain
+  
+  # Basic training parameters
   epochs: 100
   lr: 0.001
   optimizer: adam
   scheduler: null
-  batch_size: 256
-  early_stop_patience: 10
+  
+  # Batch size - can be larger than spectral data since we're using
+  # simple tensors instead of graphs
+  batch_size: 512
+  
+  # Early stopping
+  early_stop_patience: 15
   min_delta: 0.0
+  
+  # Embedding type to use for training
+  # Must match one of the embeddings in data_config.annotations_to_generate
+  # Options: "fingerprint", "chemberta-v1", "chemberta-v2", "chemberta-v3", "cddd", "chemformer"
+  head_pretrain_feature_type: fingerprint
+  
+  # Learning rate and epochs for Stage 2
+  head_pretrain_epochs: 100
+  head_pretrain_lr: 0.001
+  head_pretrain_batch_size: 512
+  head_pretrain_optimizer: adam
+  
+  # Target annotation - what to predict
+  # Options:
+  #   - "all_classes": Multi-label drug classification (27 classes)
+  #   - "class_amphetamine": Binary classification for amphetamines
+  #   - "class_cathinone": Binary classification for cathinones
+  #   - etc. (see FLAT_CLASSES in src/data/mol_annotation.py)
+  train_annotation: all_classes
+  
+  # For multi-label classification, which classes to include
+  # Set to null for all classes
+  target_classes: null
   
   # Classification-specific
   false_negative_penalty_factor: 1.5
   positive_threshold: 0.5
-  fbeta_beta: 1.0  # F1 score
+  
+  # F-beta score metric (F3 emphasizes recall)
+  fbeta_beta: 3.0
   
   # Focal loss for hard example mining
   use_focal_loss: false
@@ -22,8 +59,5 @@ training_config:
   focal_gamma: 2.0
   
   # Checkpoint handling
-  checkpoint_path: null  # Set to resume from checkpoint
-  load_mode: from_scratch  # or "resume"
-  
-  # Output
-  output_dir: logs/pretrain_head
+  checkpoint_path: null
+  load_mode: from_scratch

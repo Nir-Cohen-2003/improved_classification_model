@@ -923,7 +923,6 @@ def train_from_configs(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
-    spectral_library: Path,
     lmdb_dir: str = "data/lmdb_splits",
 ) -> Tuple[pl.Trainer, pl.LightningModule, SpectralLightningDataModule]:
     """
@@ -944,7 +943,7 @@ def train_from_configs(
 
     # Extract metadata using the new method without doing full setup yet
     meta_info = SpectralLightningDataModule.get_metadata(
-        spectral_library_path=spectral_library,
+        spectral_library_path=data_cfg.spectral_library_path,
         data_config=data_cfg,
         training_config=training_cfg,
         lmdb_dir=lmdb_dir,
@@ -1211,7 +1210,7 @@ def train_from_configs(
         )
 
     dm = SpectralLightningDataModule(
-        spectral_library_path=spectral_library,
+        spectral_library_path=data_cfg.spectral_library_path,
         data_config=data_cfg,
         training_config=training_cfg,
         batch_size=training_cfg.batch_size,

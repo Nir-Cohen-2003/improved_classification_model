@@ -1,24 +1,29 @@
 # Stage 2: Head Pretraining - Model Configuration
-# Define the MLP head architecture for classification
+#
+# Stage 2 trains a simple MLP classifier head on molecular embeddings.
+# The MLP takes embeddings (fingerprint, ChemBERTa, etc.) as input
+# and outputs class predictions.
 
-head_config:
-  # Input specification - determines input layer size
-  # Must match one of the embeddings generated in data config
-  embedding_type: fingerprint  # or chemberta-v3, molformer, etc.
+model_config:
+  # Head architecture (MLP)
+  # Input dimension is automatically determined by the embedding type
+  # (from data_config.annotations_to_generate)
+  head_num_layers: 3         # Number of MLP layers in classifier head
+  head_use_layer_norm: true  # Use LayerNorm between layers
+  dropout: 0.3               # Dropout rate in MLP
   
-  # Embedding dimensions (must match actual embedding sizes)
-  fingerprint_dim: 2048
-  chemberta_dim: 768
-  molformer_dim: 768
-  cddd_dim: 512
-  chemformer_dim: 512
-  
-  # MLP Head architecture
-  head:
-    num_layers: 2
-    use_layer_norm: true
-    hidden_dim: null  # null means use input_dim
-    dropout: 0.1
-  
-  # Output
-  num_classes: 2  # Binary classification
+  # The following GNN parameters are NOT used in Stage 2
+  # (Stage 2 uses simple MLP, no GNN encoder)
+  # These are kept for config file compatibility
+  conv_type: GCN
+  hidden_dim: 256
+  depth: 3
+  pooling: TopK
+  formula_length: 7
+  graph_type: undirected_tree
+  node_featurizer_type: pos-cos
+  edge_featurizer_type: none
+  gnn_heads: 4
+  gnn_dropout: null
+  gnn_ffn_expansion: 4
+  gnn_concat_heads: false

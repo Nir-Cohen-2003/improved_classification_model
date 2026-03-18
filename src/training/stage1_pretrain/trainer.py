@@ -26,7 +26,6 @@ def train_pretrain(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
-    spectral_library: Path,
     lmdb_dir: str = "data/lmdb_splits",
 ) -> Tuple[pl.Trainer, Stage1LitModule, SpectralLightningDataModule]:
     """
@@ -38,10 +37,9 @@ def train_pretrain(
     3. Finetune: Fine-tune full model on classification task (Stage 3)
     
     Args:
-        data_cfg: Data configuration
+        data_cfg: Data configuration (includes spectral_library_path)
         model_cfg: Model configuration
         training_cfg: Training configuration (stage must be "pretrain")
-        spectral_library: Path to spectral library parquet file
         lmdb_dir: Directory for LMDB cache
         
     Returns:
@@ -66,7 +64,7 @@ def train_pretrain(
     
     # Extract metadata using the new method without doing full setup yet
     meta_info = SpectralLightningDataModule.get_metadata(
-        spectral_library_path=spectral_library,
+        spectral_library_path=data_cfg.spectral_library_path,
         data_config=data_cfg,
         training_config=training_cfg,
         lmdb_dir=lmdb_dir,
@@ -200,7 +198,7 @@ def train_pretrain(
     
     # Setup datamodule
     dm = SpectralLightningDataModule(
-        spectral_library_path=spectral_library,
+        spectral_library_path=data_cfg.spectral_library_path,
         data_config=data_cfg,
         training_config=training_cfg,
         batch_size=training_cfg.batch_size,

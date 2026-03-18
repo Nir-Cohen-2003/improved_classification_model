@@ -83,20 +83,13 @@ def main():
                     "Supports three-stage training: pretrain, head_pretrain, finetune"
     )
 
-    # Data paths - spectral_library is optional for Stage 2 (head_pretrain)
+    # Data paths - spectral_library now comes from data_config, not CLI
     p.add_argument(
-        "--spectral-library",
-        dest="spectral_library",
+        "--source-file",
+        dest="source_file",
         type=Path,
         default=None,
-        help="Path to spectral library parquet file (required for Stage 1 & 3)",
-    )
-    p.add_argument(
-        "--embedding-file",
-        dest="embedding_file",
-        type=Path,
-        default=None,
-        help="Path to embedding parquet file (required for Stage 2 head_pretrain)",
+        help="Path to SMILES file for Stage 2 head_pretrain (CSV or parquet)",
     )
     p.add_argument(
         "--lmdb-dir",
@@ -175,22 +168,22 @@ def main():
     # Validate based on stage
     stage = training_cfg.stage
     
-    # Stage 2 (head_pretrain) doesn't need spectral_library
+    # Stage 2 (head_pretrain) doesn't need spectral_library - uses source_file for SMILES
     if stage == "head_pretrain":
-        if args.embedding_file is None and training_cfg.head_pretrain_embedding_file is None:
-            print("[error] Stage 2 (head_pretrain) requires --embedding-file or head_pretrain_embedding_file in config")
+        # source_file can come from CLI or data_config
+        if args.source_file is not None:
+            data_cfg.source_file = str(args.source_file)
+        
+        if data_cfg.source_file is None:
+            print("[error] Stage 2 (head_pretrain) requires --source-file or data_config.source_file")
+            print("[error] Provide a CSV or parquet file containing SMILES for embedding generation.")
             raise SystemExit(2)
-        if args.embedding_file is not None:
-            embedding_file = args.embedding_file
-        else:
-            embedding_file = Path(training_cfg.head_pretrain_embedding_file)
+        
         spectral_library = None
     else:
-        # Stage 1 (pretrain) and Stage 3 (finetune) need spectral_library
-        if args.spectral_library is None:
-            print(f"[error] Stage '{stage}' requires --spectral-library")
-            raise SystemExit(2)
-        spectral_library = args.spectral_library
+        # Stage 1 (pretrain) and Stage 3 (finetune) get spectral_library from data_config
+        # It is now a required field in the dataclass (no default), so it must be present
+        spectral_library = Path(data_cfg.spectral_library_path)
         embedding_file = None
     
     if args.generate_data_only:
@@ -212,7 +205,7 @@ def main():
         print("[run] Starting data generation only.")
         from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
         dm = SpectralLightningDataModule(
-            spectral_library_path=args.spectral_library,
+            spectral_library_path=data_cfg.spectral_library_path,
             data_config=data_cfg,
             training_config=training_cfg,
             lmdb_dir=str(args.lmdb_dir),
@@ -228,8 +221,6 @@ def main():
     print("  training_config:", asdict(training_cfg))
     if spectral_library:
         print("  spectral_library:", str(spectral_library))
-    if embedding_file:
-        print("  embedding_file:", str(embedding_file))
     print("  lmdb_dir:", str(args.lmdb_dir))
 
     # Call the training entrypoint. This will:
@@ -242,7 +233,6 @@ def main():
         model_cfg=model_cfg,
         training_cfg=training_cfg,
         spectral_library=spectral_library,
-        embedding_file=embedding_file,
         lmdb_dir=str(args.lmdb_dir),
     )
 

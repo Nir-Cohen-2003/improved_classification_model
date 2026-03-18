@@ -101,6 +101,19 @@ class DataConfig:
     splitting_method: Literal["random", "mces"] = "random"
     splitting_seed: int = 42
 
+    # Stage 2 (Head Pretrain) - SMILES-based embedding generation
+    # Source file for SMILES (CSV or parquet)
+    source_file: Optional[str] = None
+    smiles_column: str = "smiles"
+    # Label column in source file (for class annotations like 'class_amphetamine')
+    # Can also be 'all_classes' for multi-label from SMARTS patterns
+    label_column: Optional[str] = None
+    # Cache directory for generated embeddings
+    embedding_cache_dir: str = "data/embedding_cache"
+    # Train/val/test split ratios for Stage 2
+    train_ratio: float = 0.8
+    val_ratio: float = 0.1
+
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
@@ -254,26 +267,10 @@ class TrainingConfig:
     head_pretrain_batch_size: int = 256
     head_pretrain_optimizer: str = "adam"
 
-    # Feature source configuration
-    head_pretrain_feature_source: Literal[
-        "embedding_file",      # Load precomputed embeddings from parquet file
-        "annotation_file"      # Load from spectral library annotations
-    ] = "embedding_file"
-
-    # Feature type - determines which embedding column to use
-    head_pretrain_feature_type: Literal[
-        "fingerprint",
-        "chemberta-v1",
-        "chemberta-v2",
-        "chemberta-v3",
-        "molformer",
-        "cddd",
-        "chemformer"
-    ] = "fingerprint"
-
-    # Path to embedding parquet file (when source is "embedding_file")
-    # Must contain: molecule_id, smiles, embedding (as list column or individual columns)
-    head_pretrain_embedding_file: Optional[str] = None
+    # Feature type - which embedding to use for training
+    # Must match one of the embeddings in data_config.annotations_to_generate
+    # Options: "fingerprint", "chemberta-v1", "chemberta-v2", "chemberta-v3", "cddd", "chemformer"
+    head_pretrain_feature_type: str = "fingerprint"
 
     # Checkpoint paths for Stage 3 (finetune)
     # Both are optional - can use either or both
@@ -309,31 +306,8 @@ class TrainingConfig:
             )
 
         # Stage 2 (Head Pretrain) validation
-        if self.stage == "head_pretrain":
-            # Must specify feature source
-            if self.head_pretrain_feature_source == "embedding_file":
-                if not self.head_pretrain_embedding_file:
-                    raise ValueError(
-                        f"head_pretrain with embedding_file requires head_pretrain_embedding_file path. "
-                        f"Current config: head_pretrain_embedding_file={self.head_pretrain_embedding_file}"
-                    )
-                # Validate embedding file exists
-                from pathlib import Path
-                if not Path(self.head_pretrain_embedding_file).exists():
-                    raise ValueError(
-                        f"Embedding file not found: {self.head_pretrain_embedding_file}. "
-                        f"Please provide a valid path to the embedding parquet file."
-                    )
-            elif self.head_pretrain_feature_source == "annotation_file":
-                # train_annotation must be a class type (not fingerprint/embedding)
-                embedding_types = ["fingerprint", "chemberta-v1", "chemberta-v2", 
-                                  "chemberta-v3", "molformer", "cddd", "chemformer"]
-                if self.train_annotation in embedding_types:
-                    raise ValueError(
-                        f"head_pretrain with annotation_file requires class target, "
-                        f"but train_annotation='{self.train_annotation}' is an embedding type. "
-                        f"Please use a class annotation like 'class_amphetamine' or 'all_classes'."
-                    )
+        # head_pretrain_feature_type should be valid embedding/fingerprint type
+        # Validation happens at runtime in EmbeddingDataModule
 
 
 @dataclass

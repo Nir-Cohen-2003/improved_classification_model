@@ -17,7 +17,6 @@ Example usage:
         data_cfg=data_cfg,
         model_cfg=model_cfg,
         training_cfg=training_cfg,
-        spectral_library=Path("data/spectral_library.parquet"),
     )
 """
 
@@ -33,7 +32,6 @@ def run_training(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
-    spectral_library: Optional[Path] = None,
     embedding_file: Optional[Path] = None,
     **kwargs
 ) -> Tuple[pl.Trainer, pl.LightningModule, pl.LightningDataModule]:
@@ -45,10 +43,9 @@ def run_training(
     configurations, datamodules, and checkpoints.
     
     Args:
-        data_cfg: Data configuration
+        data_cfg: Data configuration (includes spectral_library_path for Stage 1 & 3)
         model_cfg: Model configuration  
         training_cfg: Training configuration (stage determines routing)
-        spectral_library: Path to spectral library parquet (required for Stage 1 & 3)
         embedding_file: Path to embedding parquet (required for Stage 2)
         **kwargs: Additional arguments passed to stage trainers
     
@@ -67,33 +64,22 @@ def run_training(
     print(f"[orchestrator] Training config: epochs={training_cfg.epochs}, batch_size={training_cfg.batch_size}, lr={training_cfg.lr}")
     
     if stage == "pretrain":
-        if spectral_library is None:
-            raise ValueError(
-                f"Stage 1 (pretrain) requires spectral_library path. "
-                f"spectral_library={spectral_library}"
-            )
-        
+        # spectral_library_path is now a required field in data_cfg
         from .stage1_pretrain.trainer import train_pretrain
         return train_pretrain(
             data_cfg=data_cfg,
             model_cfg=model_cfg,
             training_cfg=training_cfg,
-            spectral_library=spectral_library,
             **kwargs
         )
     
     elif stage == "head_pretrain":
-        # Stage 2 can use embedding_file from kwargs or from training_cfg
-        embedding_path = embedding_file or (
-            Path(training_cfg.head_pretrain_embedding_file) 
-            if training_cfg.head_pretrain_embedding_file 
-            else None
-        )
-        
-        if embedding_path is None:
+        # Stage 2 uses data_config.source_file for SMILES input
+        if not data_cfg.source_file:
             raise ValueError(
-                f"Stage 2 (head_pretrain) requires embedding_file path. "
-                f"Provide either embedding_file argument or set training_cfg.head_pretrain_embedding_file"
+                f"Stage 2 (head_pretrain) requires data_config.source_file path. "
+                f"Provide a CSV or parquet file containing SMILES. "
+                f"Current config: data_config.source_file={data_cfg.source_file}"
             )
         
         from .stage2_head_pretrain.trainer import train_head_pretrain
@@ -101,23 +87,16 @@ def run_training(
             data_cfg=data_cfg,
             model_cfg=model_cfg,
             training_cfg=training_cfg,
-            embedding_file=embedding_path,
             **kwargs
         )
     
     elif stage == "finetune":
-        if spectral_library is None:
-            raise ValueError(
-                f"Stage 3 (finetune) requires spectral_library path. "
-                f"spectral_library={spectral_library}"
-            )
-        
+        # spectral_library_path is now a required field in data_cfg
         from .stage3_finetune.trainer import train_finetune
         return train_finetune(
             data_cfg=data_cfg,
             model_cfg=model_cfg,
             training_cfg=training_cfg,
-            spectral_library=spectral_library,
             **kwargs
         )
     
@@ -132,7 +111,6 @@ def train_from_configs(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
-    spectral_library: Path,
     **kwargs
 ) -> Tuple[pl.Trainer, pl.LightningModule, pl.LightningDataModule]:
     """
@@ -140,11 +118,12 @@ def train_from_configs(
     
     Maintains compatibility with existing code that uses train_from_configs().
     Simply delegates to run_training().
+    
+    Note: spectral_library is now obtained from data_cfg.spectral_library_path
     """
     return run_training(
         data_cfg=data_cfg,
         model_cfg=model_cfg,
         training_cfg=training_cfg,
-        spectral_library=spectral_library,
         **kwargs
     )

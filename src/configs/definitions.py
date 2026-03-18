@@ -216,8 +216,8 @@ class EncoderPretrainDataConfig:
     splitting_method: Literal["random", "mces"] = "random"
     splitting_seed: int = 42
     
-    # Source data
-    spectral_library_path: Optional[str] = None
+    # Source data - REQUIRED, no default
+    spectral_library_path: str
     
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
@@ -237,6 +237,7 @@ class EncoderPretrainDataConfig:
             "ion_mode": self.ion_mode,
             "splitting_method": self.splitting_method,
             "splitting_seed": self.splitting_seed,
+            "spectral_library_path": self.spectral_library_path,
         }
         return compute_config_hash(config_dict)
 
@@ -491,8 +492,8 @@ class FinetuneDataConfig:
     splitting_method: Literal["random", "mces"] = "random"
     splitting_seed: int = 42
     
-    # Source data
-    spectral_library_path: Optional[str] = None
+    # Source data - REQUIRED, no default
+    spectral_library_path: str
     
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
@@ -513,6 +514,7 @@ class FinetuneDataConfig:
             "splitting_method": self.splitting_method,
             "splitting_seed": self.splitting_seed,
             "target_class": self.target_class,
+            "spectral_library_path": self.spectral_library_path,
         }
         return compute_config_hash(config_dict)
 

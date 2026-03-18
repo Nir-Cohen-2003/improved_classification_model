@@ -28,9 +28,8 @@ Example:
     
     trainer, lit_module, datamodule = run_training(
         data_cfg=data_cfg,
-        model_cfg=model_cfg, 
+        model_cfg=model_cfg,
         training_cfg=training_cfg,
-        spectral_library=Path("data/spectra.parquet"),
     )
 """
 
