@@ -1,0 +1,52 @@
+# Stage 1: Encoder Pretraining - Model Configuration
+# This config defines the GNN architecture and projection heads
+
+model_config:
+  # GNN Architecture
+  architecture:
+    conv_type: GTConv
+    node_featurizer_type: pos-cos
+    edge_featurizer_type: none
+    hidden_dim: 16
+    depth: 2
+    pooling: GTPool
+    dropout: 0.1
+    
+    # GNN/Transformer specific
+    gnn_heads: 16
+    gnn_concat_heads: false
+    gnn_ffn_expansion: 2
+    
+    # GTConv specific
+    gt_gate: true
+    gt_qkv_bias: false
+    gt_aggregators:
+      - sum
+    gt_pooling_aggregators:
+      - sum
+    
+    # TGTConv specific (not used with GTConv, but included for completeness)
+    tgt_gate: true
+    tgt_bias: true
+    tgt_qkv_bias: false
+    tgt_pair_hidden_dim: 64
+    
+    # Transformer pooling
+    pooling_transformer_heads: 8
+    pooling_transformer_dim_feedforward: 8
+    pooling_gt_ffn_expansion: 2
+    pooling_gt_concat_heads: true
+  
+  # Projection head for SSL (contrastive learning)
+  projection_dim: 128
+  projection_head:
+    num_layers: 2
+    use_layer_norm: true
+    dropout: 0.1
+  
+  # Fingerprint prediction head
+  fingerprint_dim: 2048
+  fingerprint_head:
+    num_layers: 2
+    use_layer_norm: true
+    dropout: 0.1

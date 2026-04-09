@@ -18,6 +18,68 @@ test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py", env
 data = { cmd = "python -m src.data.main", env = { MKL_THREADING_LAYER = "GNU" } }
 train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json", env = { MKL_THREADING_LAYER = "GNU" } }
 
+# =============================================================================
+# Stage 1: Pretrain Encoder (was train-stage1)
+# =============================================================================
+[tasks.train-pretrain-encoder]
+cmd = "python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.tune-pretrain-encoder]
+cmd = "python -m src.training.hyperparam_tune --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --tuning-config configs/pretrain_encoder/tuning.yaml"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+# =============================================================================
+# Stage 2: Pretrain Head (NEW)
+# =============================================================================
+[tasks.train-pretrain-head]
+cmd = "python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.resume-pretrain-head]
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/head_pretrain/version_0/best_model.ckpt" },
+]
+cmd = "python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --checkpoint-path {{ checkpoint_path }} --load-mode resume"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.tune-pretrain-head]
+cmd = "python -m src.training.hyperparam_tune --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --tuning-config configs/pretrain_head/tuning.yaml"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+# =============================================================================
+# Stage 3: Finetune (was stage2)
+# =============================================================================
+[tasks.finetune-from-scratch]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --load-mode from_scratch"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.finetune-from-encoder]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.finetune-from-both]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --load-mode encoder_and_head"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.finetune-resume]
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
+]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --checkpoint-path {{ checkpoint_path }} --load-mode resume"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.tune-finetune]
+cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --tuning-config configs/finetune/tuning.yaml"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+[tasks.tune-finetune-from-encoder]
+cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --tuning-config configs/finetune/tuning.yaml --checkpoint-path PATH/TO/PRETRAIN_ENCODER/best_model.ckpt --load-mode encoder_only"
+env = { MKL_THREADING_LAYER = "GNU" }
+
+# =============================================================================
+# Legacy Tasks (deprecated, use new stage-specific tasks above)
+# =============================================================================
 [tasks.train-stage1]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --stage pretrain"
 env = { MKL_THREADING_LAYER = "GNU" }
@@ -26,12 +88,10 @@ env = { MKL_THREADING_LAYER = "GNU" }
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --stage finetune --load-mode from_scratch"
 env = { MKL_THREADING_LAYER = "GNU" }
 
-# Transfer learning: Load encoder from Stage 1 pretrain checkpoint, train new classifier head
 [tasks.train-stage2-from-checkpoint]
 cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_checkpoint.json --stage finetune"
 env = { MKL_THREADING_LAYER = "GNU" }
 
-# Resume training: Load full model state (weights + optimizer + epoch) from a checkpoint
 [tasks.train-stage2-resume]
 args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
@@ -45,10 +105,6 @@ env = { MKL_THREADING_LAYER = "GNU" }
 
 [tasks.tune-stage2]
 cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --tuning-config configs/stage2/tuning.json"
-env = { MKL_THREADING_LAYER = "GNU" }
-
-[tasks.tune-stage2-from-checkpoint]
-cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_checkpoint.json --tuning-config configs/stage2/tuning.json --checkpoint-path PATH/TO/STAGE1/best_model.ckpt --load-mode encoder_only"
 env = { MKL_THREADING_LAYER = "GNU" }
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
@@ -88,3 +144,6 @@ hrms_utils = "==0.9.0"
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"
 numba= "*"
+pyyaml = ">=6.0"
+
+mol-embed-service = {path = "../mol_embed_service"}

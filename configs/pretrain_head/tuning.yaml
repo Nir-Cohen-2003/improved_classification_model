@@ -1,0 +1,36 @@
+# Stage 2: Head Pretraining - Tuning Configuration
+# This config defines hyperparameter search spaces for Optuna
+
+tuning_config:
+  # Optuna study settings
+  trials: 20
+  direction: maximize
+  study_name: head_pretrain_tuning
+  n_jobs: 1
+  seed: 42
+  epochs_per_trial: 30
+  
+  # Learning rate
+  lr_min: 1.0e-05
+  lr_max: 0.01
+  
+  # Head architecture search
+  hidden_dim_choices:
+    - 64
+    - 128
+    - 256
+  depth_min: 1
+  depth_max: 4
+  dropout_min: 0.0
+  dropout_max: 0.5
+  
+  # Optimizer
+  optimizer_choices:
+    - adam
+    - sgd
+  
+  # Batch size
+  batch_size_choices:
+    - 128
+    - 256
+    - 512

@@ -1,0 +1,50 @@
+# Stage 1: Encoder Pretraining - Tuning Configuration
+# This config defines hyperparameter search spaces for Optuna
+
+tuning_config:
+  # Optuna study settings
+  trials: 20
+  direction: maximize
+  study_name: fingerprint_stage1_tuning
+  n_jobs: 1
+  seed: 42
+  epochs_per_trial: 100
+  
+  # Learning rate
+  lr_min: 1.0e-05
+  lr_max: 0.005
+  
+  # Architecture
+  hidden_dim_choices:
+    - 8
+    - 16
+    - 32
+  depth_min: 2
+  depth_max: 3
+  dropout_min: 0.0
+  dropout_max: 0.2
+  
+  # Optimizer
+  optimizer_choices:
+    - adam
+  
+  # GNN type
+  conv_type_choices:
+    - GTConv
+  
+  # Pooling
+  pooling_choices:
+    - TopK
+    - SAG
+    - GTPool
+  
+  # Batch size
+  batch_size_choices:
+    - 64
+  
+  # Featurizers
+  node_featurizer_type_choices:
+    - pos-cos
+    - none
+  edge_featurizer_type_choices:
+    - none

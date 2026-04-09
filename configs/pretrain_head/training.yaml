@@ -1,0 +1,45 @@
+# Stage 2: Head Pretraining - Training Configuration
+# This config defines training hyperparameters for head pretraining
+
+training_config:
+  # Standardized training params (preferred)
+  epochs: 50
+  lr: 0.001
+  batch_size: 256
+  optimizer: adam
+  
+  # Legacy names (for compatibility, mirrors above)
+  head_pretrain_epochs: 50
+  head_pretrain_lr: 0.001
+  head_pretrain_batch_size: 256
+  head_pretrain_optimizer: adam
+  # Embedding type: fingerprint, chemberta-v1, chemberta-v2, chemberta-v3, cddd, chemformer, molformer
+  head_pretrain_feature_type: fingerprint
+  
+  # Target classes (optional)
+  # If not set, uses num_classes from model config for binary classification
+  # If set to list of class names, enables multi-label mode
+  # target_classes:
+  #   - amphetamine
+  #   - methamphetamine
+  #   - MDMA
+  
+  # Loss configuration (same as Stage 3)
+  false_negative_penalty_factor: 1.0  # Can be float or per-class dict
+  positive_threshold: 0.5
+  fbeta_beta: 4.0
+  
+  # Focal loss
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+  
+  # Early stopping
+  early_stop_patience: 10
+  min_delta: 0.0
+  
+  # Checkpoint directory (REQUIRED)
+  # checkpoint_dir: logs/head_pretrain
+  
+  # Loading mode
+  load_mode: from_scratch  # or "resume"

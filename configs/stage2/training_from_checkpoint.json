@@ -3,7 +3,7 @@
   "epochs": 50,
   "lr": 0.001,
   "optimizer": "adam",
-  "batch_size": 64,
+  "batch_size": 256,
   "early_stop_patience": 10,
   "min_delta": 0,
   "false_negative_penalty_factor": 1.5,
@@ -12,8 +12,11 @@
   "use_ssl": false,
   "ssl_weight": 0.0,
   "freeze_encoder": false,
-
   "load_mode": "encoder_only",
-  "checkpoint_path": "logs/gnn_pretrain/version_3/best_model.ckpt",
-  "note": "freeze_encoder: Set to true to freeze encoder weights, false to fine-tune. Encoder architecture is locked to match checkpoint."
+  "checkpoint_path": "logs/gnn_pretrain/version_4/best_model.ckpt",
+  "target_classes": [
+    "amphetamine",
+    "fentanyl_common",
+    "cannabinoid_aminoalkylindole"
+  ]
 }

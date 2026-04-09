@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import ChainMap, Optional
 
@@ -9,11 +10,12 @@ import torch
 from hrms_utils.formats import annotate_chromatogram_with_formulas, get_chromatogram
 from torch_geometric.loader import DataLoader as PyGDataLoader
 
-from ..config import DataConfig, ModelConfig, TrainingConfig
+from ..configs import DataConfig, ModelConfig, TrainingConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.graph_building.graph_builder import get_graphs
+from ..data.mol_annotation import FLAT_CLASSES
 from ..model.simple_gnn import SimpleGNNClassifier
-from .fragmentation_rules import fragments_like_amphetamine
+from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
 
 
 def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Path:
@@ -49,38 +51,25 @@ def _load_configs(ckpt_dir: Path):
     model_cfg = ModelConfig(**payload["model_config"])
     training_cfg = TrainingConfig(**payload["training_config"])
     # ensure consistency (training pipeline mutated these)
-    model_cfg.formula_length = data_cfg.formula_length
-    model_cfg.graph_type = data_cfg.graph_type
-    return data_cfg, model_cfg, training_cfg
+    # Handle both old and new config structures
+    if hasattr(model_cfg, 'encoder_architecture'):
+        model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+        model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
+    else:
+        # Legacy support
+        model_cfg.formula_length = data_cfg.formula_length
+        model_cfg.graph_type = data_cfg.graph_type
 
+    # Resolve target_names (logic mirror from trainer.py)
+    if training_cfg.target_classes is not None:
+        target_names = training_cfg.target_classes
+    elif "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
+        target_names = FLAT_CLASSES
+    else:
+        # Legacy fallback
+        target_names = ["amphetamine"]
 
-def _load_bounds(ckpt_dir: Path) -> dict:
-    bounds_path = ckpt_dir / "bounds_meta.json"
-    with open(bounds_path, "r") as fh:
-        return json.load(fh)
-
-
-def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
-    """
-    Load the Lightning checkpoint and extract only the underlying model.* parameters.
-
-    We strip the 'model.' prefix so they match SimpleGNNClassifier's state_dict.
-    We fail fast if no model.* keys are present because that implies an incompatible checkpoint.
-    """
-    raw = torch.load(ckpt_path, map_location="cpu")
-    if "state_dict" not in raw:
-        raise RuntimeError(f"Checkpoint {ckpt_path} missing 'state_dict'.")
-    state_dict = raw["state_dict"]
-    model_state = {
-        k.removeprefix("model."): v
-        for k, v in state_dict.items()
-        if k.startswith("model.")
-    }
-    if not model_state:
-        raise RuntimeError(
-            "No model.* keys found in checkpoint; cannot load model weights."
-        )
-    return model_state
+    return data_cfg, model_cfg, training_cfg, target_names
 
 
 def run_inference(
@@ -91,31 +80,51 @@ def run_inference(
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
     Load model, configs, and bounds from checkpoint_dir and run inference.
-
-    Required:
-      - configs_used.json
-      - bounds_meta.json
-      - best_model.ckpt (unless checkpoint_name explicitly provided)
-
-    We intentionally load only the bare model weights to avoid restoring Lightning
-    training artifacts (class weights, optimizer state) that are irrelevant for inference.
     """
     checkpoint_dir = Path(checkpoint_dir)
     if not checkpoint_dir.is_dir():
         raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
 
-    data_cfg, model_cfg, training_cfg = _load_configs(checkpoint_dir)
+    data_cfg, model_cfg, training_cfg, target_names = _load_configs(checkpoint_dir)
     bounds = _load_bounds(checkpoint_dir)
+
+    ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
+
+    # Detect if we are using a per-class optimal checkpoint
+    # Format usually: best_model_{safe_cname}.ckpt in per_class_metrics/
+    focus_class = None
+    if "per_class_metrics" in str(ckpt_path.parent):
+        match = re.search(r"best_model_(.*)\.ckpt", ckpt_path.name)
+        if match:
+            safe_cname = match.group(1)
+            # Find the original class name from target_names
+            for cname in target_names:
+                if (
+                    cname.replace("/", "_").replace(" ", "_").replace(":", "_")
+                    == safe_cname
+                ):
+                    focus_class = cname
+                    break
+
+    if focus_class:
+        print(f"[inference] Detected per-class optimal checkpoint for: {focus_class}")
+        # When using a per-class checkpoint, we only predict that one class
+        # But we must be careful: the model head dimension might still be the full one
+        # unless we only load the specific index.
+        # Actually, we'll run the full model but only report the focus_class.
+        active_targets = [focus_class]
+    else:
+        active_targets = target_names
+        print(f"[inference] Predicting targets: {active_targets}")
 
     chromatogram = get_chromatogram(chromatogram_path).filter(
         pl.col("msms_m/z").is_not_null()
     )
     # now, the GNN expect charged formulas (ions).
-    print(chromatogram)
     chromatogram = annotate_chromatogram_with_formulas(chromatogram=chromatogram)
     chromatogram = chromatogram.with_row_index(offset=1, name="spectrum_id")
     chromatogram_all = chromatogram.clone()
-    print(chromatogram.schema)
+
     chromatogram = (
         chromatogram.rename(
             {
@@ -141,12 +150,11 @@ def run_inference(
         num_clean_peaks=pl.col("clean_spectrum_formula_array").list.len()
     )
 
-    # this is the heuristic route - yes it needs the cleaning.
-    heuristic_results = fragments_like_amphetamine(chromatogram)
-    # this is the AI route
-    graphs = get_graphs(chromatogram, data_cfg, inference=True)
+    # Heuristic route: apply rules only for active targets that have them
+    heuristic_results = apply_fragmentation_rules(chromatogram, active_targets)
 
-    ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
+    # AI route
+    graphs = get_graphs(chromatogram, data_cfg, inference=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     max_formula_vec = torch.tensor(bounds["max_formula"], dtype=torch.float32)
@@ -159,17 +167,23 @@ def run_inference(
     )
     # Load only model.* weights
     model_state = _load_model_state_from_checkpoint(ckpt_path)
-    missing, unexpected = model.load_state_dict(model_state, strict=True)
-    if missing or unexpected:
-        # strict=True should already raise, but guard to be explicit if API changes.
-        raise RuntimeError(
-            f"State dict mismatch. Missing: {missing}, Unexpected: {unexpected}"
-        )
+    model.load_state_dict(model_state, strict=True)
     model.to(device)
     model.eval()
 
     if not graphs:
-        raise RuntimeError("Graph construction returned zero graphs.")
+        # If no graphs but we had chromatogram rows, it might be that none passed graph building
+        # Return empty results
+        print("[warning] No graphs constructed. Returning empty results.")
+        res_cols = {"spectrum_id": []}
+        for cname in active_targets:
+            res_cols[f"score_{cname}"] = []
+        return (
+            pl.DataFrame(res_cols),
+            heuristic_results,
+            chromatogram_all,
+            chromatogram_filtered,
+        )
 
     loader = PyGDataLoader(graphs, batch_size=batch_size, shuffle=False, num_workers=0)
 
@@ -179,21 +193,58 @@ def run_inference(
         for batch in loader:
             batch = batch.to(device)
             logits = model(batch)
-            probs = torch.softmax(logits, dim=1).cpu().numpy()
+            if logits.shape[1] == 1:
+                # Binary classification logic (sigmoid)
+                probs = torch.sigmoid(logits).cpu().numpy()
+            elif training_cfg.target_classes is not None or "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
+                # Multi-label logic (sigmoid)
+                probs = torch.sigmoid(logits).cpu().numpy()
+            else:
+                # Legacy multi-class logic (softmax)
+                probs = torch.softmax(logits, dim=1).cpu().numpy()
+            
             spectrum_ids.extend(batch.spectrum_id.cpu().numpy())
             all_probs.append(probs)
 
     probs_np = np.concatenate(all_probs, axis=0)
-    results = pl.DataFrame(
-        {
-            "spectrum_id": spectrum_ids,
-            "score_amphetamine": probs_np[:, 0],
-            "score_other": probs_np[:, 1],
-        }
-    )
 
+    # Results DF construction
+    res_cols = {"spectrum_id": spectrum_ids}
+    for i, cname in enumerate(target_names):
+        if focus_class and cname != focus_class:
+            continue
+        # In multi-target models, probs_np has shape (N, len(target_names))
+        # In legacy binary models, it has shape (N, 2) and we want [:, 0]
+        if probs_np.shape[1] == 2 and len(target_names) == 1:
+            res_cols[f"score_{cname}"] = probs_np[:, 0]
+        else:
+            res_cols[f"score_{cname}"] = probs_np[:, i]
+
+    results = pl.DataFrame(res_cols)
     results = results.join(other=chromatogram, on="spectrum_id", how="left")
+
+    # In heuristic_results, we only want columns for classes that have fragmentation rules
+    # and were predicted.
+    if not heuristic_results.is_empty():
+        # Heuristic results currently contains all original columns from chromatogram
+        # We want to join it with the scores
+        score_cols = [c for c in results.columns if c.startswith("score_")]
+        heuristic_results = heuristic_results.join(
+            results.select(["spectrum_id"] + score_cols), 
+            on="spectrum_id", 
+            how="left"
+        )
+        # Final cleanup: if a class lacks fragmentation rules, it shouldn't be here?
+        # The prompt said: "for those with, apply and put it into the new file. 
+        # if a class lacks fragmentation rules, don't have a column for it in the file with fragmentation rules."
+        # This implies we might want to drop score columns for classes without rules in heuristic file.
+        for cname in active_targets:
+            col_name = f"score_{cname}"
+            if cname not in FRAGMENTATION_RULES and col_name in heuristic_results.columns:
+                heuristic_results = heuristic_results.drop(col_name)
+
     return results, heuristic_results, chromatogram_all, chromatogram_filtered
+
 
 
 def _parse_args():
@@ -234,8 +285,12 @@ if __name__ == "__main__":
     # args.output is without file suffix
     results.write_parquet(args.output + ".parquet")
     results.write_excel(args.output + ".xlsx")
-    heuristic_results.write_parquet(args.output + "_heuristic.parquet")
-    heuristic_results.write_excel(args.output + "_heuristic.xlsx")
+    
+    if not heuristic_results.is_empty():
+        heuristic_results.write_parquet(args.output + "_heuristic.parquet")
+        heuristic_results.write_excel(args.output + "_heuristic.xlsx")
+    else:
+        print("[inference] No spectra passed fragmentation rules for the active classes.")
 
     chromatogram_all.write_parquet(args.output + "_all_peaks.parquet")
     chromatogram_all.write_excel(args.output + "_all_peaks.xlsx")

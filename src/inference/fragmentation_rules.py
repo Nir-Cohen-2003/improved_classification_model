@@ -1,37 +1,68 @@
 import polars as pl
 import numpy as np
 
-def fragments_like_amphetamine(annotated_chromatogram) -> pl.DataFrame:
+def fragments_like_amphetamine(annotated_chromatogram: pl.DataFrame) -> pl.DataFrame:
     """
     Check if a given spectrum passed some heuristic fragmentation rules for
     amphetamine-like compounds.
-    The rule is this:
-    we must have at least 1 fragment that has over 5 carbons and 1 nitrogen, but its neutral loss has at least 2 carbons and no nitrogen.
-
-    Args:
-        annotated_chromatogram (pl.DataFrame): The annotated chromatogram with formulas for all precursors and fragments to check.
-
-    Returns:
-        pl.DataFrame: DataFrame with fragmentation rules.
     """
-    # Apply the fragmentation rules
-    rules_passed = annotated_chromatogram.with_columns(
-        fragments_like_amphetamine=pl.struct(
-            ["Formula_array", "clean_spectrum_formula_array"]
-        ).map_batches(
-            function = lambda x: _fragments_like_amphetamine_batch(
-               x.struct.field("Formula_array").to_numpy(), x.struct.field("clean_spectrum_formula_array").to_numpy()
+    return annotated_chromatogram.filter(
+        pl.struct(["Formula_array", "clean_spectrum_formula_array"]).map_batches(
+            function=lambda x: _fragments_like_amphetamine_batch(
+                x.struct.field("Formula_array").to_numpy(),
+                x.struct.field("clean_spectrum_formula_array").to_numpy(),
             ),
             return_dtype=pl.Boolean,
         )
-    ).filter(
-        pl.col("fragments_like_amphetamine")  # keep only those that passed the rules
     )
 
-    return rules_passed
+
+# Mapping of class names to their fragmentation rule functions
+FRAGMENTATION_RULES = {
+    "amphetamine": fragments_like_amphetamine,
+}
 
 
-def _fragments_like_amphetamine_batch(Formula_arrays, fragment_formulas_list) -> pl.Series:
+def apply_fragmentation_rules(
+    annotated_chromatogram: pl.DataFrame, target_classes: list[str]
+) -> pl.DataFrame:
+    """
+    Apply fragmentation rules for the specified target classes.
+    Only returns rows that pass at least one of the rules for the given classes.
+    If a class has no rules, it's skipped for heuristic filtering.
+    """
+    if not target_classes:
+        return pl.DataFrame(schema=annotated_chromatogram.schema)
+
+    # Find which of our target classes actually have rules
+    classes_with_rules = [c for c in target_classes if c in FRAGMENTATION_RULES]
+
+    if not classes_with_rules:
+        # If none of the requested classes have rules, we return an empty DF with correct schema
+        # but the prompt says "for those with, apply and put it into the new file. 
+        # if a class lacks fragmentation rules, don't have a column for it in the file with fragmentation rules."
+        # This implies we only want results that passed SOME rule.
+        return pl.DataFrame(schema=annotated_chromatogram.schema)
+
+    results = []
+    for cname in classes_with_rules:
+        rule_func = FRAGMENTATION_RULES[cname]
+        passed = rule_func(annotated_chromatogram)
+        if not passed.is_empty():
+            # Add a column indicating which class it passed for, if useful, 
+            # but the main requirement is "one column per class" in the main results.
+            # For the heuristic file, we'll just return the union of all that passed.
+            results.append(passed)
+
+    if not results:
+        return pl.DataFrame(schema=annotated_chromatogram.schema)
+
+    # Return unique rows that passed any of the rules
+    return pl.concat(results).unique(subset=["spectrum_id"])
+
+
+def _fragments_like_amphetamine_batch(
+Formula_arrays, fragment_formulas_list) -> pl.Series:
     results = []
     for Formula_array, fragment_formulas in zip(Formula_arrays, fragment_formulas_list):
         result = _fragments_like_amphetamine_single(Formula_array, fragment_formulas)

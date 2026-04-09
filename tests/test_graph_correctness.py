@@ -16,7 +16,7 @@ import numpy as np
 import polars as pl
 import torch
 
-from src.config import DataConfig
+from src.configs import DataConfig
 from src.data.graph_building.graph_builder import get_graphs
 
 # ---------------------------------------------------------------------------
@@ -186,7 +186,7 @@ def test_small_batch_graphs_by_hand():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
+        annotations_to_generate=["class"],
     )
 
     graphs = get_graphs(df, data_config, inference=False)
@@ -274,7 +274,7 @@ def test_parallel_matches_sequential():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
+        annotations_to_generate=["class"],
     )
     ref_graphs = get_graphs(df_small, data_config, inference=False)
     ref_summaries = graphs_to_summary(ref_graphs)
@@ -387,7 +387,7 @@ def test_single_graph_repeated():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
+        annotations_to_generate=["class"],
     )
 
     print("\n" + "=" * 70)
@@ -447,7 +447,7 @@ def test_random_parallel_sampling():
     data_config = DataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
-        mol_annotation="class",
+        annotations_to_generate=["class"],
     )
 
     ref_graphs = {}

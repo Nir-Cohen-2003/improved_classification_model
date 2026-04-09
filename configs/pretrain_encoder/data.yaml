@@ -1,0 +1,33 @@
+# Stage 1: Encoder Pretraining - Data Configuration
+# This config defines how to prepare and load data for encoder pretraining
+
+data_config:
+  formula_length: 7
+  graph_type: undirected_tree
+  
+  # What annotations to generate during data preparation
+  annotations_to_generate:
+    - fingerprint
+  
+  # Fingerprint parameters for molecular representation
+  fingerprint_params:
+    n_bits: 2048
+    fingerprint_type: morgan
+  
+  # Data loading settings
+  ion_mode: P
+  sort_by_mass: false
+  
+  # Data splitting
+  splitting_method: multilabel_stratified
+  splitting_seed: 42
+  stratify_by_classes: true
+  
+  # Optional: Use existing split from another stage
+  # existing_split_dir: null
+  
+  # REQUIRED: Path to spectral library (no default, must be provided)
+  # spectral_library_path: data/processed_data/combined_library.parquet
+  
+  # LMDB cache directory
+  # lmdb_dir: data/lmdb_splits

@@ -1,20 +1,22 @@
 import torch
 from torch_geometric.data import Data, Batch
-from src.config import ModelConfig
+from src.configs import ModelConfig, GNNArchitectureConfig
 from src.model.spectral_encoder import SpectralEncoder
 
 def test_gt_pool_initialization():
     formula_length = 7
     config = ModelConfig(
-        formula_length=formula_length,
-        hidden_dim=16,
-        depth=2,
-        pooling="GTPool",
-        gnn_heads=8, # Convolution heads
-        pooling_transformer_heads=4, # Pooling heads (should be used)
-        gnn_ffn_expansion=2, # Convolution FFN
-        pooling_gt_ffn_expansion=4, # Pooling FFN (should be used)
-        gt_pooling_aggregators=["sum", "mean"]
+        encoder_architecture=GNNArchitectureConfig(
+            formula_length=formula_length,
+            hidden_dim=16,
+            depth=2,
+            pooling="GTPool",
+            gnn_heads=8,  # Convolution heads
+            pooling_transformer_heads=4,  # Pooling heads (should be used)
+            gnn_ffn_expansion=2,  # Convolution FFN
+            pooling_gt_ffn_expansion=4,  # Pooling FFN (should be used)
+            gt_pooling_aggregators=["sum", "mean"]
+        )
     )
     
     norm_vec = torch.ones(formula_length)
@@ -23,7 +25,7 @@ def test_gt_pool_initialization():
     encoder = SpectralEncoder(config, norm_vec, max_dbe)
     assert encoder.pooling == "GTPool"
     assert hasattr(encoder.pool, "gt_conv")
-    assert encoder.pool.gt_conv.heads == 4 # Verifies pooling_transformer_heads used
+    assert encoder.pool.gt_conv.heads == 4  # Verifies pooling_transformer_heads used
     # Accessing the FFN expansion is tricky because it's baked into the Sequential layers,
     # but we can check the weight shapes if needed. 
     # For now, logical verification of the init call in spectral_encoder.py is primary.
@@ -33,12 +35,14 @@ def test_gt_pool_forward():
     formula_length = 7
     hidden_dim = 16
     config = ModelConfig(
-        formula_length=formula_length,
-        hidden_dim=hidden_dim,
-        depth=1,
-        pooling="GTPool",
-        pooling_transformer_heads=4,
-        gt_pooling_aggregators=["sum"]
+        encoder_architecture=GNNArchitectureConfig(
+            formula_length=formula_length,
+            hidden_dim=hidden_dim,
+            depth=1,
+            pooling="GTPool",
+            pooling_transformer_heads=4,
+            gt_pooling_aggregators=["sum"]
+        )
     )
     
     norm_vec = torch.ones(formula_length)
@@ -59,7 +63,7 @@ def test_gt_pool_forward():
     
     out = encoder(data)
     
-    assert out.shape == (1, hidden_dim) # Global pooling returns [num_graphs, hidden_dim]
+    assert out.shape == (1, hidden_dim)  # Global pooling returns [num_graphs, hidden_dim]
     assert not torch.isnan(out).any()
 
 if __name__ == "__main__":

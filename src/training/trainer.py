@@ -28,12 +28,25 @@ from lightning.pytorch.callbacks import (
 )
 from lightning.pytorch.loggers import CSVLogger
 
-from src.config import DataConfig, ModelConfig, TrainingConfig
+from src.configs import (
+    DataConfig,
+    ModelConfig,
+    TrainingConfig,
+    FinetuneDataConfig,
+    FinetuneModelConfig,
+    FinetuneTrainingConfig,
+    HeadPretrainDataConfig,
+    PretrainHeadConfig,
+    PretrainHeadTrainingConfig,
+)
 from src.data.lightning_spectral_datamodule import SpectralLightningDataModule
 from src.data.mol_annotation import CLASS_TO_TOPLEVEL, FLAT_CLASSES
+from src.data.head_pretrain_data import HeadPretrainDataset, load_smiles_and_labels_from_file
 from src.model.simple_gnn import SimpleGNNClassifier
 from src.model.stage1_model import SpectralFingerprintRegressor
+from src.model.head_pretrain_mlp import HeadPretrainMLP
 from src.training.stage1_module import Stage1LitModule
+from src.training.head_pretrain_module import HeadPretrainLitModule
 
 
 class FocalLoss(nn.Module):
@@ -1229,24 +1242,411 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
         print("[load_weights] Loose load successful.")
 
 
+def _compute_class_weights_from_labels(
+    labels: torch.Tensor,
+    false_negative_penalty: Union[float, Dict[str, float]] = 1.0,
+    class_names: Optional[List[str]] = None,
+) -> torch.Tensor:
+    """
+    Compute class weights from label distribution.
+    
+    Args:
+        labels: Tensor of labels, shape (N,) for binary or (N, num_classes) for multi-label
+        false_negative_penalty: Weight factor for false negatives (can be per-class dict)
+        class_names: Optional list of class names for mapping per-class penalties
+        
+    Returns:
+        Tensor of class weights
+    """
+    if labels.dim() == 1 or labels.size(1) == 1:
+        # Binary classification
+        n_pos = (labels == 1).sum().item()
+        n_neg = (labels == 0).sum().item()
+        total = n_pos + n_neg
+        
+        if n_pos == 0 or n_neg == 0:
+            # Only one class present
+            return None
+        
+        # Compute weights
+        weight_pos = total / (2.0 * n_pos)
+        weight_neg = total / (2.0 * n_neg)
+        
+        # Apply false negative penalty
+        if isinstance(false_negative_penalty, dict):
+            penalty = false_negative_penalty.get("positive", 1.0)
+        else:
+            penalty = false_negative_penalty
+        
+        weight_pos *= penalty
+        
+        return torch.tensor([weight_neg, weight_pos], dtype=torch.float32)
+    else:
+        # Multi-label classification
+        num_classes = labels.size(1)
+        weights = []
+        
+        for i in range(num_classes):
+            n_pos = (labels[:, i] == 1).sum().item()
+            n_neg = (labels[:, i] == 0).sum().item()
+            total = n_pos + n_neg
+            
+            if n_pos == 0 or n_neg == 0:
+                # Only one class present for this label
+                weights.append(1.0)
+                continue
+            
+            # Compute weight for positive class
+            weight_pos = total / (2.0 * n_pos)
+            weight_neg = total / (2.0 * n_neg)
+            
+            # Apply false negative penalty
+            if isinstance(false_negative_penalty, dict) and class_names is not None:
+                class_name = class_names[i] if i < len(class_names) else f"class_{i}"
+                penalty = false_negative_penalty.get(class_name, 1.0)
+            else:
+                penalty = float(false_negative_penalty)
+            
+            # The weight ratio between positive and negative
+            weight_ratio = weight_pos / weight_neg * penalty
+            weights.append(weight_ratio)
+        
+        return torch.tensor(weights, dtype=torch.float32)
+
+
+def _train_head_pretrain(
+    data_cfg: HeadPretrainDataConfig,
+    model_cfg: PretrainHeadConfig,
+    training_cfg: PretrainHeadTrainingConfig,
+) -> Tuple[pl.Trainer, pl.LightningModule, None]:
+    """
+    Train MLP head on molecular embeddings (Stage 2).
+    
+    Args:
+        data_cfg: Data configuration
+        model_cfg: Model configuration
+        training_cfg: Training configuration
+        
+    Returns:
+        Tuple of (trainer, lightning_module, None)
+    """
+    import numpy as np
+    from torch.utils.data import DataLoader, random_split
+    
+    print(f"[train_head_pretrain] Starting Stage 2 head pretraining")
+    
+    # 1. Validate data config has source_file
+    if not getattr(data_cfg, 'source_file', None):
+        raise ValueError(
+            f"head_pretrain stage requires data_cfg.source_file to be set. "
+            f"Current value: {getattr(data_cfg, 'source_file', None)}"
+        )
+    
+    source_file = Path(data_cfg.source_file)
+    if not source_file.exists():
+        raise FileNotFoundError(
+            f"Source file not found: {source_file}. "
+            f"Please provide a valid CSV or Parquet file with SMILES and labels."
+        )
+    
+    # 2. Load SMILES and labels from source_file
+    print(f"[train_head_pretrain] Loading data from {source_file}")
+    smiles, labels, class_names = load_smiles_and_labels_from_file(
+        source_file=source_file,
+        smiles_column=data_cfg.smiles_column,
+        label_column=data_cfg.label_column,
+    )
+    print(f"[train_head_pretrain] Loaded {len(smiles)} samples with {labels.shape[1] if labels.dim() > 1 else 1} classes")
+    
+    # 3. Determine target classes and num_classes
+    target_indices = None
+    if training_cfg.target_classes is not None:
+        # Multi-label mode with specific classes
+        target_indices = [FLAT_CLASSES.index(t) for t in training_cfg.target_classes]
+        num_classes = len(training_cfg.target_classes)
+        target_names = training_cfg.target_classes
+        print(f"[train_head_pretrain] Using target classes: {target_names}")
+    else:
+        # Use dimensions from labels
+        if labels.dim() > 1 and labels.shape[1] > 1:
+            num_classes = labels.shape[1]
+            target_names = class_names if class_names else [f"class_{i}" for i in range(num_classes)]
+        else:
+            num_classes = model_cfg.num_classes
+            target_names = None
+    
+    # 4. Determine embedding type and parameters
+    embedding_type = model_cfg.embedding_type
+    print(f"[train_head_pretrain] Using embedding type: {embedding_type}")
+    
+    # 5. Create train/val split
+    train_ratio = getattr(data_cfg, 'train_split_ratio', 0.8)
+    val_ratio = getattr(data_cfg, 'val_split_ratio', 0.2)
+    
+    total_samples = len(smiles)
+    train_size = int(total_samples * train_ratio)
+    val_size = total_samples - train_size
+    
+    # Create random split
+    indices = np.random.permutation(total_samples)
+    train_indices = indices[:train_size]
+    val_indices = indices[train_size:]
+    
+    train_smiles = [smiles[i] for i in train_indices]
+    val_smiles = [smiles[i] for i in val_indices]
+    train_labels = labels[train_indices]
+    val_labels = labels[val_indices]
+    
+    print(f"[train_head_pretrain] Train split: {len(train_smiles)}, Val split: {len(val_smiles)}")
+    
+    # 6. Create datasets
+    train_dataset = HeadPretrainDataset(
+        smiles=train_smiles,
+        labels=train_labels,
+        embedding_type=embedding_type,
+        embedding_cache_dir=data_cfg.cache_dir,
+        fingerprint_params=data_cfg.fingerprint_params,
+        batch_size=getattr(data_cfg, 'embedding_batch_size', 256),
+        device=getattr(data_cfg, 'embedding_device', 'cuda'),
+    )
+    
+    val_dataset = HeadPretrainDataset(
+        smiles=val_smiles,
+        labels=val_labels,
+        embedding_type=embedding_type,
+        embedding_cache_dir=data_cfg.cache_dir,
+        fingerprint_params=data_cfg.fingerprint_params,
+        batch_size=getattr(data_cfg, 'embedding_batch_size', 256),
+        device=getattr(data_cfg, 'embedding_device', 'cuda'),
+    )
+    
+    # 7. Create dataloaders
+    batch_size = getattr(training_cfg, 'batch_size', getattr(training_cfg, 'head_pretrain_batch_size', 256))
+    
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,  # Embedding datasets are already in memory
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+    )
+    
+    # 8. Build MLP model
+    input_dim = model_cfg.input_dim
+    print(f"[train_head_pretrain] Building MLP with input_dim={input_dim}, num_classes={num_classes}")
+    
+    model = HeadPretrainMLP(
+        input_dim=input_dim,
+        num_classes=num_classes,
+        head_config=model_cfg.head,
+    )
+    
+    print(f"[train_head_pretrain] Model has {model.get_num_parameters():,} parameters")
+    
+    # 9. Compute class weights for loss
+    class_weight = _compute_class_weights_from_labels(
+        labels=train_labels,
+        false_negative_penalty=training_cfg.false_negative_penalty_factor,
+        class_names=target_names,
+    )
+    
+    if class_weight is not None:
+        print(f"[train_head_pretrain] Computed class weights: {class_weight}")
+    
+    # 10. Create HeadPretrainLitModule
+    lit = HeadPretrainLitModule(
+        model=model,
+        training_config=training_cfg,
+        class_weight=class_weight,
+        batch_size=batch_size,
+        target_indices=target_indices,
+        flat_classes=FLAT_CLASSES if target_indices else None,
+    )
+    
+    # 11. Setup training callbacks
+    fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
+    monitor_metric = f"val/{fbeta_metric_name}"
+    monitor_mode = "max"
+    
+    print(f"[train_head_pretrain] Monitoring metric: {monitor_metric} (mode: {monitor_mode})")
+    
+    # Create logger
+    logger = CSVLogger(save_dir="logs", name="head_pretrain")
+    ckpt_dir = Path(logger.log_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Save configs
+    configs_path = ckpt_dir / "configs_used.json"
+    cfg_payload = {
+        "data_config": _dataclass_to_dict(data_cfg),
+        "model_config": _dataclass_to_dict(model_cfg),
+        "training_config": _dataclass_to_dict(training_cfg),
+    }
+    with open(configs_path, "w") as fh:
+        json.dump(cfg_payload, fh, indent=2)
+    
+    # Checkpoint callback
+    ckpt_cb = ModelCheckpoint(
+        dirpath=str(ckpt_dir),
+        monitor=monitor_metric,
+        mode=monitor_mode,
+        save_top_k=1,
+        filename="best_model",
+    )
+    
+    # Learning rate monitor
+    lr_cb = LearningRateMonitor(logging_interval="epoch")
+    
+    # Early stopping
+    early_stop_cb = EarlyStopping(
+        monitor=monitor_metric,
+        patience=training_cfg.early_stop_patience,
+        mode=monitor_mode,
+        min_delta=training_cfg.min_delta,
+        verbose=True,
+    )
+    
+    # Epoch metrics logger
+    epoch_metrics_cb = EpochMetricsLogger()
+    final_metrics_cb = FinalMetricsWriter()
+    
+    callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
+    
+    # Per-class callbacks for multi-label
+    per_class_cbs = {}
+    if target_indices is not None and lit.target_names is not None:
+        per_class_dir = ckpt_dir / "per_class_metrics"
+        per_class_dir.mkdir(parents=True, exist_ok=True)
+        for cname in lit.target_names:
+            safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
+            cb = ModelCheckpoint(
+                dirpath=str(per_class_dir),
+                monitor=f"val/{fbeta_metric_name}_{cname}",
+                mode="max",
+                save_top_k=1,
+                filename=f"best_model_{safe_cname}",
+            )
+            callbacks.append(cb)
+            per_class_cbs[cname] = cb
+    
+    # Handle resume logic
+    ckpt_path = None
+    max_epochs = getattr(training_cfg, 'epochs', getattr(training_cfg, 'head_pretrain_epochs', 50))
+    
+    if training_cfg.load_mode == "resume" and training_cfg.checkpoint_path:
+        # Load weights but start fresh training
+        print(f"[train_head_pretrain] Resuming from {training_cfg.checkpoint_path}")
+        checkpoint = torch.load(training_cfg.checkpoint_path, map_location="cpu")
+        lit.load_state_dict(checkpoint["state_dict"], strict=False)
+        print(f"[train_head_pretrain] Loaded weights from checkpoint")
+    
+    # Create trainer
+    trainer = pl.Trainer(
+        max_epochs=max_epochs,
+        accelerator="auto",
+        devices="auto",
+        callbacks=callbacks,
+        logger=logger,
+        log_every_n_steps=10,
+        enable_progress_bar=True,
+    )
+    
+    # 12. Train
+    print(f"[train_head_pretrain] Starting training for {max_epochs} epochs")
+    trainer.fit(lit, train_dataloaders=train_loader, val_dataloaders=val_loader)
+    
+    # 13. Test with best model
+    if ckpt_cb.best_model_path:
+        print(f"[train_head_pretrain] Testing with best model at {ckpt_cb.best_model_path}")
+        trainer.test(lit, dataloaders=val_loader, ckpt_path=ckpt_cb.best_model_path)
+    else:
+        print("[train_head_pretrain] No best checkpoint recorded; testing with current weights.")
+        trainer.test(lit, dataloaders=val_loader)
+    
+    # Test per-class best models
+    if per_class_cbs:
+        print("\n[train_head_pretrain] Testing per-class best models")
+        for cname, cb in per_class_cbs.items():
+            if cb.best_model_path:
+                print(f"[train_head_pretrain] Testing per-class best model for {cname} at {cb.best_model_path}")
+                lit.test_focus_class = cname
+                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path)
+        lit.test_focus_class = None
+    
+    # 14. Save head checkpoint
+    head_ckpt_path = ckpt_dir / "head_checkpoint.pt"
+    torch.save({
+        "model_state_dict": model.state_dict(),
+        "config": _dataclass_to_dict(model_cfg),
+        "metrics": lit.last_epoch_metrics,
+        "target_names": lit.target_names,
+        "num_classes": num_classes,
+    }, head_ckpt_path)
+    print(f"[train_head_pretrain] Saved head checkpoint to {head_ckpt_path}")
+    
+    return trainer, lit, None
+
+
+def _dataclass_to_dict(obj):
+    """Convert a dataclass to a dictionary."""
+    if hasattr(obj, '__dataclass_fields__'):
+        result = {}
+        for field_name in obj.__dataclass_fields__:
+            value = getattr(obj, field_name)
+            result[field_name] = _dataclass_to_dict(value)
+        return result
+    elif isinstance(obj, (list, tuple)):
+        return [_dataclass_to_dict(x) for x in obj]
+    elif isinstance(obj, dict):
+        return {k: _dataclass_to_dict(v) for k, v in obj.items()}
+    else:
+        return obj
+
+
 def train_from_configs(
     data_cfg: DataConfig,
     model_cfg: ModelConfig,
     training_cfg: TrainingConfig,
-    spectral_library: Path,
-    pubchem: Path,
-    lmdb_dir: str = "data/lmdb_splits",
-) -> Tuple[pl.Trainer, pl.LightningModule, SpectralLightningDataModule]:
+    stage: str = "finetune",
+    spectral_library: Optional[Path] = None,
+    pubchem: Optional[Path] = None,
+    lmdb_dir: Optional[str] = None,
+    generate_data_only: bool = False,
+) -> Tuple[Optional[pl.Trainer], Optional[pl.LightningModule], Optional[SpectralLightningDataModule]]:
     """
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
     """
+    # Determine spectral library path
+    if spectral_library is None:
+        if hasattr(data_cfg, 'spectral_library_path') and data_cfg.spectral_library_path:
+            spectral_library = Path(data_cfg.spectral_library_path)
+        else:
+            raise ValueError(
+                "spectral_library must be provided either as argument or in data_cfg.spectral_library_path"
+            )
+    
+    # Determine LMDB directory (ensure it's a string, never None)
+    if lmdb_dir is None:
+        if hasattr(data_cfg, 'lmdb_dir') and data_cfg.lmdb_dir:
+            lmdb_dir = data_cfg.lmdb_dir
+        else:
+            lmdb_dir = "data/lmdb_splits"
+    
+    # Ensure lmdb_dir is not None (for type checker)
+    assert lmdb_dir is not None, "lmdb_dir should never be None at this point"
+    
     # ensure model has fields expected by model builder: copy necessary data fields
     model_cfg.formula_length = data_cfg.formula_length
     model_cfg.graph_type = data_cfg.graph_type
 
     # Automatically determine if we need molecule-exclusive batches (only for Barlow Twins pretraining)
     use_exclusive_batches = (
-        training_cfg.stage == "pretrain" and training_cfg.ssl_method == "barlow_twins"
+        stage == "pretrain" and getattr(training_cfg, 'ssl_method', None) == "barlow_twins"
     )
     if use_exclusive_batches:
         print(
@@ -1260,10 +1660,17 @@ def train_from_configs(
         batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
         barlow_exclusive_batches=use_exclusive_batches,
+        train_annotation=getattr(training_cfg, 'train_annotation', getattr(data_cfg, 'mol_annotation', 'all_classes')),
+        target_classes=getattr(training_cfg, 'target_classes', None),
     )
 
     dm.prepare_data()
     dm.setup()
+    
+    # If only generating data, return early
+    if generate_data_only:
+        print("[train_from_configs] Data generation complete (generate_data_only=True). Skipping training.")
+        return None, None, dm
 
     # featurizer meta -> model
     meta = dm.featurizer_meta
@@ -1271,9 +1678,9 @@ def train_from_configs(
     max_dbe = meta.get("max_dbe_val")
 
     # --- Select Model based on Stage ---
-    print(f"[train_from_configs] Initializing model for stage='{training_cfg.stage}'")
+    print(f"[train_from_configs] Initializing model for stage='{stage}'")
 
-    if training_cfg.stage == "pretrain":
+    if stage == "pretrain":
         # Stage 1: Pre-training (Fingerprints / SSL)
 
         # Check fingerprint dims
@@ -1333,8 +1740,16 @@ def train_from_configs(
         monitor_metric = "val/loss_fp"
         monitor_mode = "min"
 
+    elif stage == "head_pretrain":
+        # Stage 2: Head pretraining on embeddings
+        return _train_head_pretrain(
+            data_cfg=data_cfg,
+            model_cfg=model_cfg,
+            training_cfg=training_cfg,
+        )
+
     else:
-        # Stage 2: Fine-tuning / Classification
+        # Stage 3: Fine-tuning / Classification
         target_indices = None
         if training_cfg.target_classes is not None:
             # Slicing mode: we assume LMDB has all_classes labels
@@ -1347,7 +1762,7 @@ def train_from_configs(
 
             class_names = training_cfg.target_classes
             model_cfg.head_output_dim = len(target_indices)
-        elif data_cfg.mol_annotation == "all_classes":
+        elif "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
             # Multi-label mode: predict all 25 classes from FLAT_CLASSES
             class_names = FLAT_CLASSES
             model_cfg.head_output_dim = len(FLAT_CLASSES)
@@ -1440,7 +1855,7 @@ def train_from_configs(
                 target_indices=target_indices,
                 flat_classes=FLAT_CLASSES,
             )
-        elif data_cfg.mol_annotation == "all_classes":
+        elif "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
             lit = GNNLitModule(
                 model,
                 training_cfg,
@@ -1465,7 +1880,7 @@ def train_from_configs(
         )
 
     # --- Create logger first to lock in version so we can derive checkpoint dir early ---
-    logger = CSVLogger(save_dir="logs", name=f"gnn_{training_cfg.stage}")
+    logger = CSVLogger(save_dir="logs", name=f"gnn_{stage}")
     # CHANGED: place checkpoints directly in logger.log_dir (next to metrics.csv)
     ckpt_dir = Path(logger.log_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -1509,7 +1924,7 @@ def train_from_configs(
 
     per_class_cbs = {}
     if (
-        training_cfg.stage == "finetune"
+        stage == "finetune"
         and getattr(lit, "target_names", None) is not None
     ):
         per_class_dir = ckpt_dir / "per_class_metrics"
@@ -1565,7 +1980,7 @@ def train_from_configs(
         )
         trainer.test(lit, datamodule=dm)
 
-    if training_cfg.stage == "finetune" and per_class_cbs:
+    if stage == "finetune" and per_class_cbs:
         print("\n[train_from_configs] Testing per-class best models")
         for cname, cb in per_class_cbs.items():
             if cb.best_model_path:

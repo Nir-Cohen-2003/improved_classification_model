@@ -9,7 +9,7 @@ import polars as pl
 import torch
 from torch_geometric.data import Data
 
-from ...config import DataConfig
+from ...configs import DataConfig
 from .edge_generation import compute_edges_parallel
 
 # ---------------------------------------------------------------------------
@@ -29,7 +29,6 @@ def _build_graph_arrays_chunk(
     masses: np.ndarray,
     spectrum_ids: np.ndarray,
     ion_modes: List[str],
-    mol_annotations: list | None,
     mol_labels: np.ndarray | None,
     formula_length: int,
     node_dim: int,
@@ -47,6 +46,8 @@ def _build_graph_arrays_chunk(
     Graph construction into torch_geometric.data.Data is done in the parent
     process to avoid the expensive pickle overhead of returning Data objects
     through ProcessPoolExecutor IPC.
+    
+    Note: Annotations (.y) are handled externally via AnnotatedLMDBGraphDataset.
     """
     ion_mode_positive = np.array([1.0, 0.0], dtype=np.float32)
     ion_mode_negative = np.array([0.0, 1.0], dtype=np.float32)
@@ -109,20 +110,13 @@ def _build_graph_arrays_chunk(
             edge_attr_np = None
 
         # Collect raw arrays and scalars
+        # Note: Annotations are handled externally, only mol_label is stored
         if inference:
-            mol_annotation_np = None
             mol_label_val = None
         else:
-            # Training mode - include annotation and labels
-            assert mol_annotations is not None, (
-                "mol_annotations must not be None in training mode"
-            )
             assert mol_labels is not None, (
                 "mol_labels must not be None in training mode"
             )
-            mol_annotation_np = np.array(
-                mol_annotations[i], dtype=target_dtype
-            ).reshape(1, -1)
             mol_label_val = int(mol_labels[i])
 
         results.append(
@@ -130,7 +124,6 @@ def _build_graph_arrays_chunk(
                 nodes,
                 edge_index_np,
                 edge_attr_np,
-                mol_annotation_np,
                 float(energies[i]),
                 int(spectrum_ids[i]),
                 mol_label_val,
@@ -163,7 +156,6 @@ def _build_graph_arrays_chunk_vectorized(
     spectrum_ids: np.ndarray,
     ion_modes: np.ndarray,
     mol_labels: np.ndarray | None,
-    mol_annotations: List[np.ndarray] | None,
     formula_length: int,
     node_dim: int,
     per_edge_len: int,
@@ -189,11 +181,10 @@ def _build_graph_arrays_chunk_vectorized(
         spectrum_ids: Per-spectrum IDs (chunk_size,)
         ion_modes: Per-spectrum ion modes encoded as uint8 0=P, 1=N (chunk_size,)
         mol_labels: Per-spectrum molecular labels (chunk_size,) or None
-        mol_annotations: List of per-spectrum annotation arrays or None
         formula_length: Length of formula vectors
         node_dim: Total dimension of node features
         per_edge_len: Length of each edge record (2 for all_to_all, etc.)
-        target_dtype: dtype for molecular annotations
+        target_dtype: dtype for molecular annotations (always np.float32)
         inference: Whether in inference mode
 
     Returns:
@@ -265,14 +256,8 @@ def _build_graph_arrays_chunk_vectorized(
     # Add offsets to convert local node indices to global
     all_edge_index = all_edge_index + edge_node_offsets
 
-    # Convert mol_annotations to numpy arrays if in training mode
-    mol_annotations_np = None
-    if not inference and mol_annotations is not None:
-        mol_annotations_np = [
-            np.array(ann, dtype=target_dtype).reshape(1, -1) for ann in mol_annotations
-        ]
-
     # Return concatenated arrays with offsets
+    # Note: Annotations are handled externally via AnnotatedLMDBGraphDataset
     return {
         'nodes': nodes,
         'edge_index': all_edge_index,
@@ -283,7 +268,6 @@ def _build_graph_arrays_chunk_vectorized(
         'masses': masses,
         'spectrum_ids': spectrum_ids,
         'mol_labels': mol_labels if not inference else None,
-        'mol_annotations': mol_annotations_np if not inference else None,
     }
 
 
@@ -327,15 +311,13 @@ def get_graphs(
         "Ion_mode",
     ]
     if not inference:
-        required_columns.extend(["mol_annotation", "mol_label"])
+        required_columns.extend(["mol_label"])
 
+    # Get column names for validation
     if isinstance(data, pl.LazyFrame):
         present_columns = data.collect_schema().names()
     else:
         present_columns = data.columns
-
-    if not inference and "possible_targets" in present_columns:
-        required_columns.append("possible_targets")
 
     missing_columns = [col for col in required_columns if col not in present_columns]
     if missing_columns:
@@ -347,7 +329,7 @@ def get_graphs(
         data = data.collect()
 
     start_data_prep = time()
-    data = data.sort(pl.col("precursor_mass"))
+    # Data maintains order from split_df (no sort by precursor_mass)
     data = data.with_columns(pl.col("precursor_mass").round(4))
     num_spectra = data.height
     if num_spectra == 0:
@@ -370,15 +352,9 @@ def get_graphs(
     masses = data["precursor_mass"].to_numpy()
     spectrum_ids = data["spectrum_id"].to_numpy()
 
-    mol_annotations = None
     mol_labels = None
-    all_possible_targets = None
     if not inference:
-        mol_annotations = data["mol_annotation"].to_list()
         mol_labels = data["mol_label"].to_numpy()
-        
-        if "possible_targets" in data.columns:
-            all_possible_targets = [np.array(pt, dtype=np.float32).reshape(1, -1) for pt in data["possible_targets"].to_list()]
     end_extraction = time()
 
     # ------------------------------------------------------------------
@@ -400,9 +376,7 @@ def get_graphs(
 
     # Shared config values for the build function
     node_dim = formula_length + 5  # formula + dbe + intensity + energy + ion_mode(2)
-    target_dtype = np.float32
-    if not inference and data_config.mol_annotation == "fingerprint":
-        target_dtype = np.int8
+    target_dtype = np.float32  # Always float32 - annotations handled externally
 
     if graph_type == "undirected_tree":
         per_edge_len = 2 + formula_length
@@ -469,7 +443,6 @@ def get_graphs(
             spectrum_ids=spectrum_ids,
             ion_modes=ion_modes_encoded,
             mol_labels=mol_labels,
-            mol_annotations=mol_annotations,
             formula_length=formula_length,
             node_dim=node_dim,
             per_edge_len=per_edge_len,
@@ -508,7 +481,6 @@ def get_graphs(
                     spectrum_ids[start:end],
                     ion_modes_encoded[start:end],
                     mol_labels[start:end] if mol_labels is not None else None,
-                    mol_annotations[start:end] if mol_annotations is not None else None,
                     formula_length,
                     node_dim,
                     per_edge_len,
@@ -565,17 +537,15 @@ def get_graphs(
     all_mol_annotations = None
     if not inference:
         all_mol_labels = np.concatenate([r['mol_labels'] for r in chunk_results])
-        all_mol_annotations = [ann for r in chunk_results for ann in r['mol_annotations']]
     
     if all_spectrum_ids is None:
         raise RuntimeError("Spectrum IDs missing while building graphs.")
-    if not inference and (all_mol_annotations is None or all_mol_labels is None):
+    if not inference and all_mol_labels is None:
         raise RuntimeError(
             f"Missing training labels while building graphs. "
-            f"mol_annotations={type(all_mol_annotations)}, mol_labels={type(all_mol_labels)}"
+            f"mol_labels={type(all_mol_labels)}"
         )
     if not inference:
-        all_mol_annotations = cast(List[np.ndarray], all_mol_annotations)
         all_mol_labels = cast(np.ndarray, all_mol_labels)
 
     graphs: List[Data] = []
@@ -609,10 +579,9 @@ def get_graphs(
                 spectrum_id=torch.tensor(all_spectrum_ids[i], dtype=torch.int64),
             )
         else:
-            mol_annotation = torch.from_numpy(all_mol_annotations[i])
+            # Note: .y (annotations) are injected by AnnotatedLMDBGraphDataset at load time
             g = Data(
                 x=x,
-                y=mol_annotation,
                 edge_index=edge_index,
                 edge_attr=edge_attr,
                 energy=torch.tensor(all_energies[i], dtype=x.dtype),
@@ -620,8 +589,7 @@ def get_graphs(
                 mol_label=torch.tensor(all_mol_labels[i], dtype=torch.int64),
                 mass=torch.tensor(all_masses[i], dtype=x.dtype),
             )
-            if all_possible_targets is not None:
-                g.possible_targets = torch.from_numpy(all_possible_targets[i])
+            # .possible_targets are also injected by AnnotatedLMDBGraphDataset if needed
         graphs.append(g)
 
     end_graph_gen = time()

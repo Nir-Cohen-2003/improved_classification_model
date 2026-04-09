@@ -6,7 +6,7 @@ import uuid
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Literal, Optional
+from typing import Literal, Optional
 
 import lightning as pl_lightning
 import numpy as np
@@ -23,8 +23,8 @@ from .dataset_splitting import (
     split_by_given_column_multilabel_stratified,
 )
 from .graph_building.graph_builder import get_graphs
-from .graph_dataloader import LMDBGraphDataset
-from .mol_annotation import get_fingerprint_polars, is_class_polars, is_all_classes_polars, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+from .graph_dataloader import LMDBGraphDataset, AnnotatedLMDBGraphDataset
+from .mol_annotation import get_fingerprint_polars, is_class_polars, is_all_classes_polars, FLAT_CLASSES, CLASS_TO_TOPLEVEL, annotation_column_name
 
 DEBUG = False
 if DEBUG:
@@ -45,6 +45,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         lmdb_dir: str = "data/lmdb_splits",
         force_rebuild: bool = False,
         barlow_exclusive_batches: bool = False,
+        train_annotation: str | None = None,
+        target_classes: list[str] | None = None,
     ):
         super().__init__()
         self.spectral_library_path = Path(spectral_library_path)
@@ -58,6 +60,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self._base_lmdb_dir = Path(lmdb_dir)
         self.force_rebuild = force_rebuild
         self.barlow_exclusive_batches = barlow_exclusive_batches
+        
+        # Annotation configuration for graph/target separation
+        # If not provided, uses data_config.mol_annotation for backward compatibility
+        self.train_annotation = train_annotation or getattr(data_config, "mol_annotation", "all_classes")
+        self.target_classes = target_classes
 
         # store per-split metadata loaded during setup (so trainers can reuse without rescanning)
         self.split_meta: dict = {}
@@ -148,31 +155,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             else:
                 normalized["fingerprint_params"] = str(fingerprint_params)
         return normalized
-
-    # helper to robustly extract class index from a label-like object
-    def _class_idx_from_y(self, y) -> Optional[int]:
-        try:
-            # torch tensors
-            if hasattr(y, "dim") and getattr(y, "dim")() > 0:
-                if y.dim() == 1:
-                    if y.numel() > 1:
-                        return int(torch.argmax(y).item())
-                    return int(y.view(-1).long().item())
-                else:
-                    return int(torch.argmax(y, dim=-1).item())
-
-            # numpy / lists / scalars
-            arr = np.array(y)
-            if arr.ndim == 0:
-                return int(arr)
-            if arr.ndim == 1:
-                return int(np.argmax(arr))
-            return int(np.argmax(arr, axis=-1))
-        except Exception:
-            try:
-                return int(y.item()) if hasattr(y, "item") else int(y)
-            except Exception:
-                return None
 
     def prepare_data(self):
         t0 = perf_counter()
@@ -496,16 +478,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             path_str = str(self.lmdb_paths[split_name])
             first_write = True
 
-            # accumulate label counts across batches so we can save metadata and avoid rescanning LMDB
-            # For multi-label, counts will be a numpy array of shape (n_classes,)
-            # For binary, it will be a dict of index -> count
-            is_multilabel = (self.data_config.mol_annotation == "all_classes")
-            if is_multilabel:
-                # We'll initialize properly on first valid graph if we don't know n_classes yet,
-                # but if we can't even get one graph, we need something.
-                counts = None 
-            else:
-                counts = {}
+            # Graphs no longer contain .y - annotations are injected by AnnotatedLMDBGraphDataset
+            # We count from the dataframe directly
             total = 0
 
             first_write = True
@@ -513,33 +487,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 end = min(start_idx + batch_size, len(split_df))
                 batch = split_df[start_idx:end]
                 
-                # generate graphs for this batch
+                # generate graphs for this batch (no .y attribute)
                 graphs = get_graphs(batch, self.data_config)
                 
-                # Filter out None graphs and update counts
-                valid_graphs = []
-                for g in graphs:
-                    if g is None:
-                        continue
-                    
-                    y = getattr(g, "y", None)
-                    if y is None:
-                        continue
-                        
-                    y_np = y.numpy() if hasattr(y, "numpy") else np.array(y)
-                    
-                    if is_multilabel:
-                        y_np_flat = y_np.ravel() # ensure 1D
-                        if counts is None:
-                            counts = np.zeros_like(y_np_flat, dtype=np.int64)
-                        counts += y_np_flat.astype(np.int64)
-                    else:
-                        class_idx = self._class_idx_from_y(y)
-                        if class_idx is not None:
-                            counts[class_idx] = counts.get(class_idx, 0) + 1
-                    
-                    total += 1
-                    valid_graphs.append(g)
+                # Filter out None graphs
+                valid_graphs = [g for g in graphs if g is not None]
+                total += len(valid_graphs)
 
                 # write this batch to LMDB (append after the first write)
                 if valid_graphs:
@@ -560,40 +513,54 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'"
             )
 
-            # write metadata for this split (counts, totals, computed positive/negative)
-            # If multi-label, we store counts as a list
-            meta_counts = counts.tolist() if isinstance(counts, np.ndarray) else counts
-            meta = {"counts": meta_counts, "total": total, "is_multilabel": is_multilabel}
+            # Compute metadata from the dataframe (since graphs don't have .y anymore)
+            # Use mol_annotation column from split_df for counting
+            is_multilabel = (self.data_config.mol_annotation == "all_classes")
             
-            if total > 0:
+            if total > 0 and "mol_annotation" in split_df.columns:
                 if is_multilabel:
-                    # ensure counts is 1D and num_classes is correct
-                    if isinstance(counts, np.ndarray):
-                        counts_flat = counts.ravel()
-                        num_classes = counts_flat.size
-                        meta_counts = counts_flat.tolist()
-                    else:
-                        num_classes = len(counts)
-                        meta_counts = counts
-
-                    meta.update({
-                        "counts": meta_counts,
+                    # Multi-label: sum across all annotations
+                    ann_list = split_df["mol_annotation"].to_list()
+                    counts = np.sum([np.array(a) for a in ann_list], axis=0).astype(np.int64)
+                    num_classes = len(counts)
+                    meta = {
+                        "counts": counts.tolist(),
+                        "total": total,
+                        "is_multilabel": True,
                         "num_classes": num_classes,
-                    })
+                    }
                 else:
+                    # Binary or single-class: count by class index
+                    # For class mode, annotation is [1, 0] or [0, 1] for binary
+                    ann_list = split_df["mol_annotation"].to_list()
+                    counts = {}
+                    for ann in ann_list:
+                        ann_arr = np.array(ann)
+                        if ann_arr.ndim == 1 and len(ann_arr) == 2:
+                            # Binary classification format: [is_positive, is_negative]
+                            class_idx = 0 if ann_arr[0] == 1.0 else 1
+                        else:
+                            # Single class index
+                            class_idx = int(ann_arr.item()) if ann_arr.ndim == 0 else int(np.argmax(ann_arr))
+                        counts[class_idx] = counts.get(class_idx, 0) + 1
+                    
                     max_idx = max(counts.keys())
                     num_classes = max_idx + 1
                     neg_idx = num_classes - 1
                     neg_count = counts.get(neg_idx, 0)
                     pos_count = total - neg_count
-                    meta.update(
-                        {
-                            "num_classes": num_classes,
-                            "neg_idx": neg_idx,
-                            "neg_count": neg_count,
-                            "pos_count": pos_count,
-                        }
-                    )
+                    meta = {
+                        "counts": counts,
+                        "total": total,
+                        "is_multilabel": False,
+                        "num_classes": num_classes,
+                        "neg_idx": neg_idx,
+                        "neg_count": neg_count,
+                        "pos_count": pos_count,
+                    }
+            else:
+                # No mol_annotation column or empty
+                meta = {"counts": {}, "total": total, "is_multilabel": is_multilabel}
             
             meta_path = self.lmdb_dir / f"{split_name}_meta.json"
             try:
@@ -630,35 +597,101 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 f"[SpectralLightningDataModule] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}"
             )
-            dataset = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
+            # Load base LMDB dataset (graphs without .y)
+            base_dataset = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
+            
+            # Load annotation dataframe for this split
+            split_parquet_path = self.lmdb_dir / f"{split}.parquet"
+            if not split_parquet_path.exists():
+                raise FileNotFoundError(
+                    f"Split parquet not found: {split_parquet_path}. "
+                    "Run prepare_data() first."
+                )
+            
+            print(
+                f"[SpectralLightningDataModule] setup: Loading annotations for split='{split}' "
+                f"with train_annotation='{self.train_annotation}'"
+            )
+            annotation_df = pl.read_parquet(split_parquet_path)
+            
+            # Get annotation column name
+            ann_col = annotation_column_name(self.train_annotation)
+            
+            # Check if annotation column exists, if not we need to compute it
+            if ann_col not in annotation_df.columns:
+                print(
+                    f"[SpectralLightningDataModule] setup: Annotation column '{ann_col}' not found. "
+                    f"Computing from smiles..."
+                )
+                # Compute annotation based on type
+                if self.train_annotation == "fingerprint":
+                    params = self.data_config.fingerprint_params
+                    n_bits = getattr(params, "n_bits", 2048)
+                    annotation_df = annotation_df.with_columns(
+                        pl.col("smiles")
+                        .map_batches(
+                            function=lambda x: get_fingerprint_polars(x, params),
+                            return_dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)),
+                            is_elementwise=True,
+                        )
+                        .alias(ann_col)
+                    )
+                elif self.train_annotation == "all_classes":
+                    annotation_df = annotation_df.with_columns(
+                        pl.col("smiles")
+                        .map_batches(
+                            function=lambda x: is_all_classes_polars(x),
+                            return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+                            is_elementwise=True,
+                        )
+                        .alias(ann_col)
+                    )
+                elif self.train_annotation.startswith("class_"):
+                    class_name = self.train_annotation[6:]  # Remove "class_" prefix
+                    annotation_df = annotation_df.with_columns(
+                        pl.col("smiles")
+                        .map_batches(
+                            function=lambda x: is_class_polars(x, class_name),
+                            return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
+                            is_elementwise=True,
+                        )
+                        .alias(ann_col)
+                    )
+                else:
+                    raise ValueError(f"Unknown train_annotation: {self.train_annotation}")
+            
+            # Load possible_targets if available for this split
+            possible_targets_df = None
+            if self.train_annotation in ("class", "all_classes"):
+                # Check if possible_targets column exists in the dataframe
+                if "possible_targets" in annotation_df.columns:
+                    possible_targets_df = annotation_df.select(["spectrum_id", "possible_targets"])
+                else:
+                    # Compute possible_targets from bounds if available
+                    bounds_path = self.lmdb_dir / "bounds_meta.json"
+                    if bounds_path.exists():
+                        with open(bounds_path, "r") as fh:
+                            bounds = json.load(fh)
+                        annotation_df = self.restrict_negatives_to_positive_bounds(
+                            annotation_df, bounds, filter_rows=False
+                        )
+                        if "possible_targets" in annotation_df.columns:
+                            possible_targets_df = annotation_df.select(["spectrum_id", "possible_targets"])
+            
+            # Create annotated dataset that injects .y at load time
+            dataset = AnnotatedLMDBGraphDataset(
+                lmdb_dataset=base_dataset,
+                annotation_df=annotation_df.select(["spectrum_id", ann_col]),
+                annotation_type=self.train_annotation,
+                possible_targets_df=possible_targets_df,
+                target_classes=self.target_classes,
+                flat_classes=FLAT_CLASSES if self.train_annotation == "all_classes" else None,
+            )
+            
             self.datasets[split] = dataset
-
-            # Check if possible_targets is present in the dataset (first item)
-            if len(dataset) > 0:
-                first_graph = dataset[0]
-                if not hasattr(first_graph, "possible_targets") and self.data_config.mol_annotation in ("class", "all_classes"):
-                    pt_npy_path = self.lmdb_dir / f"possible_targets_{split}.npy"
-                    if not pt_npy_path.exists():
-                        print(f"[SpectralLightningDataModule] setup: possible_targets not in LMDB. Computing for '{split}'...")
-                        df_split = pl.read_parquet(self.lmdb_dir / f"{split}.parquet")
-                        # We need self.bounds, load it if not loaded yet
-                        if not hasattr(self, "bounds") or self.bounds is None:
-                            bounds_path = self.lmdb_dir / "bounds_meta.json"
-                            if bounds_path.exists():
-                                with open(bounds_path, "r") as fh:
-                                    self.bounds = json.load(fh)
-                            else:
-                                raise RuntimeError("bounds_meta.json is missing, cannot compute possible_targets.")
-                        
-                        df_split = self.restrict_negatives_to_positive_bounds(df_split, self.bounds, filter_rows=False)
-                        # Extract the possible_targets column as numpy array
-                        pt_list = df_split["possible_targets"].to_list()
-                        pt_array = np.array(pt_list, dtype=np.float32)
-                        np.save(pt_npy_path, pt_array)
-                        print(f"[SpectralLightningDataModule] setup: Saved possible_targets for '{split}' to {pt_npy_path}")
-                    
-                    # Update dataset with the .npy path
-                    self.datasets[split] = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True, possible_targets_path=str(pt_npy_path))
+            print(
+                f"[SpectralLightningDataModule] setup: Created AnnotatedLMDBGraphDataset for split='{split}'"
+            )
 
             # try to load precomputed metadata (written during prepare_data) to avoid scanning LMDB
             meta_path = self.lmdb_dir / f"{split}_meta.json"
@@ -721,11 +754,20 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] train_dataloader: Using MoleculeExclusiveSampler for Barlow Twins"
             )
+            # Load mol_labels from split parquet for efficient grouping
+            train_parquet_path = self.lmdb_dir / "train.parquet"
+            if train_parquet_path.exists():
+                train_df = pl.read_parquet(train_parquet_path)
+                mol_labels = train_df["mol_label"].to_list()
+            else:
+                mol_labels = None
+            
             sampler = MoleculeExclusiveSampler(
                 self.datasets["train"],
                 batch_size=effective_batch_size,
                 shuffle=True,
                 drop_last=False,
+                mol_labels=mol_labels,
             )
 
             if sampler.num_unique_molecules < effective_batch_size:

@@ -1,0 +1,35 @@
+# Stage 1: Encoder Pretraining - Training Configuration
+# This config defines training hyperparameters and loss weights
+
+training_config:
+  # Basic training parameters
+  epochs: 100
+  lr: 0.001
+  optimizer: adam
+  batch_size: 64
+  
+  # Early stopping
+  early_stop_patience: 10
+  min_delta: 0
+  
+  # Which annotation to train on (must be in annotations_to_generate)
+  train_annotation: fingerprint
+  
+  # SSL (Self-Supervised Learning) parameters
+  ssl_method: contrastive
+  ssl_weight: 0.0  # Set to >0 to enable SSL
+  ssl_start_epoch: 0
+  use_ssl: false
+  temperature: 0.1
+  positive_mode: both
+  
+  # Fingerprint loss parameters
+  fingerprint_weight: 1.0
+  fingerprint_loss_type: cosine  # Options: bce, tanimoto, cosine
+  
+  # Data augmentation
+  aug_prob: 0.5
+  aug_noise_std: 0.05
+  
+  # Checkpoint directory
+  # checkpoint_dir: logs/gnn_pretrain

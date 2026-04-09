@@ -1,0 +1,41 @@
+# Stage 3: Finetuning - Training Configuration (Train from Scratch)
+# This config is used when training the entire model from scratch
+
+training_config:
+  # Basic training parameters
+  epochs: 100
+  lr: 0.001
+  optimizer: adam
+  batch_size: 256
+  
+  # Early stopping
+  early_stop_patience: 20
+  min_delta: 0
+  
+  # Target classes for multi-label classification
+  # target_classes: null  # Set to list of class names for multi-label
+  train_annotation: all_classes
+  
+  # Class imbalance handling
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+  
+  # F-beta score parameter
+  fbeta_beta: 4.0
+  
+  # Use formula to mask loss
+  use_formula_to_mask_loss: true
+  
+  # Focal loss
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+  
+  # Checkpoint loading (from_scratch = train entire model from scratch)
+  load_mode: from_scratch
+  # checkpoint_path: null
+  # encoder_checkpoint: null
+  # head_checkpoint: null
+  
+  # Checkpoint saving
+  # checkpoint_dir: logs/gnn_finetune

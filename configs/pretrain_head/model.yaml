@@ -1,0 +1,36 @@
+# Stage 2: Head Pretraining - Model Configuration
+# This config defines the head architecture for pretraining on embeddings
+
+model_config:
+  # Type of embedding input
+  # Options: fingerprint, chemberta-v1, chemberta-v2, chemberta-v3, cddd, chemformer, molformer
+  embedding_type: fingerprint
+  
+  # Embedding dimensions (based on mol_embed_service specifications)
+  # These are the actual output dimensions from each model:
+  # - fingerprint: 2048 (configurable via fingerprint_params.n_bits)
+  # - chemberta-v1: 768 (ZINC base)
+  # - chemberta-v2: 384 (77M MLM)
+  # - chemberta-v3: 384 (77M MTR)
+  # - cddd: 512 (continuous descriptors)
+  # - chemformer: 384 (ChemBERTa-v3 based)
+  # - molformer: 768 (MoLFormer-XL)
+  fingerprint_dim: 2048
+  chemberta_v1_dim: 768
+  chemberta_v2_dim: 384
+  chemberta_v3_dim: 384
+  cddd_dim: 512
+  chemformer_dim: 384
+  molformer_dim: 768
+  
+  # Head architecture
+  head:
+    num_layers: 2
+    use_layer_norm: true
+    dropout: 0.1
+  
+  # Number of output classes
+  num_classes: 2
+  
+  # Checkpoint directory for saving head checkpoints
+  # checkpoint_dir: logs/head_pretrain

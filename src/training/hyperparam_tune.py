@@ -7,7 +7,14 @@ import lightning as pl
 from typing import Literal, Dict, Any
 from dataclasses import asdict
 from lightning.pytorch.callbacks import ModelCheckpoint
-from ..config import DataConfig, ModelConfig, TrainingConfig, TuningConfig, load_json_to_dataclass
+from ..configs import (
+    DataConfig,
+    ModelConfig,
+    TrainingConfig,
+    TuningConfig,
+    GNNArchitectureConfig,
+    load_yaml_to_dataclass,
+)
 from .trainer import compute_class_weight_from_meta, GNNLitModule, load_weights
 from .tuning_logger import TuningStudyLogger
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
@@ -56,19 +63,22 @@ def build_objective(dm: SpectralLightningDataModule,
         fbeta_beta = getattr(base_training_cfg, 'fbeta_beta', 3.0)
         freeze_encoder = getattr(base_training_cfg, 'freeze_encoder', False)
 
+        # Get encoder architecture config (handles both old and new config structures)
+        encoder_arch = getattr(base_model_cfg, 'encoder_architecture', base_model_cfg)
+        
         if loading_from_checkpoint:
             # When loading from checkpoint, encoder architecture is FIXED
             # Use base model config values - do not tune these
             print(f"[Trial {trial.number}] Loading from checkpoint: using fixed encoder architecture from checkpoint")
-            hidden_dim = base_model_cfg.hidden_dim
-            depth = base_model_cfg.depth
-            conv_type = base_model_cfg.conv_type
-            pooling = base_model_cfg.pooling
-            node_featurizer_type = base_model_cfg.node_featurizer_type
-            edge_featurizer_type = base_model_cfg.edge_featurizer_type
-            gnn_heads = base_model_cfg.gnn_heads
-            pooling_transformer_heads = base_model_cfg.pooling_transformer_heads
-            pooling_transformer_dim_feedforward = base_model_cfg.pooling_transformer_dim_feedforward
+            hidden_dim = encoder_arch.hidden_dim
+            depth = encoder_arch.depth
+            conv_type = encoder_arch.conv_type
+            pooling = encoder_arch.pooling
+            node_featurizer_type = encoder_arch.node_featurizer_type
+            edge_featurizer_type = encoder_arch.edge_featurizer_type
+            gnn_heads = encoder_arch.gnn_heads
+            pooling_transformer_heads = encoder_arch.pooling_transformer_heads
+            pooling_transformer_dim_feedforward = encoder_arch.pooling_transformer_dim_feedforward
         else:
             # When training from scratch, encoder architecture IS tunable
             hidden_dim = trial.suggest_categorical("hidden_dim", list(tuning_cfg.hidden_dim_choices))
@@ -92,7 +102,7 @@ def build_objective(dm: SpectralLightningDataModule,
                     list(tuning_cfg.gnn_heads_choices)
                 )
             else:
-                gnn_heads = base_model_cfg.gnn_heads
+                gnn_heads = encoder_arch.gnn_heads
 
             # Sample pooling transformer parameters
             if pooling == "Transformer":
@@ -105,24 +115,49 @@ def build_objective(dm: SpectralLightningDataModule,
                     list(tuning_cfg.pooling_transformer_dim_feedforward_choices)
                 )
             else:
-                pooling_transformer_heads = base_model_cfg.pooling_transformer_heads
-                pooling_transformer_dim_feedforward = base_model_cfg.pooling_transformer_dim_feedforward
+                pooling_transformer_heads = encoder_arch.pooling_transformer_heads
+                pooling_transformer_dim_feedforward = encoder_arch.pooling_transformer_dim_feedforward
 
         # Clone configs
-        data_cfg = DataConfig(**base_data_cfg.__dict__)
-        model_cfg = ModelConfig(
+        from copy import deepcopy
+        data_cfg = deepcopy(base_data_cfg)
+        
+        # Create encoder architecture config with tuned parameters
+        encoder_arch_cfg = GNNArchitectureConfig(
             conv_type=conv_type,
             node_featurizer_type=node_featurizer_type,
             edge_featurizer_type=edge_featurizer_type,
             hidden_dim=hidden_dim,
             depth=depth,
             pooling=pooling,
-            formula_length=data_cfg.formula_length,
-            graph_type=data_cfg.graph_type,
             dropout=dropout,
             gnn_heads=gnn_heads,
-            pooling_transformer_heads=pooling_transformer_heads if not loading_from_checkpoint else base_model_cfg.pooling_transformer_heads,
-            pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward if not loading_from_checkpoint else base_model_cfg.pooling_transformer_dim_feedforward
+            pooling_transformer_heads=pooling_transformer_heads,
+            pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward,
+        )
+        
+        # Copy other architecture params from base config
+        base_arch = encoder_arch
+        encoder_arch_cfg.formula_length = data_cfg.formula_length
+        encoder_arch_cfg.graph_type = data_cfg.graph_type
+        encoder_arch_cfg.gnn_dropout = getattr(base_arch, 'gnn_dropout', None)
+        encoder_arch_cfg.gnn_ffn_expansion = getattr(base_arch, 'gnn_ffn_expansion', 4)
+        encoder_arch_cfg.gnn_concat_heads = getattr(base_arch, 'gnn_concat_heads', False)
+        encoder_arch_cfg.gt_gate = getattr(base_arch, 'gt_gate', True)
+        encoder_arch_cfg.gt_qkv_bias = getattr(base_arch, 'gt_qkv_bias', False)
+        encoder_arch_cfg.gt_aggregators = getattr(base_arch, 'gt_aggregators', ["sum"])
+        encoder_arch_cfg.gt_pooling_aggregators = getattr(base_arch, 'gt_pooling_aggregators', ["sum"])
+        encoder_arch_cfg.tgt_gate = getattr(base_arch, 'tgt_gate', True)
+        encoder_arch_cfg.tgt_bias = getattr(base_arch, 'tgt_bias', True)
+        encoder_arch_cfg.tgt_qkv_bias = getattr(base_arch, 'tgt_qkv_bias', False)
+        encoder_arch_cfg.tgt_pair_hidden_dim = getattr(base_arch, 'tgt_pair_hidden_dim', 64)
+        encoder_arch_cfg.pooling_gt_ffn_expansion = getattr(base_arch, 'pooling_gt_ffn_expansion', 4)
+        encoder_arch_cfg.pooling_gt_concat_heads = getattr(base_arch, 'pooling_gt_concat_heads', False)
+        
+        # Create model config with nested encoder architecture
+        model_cfg = ModelConfig(
+            encoder_architecture=encoder_arch_cfg,
+            num_classes=getattr(base_model_cfg, 'num_classes', 2),
         )
         # Validate load_mode is one of the allowed values
         if load_mode is not None and load_mode not in ("from_scratch", "resume", "encoder_only", "strict"):
@@ -143,11 +178,13 @@ def build_objective(dm: SpectralLightningDataModule,
             early_stop_patience=base_training_cfg.early_stop_patience,
             batch_size=batch_size,
             fbeta_beta=fbeta_beta,
-            freeze_encoder=freeze_encoder,
             checkpoint_path=str(checkpoint_path) if checkpoint_path else None,
             load_mode=validated_load_mode,
             target_classes=base_training_cfg.target_classes
         )
+        
+        # Set freeze_encoder on model config (not training config)
+        model_cfg.freeze_encoder = freeze_encoder
 
         # Ensure reproducibility per trial
         if tuning_cfg.seed is not None:
@@ -159,10 +196,12 @@ def build_objective(dm: SpectralLightningDataModule,
         dm.setup()
 
         # Build model + class weights
-        model_cfg.formula_length = data_cfg.formula_length
-        model_cfg.graph_type = data_cfg.graph_type
+        # Update encoder architecture with data config values
+        model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+        model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
 
         target_indices = None
+        head_output_dim = 2  # Default
         if training_cfg.target_classes is not None:
             target_indices = []
             for t in training_cfg.target_classes:
@@ -171,14 +210,14 @@ def build_objective(dm: SpectralLightningDataModule,
                 else:
                     raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
             class_names = training_cfg.target_classes
-            model_cfg.head_output_dim = len(target_indices)
-        elif data_cfg.mol_annotation == "all_classes":
+            head_output_dim = len(target_indices)
+        elif "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
             class_names = FLAT_CLASSES
-            model_cfg.head_output_dim = len(FLAT_CLASSES)
+            head_output_dim = len(FLAT_CLASSES)
         else:
             class_name = "amphetamine"
             class_names = [class_name, "negative"]
-            model_cfg.head_output_dim = 2
+            head_output_dim = 2
 
         train_meta = dm.split_meta["train"]
         if target_indices is not None and train_meta.get("is_multilabel"):
@@ -209,7 +248,7 @@ def build_objective(dm: SpectralLightningDataModule,
             for param in model.encoder.parameters():
                 param.requires_grad = False
         
-        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_indices=target_indices, flat_classes=FLAT_CLASSES if data_cfg.mol_annotation == "all_classes" else None)
+        lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_indices=target_indices, flat_classes=FLAT_CLASSES if "all_classes" in getattr(data_cfg, "annotations_to_generate", []) else None)
 
         # Create checkpoint callback for this trial
         trial_ckpt_dir = study_logger.get_log_dir() / f"trial_{trial.number}"
@@ -379,7 +418,7 @@ def run_test_evaluation(
                 raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
         class_names = training_cfg.target_classes
         model_cfg.head_output_dim = len(target_indices)
-    elif data_cfg.mol_annotation == "all_classes":
+    elif "all_classes" in getattr(data_cfg, "annotations_to_generate", []):
         class_names = FLAT_CLASSES
         model_cfg.head_output_dim = len(FLAT_CLASSES)
     else:
@@ -426,7 +465,7 @@ def run_test_evaluation(
         return
 
     # Create lightning module
-    lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_indices=target_indices, flat_classes=FLAT_CLASSES if data_cfg.mol_annotation == "all_classes" else None)
+    lit = GNNLitModule(model, training_cfg, class_weight=class_weight, batch_size=training_cfg.batch_size, target_indices=target_indices, flat_classes=FLAT_CLASSES if "all_classes" in getattr(data_cfg, "annotations_to_generate", []) else None)
 
     # Create trainer for testing
     test_trainer = pl.Trainer(
@@ -469,10 +508,11 @@ def run_test_evaluation(
 def main():
     args = parse_args()
 
-    data_cfg = load_json_to_dataclass(args.data_config, DataConfig)
-    model_cfg = load_json_to_dataclass(args.model_config, ModelConfig)
-    training_cfg = load_json_to_dataclass(args.training_config, TrainingConfig)
-    tuning_cfg = load_json_to_dataclass(args.tuning_config, TuningConfig)
+    # Load configs from YAML files
+    data_cfg = load_yaml_to_dataclass(args.data_config, DataConfig)
+    model_cfg = load_yaml_to_dataclass(args.model_config, ModelConfig)
+    training_cfg = load_yaml_to_dataclass(args.training_config, TrainingConfig)
+    tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
 
     # Create study logger for versioning and structured output
     study_logger = TuningStudyLogger(study_name=tuning_cfg.study_name)
@@ -493,6 +533,8 @@ def main():
         data_config=data_cfg,
         batch_size=training_cfg.batch_size,
         lmdb_dir=str(args.lmdb_dir),
+        train_annotation=getattr(training_cfg, 'train_annotation', getattr(data_cfg, 'mol_annotation', 'all_classes')),
+        target_classes=getattr(training_cfg, 'target_classes', None),
     )
     dm.prepare_data()
     dm.setup()

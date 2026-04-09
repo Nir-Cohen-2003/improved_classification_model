@@ -5,7 +5,7 @@ import torch_geometric.nn as gnn
 from torch import Tensor
 from torch_geometric.data import Batch, Data
 
-from ..config import ModelConfig
+from ..configs import ModelConfig
 from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurizer
 from .GTConv import GTConv
 from .TGTConv import TGTConv

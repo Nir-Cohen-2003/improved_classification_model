@@ -1,6 +1,7 @@
 import lmdb
 import pickle
 import os
+import numpy as np
 import torch
 from torch_geometric.data import Dataset, Data, Batch
 from torch_geometric import EdgeIndex
@@ -167,6 +168,107 @@ class LMDBGraphDataset(Dataset):
                 txn.put(str(start_idx + i).encode(), graph_bytes)
             txn.put(b'__len__', pickle.dumps(start_idx + num_graphs))
         env.close()
+
+
+class AnnotatedLMDBGraphDataset(Dataset):
+    """
+    Wraps an LMDB graph dataset and injects target annotations at load time.
+    
+    This enables decoupling graph structure (stored in LMDB) from target annotations
+    (stored in separate parquet files), allowing the same LMDB to be reused for
+    different annotation types (fingerprint, all_classes, single class).
+    
+    The annotation lookup is O(1) via dictionary mapping spectrum_id -> annotation.
+    """
+
+    def __init__(
+        self,
+        lmdb_dataset: Dataset,
+        annotation_df,  # pl.DataFrame with spectrum_id and annotation columns
+        annotation_type: str,  # "fingerprint", "all_classes", "class_{name}"
+        possible_targets_df=None,  # Optional: pl.DataFrame with possible_targets column
+        target_classes=None,  # Optional: subset of classes for multi-label
+        flat_classes=None,  # All class names for multi-label
+    ):
+        super().__init__()
+        self.lmdb_dataset = lmdb_dataset
+        self.annotation_type = annotation_type
+        self.target_classes = target_classes
+        self.flat_classes = flat_classes
+        
+        # Import here to avoid circular imports
+        from .mol_annotation import annotation_column_name
+        
+        # Build lookup dict: {int(spectrum_id): np.array}
+        ann_col = annotation_column_name(annotation_type)
+        if ann_col not in annotation_df.columns:
+            raise ValueError(
+                f"Annotation column '{ann_col}' not found in annotation_df. "
+                f"Available columns: {annotation_df.columns}"
+            )
+        
+        self._lookup = {}
+        for row in annotation_df.iter_rows(named=True):
+            sid = int(row["spectrum_id"])
+            ann_value = row[ann_col]
+            # Handle both array types and scalar values
+            if hasattr(ann_value, '__iter__') and not isinstance(ann_value, (str, bytes)):
+                self._lookup[sid] = np.array(ann_value, dtype=np.float32)
+            else:
+                # Single value - wrap in array
+                self._lookup[sid] = np.array([ann_value], dtype=np.float32)
+        
+        # Build possible_targets lookup if provided
+        self._possible_targets_lookup = None
+        if possible_targets_df is not None and "possible_targets" in possible_targets_df.columns:
+            self._possible_targets_lookup = {}
+            for row in possible_targets_df.iter_rows(named=True):
+                sid = int(row["spectrum_id"])
+                pt_value = row["possible_targets"]
+                if hasattr(pt_value, '__iter__') and not isinstance(pt_value, (str, bytes)):
+                    self._possible_targets_lookup[sid] = np.array(pt_value, dtype=np.float32)
+                else:
+                    self._possible_targets_lookup[sid] = np.array([pt_value], dtype=np.float32)
+
+    def __len__(self):
+        return len(self.lmdb_dataset)
+
+    def __getitem__(self, idx):
+        g = self.lmdb_dataset[idx]
+        sid = int(g.spectrum_id.item())
+        
+        # Inject annotation
+        if sid not in self._lookup:
+            raise KeyError(
+                f"Spectrum ID {sid} (idx={idx}) not found in annotation lookup. "
+                f"Annotation type: {self.annotation_type}. "
+                f"Available IDs: {list(self._lookup.keys())[:10]}... (showing first 10)"
+            )
+        
+        annotation = self._lookup[sid]
+        
+        # Apply target_classes filtering if specified (for multi-label)
+        if self.target_classes is not None and self.flat_classes is not None:
+            # Get indices of target classes
+            target_indices = [self.flat_classes.index(c) for c in self.target_classes if c in self.flat_classes]
+            if target_indices:
+                annotation = annotation[target_indices]
+        
+        # Set y with shape (1, N) for consistency with batching
+        g.y = torch.from_numpy(annotation).float().unsqueeze(0)
+        
+        # Inject possible_targets if available
+        if self._possible_targets_lookup is not None:
+            if sid in self._possible_targets_lookup:
+                pt = self._possible_targets_lookup[sid]
+                # Apply same filtering as annotation
+                if self.target_classes is not None and self.flat_classes is not None:
+                    target_indices = [self.flat_classes.index(c) for c in self.target_classes if c in self.flat_classes]
+                    if target_indices:
+                        pt = pt[target_indices]
+                g.possible_targets = torch.from_numpy(pt).float()
+        
+        return g
 
 
 if __name__ == "__main__":

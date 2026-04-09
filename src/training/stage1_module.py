@@ -5,7 +5,7 @@ import lightning as L
 from typing import Optional, Tuple, List, Dict
 from torch_geometric.data import Data
 
-from ..config import TrainingConfig, ModelConfig, DataConfig
+from ..configs import TrainingConfig, ModelConfig, DataConfig
 from ..model.stage1_model import SpectralFingerprintRegressor
 from ..data.augmentation import SpectralAugmenter
 

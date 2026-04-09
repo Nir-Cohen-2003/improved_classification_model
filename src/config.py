@@ -1,10 +1,19 @@
 import json
+import warnings
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union
 
 from hrms_utils.rdkit import FingerprintParams
+
+# Deprecation warning for this module
+warnings.warn(
+    "src/config.py is deprecated. Please use src.configs module with stage-specific YAML configs instead. "
+    "See configs/pretrain_encoder/, configs/pretrain_head/, and configs/finetune/ for examples.",
+    DeprecationWarning,
+    stacklevel=2
+)
 
 
 def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:

@@ -4,7 +4,7 @@ import torch.nn.functional as F
 from torch_geometric.data import Data
 from .spectral_encoder import SpectralEncoder
 from .mlp_heads import create_mlp_head
-from ..config import ModelConfig
+from ..configs import ModelConfig
 
 class SpectralFingerprintRegressor(nn.Module):
     def __init__(

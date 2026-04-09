@@ -1,0 +1,46 @@
+# Stage 3: Finetuning - Model Configuration
+# This config defines the GNN architecture and classification head
+
+model_config:
+  # Encoder architecture (should match pretrained encoder)
+  encoder_architecture:
+    conv_type: GTConv
+    node_featurizer_type: learned  # Different from stage 1
+    edge_featurizer_type: none
+    hidden_dim: 16
+    depth: 2
+    pooling: GTPool
+    dropout: 0.1
+    
+    # GNN/Transformer specific
+    gnn_heads: 16
+    gnn_concat_heads: false
+    gnn_ffn_expansion: 2
+    
+    # GTConv specific
+    gt_gate: true
+    gt_qkv_bias: false
+    gt_aggregators:
+      - sum
+    gt_pooling_aggregators:
+      - sum
+    
+    # Transformer pooling
+    pooling_transformer_heads: 8
+    pooling_transformer_dim_feedforward: 8
+    pooling_gt_ffn_expansion: 2
+    pooling_gt_concat_heads: true
+  
+  # Classification head
+  head:
+    num_layers: 2
+    use_layer_norm: true
+    dropout: 0.1
+  
+  # Number of output classes (will be set based on target_classes)
+  num_classes: 2
+  
+  # Checkpoint loading
+  # encoder_checkpoint_dir: null
+  # head_checkpoint_dir: null
+  freeze_encoder: false

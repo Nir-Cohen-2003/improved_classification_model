@@ -5,14 +5,17 @@ from pathlib import Path
 from dataclasses import asdict
 from typing import Optional, Dict, Any, Literal
 
-from src.config import DataConfig, ModelConfig, TrainingConfig
+from src.configs import (
+    DataConfig,
+    ModelConfig,
+    TrainingConfig,
+    load_yaml_to_dataclass,
+)
 from src.training.trainer import train_from_configs
 
-def load_config_from_json(path: Path, cls):
-    if not path.exists():
-        raise FileNotFoundError(f"Config file not found: {path}")
-    data = json.loads(path.read_text())
-    return cls(**{k: v for k, v in data.items() if hasattr(cls, k)})
+def load_config_from_yaml(path: Path, cls):
+    """Load config from YAML file using the standard loader."""
+    return load_yaml_to_dataclass(path, cls)
 
 def run_stage(
     stage_name: str,
@@ -33,10 +36,10 @@ def run_stage(
     print(f"Running Stage: {stage_name}")
     print(f"{'='*80}")
 
-    # Load Configs
-    data_cfg = load_config_from_json(data_config_path, DataConfig)
-    model_cfg = load_config_from_json(model_config_path, ModelConfig)
-    training_cfg = load_config_from_json(training_config_path, TrainingConfig)
+    # Load Configs from YAML
+    data_cfg = load_config_from_yaml(data_config_path, DataConfig)
+    model_cfg = load_config_from_yaml(model_config_path, ModelConfig)
+    training_cfg = load_config_from_yaml(training_config_path, TrainingConfig)
 
     # Apply Overrides
     if load_mode is not None:
@@ -53,10 +56,12 @@ def run_stage(
                 print(f"  [Override] training_config.{k} = {v}")
 
     # Run Training
+    stage = "pretrain" if "stage1" in stage_name.lower() else "finetune"
     trainer, _, _ = train_from_configs(
         data_cfg=data_cfg,
         model_cfg=model_cfg,
         training_cfg=training_cfg,
+        stage=stage,
         spectral_library=spectral_library,
         pubchem=pubchem,
         lmdb_dir=str(lmdb_dir)
@@ -82,13 +87,15 @@ def main():
     )
     p.add_argument("--stage1-dir", type=Path, default=None, help="Optional override for stage1 config directory")
     p.add_argument("--stage2-dir", type=Path, default=None, help="Optional override for stage2 config directory")
-    p.add_argument("--stage1-training", type=str, default="training.json", help="Stage1 training config filename")
+    p.add_argument("--stage1-training", type=str, default="training.yaml", help="Stage1 training config filename")
     p.add_argument(
         "--stage2-training",
         type=str,
         default=None,
         help="Stage2 training config filename (defaults based on mode)",
     )
+    p.add_argument("--stage1-dir", type=Path, default=None, help="Optional override for stage1 config directory (default: configs/pretrain_encoder)")
+    p.add_argument("--stage2-dir", type=Path, default=None, help="Optional override for stage2 config directory (default: configs/finetune)")
 
     args = p.parse_args()
 
@@ -97,8 +104,8 @@ def main():
         print(f"Configs directory {configs_dir} not found. Please create it and add config files.")
         return
 
-    stage1_dir = args.stage1_dir or (configs_dir / "stage1")
-    stage2_dir = args.stage2_dir or (configs_dir / "stage2")
+    stage1_dir = args.stage1_dir or (configs_dir / "pretrain_encoder")
+    stage2_dir = args.stage2_dir or (configs_dir / "finetune")
 
     if not stage1_dir.exists():
         print(f"Stage1 configs directory {stage1_dir} not found.")
@@ -110,15 +117,15 @@ def main():
     stage2_training_file = args.stage2_training
     if stage2_training_file is None:
         stage2_training_file = (
-            "training_from_checkpoint.json" if args.mode == "full" else "training_from_scratch.json"
+            "training_from_encoder.yaml" if args.mode == "full" else "training_from_scratch.yaml"
         )
 
-    stage1_data = stage1_dir / "data.json"
-    stage1_model = stage1_dir / "model.json"
+    stage1_data = stage1_dir / "data.yaml"
+    stage1_model = stage1_dir / "model.yaml"
     stage1_training = stage1_dir / args.stage1_training
 
-    stage2_data = stage2_dir / "data.json"
-    stage2_model = stage2_dir / "model.json"
+    stage2_data = stage2_dir / "data.yaml"
+    stage2_model = stage2_dir / "model.yaml"
     stage2_training = stage2_dir / stage2_training_file
 
     if args.mode == "full":

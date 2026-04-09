@@ -1,0 +1,31 @@
+# Stage 2: Head Pretraining - Data Configuration
+# This config defines data sources for training head on SMILES data
+
+data_config:
+  # Source file containing SMILES and labels (CSV or Parquet) (REQUIRED)
+  # source_file: data/smiles/smiles_dataset.parquet
+  
+  # Column names
+  smiles_column: smiles
+  label_column: label  # Can be a single column (binary) or multiple columns (multi-label)
+  
+  # Embeddings to generate/cache
+  # Options: fingerprint, chemberta-v1, chemberta-v2, chemberta-v3, cddd, chemformer, molformer
+  embeddings_to_generate:
+    - fingerprint
+  
+  # Cache directory for embeddings (REQUIRED)
+  # cache_dir: data/embeddings_cache
+  
+  # Train/val split ratios
+  train_split_ratio: 0.8
+  val_split_ratio: 0.2
+  
+  # Fingerprint params (if using fingerprint embeddings)
+  fingerprint_params:
+    n_bits: 2048
+    fingerprint_type: morgan
+  
+  # Device for embedding generation
+  embedding_device: cuda
+  embedding_batch_size: 256

@@ -2,7 +2,7 @@
   "node_featurizer_type": "pos-cos",
   "edge_featurizer_type": "none",
   "conv_type": "GTConv",
-  "gnn_heads": 8,
+  "gnn_heads": 16,
   "gnn_concat_heads": false,
   "gnn_ffn_expansion": 2,
   "hidden_dim": 16,
@@ -12,7 +12,7 @@
   "projection_dim": 128,
   "pooling": "GTPool",
   "pooling_transformer_heads": 8,
-  "pooling_transformer_dim_feedforward": 16,
+  "pooling_transformer_dim_feedforward": 8,
   "pooling_gt_ffn_expansion": 2,
   "pooling_gt_concat_heads": true,
   "dropout": 0.1

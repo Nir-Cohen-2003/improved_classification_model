@@ -1,0 +1,791 @@
+"""
+Stage-specific configuration dataclasses for the HRMS GNN pipeline.
+
+This module replaces the monolithic config.py with separate, stage-specific
+configuration classes that provide better type safety and clearer separation
+of concerns across the pretraining and finetuning pipeline.
+"""
+
+import hashlib
+import json
+from dataclasses import dataclass, field, is_dataclass, fields as dataclass_fields
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union
+
+import yaml
+from hrms_utils.rdkit import FingerprintParams
+
+
+def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
+    """
+    Construct FingerprintParams from a dictionary, handling key mapping
+    from common config names to internal dataclass field names.
+    """
+    raw_params = dict(params)
+
+    # Map common aliases to FingerprintParams fields
+    mapping = {
+        "n_bits": "fpSize",
+        "nBits": "fpSize",
+        "fingerprint_bits": "fpSize",
+        "fingerprint_type": "fp_type",
+        "type": "fp_type",
+    }
+
+    mapped_params = {}
+    for k, v in raw_params.items():
+        if k in mapping:
+            target_key = mapping[k]
+            if target_key not in mapped_params:
+                mapped_params[target_key] = v
+        else:
+            mapped_params[k] = v
+
+    try:
+        if hasattr(FingerprintParams, "from_dict"):
+            inst = FingerprintParams.from_dict(mapped_params)
+        else:
+            valid_keys = {f.name for f in dataclass_fields(FingerprintParams)}
+            filtered_params = {
+                k: v for k, v in mapped_params.items() if k in valid_keys
+            }
+            inst = FingerprintParams(**filtered_params)
+    except Exception as exc:
+        raise TypeError(
+            f"Failed to construct FingerprintParams from config. "
+            f"raw_keys={list(raw_params.keys())}, mapped_keys={list(mapped_params.keys())}, "
+            f"error={exc}"
+        ) from exc
+
+    # Ensure compatibility with code expecting n_bits or fingerprint_type attributes
+    if not hasattr(inst, "n_bits") and hasattr(inst, "fpSize"):
+        try:
+            object.__setattr__(inst, "n_bits", inst.fpSize)
+        except Exception:
+            pass
+
+    if not hasattr(inst, "fingerprint_type") and hasattr(inst, "fp_type"):
+        try:
+            object.__setattr__(inst, "fingerprint_type", inst.fp_type)
+        except Exception:
+            pass
+
+    return inst
+
+
+# =============================================================================
+# Base Architecture Configs (Shared across stages)
+# =============================================================================
+
+@dataclass
+class GNNArchitectureConfig:
+    """Shared GNN architecture parameters."""
+    # Core architecture
+    conv_type: Literal[
+        "GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv", "TGTConv"
+    ] = "GCN"
+    node_featurizer_type: Literal[
+        "onehot", "learned", "fourier", "rbf", "fourier-sines",
+        "fourier-cos", "abs-sines", "pos-cos", "none"
+    ] = "pos-cos"
+    edge_featurizer_type: Literal[
+        "onehot", "learned", "fourier", "rbf", "fourier-sines",
+        "fourier-cos", "abs-sines", "pos-cos", "none"
+    ] = "none"
+    hidden_dim: int = 16
+    depth: int = 2
+    pooling: Literal["TopK", "SAG", "Transformer", "GTPool", "TGTPool"] = "TopK"
+    dropout: float = 0.1
+    
+    # Graph structure parameters (copied from data config for convenience)
+    formula_length: int = 7
+    graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = "undirected_tree"
+    
+    # GNN/Transformer shared configuration
+    gnn_heads: int = 4
+    gnn_dropout: Optional[float] = None
+    gnn_ffn_expansion: int = 4
+    gnn_concat_heads: bool = False
+    
+    # GTConv-specific configuration
+    gt_gate: bool = True
+    gt_qkv_bias: bool = False
+    gt_aggregators: List[str] = field(default_factory=lambda: ["sum"])
+    gt_pooling_aggregators: List[str] = field(default_factory=lambda: ["sum"])
+    
+    # TGTConv-specific configuration
+    tgt_gate: bool = True
+    tgt_bias: bool = True
+    tgt_qkv_bias: bool = False
+    tgt_pair_hidden_dim: int = 64
+    
+    # Transformer pooling configuration
+    pooling_transformer_heads: int = 4
+    pooling_transformer_dim_feedforward: int = 32
+    pooling_transformer_dropout: Optional[float] = None
+    pooling_gt_ffn_expansion: int = 4
+    pooling_gt_concat_heads: bool = False
+
+
+@dataclass
+class MLPHeadConfig:
+    """MLP head architecture configuration."""
+    num_layers: int = 2
+    use_layer_norm: bool = True
+    dropout: float = 0.1
+
+
+# =============================================================================
+# Stage 1: Pretrain Encoder Configs
+# =============================================================================
+
+@dataclass
+class EncoderPretrainDataConfig:
+    """Data configuration for encoder pretraining (Stage 1)."""
+    formula_length: int = 7
+    graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = "undirected_tree"
+    positional_encoding_type: Optional[str] = None
+    positional_encoding_dim: Optional[int] = None
+    num_edge_features: int = 7
+    
+    # What annotations to generate during data preparation
+    annotations_to_generate: List[Literal["fingerprint", "class", "all_classes"]] = field(
+        default_factory=lambda: ["fingerprint"]
+    )
+    
+    # Fingerprint configuration
+    fingerprint_params: Optional[FingerprintParams] = None
+    fingerprint_bits: Optional[int] = None
+    
+    # Data loading and splitting
+    sort_by_mass: bool = False
+    ion_mode: Literal["P", "N"] = "P"
+    splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
+    splitting_seed: int = 42
+    
+    # Local additions (preserved from original config.py)
+    stratify_by_classes: bool = True
+    existing_split_dir: Optional[str] = None
+    
+    # Required: Path to spectral library (no default)
+    spectral_library_path: Optional[str] = None
+    
+    # LMDB directory for cached data
+    lmdb_dir: Optional[str] = None
+    
+    def __post_init__(self):
+        if isinstance(self.fingerprint_params, dict):
+            self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
+        if "fingerprint" in self.annotations_to_generate:
+            if self.fingerprint_params is None:
+                if self.fingerprint_bits is not None:
+                    self.fingerprint_params = _build_fingerprint_params(
+                        {"n_bits": self.fingerprint_bits}
+                    )
+                else:
+                    self.fingerprint_params = _build_fingerprint_params({})
+
+
+@dataclass
+class PretrainEncoderConfig:
+    """Model configuration for encoder pretraining (Stage 1)."""
+    architecture: GNNArchitectureConfig = field(default_factory=GNNArchitectureConfig)
+    
+    # Projection head for SSL
+    projection_dim: int = 128
+    projection_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+    
+    # Fingerprint prediction head
+    fingerprint_dim: int = 2048
+    fingerprint_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+    
+    def get_encoder_signature(self) -> str:
+        """Generate a unique signature for this encoder configuration."""
+        arch = self.architecture
+        sig_parts = [
+            f"conv={arch.conv_type}",
+            f"hidden={arch.hidden_dim}",
+            f"depth={arch.depth}",
+            f"pool={arch.pooling}",
+            f"node_feat={arch.node_featurizer_type}",
+            f"edge_feat={arch.edge_featurizer_type}",
+        ]
+        return "|".join(sig_parts)
+
+
+@dataclass
+class PretrainEncoderTrainingConfig:
+    """Training configuration for encoder pretraining (Stage 1)."""
+    # Basic training params
+    epochs: int = 100
+    lr: float = 1e-3
+    optimizer: str = "adam"
+    scheduler: Optional[str] = None
+    batch_size: int = 64
+    
+    # Early stopping
+    early_stop_patience: int = 10
+    min_delta: float = 0.0
+    
+    # Which annotation to train on (must be in annotations_to_generate)
+    train_annotation: Literal["fingerprint", "class", "all_classes"] = "fingerprint"
+    
+    # SSL parameters
+    ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
+    ssl_weight: float = 0.0  # Changed from 1.0 in remote
+    ssl_start_epoch: int = 0
+    use_ssl: bool = False
+    temperature: float = 0.1
+    positive_mode: Literal["augmentation", "same_molecule", "both"] = "both"
+    
+    # Fingerprint loss parameters
+    fingerprint_weight: float = 1.0
+    fingerprint_loss_type: Literal["bce", "tanimoto", "cosine"] = "cosine"
+    
+    # Augmentation
+    aug_prob: float = 0.5
+    aug_noise_std: float = 0.05
+    
+    # Checkpointing (for compatibility with main.py)
+    checkpoint_dir: Optional[str] = None
+    checkpoint_path: Optional[str] = None
+    load_mode: Literal[
+        "from_scratch", "resume", "encoder_only", "strict"
+    ] = "from_scratch"
+    
+    def __post_init__(self):
+        if self.train_annotation not in ["fingerprint", "class", "all_classes"]:
+            raise ValueError(
+                f"train_annotation must be one of 'fingerprint', 'class', 'all_classes', "
+                f"got {self.train_annotation}"
+            )
+
+
+# =============================================================================
+# Stage 2: Pretrain Head Configs (NEW)
+# =============================================================================
+
+@dataclass
+class HeadPretrainDataConfig:
+    """Data configuration for head pretraining (Stage 2)."""
+    # Source data for head pretraining
+    source_file: Optional[str] = None  # Path to SMILES file (CSV/Parquet)
+    smiles_column: str = "smiles"
+    label_column: str = "label"
+    
+    # Embeddings to generate/cache - supports all mol_embed_service models
+    embeddings_to_generate: List[Literal[
+        "fingerprint",
+        "chemberta-v1", "chemberta-v2", "chemberta-v3",
+        "cddd",
+        "chemformer",
+        "molformer"
+    ]] = field(
+        default_factory=lambda: ["fingerprint"]
+    )
+    
+    # Cache directory for embeddings
+    cache_dir: Optional[str] = None
+    
+    # Train/val split ratios
+    train_split_ratio: float = 0.8
+    val_split_ratio: float = 0.2
+    
+    # Fingerprint params (if using fingerprint embeddings)
+    fingerprint_params: Optional[FingerprintParams] = None
+    
+    # Optional: spectral library path (for compatibility when sharing data configs)
+    spectral_library_path: Optional[str] = None
+    
+    # Optional: LMDB directory (for compatibility)
+    lmdb_dir: Optional[str] = None
+
+
+@dataclass
+class PretrainHeadConfig:
+    """Model configuration for head pretraining (Stage 2)."""
+    # Type of embedding input - supports fingerprint and all mol_embed_service models
+    embedding_type: Literal[
+        "fingerprint",
+        "chemberta-v1", "chemberta-v2", "chemberta-v3",
+        "cddd",
+        "chemformer",
+        "molformer"
+    ] = "fingerprint"
+    
+    # Embedding dimensions (based on mol_embed_service specifications)
+    fingerprint_dim: int = 2048
+    chemberta_v1_dim: int = 768  # Original ChemBERTa (ZINC base)
+    chemberta_v2_dim: int = 384  # 77M MLM
+    chemberta_v3_dim: int = 384  # 77M MTR
+    cddd_dim: int = 512          # Continuous descriptors
+    chemformer_dim: int = 384    # ChemBERTa-v3 based
+    molformer_dim: int = 768     # MoLFormer-XL
+    
+    # Head architecture
+    head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+    
+    # Output classes
+    num_classes: int = 2
+    
+    # Checkpoint configuration
+    checkpoint_dir: Optional[str] = None
+    
+    @property
+    def input_dim(self) -> int:
+        """Get input dimension based on embedding type."""
+        dims = {
+            "fingerprint": self.fingerprint_dim,
+            "chemberta-v1": self.chemberta_v1_dim,
+            "chemberta-v2": self.chemberta_v2_dim,
+            "chemberta-v3": self.chemberta_v3_dim,
+            "cddd": self.cddd_dim,
+            "chemformer": self.chemformer_dim,
+            "molformer": self.molformer_dim,
+        }
+        dim = dims.get(self.embedding_type)
+        if dim is None:
+            raise ValueError(
+                f"Unknown embedding_type '{self.embedding_type}'. "
+                f"Supported types: {list(dims.keys())}"
+            )
+        return dim
+
+
+@dataclass
+class PretrainHeadTrainingConfig:
+    """Training configuration for head pretraining (Stage 2)."""
+    # Legacy training params (for compatibility)
+    head_pretrain_epochs: int = 50
+    head_pretrain_lr: float = 1e-3
+    head_pretrain_batch_size: int = 256
+    head_pretrain_optimizer: str = "adam"
+    head_pretrain_feature_type: Literal[
+        "fingerprint",
+        "chemberta-v1", "chemberta-v2", "chemberta-v3",
+        "cddd",
+        "chemformer",
+        "molformer"
+    ] = "fingerprint"
+    
+    # NEW: Standardized naming (aliases for above)
+    epochs: int = 50  # Maps to head_pretrain_epochs
+    lr: float = 1e-3  # Maps to head_pretrain_lr
+    batch_size: int = 256  # Maps to head_pretrain_batch_size
+    optimizer: str = "adam"  # Maps to head_pretrain_optimizer
+    
+    # NEW: Target classes for multi-label (from Stage 3)
+    target_classes: Optional[List[str]] = None
+    
+    # NEW: Loss configuration (from Stage 3)
+    false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
+    positive_threshold: float = 0.5
+    fbeta_beta: float = 4.0
+    
+    # NEW: Focal loss (from Stage 3)
+    use_focal_loss: bool = False
+    start_focal_loss: int = 25
+    focal_gamma: float = 2.0
+    
+    # Early stopping
+    early_stop_patience: int = 10
+    min_delta: float = 0.0
+    
+    # Checkpointing (for compatibility with main.py)
+    checkpoint_dir: Optional[str] = None
+    checkpoint_path: Optional[str] = None
+    load_mode: Literal[
+        "from_scratch", "resume", "strict"
+    ] = "from_scratch"
+    
+    def __post_init__(self):
+        # Sync alias fields to legacy fields
+        if self.epochs != self.head_pretrain_epochs:
+            self.head_pretrain_epochs = self.epochs
+        if self.lr != self.head_pretrain_lr:
+            self.head_pretrain_lr = self.lr
+        if self.batch_size != self.head_pretrain_batch_size:
+            self.head_pretrain_batch_size = self.batch_size
+        if self.optimizer != self.head_pretrain_optimizer:
+            self.head_pretrain_optimizer = self.optimizer
+
+
+# =============================================================================
+# Stage 3: Finetune Configs
+# =============================================================================
+
+@dataclass
+class FinetuneDataConfig:
+    """Data configuration for finetuning (Stage 3)."""
+    formula_length: int = 7
+    graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = "undirected_tree"
+    positional_encoding_type: Optional[str] = None
+    positional_encoding_dim: Optional[int] = None
+    num_edge_features: int = 7
+    
+    # What annotations to generate during data preparation
+    annotations_to_generate: List[Literal["fingerprint", "class", "all_classes"]] = field(
+        default_factory=lambda: ["all_classes"]
+    )
+    
+    # Target class for finetuning (optional, for legacy compatibility)
+    target_class: Optional[str] = None
+    
+    # Per-class elemental bounds and mass limits
+    per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
+    per_class_max_mass: Optional[Dict[str, float]] = None
+    
+    # Fingerprint configuration
+    fingerprint_params: Optional[FingerprintParams] = None
+    
+    # Data loading
+    sort_by_mass: bool = False
+    ion_mode: Literal["P", "N"] = "P"
+    splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
+    splitting_seed: int = 42
+    
+    # Local additions (preserved from original config.py)
+    stratify_by_classes: bool = True
+    existing_split_dir: Optional[str] = None
+    
+    # Required: Path to spectral library (no default)
+    spectral_library_path: Optional[str] = None
+    
+    # LMDB directory for cached data
+    lmdb_dir: Optional[str] = None
+    
+    # Embedding generation settings
+    embedding_batch_size: int = 256
+    embedding_device: str = "cuda"
+    
+    def __post_init__(self):
+        if isinstance(self.fingerprint_params, dict):
+            self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
+
+
+@dataclass
+class FinetuneModelConfig:
+    """Model configuration for finetuning (Stage 3)."""
+    # Encoder architecture
+    encoder_architecture: GNNArchitectureConfig = field(default_factory=GNNArchitectureConfig)
+    
+    # Classification head
+    head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+    num_classes: int = 2
+    
+    # Checkpoint loading
+    encoder_checkpoint_dir: Optional[str] = None
+    head_checkpoint_dir: Optional[str] = None
+    freeze_encoder: bool = False
+    
+    def validate_against_encoder_config(self, encoder_config: PretrainEncoderConfig) -> None:
+        """Validate that this config is compatible with a pretrained encoder."""
+        enc_arch = encoder_config.architecture
+        ft_arch = self.encoder_architecture
+        
+        mismatches = []
+        if enc_arch.conv_type != ft_arch.conv_type:
+            mismatches.append(f"conv_type: encoder={enc_arch.conv_type}, finetune={ft_arch.conv_type}")
+        if enc_arch.hidden_dim != ft_arch.hidden_dim:
+            mismatches.append(f"hidden_dim: encoder={enc_arch.hidden_dim}, finetune={ft_arch.hidden_dim}")
+        if enc_arch.depth != ft_arch.depth:
+            mismatches.append(f"depth: encoder={enc_arch.depth}, finetune={ft_arch.depth}")
+        if enc_arch.pooling != ft_arch.pooling:
+            mismatches.append(f"pooling: encoder={enc_arch.pooling}, finetune={ft_arch.pooling}")
+        
+        if mismatches:
+            raise ValueError(
+                f"Encoder architecture mismatch detected:\n" + "\n".join(f"  - {m}" for m in mismatches)
+            )
+
+
+@dataclass
+class FinetuneTrainingConfig:
+    """Training configuration for finetuning (Stage 3)."""
+    # Basic training params
+    epochs: int = 100
+    lr: float = 1e-3
+    optimizer: str = "adam"
+    scheduler: Optional[str] = None
+    batch_size: int = 256
+    
+    # Early stopping
+    early_stop_patience: int = 20
+    min_delta: float = 0.0
+    
+    # Target classes for multi-label classification
+    target_classes: Optional[List[str]] = None
+    train_annotation: Literal["class", "all_classes"] = "all_classes"
+    
+    # Class imbalance handling
+    false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
+    positive_threshold: float = 0.5
+    
+    # F-beta score parameter
+    fbeta_beta: float = 4.0
+    
+    # Local additions (preserved from original config.py)
+    use_formula_to_mask_loss: bool = True
+    
+    # Focal loss
+    use_focal_loss: bool = False
+    start_focal_loss: int = 25
+    focal_gamma: float = 2.0
+    
+    # Checkpoint loading
+    load_mode: Literal[
+        "from_scratch",
+        "resume",
+        "encoder_only",
+        "strict",
+        "finetuned_encoder",
+        "finetuned_full",
+        "encoder_and_head",
+        "head_only",
+    ] = "from_scratch"
+    checkpoint_path: Optional[str] = None
+    encoder_checkpoint: Optional[str] = None
+    head_checkpoint: Optional[str] = None
+    
+    # Checkpoint saving
+    checkpoint_dir: Optional[str] = None
+
+
+# =============================================================================
+# Tuning Config (Shared)
+# =============================================================================
+
+@dataclass
+class TuningConfig:
+    """Hyperparameter tuning configuration."""
+    # Optuna / study
+    trials: int = 20
+    direction: Literal["maximize", "minimize"] = "maximize"
+    study_name: str = "gnn_tuning"
+    storage: Optional[str] = None
+    n_jobs: int = 1
+    seed: Optional[int] = 42
+    epochs_per_trial: int = 30
+    
+    # Search spaces
+    lr_min: float = 1e-5
+    lr_max: float = 1e-2
+    hidden_dim_choices: List[int] = field(default_factory=lambda: [64, 128, 256])
+    depth_min: int = 2
+    depth_max: int = 5
+    dropout_min: float = 0.0
+    dropout_max: float = 0.3
+    optimizer_choices: List[str] = field(default_factory=lambda: ["adam", "sgd"])
+    conv_type_choices: List[str] = field(default_factory=lambda: ["GCN", "GAT", "GIN"])
+    pooling_choices: List[str] = field(default_factory=lambda: ["TopK", "SAG"])
+    batch_size_choices: List[int] = field(default_factory=lambda: [256])
+    false_neg_penalty_min: float = 0.5
+    false_neg_penalty_max: float = 5.0
+    
+    # TGT specific choices
+    tgt_gate_choices: List[bool] = field(default_factory=lambda: [True, False])
+    tgt_bias_choices: List[bool] = field(default_factory=lambda: [True, False])
+    tgt_pair_hidden_dim_choices: List[int] = field(default_factory=lambda: [32, 64])
+    
+    # Node / edge featurizer choices
+    node_featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])
+    edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
+    
+    # GNN/Transformer shared tuning
+    gnn_heads_choices: List[int] = field(default_factory=lambda: [4, 8, 16])
+    pooling_transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8])
+    pooling_transformer_dim_feedforward_choices: List[int] = field(
+        default_factory=lambda: [32, 64]
+    )
+    pooling_gt_ffn_expansion_choices: List[int] = field(
+        default_factory=lambda: [2, 4, 8]
+    )
+    pooling_gt_concat_heads_choices: List[bool] = field(
+        default_factory=lambda: [True, False]
+    )
+    gt_pooling_aggregators_choices: List[List[str]] = field(
+        default_factory=lambda: [["sum"], ["sum", "mean", "max"]]
+    )
+    
+    # Legacy field retained for backward compatibility
+    featurizer_type_choices: List[str] = field(default_factory=list)
+
+
+# =============================================================================
+# Config Loading Utilities
+# =============================================================================
+
+T = TypeVar("T")
+
+
+def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
+    """
+    Load a YAML config and instantiate a dataclass.
+    
+    Handles both flat YAML and nested YAML where the config is under a key
+    matching the dataclass name (e.g., EncoderPretrainDataConfig -> data_config).
+    """
+    if path is None:
+        return cls()
+    
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    
+    try:
+        data = yaml.safe_load(path.read_text())
+    except Exception as e:
+        raise RuntimeError(f"Failed to parse YAML config {path}: {e}") from e
+    
+    if data is None:
+        return cls()
+    
+    # Map class to expected key in the YAML file
+    key_map = {
+        # Stage 1
+        EncoderPretrainDataConfig: "data_config",
+        PretrainEncoderConfig: "model_config",
+        PretrainEncoderTrainingConfig: "training_config",
+        # Stage 2
+        HeadPretrainDataConfig: "data_config",
+        PretrainHeadConfig: "model_config",
+        PretrainHeadTrainingConfig: "training_config",
+        # Stage 3
+        FinetuneDataConfig: "data_config",
+        FinetuneModelConfig: "model_config",
+        FinetuneTrainingConfig: "training_config",
+        # Shared
+        TuningConfig: "tuning_config",
+        # Sub-configs
+        GNNArchitectureConfig: "architecture",
+        MLPHeadConfig: "head",
+    }
+    
+    if cls in key_map and key_map[cls] in data:
+        data = data[key_map[cls]]
+    
+    if not is_dataclass(cls):
+        raise RuntimeError(f"{cls} is not a dataclass")
+    
+    # Filter data to only include valid dataclass fields
+    valid_keys = {f.name for f in dataclass_fields(cls)}
+    filtered_data = {}
+    
+    for k, v in data.items():
+        if k in valid_keys:
+            # Recursively handle nested dataclasses
+            field_type = None
+            for f in dataclass_fields(cls):
+                if f.name == k:
+                    field_type = f.type
+                    break
+            
+            if isinstance(v, dict) and field_type and is_dataclass(field_type):
+                filtered_data[k] = load_yaml_to_dataclass_dict(v, field_type)
+            else:
+                filtered_data[k] = v
+        else:
+            # Warn about unknown fields (but not for known sibling keys)
+            known_siblings = {
+                "data_config", "model_config", "training_config", "tuning_config",
+                "architecture", "head", "projection_head", "fingerprint_head",
+                "encoder_architecture",
+            }
+            if k not in known_siblings:
+                print(f"[warning] Unknown field in {path} for {cls.__name__}: '{k}' (ignoring)")
+    
+    # Create instance with filtered data so __post_init__ runs with correct values
+    return cls(**filtered_data)
+
+
+def load_yaml_to_dataclass_dict(data: Dict[str, Any], cls: Type[T]) -> T:
+    """Helper to load a dict into a dataclass (used for nested configs)."""
+    if not is_dataclass(cls):
+        raise RuntimeError(f"{cls} is not a dataclass")
+    
+    valid_keys = {f.name for f in dataclass_fields(cls)}
+    filtered_data = {}
+    
+    for k, v in data.items():
+        if k in valid_keys:
+            filtered_data[k] = v
+    
+    return cls(**filtered_data)
+
+
+def compute_config_hash(config_dict: Dict[str, Any]) -> str:
+    """Compute a hash of the config dictionary for versioning/tracking."""
+    canonical = json.dumps(config_dict, sort_keys=True, default=str)
+    return hashlib.md5(canonical.encode()).hexdigest()[:12]
+
+
+def load_encoder_config_from_checkpoint(checkpoint_dir: str) -> PretrainEncoderConfig:
+    """Load encoder configuration from a checkpoint directory."""
+    config_path = Path(checkpoint_dir) / "encoder_config.yaml"
+    if not config_path.exists():
+        # Try alternate location
+        config_path = Path(checkpoint_dir) / "config.yaml"
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"Could not find encoder config in {checkpoint_dir}. "
+            f"Looked for encoder_config.yaml or config.yaml"
+        )
+    return load_yaml_to_dataclass(config_path, PretrainEncoderConfig)
+
+
+def load_head_config_from_checkpoint(checkpoint_dir: str) -> PretrainHeadConfig:
+    """Load head configuration from a checkpoint directory."""
+    config_path = Path(checkpoint_dir) / "head_config.yaml"
+    if not config_path.exists():
+        # Try alternate location
+        config_path = Path(checkpoint_dir) / "config.yaml"
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"Could not find head config in {checkpoint_dir}. "
+            f"Looked for head_config.yaml or config.yaml"
+        )
+    return load_yaml_to_dataclass(config_path, PretrainHeadConfig)
+
+
+# =============================================================================
+# Legacy Compatibility
+# =============================================================================
+
+# Type aliases for backward compatibility
+DataConfig = FinetuneDataConfig
+ModelConfig = FinetuneModelConfig
+TrainingConfig = FinetuneTrainingConfig
+
+
+def load_json_to_dataclass(path: Path | None, cls: Type[T]) -> T:
+    """
+    Legacy JSON loader - redirects to YAML loader for backward compatibility.
+    
+    DEPRECATED: Use load_yaml_to_dataclass instead.
+    """
+    import warnings
+    warnings.warn(
+        "load_json_to_dataclass is deprecated. Use load_yaml_to_dataclass from src.configs.definitions instead.",
+        DeprecationWarning,
+        stacklevel=2
+    )
+    
+    if path is None:
+        return cls()
+    
+    # Try to load JSON, converting to dict format expected by dataclass loader
+    try:
+        with open(path, 'r') as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"[error] Failed to read JSON config file {path}: {e}")
+        return cls()
+    
+    # Filter and create instance
+    if not is_dataclass(cls):
+        raise RuntimeError(f"{cls} is not a dataclass")
+    
+    valid_keys = {f.name for f in dataclass_fields(cls)}
+    filtered_data = {k: v for k, v in data.items() if k in valid_keys}
+    
+    return cls(**filtered_data)

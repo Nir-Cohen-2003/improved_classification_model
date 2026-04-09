@@ -1,5 +1,5 @@
 from pathlib import Path
-from ..config import DataConfig, ModelConfig
+from ..configs import DataConfig, ModelConfig
 from .lightning_spectral_datamodule import SpectralLightningDataModule
 
 def main():
@@ -17,6 +17,8 @@ def main():
         batch_size=64,
         lmdb_dir=lmdb_dir,
         force_rebuild=False,  # set True to re-generate LMDBs
+        train_annotation=data_config.mol_annotation,
+        target_classes=None,
     )
 
     # Create LMDBs (if needed) and load datasets

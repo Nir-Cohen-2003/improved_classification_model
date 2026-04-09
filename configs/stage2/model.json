@@ -1,5 +1,5 @@
 {
-  "node_featurizer_type": "pos-cos",
+  "node_featurizer_type": "learned",
   "edge_featurizer_type": "none",
   "conv_type": "GTConv",
   "gnn_heads": 16,
