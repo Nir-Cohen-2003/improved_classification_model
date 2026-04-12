@@ -15,6 +15,25 @@ def _to_scalar(val):
 
 
 def _graph_to_numpy_dict(graph: Data) -> dict:
+    # Validate graph is not None with verbose error per AGENTS.md
+    if graph is None:
+        raise ValueError(
+            f"Cannot serialize None graph to numpy dict. "
+            f"Expected torch_geometric.data.Data object but got None. "
+            f"This indicates a bug in graph construction where a None value "
+            f"was included in the graphs list passed to serialization."
+        )
+
+    # Validate required attributes exist
+    required_attrs = ["x", "edge_index", "energy", "spectrum_id", "mass"]
+    for attr in required_attrs:
+        if not hasattr(graph, attr) or getattr(graph, attr) is None:
+            raise ValueError(
+                f"Graph missing required attribute '{attr}' for serialization. "
+                f"Graph has attributes: {list(graph.keys())}. "
+                f"Spectrum ID: {getattr(graph, 'spectrum_id', 'unknown')}"
+            )
+
     edge_attr = getattr(graph, "edge_attr", None)
     edge_attr_np = None
     if edge_attr is not None:
@@ -29,12 +48,13 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
         "m": float(_to_scalar(graph.mass)),
     }
 
-    if hasattr(graph, "y"):
-        raw["y"] = graph.y.cpu().numpy()
+    # NOTE: .y (annotations) and .possible_targets are intentionally NOT serialized here.
+    # They are injected at train time by AnnotatedLMDBGraphDataset.__getitem__() to allow
+    # the same LMDB graphs to be reused with different annotation types (fingerprint,
+    # all_classes, single class) without rebuilding the graph structure.
+    # PyG Data has y=None by default, so hasattr(graph, "y") would incorrectly return True.
     if hasattr(graph, "mol_label"):
         raw["ml"] = int(_to_scalar(graph.mol_label))
-    if hasattr(graph, "possible_targets"):
-        raw["pt"] = graph.possible_targets.cpu().numpy()
 
     return raw
 

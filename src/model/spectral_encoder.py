@@ -1,3 +1,5 @@
+from typing import Union
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -5,9 +7,8 @@ import torch_geometric.nn as gnn
 from torch import Tensor
 from torch_geometric.data import Batch, Data
 
-from typing import Union
 from ..configs import FinetuneModelConfig, PretrainEncoderConfig
-from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurifier
+from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurizer
 from .GTConv import GTConv
 from .TGTConv import TGTConv
 
@@ -137,13 +138,15 @@ class SpectralEncoder(nn.Module):
         config: Union[FinetuneModelConfig, PretrainEncoderConfig],
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
+        node_feature_dim: int = None,
+        edge_feature_dim: int = None,
     ):
         super().__init__()
         # Extract architecture config from either FinetuneModelConfig or PretrainEncoderConfig
-        if hasattr(config, 'encoder_architecture'):
+        if hasattr(config, "encoder_architecture"):
             # FinetuneModelConfig: encoder_architecture contains GNNArchitectureConfig
             arch = config.encoder_architecture
-        elif hasattr(config, 'architecture'):
+        elif hasattr(config, "architecture"):
             # PretrainEncoderConfig: architecture contains GNNArchitectureConfig
             arch = config.architecture
         else:
@@ -174,26 +177,39 @@ class SpectralEncoder(nn.Module):
             include_dbe=True,
         )
 
-        # Determine passthrough node dims (intensity, energy, ion_mode one-hot, etc.)
-        # Raw node layout expected: formula_length + 1(DBE) + passthrough
-        raw_node_dim = arch.node_feature_dim
+        # Use provided node_feature_dim from metadata, or compute it
+        # node_feature_dim = formula_length + 5 (formula + dbe + intensity + energy + ion_mode(2))
+        if node_feature_dim is None:
+            # Compute from formula_length as fallback
+            node_feature_dim = formula_length + 5
+        
         processed_core = formula_length + 1
-        inferred_passthrough = max(0, raw_node_dim - processed_core)
+        inferred_passthrough = max(0, node_feature_dim - processed_core)
         # Graph builder convention: intensity(1)+energy(1)+ion_mode(2)=4
         passthrough_node = max(inferred_passthrough, 4)
         node_feature_dim = self.node_featurizer.get_output_dim() + passthrough_node
         self.expected_input_dim = node_feature_dim
 
         # Edge featurizer (formula only) unless all_to_all
+        # Use provided edge_feature_dim from metadata, or compute it
+        if edge_feature_dim is None:
+            # Compute from formula_length and graph_type as fallback
+            if arch.graph_type == "undirected_tree":
+                edge_feature_dim = 2 + formula_length
+            elif arch.graph_type == "anti_directed_tree":
+                edge_feature_dim = 3 + formula_length
+            elif arch.graph_type == "all_to_all":
+                edge_feature_dim = 2
+            else:
+                raise ValueError(f"Unknown graph_type: {arch.graph_type}")
+        
         if arch.graph_type == "undirected_tree":
             self.edge_has_direction = False
-            edge_formula_len = (
-                arch.edge_feature_dim
-            )  # equals formula_length per config
+            # edge_formula_len is just the formula part
+            edge_formula_len = formula_length
         elif arch.graph_type == "anti_directed_tree":
             self.edge_has_direction = True
-            # edge_feature_dim = direction(1) + formula_length
-            edge_formula_len = arch.edge_feature_dim - 1
+            edge_formula_len = formula_length
         else:
             self.edge_has_direction = False
             edge_formula_len = 0  # all_to_all: no edge attrs
@@ -284,13 +300,19 @@ class SpectralEncoder(nn.Module):
                         heads=arch.gnn_heads,
                         gate=arch.gt_gate,
                         qkv_bias=arch.gt_qkv_bias,
-                        dropout=arch.gnn_dropout if arch.gnn_dropout is not None else arch.dropout,
+                        dropout=arch.gnn_dropout
+                        if arch.gnn_dropout is not None
+                        else arch.dropout,
                         ffn_expansion=arch.gnn_ffn_expansion,
                         aggregators=arch.gt_aggregators,
                         concat=arch.gnn_concat_heads,
                     )
                 )
-                out_dim = arch.hidden_dim * arch.gnn_heads if arch.gnn_concat_heads else arch.hidden_dim
+                out_dim = (
+                    arch.hidden_dim * arch.gnn_heads
+                    if arch.gnn_concat_heads
+                    else arch.hidden_dim
+                )
             elif arch.conv_type == "TGTConv":
                 convs.append(
                     TGTConv(
@@ -301,13 +323,19 @@ class SpectralEncoder(nn.Module):
                         gate=arch.tgt_gate,
                         bias=arch.tgt_bias,
                         qkv_bias=arch.tgt_qkv_bias,
-                        dropout=arch.gnn_dropout if arch.gnn_dropout is not None else arch.dropout,
+                        dropout=arch.gnn_dropout
+                        if arch.gnn_dropout is not None
+                        else arch.dropout,
                         ffn_expansion=arch.gnn_ffn_expansion,
                         concat=arch.gnn_concat_heads,
                         tgt_pair_hidden_dim=arch.tgt_pair_hidden_dim,
                     )
                 )
-                out_dim = arch.hidden_dim * arch.gnn_heads if arch.gnn_concat_heads else arch.hidden_dim
+                out_dim = (
+                    arch.hidden_dim * arch.gnn_heads
+                    if arch.gnn_concat_heads
+                    else arch.hidden_dim
+                )
             else:
                 raise ValueError(f"Unknown conv_type: {arch.conv_type}")
 

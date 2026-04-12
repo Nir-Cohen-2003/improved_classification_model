@@ -33,6 +33,12 @@ from .mol_annotation import (
     is_all_classes_polars,
     is_class_polars,
 )
+from .schemas import (
+    get_full_dataset_schema,
+    get_split_schema,
+    validate_dataframe,
+    validate_schema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +81,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # Priority: 1) explicit train_annotation, 2) first item from annotations_to_generate
         if train_annotation:
             self.train_annotation = train_annotation
-        elif hasattr(data_config, "annotations_to_generate") and data_config.annotations_to_generate:
+        elif (
+            hasattr(data_config, "annotations_to_generate")
+            and data_config.annotations_to_generate
+        ):
             self.train_annotation = data_config.annotations_to_generate[0]
         else:
             raise ValueError(
@@ -97,6 +106,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             "val": self.lmdb_dir / "val.lmdb",
             "test": self.lmdb_dir / "test.lmdb",
         }
+        self.full_graphs_path = self.lmdb_dir / "full_graphs.lmdb"
         self.datasets = {}
         # expose bounds (loaded / computed)
         self.bounds: dict | None = None
@@ -174,57 +184,562 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 normalized["fingerprint_params"] = str(fingerprint_params)
         return normalized
 
+    def _validate_existing_data(self) -> dict:
+        """
+        Validate existing data files for consistency and schema correctness.
+
+        Returns a dictionary with:
+            - 'valid': dict mapping file types to boolean (True if valid)
+            - 'invalid_reasons': dict mapping file paths to list of error messages
+            - 'row_counts': dict mapping split names to row counts
+            - 'needs_full_regeneration': bool (True if full_dataset.parquet is invalid)
+        """
+        validation_result = {
+            "valid": {},
+            "invalid_reasons": {},
+            "row_counts": {},
+            "needs_full_regeneration": False,
+        }
+
+        formula_length = getattr(self.data_config, "formula_length", 12)
+
+        # Get fingerprint params for schema generation
+        fp_params = getattr(self.data_config, "fingerprint_params", None)
+        n_bits = getattr(fp_params, "n_bits", 2048) if fp_params else 2048
+
+        schema_kwargs = {
+            "formula_length": formula_length,
+            "n_classes": len(FLAT_CLASSES),
+            "n_bits": n_bits,
+        }
+
+        # Validate full_dataset.parquet (source of truth)
+        full_dataset_path = self.lmdb_dir / "full_dataset.parquet"
+        if full_dataset_path.exists():
+            try:
+                df = pl.read_parquet(full_dataset_path)
+                expected_schema = get_full_dataset_schema(
+                    self.train_annotation, **schema_kwargs
+                )
+                errors = validate_schema(df, expected_schema, str(full_dataset_path))
+                if errors:
+                    validation_result["valid"]["full_dataset"] = False
+                    validation_result["invalid_reasons"][str(full_dataset_path)] = (
+                        errors
+                    )
+                    validation_result["needs_full_regeneration"] = True
+                else:
+                    validation_result["valid"]["full_dataset"] = True
+                    validation_result["row_counts"]["full_dataset"] = len(df)
+            except Exception as e:
+                validation_result["valid"]["full_dataset"] = False
+                validation_result["invalid_reasons"][str(full_dataset_path)] = [
+                    f"Failed to read: {e}"
+                ]
+                validation_result["needs_full_regeneration"] = True
+        else:
+            validation_result["valid"]["full_dataset"] = False
+            validation_result["invalid_reasons"][str(full_dataset_path)] = [
+                "File does not exist"
+            ]
+            validation_result["needs_full_regeneration"] = True
+
+        # Validate split parquets and their corresponding LMDB files
+        splits = ["train", "val", "test"]
+        for split in splits:
+            parquet_path = self.lmdb_dir / f"{split}.parquet"
+            lmdb_path = self.lmdb_paths[split]
+            meta_path = self.lmdb_dir / f"{split}_meta.json"
+
+            # Skip val if it doesn't exist (allowed)
+            if split == "val" and not parquet_path.exists():
+                validation_result["valid"][f"{split}_parquet"] = (
+                    True  # Mark as valid since it's optional
+                )
+                validation_result["valid"][f"{split}_lmdb"] = True
+                validation_result["valid"][f"{split}_meta"] = True
+                validation_result["row_counts"][split] = 0
+                continue
+
+            # Validate parquet
+            if parquet_path.exists():
+                try:
+                    df = pl.read_parquet(parquet_path)
+                    expected_schema = get_split_schema(
+                        self.train_annotation, **schema_kwargs
+                    )
+                    errors = validate_schema(df, expected_schema, str(parquet_path))
+                    if errors:
+                        validation_result["valid"][f"{split}_parquet"] = False
+                        validation_result["invalid_reasons"][str(parquet_path)] = errors
+                    else:
+                        validation_result["valid"][f"{split}_parquet"] = True
+                        validation_result["row_counts"][split] = len(df)
+                except Exception as e:
+                    validation_result["valid"][f"{split}_parquet"] = False
+                    validation_result["invalid_reasons"][str(parquet_path)] = [
+                        f"Failed to read: {e}"
+                    ]
+            else:
+                validation_result["valid"][f"{split}_parquet"] = False
+                validation_result["invalid_reasons"][str(parquet_path)] = [
+                    "File does not exist"
+                ]
+
+            # Validate LMDB file (check if it exists and can be opened)
+            if lmdb_path.exists():
+                try:
+                    # Try to open and count entries
+                    temp_dataset = LMDBGraphDataset(str(lmdb_path), readonly=True)
+                    lmdb_count = len(temp_dataset)
+                    validation_result["valid"][f"{split}_lmdb"] = True
+                    validation_result["row_counts"][f"{split}_lmdb"] = lmdb_count
+                except Exception as e:
+                    validation_result["valid"][f"{split}_lmdb"] = False
+                    validation_result["invalid_reasons"][str(lmdb_path)] = [
+                        f"Failed to open LMDB: {e}"
+                    ]
+            else:
+                validation_result["valid"][f"{split}_lmdb"] = False
+                validation_result["invalid_reasons"][str(lmdb_path)] = [
+                    "File does not exist"
+                ]
+
+            # Validate meta JSON
+            if meta_path.exists():
+                try:
+                    with open(meta_path, "r") as fh:
+                        meta = json.load(fh)
+                    validation_result["valid"][f"{split}_meta"] = True
+                    validation_result["row_counts"][f"{split}_meta_total"] = meta.get(
+                        "total", 0
+                    )
+                except Exception as e:
+                    validation_result["valid"][f"{split}_meta"] = False
+                    validation_result["invalid_reasons"][str(meta_path)] = [
+                        f"Failed to read meta: {e}"
+                    ]
+            else:
+                validation_result["valid"][f"{split}_meta"] = False
+                validation_result["invalid_reasons"][str(meta_path)] = [
+                    "File does not exist"
+                ]
+
+        # Check row count consistency
+        if not validation_result["needs_full_regeneration"]:
+            full_count = validation_result["row_counts"].get("full_dataset", 0)
+            split_sum = (
+                validation_result["row_counts"].get("train", 0)
+                + validation_result["row_counts"].get("val", 0)
+                + validation_result["row_counts"].get("test", 0)
+            )
+
+            if full_count != split_sum:
+                # Only flag as error if all splits are valid
+                all_splits_valid = all(
+                    validation_result["valid"].get(f"{s}_parquet", False)
+                    for s in ["train", "test"]  # val is optional
+                )
+                if all_splits_valid:
+                    validation_result["invalid_reasons"]["row_count_consistency"] = [
+                        f"Row count mismatch: full_dataset has {full_count} rows, "
+                        f"but splits sum to {split_sum} rows"
+                    ]
+                    # This requires full regeneration
+                    validation_result["needs_full_regeneration"] = True
+
+            # Check parquet-LMDB count consistency for each split
+            for split in ["train", "test"]:  # val is optional
+                parquet_count = validation_result["row_counts"].get(split, 0)
+                lmdb_count = validation_result["row_counts"].get(f"{split}_lmdb", 0)
+                meta_count = validation_result["row_counts"].get(
+                    f"{split}_meta_total", 0
+                )
+
+                if validation_result["valid"].get(
+                    f"{split}_parquet", False
+                ) and validation_result["valid"].get(f"{split}_lmdb", False):
+                    if parquet_count != lmdb_count:
+                        validation_result["invalid_reasons"][
+                            f"{split}_count_mismatch"
+                        ] = [
+                            f"{split}: parquet has {parquet_count} rows, LMDB has {lmdb_count} entries"
+                        ]
+                    if meta_count != lmdb_count:
+                        validation_result["invalid_reasons"][
+                            f"{split}_meta_mismatch"
+                        ] = [
+                            f"{split}: meta.json has total={meta_count}, LMDB has {lmdb_count} entries"
+                        ]
+
+        # Validate full_graphs.lmdb (source of all graphs)
+        if self.full_graphs_path.exists():
+            try:
+                temp_dataset = LMDBGraphDataset(
+                    str(self.full_graphs_path), readonly=True
+                )
+                full_graphs_count = len(temp_dataset)
+                validation_result["valid"]["full_graphs"] = True
+                validation_result["row_counts"]["full_graphs"] = full_graphs_count
+
+                # full_graphs should have same count as full_dataset
+                full_dataset_count = validation_result["row_counts"].get(
+                    "full_dataset", 0
+                )
+                if full_dataset_count > 0 and full_graphs_count != full_dataset_count:
+                    validation_result["invalid_reasons"][
+                        "full_graphs_count_mismatch"
+                    ] = [
+                        f"full_graphs.lmdb has {full_graphs_count} entries, "
+                        f"but full_dataset.parquet has {full_dataset_count} rows"
+                    ]
+                    validation_result["valid"]["full_graphs"] = False
+            except Exception as e:
+                validation_result["valid"]["full_graphs"] = False
+                validation_result["invalid_reasons"][str(self.full_graphs_path)] = [
+                    f"Failed to open full_graphs LMDB: {e}"
+                ]
+        else:
+            validation_result["valid"]["full_graphs"] = False
+            validation_result["invalid_reasons"][str(self.full_graphs_path)] = [
+                "File does not exist"
+            ]
+
+        return validation_result
+
+    def _delete_split_files(self, split: str):
+        """Delete all files for a specific split to allow granular regeneration."""
+        files_to_delete = [
+            self.lmdb_dir / f"{split}.parquet",
+            self.lmdb_paths[split],
+            self.lmdb_dir / f"{split}_meta.json",
+        ]
+        for file_path in files_to_delete:
+            if file_path.exists():
+                try:
+                    if file_path.is_dir():
+                        import shutil
+
+                        shutil.rmtree(file_path)
+                    else:
+                        file_path.unlink()
+                    print(f"[SpectralLightningDataModule] Deleted: {file_path}")
+                except Exception as e:
+                    print(
+                        f"[SpectralLightningDataModule] Warning: Failed to delete {file_path}: {e}"
+                    )
+
+    def _prepare_data_granular(self, validation: dict, t0: float):
+        """
+        Perform granular regeneration of only invalid splits.
+
+        Assumes full_dataset.parquet and full_graphs.lmdb are valid.
+        Only regenerates split parquets and splits graphs from full_graphs.lmdb.
+        """
+        print(
+            "[SpectralLightningDataModule] _prepare_data_granular: Loading full_dataset.parquet..."
+        )
+        full_dataset_path = self.lmdb_dir / "full_dataset.parquet"
+        df = pl.read_parquet(full_dataset_path)
+
+        # Set bounds from existing file
+        bounds_path = self.lmdb_dir / "bounds_meta.json"
+        if bounds_path.exists():
+            with open(bounds_path, "r") as fh:
+                self.bounds = json.load(fh)
+
+        # Load featurizer_meta
+        featurizer_meta_path = self.lmdb_dir / "featurizer_meta.json"
+        if featurizer_meta_path.exists():
+            with open(featurizer_meta_path, "r") as fh:
+                featurizer_meta = json.load(fh)
+        else:
+            graph_type = getattr(self.data_config, "graph_type", "undirected_tree")
+            featurizer_meta = self.compute_featurizer_meta(
+                df, self.data_config.formula_length, graph_type
+            )
+            with open(featurizer_meta_path, "w") as fh:
+                json.dump(featurizer_meta, fh)
+
+        # Determine which splits need regeneration
+        splits_to_regenerate = []
+        for split in ["train", "val", "test"]:
+            parquet_valid = validation["valid"].get(f"{split}_parquet", False)
+            lmdb_valid = validation["valid"].get(f"{split}_lmdb", False)
+            meta_valid = validation["valid"].get(f"{split}_meta", False)
+
+            # For val, it's optional - only regenerate if it exists and is invalid
+            if split == "val":
+                val_parquet_path = self.lmdb_dir / "val.parquet"
+                if val_parquet_path.exists() and not (
+                    parquet_valid and lmdb_valid and meta_valid
+                ):
+                    splits_to_regenerate.append(split)
+            else:
+                # train and test are required
+                if not (parquet_valid and lmdb_valid and meta_valid):
+                    splits_to_regenerate.append(split)
+
+        if not splits_to_regenerate:
+            print(
+                "[SpectralLightningDataModule] _prepare_data_granular: No splits need regeneration."
+            )
+            elapsed = perf_counter() - t0
+            print(
+                f"[SpectralLightningDataModule] prepare_data: END (granular, nothing to do) — took {elapsed:.3f}s"
+            )
+            return
+
+        print(
+            f"[SpectralLightningDataModule] _prepare_data_granular: Regenerating splits: {splits_to_regenerate}"
+        )
+
+        # Delete invalid split files
+        for split in splits_to_regenerate:
+            self._delete_split_files(split)
+
+        # Reload existing valid splits from parquet
+        train_df = None
+        val_df = None
+        test_df = None
+
+        if "train" not in splits_to_regenerate:
+            train_df = pl.read_parquet(self.lmdb_dir / "train.parquet")
+        if "val" not in splits_to_regenerate:
+            val_path = self.lmdb_dir / "val.parquet"
+            if val_path.exists():
+                val_df = pl.read_parquet(val_path)
+        if "test" not in splits_to_regenerate:
+            test_df = pl.read_parquet(self.lmdb_dir / "test.parquet")
+
+        # Regenerate only the missing splits from full_dataset
+        print(
+            "[SpectralLightningDataModule] _prepare_data_granular: Re-splitting data..."
+        )
+
+        if getattr(self.data_config, "existing_split_dir", None):
+            # Use existing splits
+            existing_dir = Path(self.data_config.existing_split_dir)
+            print(
+                f"[SpectralLightningDataModule] _prepare_data_granular: Using existing splits from {existing_dir}"
+            )
+
+            def get_split_from_existing(split_name: str):
+                split_path = existing_dir / f"{split_name}.parquet"
+                if not split_path.exists():
+                    if split_name == "val":
+                        return None
+                    raise FileNotFoundError(f"Existing split {split_path} not found.")
+                existing_split_df = pl.read_parquet(split_path)
+                keys = existing_split_df[self.split_column].unique()
+                return df.filter(pl.col(self.split_column).is_in(keys))
+
+            if "train" in splits_to_regenerate:
+                train_df = get_split_from_existing("train")
+            if "val" in splits_to_regenerate:
+                val_df = get_split_from_existing("val")
+            if "test" in splits_to_regenerate:
+                test_df = get_split_from_existing("test")
+        else:
+            # Re-split using configured method
+            if self.data_config.splitting_method == "multilabel_stratified":
+                temp_df = df
+                ann_col = annotation_column_name(self.train_annotation)
+                stratify_col = ann_col
+                dropped_cols = []
+
+                if getattr(self.data_config, "stratify_by_classes", False):
+                    if self.train_annotation != "all_classes":
+                        temp_df = temp_df.with_columns(
+                            pl.col("smiles")
+                            .map_batches(
+                                function=lambda x: is_all_classes_polars(x),
+                                return_dtype=pl.Array(
+                                    inner=pl.Float32, shape=(len(FLAT_CLASSES),)
+                                ),
+                                is_elementwise=True,
+                            )
+                            .alias("_temp_class_annotation")
+                        )
+                        stratify_col = "_temp_class_annotation"
+                        dropped_cols.append("_temp_class_annotation")
+
+                new_train_df, new_val_df, new_test_df = (
+                    split_by_given_column_multilabel_stratified(
+                        temp_df,
+                        column=self.split_column,
+                        test_fraction=self.test_fraction,
+                        validate_fraction=self.val_fraction,
+                        positive_column=stratify_col,
+                        random_seed=self.data_config.splitting_seed,
+                    )
+                )
+
+                if dropped_cols:
+                    new_train_df = new_train_df.drop(dropped_cols)
+                    if new_val_df is not None:
+                        new_val_df = new_val_df.drop(dropped_cols)
+                    new_test_df = new_test_df.drop(dropped_cols)
+
+                if "train" in splits_to_regenerate:
+                    train_df = new_train_df
+                if "val" in splits_to_regenerate:
+                    val_df = new_val_df
+                if "test" in splits_to_regenerate:
+                    test_df = new_test_df
+
+            else:
+                new_train_df, new_val_df, new_test_df = (
+                    split_by_given_column_balanced_positives(
+                        df,
+                        column=self.split_column,
+                        test_fraction=self.test_fraction,
+                        validate_fraction=self.val_fraction,
+                        random_seed=self.data_config.splitting_seed,
+                        splitting_method=self.data_config.splitting_method,
+                    )
+                )
+                if "train" in splits_to_regenerate:
+                    train_df = new_train_df
+                if "val" in splits_to_regenerate:
+                    val_df = new_val_df
+                if "test" in splits_to_regenerate:
+                    test_df = new_test_df
+
+        # Sort training data if configured
+        if getattr(self.data_config, "sort_by_mass", False) and train_df is not None:
+            train_df = train_df.sort(["precursor_mass", "mol_label"])
+
+        # Validate and save regenerated split parquets
+        formula_length = getattr(self.data_config, "formula_length", 12)
+        print(
+            "[SpectralLightningDataModule] _prepare_data_granular: Saving regenerated split parquets..."
+        )
+        for split, split_df in [
+            ("train", train_df),
+            ("val", val_df),
+            ("test", test_df),
+        ]:
+            if split in splits_to_regenerate and split_df is not None:
+                # Pre-write validation
+                errors = validate_dataframe(
+                    split_df,
+                    self.train_annotation,
+                    formula_length,
+                    file_path=f"{split} (pre-write)",
+                    is_split=True,
+                )
+                if errors:
+                    raise ValueError(
+                        f"Validation failed for {split} DataFrame before writing:\n"
+                        + "\n".join(f"  - {e}" for e in errors)
+                    )
+
+                # Write parquet
+                split_path = self.lmdb_dir / f"{split}.parquet"
+                split_df.write_parquet(split_path)
+
+                # Post-write validation
+                split_check = pl.read_parquet(split_path)
+                errors = validate_dataframe(
+                    split_check,
+                    self.train_annotation,
+                    formula_length,
+                    file_path=str(split_path),
+                    is_split=True,
+                )
+                if errors:
+                    raise ValueError(
+                        f"Post-write validation failed for {split_path}:\n"
+                        + "\n".join(f"  - {e}" for e in errors)
+                    )
+                print(
+                    f"[SpectralLightningDataModule] _prepare_data_granular: Saved and validated {split}.parquet"
+                )
+
+        # Split graphs from full_graphs.lmdb for regenerated splits
+        print(
+            "[SpectralLightningDataModule] _prepare_data_granular: Splitting graphs from full_graphs.lmdb..."
+        )
+        for split, split_df in [
+            ("train", train_df),
+            ("val", val_df),
+            ("test", test_df),
+        ]:
+            if (
+                split in splits_to_regenerate
+                and split_df is not None
+                and len(split_df) > 0
+            ):
+                self._split_graphs_to_lmdb(split, split_df)
+
+        elapsed = perf_counter() - t0
+        print(
+            f"[SpectralLightningDataModule] prepare_data: END (granular) — took {elapsed:.3f}s"
+        )
+
     def prepare_data(self):
         t0 = perf_counter()
         print("[SpectralLightningDataModule] prepare_data: START")
         self.lmdb_dir.mkdir(exist_ok=True, parents=True)
 
         bounds_path = self.lmdb_dir / "bounds_meta.json"
-        lmdb_files_exist = all(p.exists() for p in self.lmdb_paths.values())
+        featurizer_meta_path = self.lmdb_dir / "featurizer_meta.json"
 
-        if lmdb_files_exist and not self.force_rebuild:
-            if bounds_path.exists():
-                print(
-                    "[SpectralLightningDataModule] prepare_data: LMDB files and bounds exist, skipping graph generation."
-                )
-                elapsed = perf_counter() - t0
-                print(
-                    f"[SpectralLightningDataModule] prepare_data: END (skipped) — took {elapsed:.3f}s"
-                )
-                return
-            else:
-                print(
-                    "[SpectralLightningDataModule] prepare_data: LMDB files exist but bounds_meta.json is missing."
-                )
-                full_data_path = self.lmdb_dir / "full_dataset.parquet"
-                if full_data_path.exists():
+        # Validate existing data unless force_rebuild is set
+        if not self.force_rebuild:
+            print(
+                "[SpectralLightningDataModule] prepare_data: Validating existing data..."
+            )
+            validation = self._validate_existing_data()
+
+            # Check if everything is valid
+            all_valid = all(validation["valid"].values())
+
+            if all_valid and validation["valid"].get("full_dataset", False):
+                # Also check if bounds and featurizer_meta exist
+                if bounds_path.exists() and featurizer_meta_path.exists():
                     print(
-                        f"[SpectralLightningDataModule] prepare_data: Loading {full_data_path} to calculate bounds."
+                        "[SpectralLightningDataModule] prepare_data: All data files valid. Skipping generation."
                     )
-                    # We need to make sure we handle the config logic for bounds calculation
-                    df = pl.read_parquet(full_data_path)
-
-                    # Re-run bounds calculation logic based on train_annotation
-                    if self.train_annotation == "fingerprint":
-                        self._calculate_and_save_bounds(df)
-                    elif self.train_annotation == "class":
-                        # This is the tricky part. If it was 'class' mode, and bounds are missing, maybe we should calc them.
-                        # But user specifically asked for fingerprint.
-                        # If we are in 'class' mode but missing bounds, we should probably recalc them too.
-                        self._calculate_and_save_bounds(df)
-                    else:
-                        # Create empty bounds
-                        with open(bounds_path, "w") as fh:
-                            json.dump({}, fh)
-
+                    elapsed = perf_counter() - t0
                     print(
-                        "[SpectralLightningDataModule] prepare_data: Recovered bounds. Skipping full rebuild."
+                        f"[SpectralLightningDataModule] prepare_data: END (skipped) — took {elapsed:.3f}s"
                     )
                     return
                 else:
                     print(
-                        "[SpectralLightningDataModule] prepare_data: full_dataset.parquet missing, forcing full rebuild to generate bounds."
+                        "[SpectralLightningDataModule] prepare_data: Data files valid but metadata files missing. "
+                        f"bounds_exists={bounds_path.exists()}, featurizer_meta_exists={featurizer_meta_path.exists()}"
                     )
+
+            # Handle validation failures
+            if validation["invalid_reasons"]:
+                print(
+                    "[SpectralLightningDataModule] prepare_data: Validation issues found:"
+                )
+                for file_path, errors in validation["invalid_reasons"].items():
+                    for error in errors:
+                        print(f"  - {file_path}: {error}")
+
+            # If full_dataset is invalid, we need full regeneration
+            if validation["needs_full_regeneration"]:
+                print(
+                    "[SpectralLightningDataModule] prepare_data: Full dataset invalid or missing. "
+                    "Performing full regeneration."
+                )
+                # Continue to full generation below
+            else:
+                # Granular regeneration: only regenerate invalid splits
+                print(
+                    "[SpectralLightningDataModule] prepare_data: Performing granular regeneration of invalid splits."
+                )
+                self._prepare_data_granular(validation, t0)
+                return
+        else:
+            print(
+                "[SpectralLightningDataModule] prepare_data: force_rebuild=True, performing full regeneration."
+            )
 
         print(
             "[SpectralLightningDataModule] prepare_data: Loading and preparing spectral library..."
@@ -260,7 +775,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
             # Create spectrum_id if not present
             if "spectrum_id" not in df.columns:
-                df = df.with_row_count("spectrum_id")
+                df = df.with_row_index("spectrum_id")
         else:
             # Validate that we have the expected schema if it's not the "old" one
             # (User stated "the old one was removed", so we assume nist_mspec schema or fully compliant input)
@@ -302,7 +817,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 )
 
             if "spectrum_id" not in df.columns:
-                df = df.with_row_count("spectrum_id")
+                df = df.with_row_index("spectrum_id")
 
         if "NIST_ID" in df.columns:  # NIST
             df = df.rename({"NIST_ID": "spectrum_id", "PrecursorMZ": "precursor_mass"})
@@ -371,8 +886,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # here save the dataframe as parquet
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
 
+        graph_type = getattr(self.data_config, "graph_type", "undirected_tree")
         featurizer_meta = self.compute_featurizer_meta(
-            df, self.data_config.formula_length
+            df, self.data_config.formula_length, graph_type
         )
         # save global featurizer metadata
         with open(self.lmdb_dir / "featurizer_meta.json", "w") as fh:
@@ -404,7 +920,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         elif self.data_config.splitting_method == "multilabel_stratified":
             temp_df = df
-            stratify_col = "mol_annotation"
+            ann_col = annotation_column_name(self.train_annotation)
+            stratify_col = ann_col
             dropped_cols = []
 
             # Use explicit stratify_by_classes from config to determine stratification target
@@ -428,17 +945,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     dropped_cols.append("_temp_class_annotation")
                 else:
                     print(
-                        "[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Using 'all_classes' from mol_annotation for stratification."
+                        f"[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Using 'all_classes' from column '{ann_col}' for stratification."
                     )
             else:
-                # If False, we use fingerprints if available (Stage 1) or fall back to whatever mol_annotation is (Stage 2)
+                # If False, we use fingerprints if available (Stage 1) or fall back to the annotation column (Stage 2)
                 if self.train_annotation == "fingerprint":
                     print(
-                        "[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by fingerprints."
+                        f"[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by fingerprints from column '{ann_col}'."
                     )
                 else:
                     print(
-                        f"[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by {self.train_annotation}."
+                        f"[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by {self.train_annotation} from column '{ann_col}'."
                     )
 
             train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
@@ -471,153 +988,288 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
             train_df = train_df.sort(["precursor_mass", "mol_label"])
 
+        # Validate split DataFrames before writing
+        formula_length = getattr(self.data_config, "formula_length", 12)
+        for split_name, split_df in [
+            ("train", train_df),
+            ("val", val_df),
+            ("test", test_df),
+        ]:
+            if split_df is not None:
+                errors = validate_dataframe(
+                    split_df,
+                    self.train_annotation,
+                    formula_length,
+                    file_path=f"{split_name} (pre-write)",
+                    is_split=True,
+                )
+                if errors:
+                    raise ValueError(
+                        f"Validation failed for {split_name} DataFrame before writing:\n"
+                        + "\n".join(f"  - {e}" for e in errors)
+                    )
+
         # here save the dataframes as parquet
         if train_df is not None:
-            train_df.write_parquet(self.lmdb_dir / "train.parquet")
+            train_path = self.lmdb_dir / "train.parquet"
+            train_df.write_parquet(train_path)
+            # Post-write validation
+            train_check = pl.read_parquet(train_path)
+            errors = validate_dataframe(
+                train_check,
+                self.train_annotation,
+                formula_length,
+                file_path=str(train_path),
+                is_split=True,
+            )
+            if errors:
+                raise ValueError(
+                    f"Post-write validation failed for {train_path}:\n"
+                    + "\n".join(f"  - {e}" for e in errors)
+                )
+            print(
+                f"[SpectralLightningDataModule] prepare_data: Wrote and validated {train_path}"
+            )
+
         if val_df is not None:
-            val_df.write_parquet(self.lmdb_dir / "val.parquet")
+            val_path = self.lmdb_dir / "val.parquet"
+            val_df.write_parquet(val_path)
+            val_check = pl.read_parquet(val_path)
+            errors = validate_dataframe(
+                val_check,
+                self.train_annotation,
+                formula_length,
+                file_path=str(val_path),
+                is_split=True,
+            )
+            if errors:
+                raise ValueError(
+                    f"Post-write validation failed for {val_path}:\n"
+                    + "\n".join(f"  - {e}" for e in errors)
+                )
+            print(
+                f"[SpectralLightningDataModule] prepare_data: Wrote and validated {val_path}"
+            )
+
         if test_df is not None:
-            test_df.write_parquet(self.lmdb_dir / "test.parquet")
+            test_path = self.lmdb_dir / "test.parquet"
+            test_df.write_parquet(test_path)
+            test_check = pl.read_parquet(test_path)
+            errors = validate_dataframe(
+                test_check,
+                self.train_annotation,
+                formula_length,
+                file_path=str(test_path),
+                is_split=True,
+            )
+            if errors:
+                raise ValueError(
+                    f"Post-write validation failed for {test_path}:\n"
+                    + "\n".join(f"  - {e}" for e in errors)
+                )
+            print(
+                f"[SpectralLightningDataModule] prepare_data: Wrote and validated {test_path}"
+            )
 
+        # Build full_graphs.lmdb (all graphs in one file)
         print(
-            "[SpectralLightningDataModule] prepare_data: Building graphs and saving to LMDB (batched)..."
+            "[SpectralLightningDataModule] prepare_data: Building full_graphs.lmdb (all graphs in one file)..."
         )
+        self._build_full_graphs(df)
 
-        # Helper to submit get_graphs tasks in a controlled window and write results as they complete.
-        def process_split_batched(split_name: str, split_df: Optional[pl.DataFrame]):
-            if split_df is None:
-                print(
-                    f"[SpectralLightningDataModule] prepare_data: split='{split_name}' is None, skipping."
-                )
-                return
-            num_rows = len(split_df)
-            if num_rows == 0:
-                print(
-                    f"[SpectralLightningDataModule] prepare_data: split='{split_name}' is empty, skipping."
-                )
-                return
-
-            # fixed large batch size as requested
-            batch_size = min(100_000, num_rows)
-            print(
-                f"[SpectralLightningDataModule] prepare_data: Building graphs for split='{split_name}' (rows={num_rows}) "
-                f"seq_batch_size={batch_size}"
-            )
-
-            path_str = str(self.lmdb_paths[split_name])
-            first_write = True
-
-            # Graphs no longer contain .y - annotations are injected by AnnotatedLMDBGraphDataset
-            # We count from the dataframe directly
-            total = 0
-
-            first_write = True
-            for start_idx in range(0, len(split_df), batch_size):
-                end = min(start_idx + batch_size, len(split_df))
-                batch = split_df[start_idx:end]
-
-                # generate graphs for this batch (no .y attribute)
-                graphs = get_graphs(batch, self.data_config)
-
-                # Filter out None graphs
-                valid_graphs = [g for g in graphs if g is not None]
-                total += len(valid_graphs)
-
-                # write this batch to LMDB (append after the first write)
-                if valid_graphs:
-                    LMDBGraphDataset.from_graphs(
-                        valid_graphs, path_str, append=not first_write
-                    )
-                    print(
-                        f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
-                        f"wrote {len(valid_graphs)} graphs (batch_start={start_idx}) to {path_str}"
-                    )
-                    first_write = False
-
-                # free memory
-                del graphs
-                del valid_graphs
-                del batch
-                gc.collect()
-
-            print(
-                f"[SpectralLightningDataModule] prepare_data: Finished writing split='{split_name}'"
-            )
-
-            # Compute metadata from the dataframe (since graphs don't have .y anymore)
-            # Use mol_annotation column from split_df for counting
-            is_multilabel = self.train_annotation == "all_classes"
-
-            if total > 0 and "mol_annotation" in split_df.columns:
-                if is_multilabel:
-                    # Multi-label: sum across all annotations
-                    ann_list = split_df["mol_annotation"].to_list()
-                    counts = np.sum([np.array(a) for a in ann_list], axis=0).astype(
-                        np.int64
-                    )
-                    num_classes = len(counts)
-                    meta = {
-                        "counts": counts.tolist(),
-                        "total": total,
-                        "is_multilabel": True,
-                        "num_classes": num_classes,
-                    }
-                else:
-                    # Binary or single-class: count by class index
-                    # For class mode, annotation is [1, 0] or [0, 1] for binary
-                    ann_list = split_df["mol_annotation"].to_list()
-                    counts = {}
-                    for ann in ann_list:
-                        ann_arr = np.array(ann)
-                        if ann_arr.ndim == 1 and len(ann_arr) == 2:
-                            # Binary classification format: [is_positive, is_negative]
-                            class_idx = 0 if ann_arr[0] == 1.0 else 1
-                        else:
-                            # Single class index
-                            class_idx = (
-                                int(ann_arr.item())
-                                if ann_arr.ndim == 0
-                                else int(np.argmax(ann_arr))
-                            )
-                        counts[class_idx] = counts.get(class_idx, 0) + 1
-
-                    max_idx = max(counts.keys())
-                    num_classes = max_idx + 1
-                    neg_idx = num_classes - 1
-                    neg_count = counts.get(neg_idx, 0)
-                    pos_count = total - neg_count
-                    meta = {
-                        "counts": counts,
-                        "total": total,
-                        "is_multilabel": False,
-                        "num_classes": num_classes,
-                        "neg_idx": neg_idx,
-                        "neg_count": neg_count,
-                        "pos_count": pos_count,
-                    }
-            else:
-                # No mol_annotation column or empty
-                meta = {"counts": {}, "total": total, "is_multilabel": is_multilabel}
-
-            meta_path = self.lmdb_dir / f"{split_name}_meta.json"
-            try:
-                with open(meta_path, "w") as fh:
-                    json.dump(meta, fh)
-                print(
-                    f"[SpectralLightningDataModule] prepare_data: Wrote metadata for split='{split_name}' to {meta_path}"
-                )
-            except Exception as exc:
-                print(
-                    f"[SpectralLightningDataModule] prepare_data: Warning writing metadata for split='{split_name}': {exc}"
-                )
-
-        for split, split_df in zip(
-            ["train", "val", "test"], [train_df, val_df, test_df]
-        ):
-            process_split_batched(split, split_df)
+        # Split graphs from full_graphs.lmdb to train/val/test.lmdb
+        print(
+            "[SpectralLightningDataModule] prepare_data: Splitting graphs to train/val/test.lmdb..."
+        )
+        for split_name, split_df in [
+            ("train", train_df),
+            ("val", val_df),
+            ("test", test_df),
+        ]:
+            if split_df is not None and len(split_df) > 0:
+                self._split_graphs_to_lmdb(split_name, split_df)
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] prepare_data: END — took {elapsed:.3f}s")
+
+    def _build_full_graphs(self, df: pl.DataFrame):
+        """Build all graphs from full_dataset and save to full_graphs.lmdb."""
+        num_rows = len(df)
+        if num_rows == 0:
+            print(
+                "[SpectralLightningDataModule] _build_full_graphs: DataFrame is empty, skipping."
+            )
+            return
+
+        batch_size = min(100_000, num_rows)
+        print(
+            f"[SpectralLightningDataModule] _build_full_graphs: Building {num_rows} graphs "
+            f"seq_batch_size={batch_size}"
+        )
+
+        path_str = str(self.full_graphs_path)
+        first_write = True
+        total = 0
+
+        for start_idx in range(0, num_rows, batch_size):
+            end = min(start_idx + batch_size, num_rows)
+            batch = df[start_idx:end]
+
+            # Generate graphs for this batch
+            graphs = get_graphs(batch, self.data_config)
+
+            # Filter out None graphs
+            valid_graphs = [g for g in graphs if g is not None]
+            total += len(valid_graphs)
+
+            # Write this batch to LMDB
+            if valid_graphs:
+                LMDBGraphDataset.from_graphs(
+                    valid_graphs, path_str, append=not first_write
+                )
+                print(
+                    f"[SpectralLightningDataModule] _build_full_graphs: "
+                    f"wrote {len(valid_graphs)} graphs (batch_start={start_idx})"
+                )
+                first_write = False
+
+            # Free memory
+            del graphs
+            del valid_graphs
+            del batch
+            gc.collect()
+
+        print(
+            f"[SpectralLightningDataModule] _build_full_graphs: Finished building {total} graphs "
+            f"to {path_str}"
+        )
+
+        # Validate the LMDB was written correctly
+        try:
+            temp_dataset = LMDBGraphDataset(path_str, readonly=True)
+            lmdb_count = len(temp_dataset)
+            if lmdb_count != total:
+                raise ValueError(
+                    f"full_graphs.lmdb validation failed: expected {total} entries, "
+                    f"but LMDB has {lmdb_count}"
+                )
+            print(
+                f"[SpectralLightningDataModule] _build_full_graphs: Validated {lmdb_count} entries in LMDB"
+            )
+        except Exception as e:
+            raise ValueError(f"full_graphs.lmdb validation failed: {e}")
+
+    def _split_graphs_to_lmdb(self, split_name: str, split_df: pl.DataFrame):
+        """Split graphs from full_graphs.lmdb to a split-specific LMDB."""
+        num_rows = len(split_df)
+        if num_rows == 0:
+            print(
+                f"[SpectralLightningDataModule] _split_graphs_to_lmdb: split='{split_name}' is empty, skipping."
+            )
+            return
+
+        print(
+            f"[SpectralLightningDataModule] _split_graphs_to_lmdb: Splitting {num_rows} graphs "
+            f"for split='{split_name}'"
+        )
+
+        # Get spectrum_ids for this split
+        split_spectrum_ids = set(split_df["spectrum_id"].to_list())
+
+        # Open full_graphs.lmdb
+        full_graphs_dataset = LMDBGraphDataset(
+            str(self.full_graphs_path), readonly=True
+        )
+
+        # Filter graphs by spectrum_id and write to split LMDB
+        path_str = str(self.lmdb_paths[split_name])
+        split_graphs = []
+        total = 0
+
+        for i in range(len(full_graphs_dataset)):
+            graph = full_graphs_dataset[i]
+            if (
+                hasattr(graph, "spectrum_id")
+                and graph.spectrum_id in split_spectrum_ids
+            ):
+                split_graphs.append(graph)
+
+                # Write in batches to avoid memory issues
+                if len(split_graphs) >= 10000:
+                    LMDBGraphDataset.from_graphs(
+                        split_graphs, path_str, append=total > 0
+                    )
+                    total += len(split_graphs)
+                    print(
+                        f"[SpectralLightningDataModule] _split_graphs_to_lmdb: split='{split_name}' "
+                        f"wrote {len(split_graphs)} graphs (total={total})"
+                    )
+                    split_graphs = []
+
+        # Write remaining graphs
+        if split_graphs:
+            LMDBGraphDataset.from_graphs(split_graphs, path_str, append=total > 0)
+            total += len(split_graphs)
+
+        print(
+            f"[SpectralLightningDataModule] _split_graphs_to_lmdb: Finished split='{split_name}' "
+            f"with {total} graphs"
+        )
+
+        # Compute and save metadata
+        is_multilabel = self.train_annotation == "all_classes"
+        ann_col = annotation_column_name(self.train_annotation)
+
+        if total > 0 and ann_col in split_df.columns:
+            if is_multilabel:
+                ann_list = split_df[ann_col].to_list()
+                counts = np.sum([np.array(a) for a in ann_list], axis=0).astype(
+                    np.int64
+                )
+                meta = {
+                    "counts": counts.tolist(),
+                    "total": total,
+                    "is_multilabel": True,
+                    "num_classes": len(counts),
+                }
+            else:
+                ann_list = split_df[ann_col].to_list()
+                counts = {}
+                for ann in ann_list:
+                    ann_arr = np.array(ann)
+                    if ann_arr.ndim == 1 and len(ann_arr) == 2:
+                        class_idx = 0 if ann_arr[0] == 1.0 else 1
+                    else:
+                        class_idx = (
+                            int(ann_arr.item())
+                            if ann_arr.ndim == 0
+                            else int(np.argmax(ann_arr))
+                        )
+                    counts[class_idx] = counts.get(class_idx, 0) + 1
+
+                max_idx = max(counts.keys())
+                num_classes = max_idx + 1
+                neg_idx = num_classes - 1
+                neg_count = counts.get(neg_idx, 0)
+                pos_count = total - neg_count
+                meta = {
+                    "counts": counts,
+                    "total": total,
+                    "is_multilabel": False,
+                    "num_classes": num_classes,
+                    "neg_idx": neg_idx,
+                    "neg_count": neg_count,
+                    "pos_count": pos_count,
+                }
+        else:
+            meta = {"counts": {}, "total": total, "is_multilabel": is_multilabel}
+
+        meta_path = self.lmdb_dir / f"{split_name}_meta.json"
+        with open(meta_path, "w") as fh:
+            json.dump(meta, fh)
+        print(
+            f"[SpectralLightningDataModule] _split_graphs_to_lmdb: Wrote metadata for split='{split_name}' to {meta_path}"
+        )
 
     def setup(self, stage=None):
         t0 = perf_counter()
@@ -654,52 +1306,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             # Get annotation column name
             ann_col = annotation_column_name(self.train_annotation)
 
-            # Check if annotation column exists, if not we need to compute it
+            # Check if annotation column exists - it should have been computed in prepare_data()
             if ann_col not in annotation_df.columns:
-                print(
-                    f"[SpectralLightningDataModule] setup: Annotation column '{ann_col}' not found. "
-                    f"Computing from smiles..."
+                available_cols = [
+                    c for c in annotation_df.columns if "annotation" in c.lower()
+                ]
+                raise ValueError(
+                    f"Annotation column '{ann_col}' not found in split data. "
+                    f"This column should have been computed during prepare_data(). "
+                    f"Available annotation-like columns: {available_cols}. "
+                    f"Please run prepare_data() first or check your data configuration."
                 )
-                # Compute annotation based on type
-                if self.train_annotation == "fingerprint":
-                    params = self.data_config.fingerprint_params
-                    n_bits = getattr(params, "n_bits", 2048)
-                    annotation_df = annotation_df.with_columns(
-                        pl.col("smiles")
-                        .map_batches(
-                            function=lambda x: get_fingerprint_polars(x, params),
-                            return_dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)),
-                            is_elementwise=True,
-                        )
-                        .alias(ann_col)
-                    )
-                elif self.train_annotation == "all_classes":
-                    annotation_df = annotation_df.with_columns(
-                        pl.col("smiles")
-                        .map_batches(
-                            function=lambda x: is_all_classes_polars(x),
-                            return_dtype=pl.Array(
-                                inner=pl.Float32, shape=(len(FLAT_CLASSES),)
-                            ),
-                            is_elementwise=True,
-                        )
-                        .alias(ann_col)
-                    )
-                elif self.train_annotation.startswith("class_"):
-                    class_name = self.train_annotation[6:]  # Remove "class_" prefix
-                    annotation_df = annotation_df.with_columns(
-                        pl.col("smiles")
-                        .map_batches(
-                            function=lambda x: is_class_polars(x, class_name),
-                            return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
-                            is_elementwise=True,
-                        )
-                        .alias(ann_col)
-                    )
-                else:
-                    raise ValueError(
-                        f"Unknown train_annotation: {self.train_annotation}"
-                    )
 
             # Load possible_targets if available for this split
             possible_targets_df = None
@@ -908,6 +1525,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             f"[SpectralLightningDataModule] add_annotation: START (method={self.train_annotation})"
         )
 
+        # Get the typed column name for this annotation type
+        ann_col = annotation_column_name(self.train_annotation)
+
         # Determine annotation type
         if self.train_annotation == "class":
             # If mol_annotation is "class" but no class_name is provided, we default to amphetamine
@@ -921,10 +1541,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     is_elementwise=True,
                 )
                 .over(pl.col("smiles"))
-                .alias("mol_annotation")
+                .alias(ann_col)
             )
             print(
-                f"[SpectralLightningDataModule] add_annotation: Applied class annotation for '{class_name}'"
+                f"[SpectralLightningDataModule] add_annotation: Applied class annotation for '{class_name}' to column '{ann_col}'"
             )
 
         elif self.train_annotation == "all_classes":
@@ -935,10 +1555,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
                     is_elementwise=True,
                 )
-                .alias("mol_annotation")
+                .alias(ann_col)
             )
             print(
-                f"[SpectralLightningDataModule] add_annotation: Applied 'all_classes' annotation for {len(FLAT_CLASSES)} classes"
+                f"[SpectralLightningDataModule] add_annotation: Applied 'all_classes' annotation for {len(FLAT_CLASSES)} classes to column '{ann_col}'"
             )
         elif self.train_annotation == "fingerprint":
             params = self.data_config.fingerprint_params
@@ -957,10 +1577,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     return_dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)),
                     is_elementwise=True,
                 )
-                .alias("mol_annotation")
+                .alias(ann_col)
             )
             print(
-                f"[SpectralLightningDataModule] add_annotation: Applied 'fingerprint' annotation (size={n_bits})"
+                f"[SpectralLightningDataModule] add_annotation: Applied 'fingerprint' annotation (size={n_bits}) to column '{ann_col}'"
             )
 
         else:
@@ -976,10 +1596,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         is_elementwise=True,
                     )
                     .over(pl.col("smiles"))
-                    .alias("mol_annotation")
+                    .alias(ann_col)
                 )
                 print(
-                    "[SpectralLightningDataModule] add_annotation: Applied legacy 'amphetamine' annotation"
+                    f"[SpectralLightningDataModule] add_annotation: Applied legacy 'amphetamine' annotation to column '{ann_col}'"
                 )
             else:
                 raise ValueError(f"Unknown annotation method: {self.train_annotation}")
@@ -1018,7 +1638,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] train_annotation='class': Using positive class for bounds calculation."
             )
-            pos_class = df.filter(pl.col("mol_annotation").arr.get(0) == 1.0)
+            ann_col = annotation_column_name(self.train_annotation)
+            pos_class = df.filter(pl.col(ann_col).arr.get(0) == 1.0)
             if pos_class.height > 0:
                 bounds["global"] = {
                     "min_formula": pos_class.select(pl.col("Formula_array"))
@@ -1045,6 +1666,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] train_annotation='all_classes': Calculating bounds per top-level class."
             )
+            ann_col = annotation_column_name(self.train_annotation)
             top_levels = set(CLASS_TO_TOPLEVEL.values())
             for top_level in top_levels:
                 general_class_name = top_level
@@ -1053,7 +1675,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 except ValueError:
                     continue
 
-                pos_class = df.filter(pl.col("mol_annotation").arr.get(idx) == 1.0)
+                pos_class = df.filter(pl.col(ann_col).arr.get(idx) == 1.0)
                 if pos_class.height > 0:
                     bounds[top_level] = {
                         "min_formula": pos_class.select(pl.col("Formula_array"))
@@ -1146,7 +1768,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 )
                 return df
 
-            is_pos = pl.col("mol_annotation").arr.get(0) == 1.0
+            ann_col = annotation_column_name(self.train_annotation)
+            is_pos = pl.col(ann_col).arr.get(0) == 1.0
             is_in_bounds = pl.col("Formula_array").map_elements(
                 lambda arr: np.all(arr >= min_formula) and np.all(arr <= max_formula),
                 return_dtype=pl.Boolean,
@@ -1217,15 +1840,16 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 .alias("possible_targets")
             )
 
+            ann_col = annotation_column_name(self.train_annotation)
             if filter_rows:
                 filtered_df = df.filter(
                     (pl.col("possible_targets").arr.sum() > 0)
-                    | (pl.col("mol_annotation").arr.sum() > 0)
+                    | (pl.col(ann_col).arr.sum() > 0)
                 )
 
                 for i, class_name in enumerate(FLAT_CLASSES):
                     pos_count = filtered_df.filter(
-                        pl.col("mol_annotation").arr.get(i) == 1.0
+                        pl.col(ann_col).arr.get(i) == 1.0
                     ).height
                     in_bounds = filtered_df.filter(
                         pl.col("possible_targets").arr.get(i) == 1.0
@@ -1254,10 +1878,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     #     return is_in_bounds
 
     @staticmethod
-    def compute_featurizer_meta(df: pl.DataFrame, formula_length: int):
+    def compute_featurizer_meta(
+        df: pl.DataFrame, formula_length: int, graph_type: str = "undirected_tree"
+    ):
         """
         Compute featurizer metadata using only the precursor 'Formula_array' (no fragment explosion).
-        Returns dict with formula_length, norm_vec_formula_elements, max_dbe_val, max_intensity.
+        Returns dict with formula_length, norm_vec_formula_elements, max_dbe_val, max_intensity,
+        and computed node/edge feature dimensions.
         """
         # precursor max across Formula_array (no fragment usage)
         prec_max = (
@@ -1291,9 +1918,27 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # intensities are normalized in pipeline; keep diagnostic default 1.0
         max_intensity = 1.0
 
+        # Compute node and edge feature dimensions
+        # These must match the computation in graph_builder.py
+        node_feature_dim = (
+            formula_length + 5
+        )  # formula + dbe + intensity + energy + ion_mode(2)
+
+        if graph_type == "undirected_tree":
+            edge_feature_dim = 2 + formula_length
+        elif graph_type == "anti_directed_tree":
+            edge_feature_dim = 3 + formula_length  # includes direction
+        elif graph_type == "all_to_all":
+            edge_feature_dim = 2
+        else:
+            raise ValueError(f"Unknown graph_type: {graph_type}")
+
         return {
             "formula_length": formula_length,
             "norm_vec_formula_elements": norm_vec,
             "max_dbe_val": float(max_dbe),
             "max_intensity": float(max_intensity),
+            "node_feature_dim": node_feature_dim,
+            "edge_feature_dim": edge_feature_dim,
+            "graph_type": graph_type,
         }

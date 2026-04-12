@@ -14,10 +14,16 @@ class SpectralFingerprintRegressor(nn.Module):
         max_dbe_val: torch.Tensor,
         fingerprint_dim: int = 2048,
         projection_dim: int = 128,
-        use_projection_head: bool = True
+        use_projection_head: bool = True,
+        node_feature_dim: int = None,
+        edge_feature_dim: int = None,
     ):
         super().__init__()
-        self.encoder = SpectralEncoder(config, norm_vec_formula_elements, max_dbe_val)
+        self.encoder = SpectralEncoder(
+            config, norm_vec_formula_elements, max_dbe_val,
+            node_feature_dim=node_feature_dim,
+            edge_feature_dim=edge_feature_dim,
+        )
 
         # Fingerprint head: MLP projecting latent dim -> fingerprint dim
         self.fingerprint_head = create_mlp_head(

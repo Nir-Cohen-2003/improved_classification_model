@@ -43,4 +43,3 @@ model_config:
   # Checkpoint loading
   # encoder_checkpoint_dir: null
   # head_checkpoint_dir: null
-  freeze_encoder: false

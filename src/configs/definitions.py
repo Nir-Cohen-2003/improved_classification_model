@@ -479,8 +479,7 @@ class FinetuneModelConfig:
     # Checkpoint loading
     encoder_checkpoint_dir: Optional[str] = None
     head_checkpoint_dir: Optional[str] = None
-    freeze_encoder: bool = False
-    
+
     def validate_against_encoder_config(self, encoder_config: PretrainEncoderConfig) -> None:
         """Validate that this config is compatible with a pretrained encoder."""
         enc_arch = encoder_config.architecture
@@ -552,6 +551,9 @@ class FinetuneTrainingConfig:
     
     # Checkpoint saving
     checkpoint_dir: Optional[str] = None
+
+    # Whether to freeze encoder weights during training
+    freeze_encoder: bool = False
 
 
 # =============================================================================

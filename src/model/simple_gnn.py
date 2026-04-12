@@ -10,10 +10,16 @@ class SimpleGNNClassifier(nn.Module):
         self,
         config: FinetuneModelConfig,
         norm_vec_formula_elements: torch.Tensor,
-        max_dbe_val: torch.Tensor
+        max_dbe_val: torch.Tensor,
+        node_feature_dim: int = None,
+        edge_feature_dim: int = None,
     ):
         super().__init__()
-        self.encoder = SpectralEncoder(config, norm_vec_formula_elements, max_dbe_val)
+        self.encoder = SpectralEncoder(
+            config, norm_vec_formula_elements, max_dbe_val,
+            node_feature_dim=node_feature_dim,
+            edge_feature_dim=edge_feature_dim,
+        )
 
         self.classifier = create_mlp_head(
             input_dim=self.encoder.output_dim,
