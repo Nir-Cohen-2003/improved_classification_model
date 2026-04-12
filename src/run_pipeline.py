@@ -5,13 +5,13 @@ from pathlib import Path
 from dataclasses import asdict
 from typing import Optional, Dict, Any, Literal
 
-from src.configs import (
-    DataConfig,
-    ModelConfig,
-    TrainingConfig,
+from .configs import (
+    FinetuneDataConfig,
+    FinetuneModelConfig,
+    FinetuneTrainingConfig,
     load_yaml_to_dataclass,
 )
-from src.training.trainer import train_from_configs
+from .training.trainer import train_from_configs
 
 def load_config_from_yaml(path: Path, cls):
     """Load config from YAML file using the standard loader."""
@@ -37,9 +37,9 @@ def run_stage(
     print(f"{'='*80}")
 
     # Load Configs from YAML
-    data_cfg = load_config_from_yaml(data_config_path, DataConfig)
-    model_cfg = load_config_from_yaml(model_config_path, ModelConfig)
-    training_cfg = load_config_from_yaml(training_config_path, TrainingConfig)
+    data_cfg = load_config_from_yaml(data_config_path, FinetuneDataConfig)
+    model_cfg = load_config_from_yaml(model_config_path, FinetuneModelConfig)
+    training_cfg = load_config_from_yaml(training_config_path, FinetuneTrainingConfig)
 
     # Apply Overrides
     if load_mode is not None:

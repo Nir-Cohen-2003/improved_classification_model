@@ -1,6 +1,7 @@
 import gc
 import hashlib
 import json
+import logging
 import os
 import uuid
 from dataclasses import asdict, is_dataclass
@@ -23,8 +24,17 @@ from .dataset_splitting import (
     split_by_given_column_multilabel_stratified,
 )
 from .graph_building.graph_builder import get_graphs
-from .graph_dataloader import LMDBGraphDataset, AnnotatedLMDBGraphDataset
-from .mol_annotation import get_fingerprint_polars, is_class_polars, is_all_classes_polars, FLAT_CLASSES, CLASS_TO_TOPLEVEL, annotation_column_name
+from .graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
+from .mol_annotation import (
+    CLASS_TO_TOPLEVEL,
+    FLAT_CLASSES,
+    annotation_column_name,
+    get_fingerprint_polars,
+    is_all_classes_polars,
+    is_class_polars,
+)
+
+logger = logging.getLogger(__name__)
 
 DEBUG = False
 if DEBUG:
@@ -60,10 +70,18 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self._base_lmdb_dir = Path(lmdb_dir)
         self.force_rebuild = force_rebuild
         self.barlow_exclusive_batches = barlow_exclusive_batches
-        
+
         # Annotation configuration for graph/target separation
-        # If not provided, uses data_config.mol_annotation for backward compatibility
-        self.train_annotation = train_annotation or getattr(data_config, "mol_annotation", "all_classes")
+        # Priority: 1) explicit train_annotation, 2) first item from annotations_to_generate
+        if train_annotation:
+            self.train_annotation = train_annotation
+        elif hasattr(data_config, "annotations_to_generate") and data_config.annotations_to_generate:
+            self.train_annotation = data_config.annotations_to_generate[0]
+        else:
+            raise ValueError(
+                f"Cannot determine train_annotation: neither train_annotation parameter provided "
+                f"nor annotations_to_generate found in data_config. data_config type: {type(data_config).__name__}"
+            )
         self.target_classes = target_classes
 
         # store per-split metadata loaded during setup (so trainers can reuse without rescanning)
@@ -185,12 +203,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     )
                     # We need to make sure we handle the config logic for bounds calculation
                     df = pl.read_parquet(full_data_path)
-                    # Ensure mol_annotation is set correctly in data_config (it should be if we are running this)
 
-                    # Re-run bounds calculation logic
-                    if self.data_config.mol_annotation == "fingerprint":
+                    # Re-run bounds calculation logic based on train_annotation
+                    if self.train_annotation == "fingerprint":
                         self._calculate_and_save_bounds(df)
-                    elif self.data_config.mol_annotation == "class":
+                    elif self.train_annotation == "class":
                         # This is the tricky part. If it was 'class' mode, and bounds are missing, maybe we should calc them.
                         # But user specifically asked for fingerprint.
                         # If we are in 'class' mode but missing bounds, we should probably recalc them too.
@@ -328,7 +345,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Calculate and save the bounds from the positive class
         # Only needed if we are doing classification fine-tuning
-        if self.data_config.mol_annotation in ("class", "all_classes"):
+        if self.train_annotation in ("class", "all_classes"):
             bounds = self._calculate_and_save_bounds(df)
             # expose for trainer
             self.bounds = bounds
@@ -343,10 +360,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
         else:
             print(
-                f"[SpectralLightningDataModule] prepare_data: mol_annotation='{self.data_config.mol_annotation}', skipping bounds filtering (using full library)."
+                f"[SpectralLightningDataModule] prepare_data: train_annotation='{self.train_annotation}', skipping bounds filtering (using full library)."
             )
             # Set empty bounds just so the attribute exists, UNLESS it's fingerprint, then we calculate them from full dataset
-            if self.data_config.mol_annotation == "fingerprint":
+            if self.train_annotation == "fingerprint":
                 self.bounds = self._calculate_and_save_bounds(df)
             else:
                 self.bounds = {}
@@ -367,8 +384,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
         if getattr(self.data_config, "existing_split_dir", None):
             existing_dir = Path(self.data_config.existing_split_dir)
-            print(f"[SpectralLightningDataModule] prepare_data: Using existing splits from {existing_dir}")
-            
+            print(
+                f"[SpectralLightningDataModule] prepare_data: Using existing splits from {existing_dir}"
+            )
+
             def get_split_from_existing(split_name: str) -> Optional[pl.DataFrame]:
                 split_path = existing_dir / f"{split_name}.parquet"
                 if not split_path.exists():
@@ -378,25 +397,29 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 existing_split_df = pl.read_parquet(split_path)
                 keys = existing_split_df[self.split_column].unique()
                 return df.filter(pl.col(self.split_column).is_in(keys))
-            
+
             train_df = get_split_from_existing("train")
             val_df = get_split_from_existing("val")
             test_df = get_split_from_existing("test")
-            
+
         elif self.data_config.splitting_method == "multilabel_stratified":
             temp_df = df
             stratify_col = "mol_annotation"
             dropped_cols = []
-            
+
             # Use explicit stratify_by_classes from config to determine stratification target
             if getattr(self.data_config, "stratify_by_classes", False):
-                if self.data_config.mol_annotation != "all_classes":
-                    print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Computing temporary class annotations for stratification.")
+                if self.train_annotation != "all_classes":
+                    print(
+                        "[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Computing temporary class annotations for stratification."
+                    )
                     temp_df = temp_df.with_columns(
                         pl.col("smiles")
                         .map_batches(
                             function=lambda x: is_all_classes_polars(x),
-                            return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+                            return_dtype=pl.Array(
+                                inner=pl.Float32, shape=(len(FLAT_CLASSES),)
+                            ),
                             is_elementwise=True,
                         )
                         .alias("_temp_class_annotation")
@@ -404,13 +427,19 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     stratify_col = "_temp_class_annotation"
                     dropped_cols.append("_temp_class_annotation")
                 else:
-                    print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Using 'all_classes' from mol_annotation for stratification.")
+                    print(
+                        "[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Using 'all_classes' from mol_annotation for stratification."
+                    )
             else:
                 # If False, we use fingerprints if available (Stage 1) or fall back to whatever mol_annotation is (Stage 2)
-                if self.data_config.mol_annotation == "fingerprint":
-                    print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by fingerprints.")
+                if self.train_annotation == "fingerprint":
+                    print(
+                        "[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by fingerprints."
+                    )
                 else:
-                    print(f"[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by {self.data_config.mol_annotation}.")
+                    print(
+                        f"[SpectralLightningDataModule] prepare_data: stratify_by_classes=False. Stratifying by {self.train_annotation}."
+                    )
 
             train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
                 temp_df,
@@ -420,7 +449,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 positive_column=stratify_col,
                 random_seed=self.data_config.splitting_seed,
             )
-            
+
             if dropped_cols:
                 train_df = train_df.drop(dropped_cols)
                 if val_df is not None:
@@ -486,23 +515,25 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             for start_idx in range(0, len(split_df), batch_size):
                 end = min(start_idx + batch_size, len(split_df))
                 batch = split_df[start_idx:end]
-                
+
                 # generate graphs for this batch (no .y attribute)
                 graphs = get_graphs(batch, self.data_config)
-                
+
                 # Filter out None graphs
                 valid_graphs = [g for g in graphs if g is not None]
                 total += len(valid_graphs)
 
                 # write this batch to LMDB (append after the first write)
                 if valid_graphs:
-                    LMDBGraphDataset.from_graphs(valid_graphs, path_str, append=not first_write)
+                    LMDBGraphDataset.from_graphs(
+                        valid_graphs, path_str, append=not first_write
+                    )
                     print(
                         f"[SpectralLightningDataModule] prepare_data: split='{split_name}' "
                         f"wrote {len(valid_graphs)} graphs (batch_start={start_idx}) to {path_str}"
                     )
                     first_write = False
-                
+
                 # free memory
                 del graphs
                 del valid_graphs
@@ -515,13 +546,15 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
             # Compute metadata from the dataframe (since graphs don't have .y anymore)
             # Use mol_annotation column from split_df for counting
-            is_multilabel = (self.data_config.mol_annotation == "all_classes")
-            
+            is_multilabel = self.train_annotation == "all_classes"
+
             if total > 0 and "mol_annotation" in split_df.columns:
                 if is_multilabel:
                     # Multi-label: sum across all annotations
                     ann_list = split_df["mol_annotation"].to_list()
-                    counts = np.sum([np.array(a) for a in ann_list], axis=0).astype(np.int64)
+                    counts = np.sum([np.array(a) for a in ann_list], axis=0).astype(
+                        np.int64
+                    )
                     num_classes = len(counts)
                     meta = {
                         "counts": counts.tolist(),
@@ -541,9 +574,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                             class_idx = 0 if ann_arr[0] == 1.0 else 1
                         else:
                             # Single class index
-                            class_idx = int(ann_arr.item()) if ann_arr.ndim == 0 else int(np.argmax(ann_arr))
+                            class_idx = (
+                                int(ann_arr.item())
+                                if ann_arr.ndim == 0
+                                else int(np.argmax(ann_arr))
+                            )
                         counts[class_idx] = counts.get(class_idx, 0) + 1
-                    
+
                     max_idx = max(counts.keys())
                     num_classes = max_idx + 1
                     neg_idx = num_classes - 1
@@ -561,7 +598,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             else:
                 # No mol_annotation column or empty
                 meta = {"counts": {}, "total": total, "is_multilabel": is_multilabel}
-            
+
             meta_path = self.lmdb_dir / f"{split_name}_meta.json"
             try:
                 with open(meta_path, "w") as fh:
@@ -599,7 +636,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
             # Load base LMDB dataset (graphs without .y)
             base_dataset = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
-            
+
             # Load annotation dataframe for this split
             split_parquet_path = self.lmdb_dir / f"{split}.parquet"
             if not split_parquet_path.exists():
@@ -607,16 +644,16 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     f"Split parquet not found: {split_parquet_path}. "
                     "Run prepare_data() first."
                 )
-            
+
             print(
                 f"[SpectralLightningDataModule] setup: Loading annotations for split='{split}' "
                 f"with train_annotation='{self.train_annotation}'"
             )
             annotation_df = pl.read_parquet(split_parquet_path)
-            
+
             # Get annotation column name
             ann_col = annotation_column_name(self.train_annotation)
-            
+
             # Check if annotation column exists, if not we need to compute it
             if ann_col not in annotation_df.columns:
                 print(
@@ -641,7 +678,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         pl.col("smiles")
                         .map_batches(
                             function=lambda x: is_all_classes_polars(x),
-                            return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+                            return_dtype=pl.Array(
+                                inner=pl.Float32, shape=(len(FLAT_CLASSES),)
+                            ),
                             is_elementwise=True,
                         )
                         .alias(ann_col)
@@ -658,14 +697,18 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         .alias(ann_col)
                     )
                 else:
-                    raise ValueError(f"Unknown train_annotation: {self.train_annotation}")
-            
+                    raise ValueError(
+                        f"Unknown train_annotation: {self.train_annotation}"
+                    )
+
             # Load possible_targets if available for this split
             possible_targets_df = None
             if self.train_annotation in ("class", "all_classes"):
                 # Check if possible_targets column exists in the dataframe
                 if "possible_targets" in annotation_df.columns:
-                    possible_targets_df = annotation_df.select(["spectrum_id", "possible_targets"])
+                    possible_targets_df = annotation_df.select(
+                        ["spectrum_id", "possible_targets"]
+                    )
                 else:
                     # Compute possible_targets from bounds if available
                     bounds_path = self.lmdb_dir / "bounds_meta.json"
@@ -676,8 +719,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                             annotation_df, bounds, filter_rows=False
                         )
                         if "possible_targets" in annotation_df.columns:
-                            possible_targets_df = annotation_df.select(["spectrum_id", "possible_targets"])
-            
+                            possible_targets_df = annotation_df.select(
+                                ["spectrum_id", "possible_targets"]
+                            )
+
             # Create annotated dataset that injects .y at load time
             dataset = AnnotatedLMDBGraphDataset(
                 lmdb_dataset=base_dataset,
@@ -685,9 +730,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 annotation_type=self.train_annotation,
                 possible_targets_df=possible_targets_df,
                 target_classes=self.target_classes,
-                flat_classes=FLAT_CLASSES if self.train_annotation == "all_classes" else None,
+                flat_classes=FLAT_CLASSES
+                if self.train_annotation == "all_classes"
+                else None,
             )
-            
+
             self.datasets[split] = dataset
             print(
                 f"[SpectralLightningDataModule] setup: Created AnnotatedLMDBGraphDataset for split='{split}'"
@@ -713,9 +760,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         # counts keys might be strings or ints
                         neg = counts.get(str(neg_idx), counts.get(neg_idx, 0))
                         pos = total - neg
-                    except Exception:
-                        pass
-            
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to calculate pos/neg counts from metadata: {e}"
+                        )
+
             if is_multilabel:
                 pos = "N/A (multilabel)"
                 neg = "N/A (multilabel)"
@@ -761,7 +810,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 mol_labels = train_df["mol_label"].to_list()
             else:
                 mol_labels = None
-            
+
             sampler = MoleculeExclusiveSampler(
                 self.datasets["train"],
                 batch_size=effective_batch_size,
@@ -856,11 +905,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def add_annotation(self, df: pl.DataFrame) -> pl.DataFrame:
         t0 = perf_counter()
         print(
-            f"[SpectralLightningDataModule] add_annotation: START (method={self.data_config.mol_annotation})"
+            f"[SpectralLightningDataModule] add_annotation: START (method={self.train_annotation})"
         )
 
         # Determine annotation type
-        if self.data_config.mol_annotation == "class":
+        if self.train_annotation == "class":
             # If mol_annotation is "class" but no class_name is provided, we default to amphetamine
             # though this mode is now deprecated in favor of "all_classes" + training-time slicing.
             class_name = getattr(self.data_config, "class_name", "amphetamine")
@@ -878,7 +927,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"[SpectralLightningDataModule] add_annotation: Applied class annotation for '{class_name}'"
             )
 
-        elif self.data_config.mol_annotation == "all_classes":
+        elif self.train_annotation == "all_classes":
             df = df.with_columns(
                 pl.col("smiles")
                 .map_batches(
@@ -891,7 +940,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 f"[SpectralLightningDataModule] add_annotation: Applied 'all_classes' annotation for {len(FLAT_CLASSES)} classes"
             )
-        elif self.data_config.mol_annotation == "fingerprint":
+        elif self.train_annotation == "fingerprint":
             params = self.data_config.fingerprint_params
             # Determine output shape
             n_bits = getattr(params, "n_bits", None)
@@ -917,7 +966,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         else:
             # Legacy or unknown
             # If someone passed "amphetamine" directly to mol_annotation (old config style), handle it
-            if self.data_config.mol_annotation == "amphetamine":
+            if self.train_annotation == "amphetamine":
                 # use class logic with amphetamine
                 df = df.with_columns(
                     pl.col("smiles")
@@ -933,9 +982,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     "[SpectralLightningDataModule] add_annotation: Applied legacy 'amphetamine' annotation"
                 )
             else:
-                raise ValueError(
-                    f"Unknown annotation method: {self.data_config.mol_annotation}"
-                )
+                raise ValueError(f"Unknown annotation method: {self.train_annotation}")
 
         elapsed = perf_counter() - t0
         print(
@@ -948,29 +995,56 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print("[SpectralLightningDataModule] Calculating and saving bounds...")
 
         bounds = {}
-        if self.data_config.mol_annotation == "fingerprint":
-            print("[SpectralLightningDataModule] mol_annotation='fingerprint': Using full dataset for bounds calculation.")
+        if self.train_annotation == "fingerprint":
+            print(
+                "[SpectralLightningDataModule] train_annotation='fingerprint': Using full dataset for bounds calculation."
+            )
             pos_class = df
             bounds["global"] = {
-                "min_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().min(axis=0).tolist(),
-                "max_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).tolist(),
+                "min_formula": pos_class.select(pl.col("Formula_array"))
+                .to_series()
+                .to_numpy()
+                .min(axis=0)
+                .tolist(),
+                "max_formula": pos_class.select(pl.col("Formula_array"))
+                .to_series()
+                .to_numpy()
+                .max(axis=0)
+                .tolist(),
                 "min_dbe": pos_class.select(pl.col("DBE")).min().item(),
                 "max_dbe": pos_class.select(pl.col("DBE")).max().item(),
             }
-        elif self.data_config.mol_annotation == "class":
-            print("[SpectralLightningDataModule] mol_annotation='class': Using positive class for bounds calculation.")
+        elif self.train_annotation == "class":
+            print(
+                "[SpectralLightningDataModule] train_annotation='class': Using positive class for bounds calculation."
+            )
             pos_class = df.filter(pl.col("mol_annotation").arr.get(0) == 1.0)
             if pos_class.height > 0:
                 bounds["global"] = {
-                    "min_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().min(axis=0).tolist(),
-                    "max_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).tolist(),
+                    "min_formula": pos_class.select(pl.col("Formula_array"))
+                    .to_series()
+                    .to_numpy()
+                    .min(axis=0)
+                    .tolist(),
+                    "max_formula": pos_class.select(pl.col("Formula_array"))
+                    .to_series()
+                    .to_numpy()
+                    .max(axis=0)
+                    .tolist(),
                     "min_dbe": pos_class.select(pl.col("DBE")).min().item(),
                     "max_dbe": pos_class.select(pl.col("DBE")).max().item(),
                 }
             else:
-                bounds["global"] = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
-        elif self.data_config.mol_annotation == "all_classes":
-            print("[SpectralLightningDataModule] mol_annotation='all_classes': Calculating bounds per top-level class.")
+                bounds["global"] = {
+                    "min_formula": None,
+                    "max_formula": None,
+                    "min_dbe": None,
+                    "max_dbe": None,
+                }
+        elif self.train_annotation == "all_classes":
+            print(
+                "[SpectralLightningDataModule] train_annotation='all_classes': Calculating bounds per top-level class."
+            )
             top_levels = set(CLASS_TO_TOPLEVEL.values())
             for top_level in top_levels:
                 general_class_name = top_level
@@ -978,28 +1052,48 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     idx = FLAT_CLASSES.index(general_class_name)
                 except ValueError:
                     continue
-                
+
                 pos_class = df.filter(pl.col("mol_annotation").arr.get(idx) == 1.0)
                 if pos_class.height > 0:
                     bounds[top_level] = {
-                        "min_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().min(axis=0).tolist(),
-                        "max_formula": pos_class.select(pl.col("Formula_array")).to_series().to_numpy().max(axis=0).tolist(),
+                        "min_formula": pos_class.select(pl.col("Formula_array"))
+                        .to_series()
+                        .to_numpy()
+                        .min(axis=0)
+                        .tolist(),
+                        "max_formula": pos_class.select(pl.col("Formula_array"))
+                        .to_series()
+                        .to_numpy()
+                        .max(axis=0)
+                        .tolist(),
                         "min_dbe": pos_class.select(pl.col("DBE")).min().item(),
                         "max_dbe": pos_class.select(pl.col("DBE")).max().item(),
                     }
                 else:
-                    bounds[top_level] = {"min_formula": None, "max_formula": None, "min_dbe": None, "max_dbe": None}
+                    bounds[top_level] = {
+                        "min_formula": None,
+                        "max_formula": None,
+                        "min_dbe": None,
+                        "max_dbe": None,
+                    }
 
         bounds_path = self.lmdb_dir / "bounds_meta.json"
-        
+
         # Override with manually defined bounds if any
         if getattr(self.data_config, "per_class_elemental_bounds", None):
-            for class_name, custom_bounds in self.data_config.per_class_elemental_bounds.items():
+            for (
+                class_name,
+                custom_bounds,
+            ) in self.data_config.per_class_elemental_bounds.items():
                 if class_name in bounds:
-                    print(f"[SpectralLightningDataModule] Overriding bounds for '{class_name}' with custom values.")
+                    print(
+                        f"[SpectralLightningDataModule] Overriding bounds for '{class_name}' with custom values."
+                    )
                     bounds[class_name].update(custom_bounds)
                 else:
-                    print(f"[SpectralLightningDataModule] Adding custom bounds for '{class_name}'.")
+                    print(
+                        f"[SpectralLightningDataModule] Adding custom bounds for '{class_name}'."
+                    )
                     bounds[class_name] = custom_bounds
 
         # Add per-class max_mass to bounds
@@ -1008,10 +1102,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             for class_name, max_mass in per_class_max_mass.items():
                 if class_name in bounds:
                     bounds[class_name]["max_mass"] = max_mass
-                    print(f"[SpectralLightningDataModule] Adding max_mass={max_mass} to bounds for '{class_name}'.")
+                    print(
+                        f"[SpectralLightningDataModule] Adding max_mass={max_mass} to bounds for '{class_name}'."
+                    )
                 else:
                     bounds[class_name] = {"max_mass": max_mass}
-                    print(f"[SpectralLightningDataModule] Creating bounds entry for '{class_name}' with max_mass={max_mass}.")
+                    print(
+                        f"[SpectralLightningDataModule] Creating bounds entry for '{class_name}' with max_mass={max_mass}."
+                    )
 
         with open(bounds_path, "w") as f:
             json.dump(bounds, f, indent=2)
@@ -1025,21 +1123,27 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self, df: pl.DataFrame, bounds: dict, filter_rows: bool = True
     ) -> pl.DataFrame:
         t0 = perf_counter()
-        print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: START (filter_rows={filter_rows})")
+        print(
+            f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: START (filter_rows={filter_rows})"
+        )
 
-        if self.data_config.mol_annotation == "fingerprint":
+        if self.train_annotation == "fingerprint":
             return df
 
-        if self.data_config.mol_annotation == "class":
+        if self.train_annotation == "class":
             glob_bounds = bounds.get("global", {})
             min_formula = glob_bounds.get("min_formula")
             max_formula = glob_bounds.get("max_formula")
             min_dbe = glob_bounds.get("min_dbe")
             max_dbe = glob_bounds.get("max_dbe")
             max_mass = glob_bounds.get("max_mass")
-            
+
             if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
-                df = df.with_columns(pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))).alias("possible_targets"))
+                df = df.with_columns(
+                    pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))).alias(
+                        "possible_targets"
+                    )
+                )
                 return df
 
             is_pos = pl.col("mol_annotation").arr.get(0) == 1.0
@@ -1047,75 +1151,95 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 lambda arr: np.all(arr >= min_formula) and np.all(arr <= max_formula),
                 return_dtype=pl.Boolean,
             ) & pl.col("DBE").is_between(min_dbe, max_dbe)
-            
+
             if max_mass is not None:
                 is_in_bounds = is_in_bounds & (pl.col("precursor_mass") <= max_mass)
-            
+
             df = df.with_columns(
                 pl.when(is_in_bounds)
                 .then(pl.lit([1.0, 1.0], dtype=pl.Array(pl.Float32, shape=(2,))))
                 .otherwise(pl.lit([0.0, 0.0], dtype=pl.Array(pl.Float32, shape=(2,))))
                 .alias("possible_targets")
             )
-            
+
             if filter_rows:
                 filtered_df = df.filter(is_pos | is_in_bounds)
             else:
                 filtered_df = df
 
             elapsed = perf_counter() - t0
-            print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s")
+            print(
+                f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s"
+            )
             return filtered_df
-            
-        elif self.data_config.mol_annotation == "all_classes":
+
+        elif self.train_annotation == "all_classes":
+
             def get_possible_targets(arr, dbe, mass):
                 pt = [0.0] * len(FLAT_CLASSES)
                 for i, class_name in enumerate(FLAT_CLASSES):
                     top_level = CLASS_TO_TOPLEVEL.get(class_name)
                     cbounds = bounds.get(top_level, {})
                     if not cbounds or cbounds.get("min_formula") is None:
-                        pt[i] = 1.0 # If no bounds, assume possible
+                        pt[i] = 1.0  # If no bounds, assume possible
                     else:
                         min_f = cbounds["min_formula"]
                         max_f = cbounds["max_formula"]
                         min_d = cbounds["min_dbe"]
                         max_d = cbounds["max_dbe"]
                         max_m = cbounds.get("max_mass")
-                        
-                        in_formula_bounds = np.all(arr >= min_f) and np.all(arr <= max_f)
+
+                        in_formula_bounds = np.all(arr >= min_f) and np.all(
+                            arr <= max_f
+                        )
                         in_dbe_bounds = min_d <= dbe <= max_d
                         in_mass_bounds = max_m is None or mass <= max_m
-                        
+
                         if in_formula_bounds and in_dbe_bounds and in_mass_bounds:
                             pt[i] = 1.0
                 return pt
 
             df = df.with_columns(
-                pl.struct(["Formula_array", "DBE", "precursor_mass"]).map_batches(
+                pl.struct(["Formula_array", "DBE", "precursor_mass"])
+                .map_batches(
                     lambda x: pl.Series(
-                        [get_possible_targets(row["Formula_array"], row["DBE"], row["precursor_mass"]) for row in x],
-                        dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),))
+                        [
+                            get_possible_targets(
+                                row["Formula_array"], row["DBE"], row["precursor_mass"]
+                            )
+                            for row in x
+                        ],
+                        dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
                     ),
                     return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
-                    is_elementwise=True
+                    is_elementwise=True,
                 )
                 .alias("possible_targets")
             )
-            
+
             if filter_rows:
                 filtered_df = df.filter(
-                    (pl.col("possible_targets").arr.sum() > 0) | (pl.col("mol_annotation").arr.sum() > 0)
+                    (pl.col("possible_targets").arr.sum() > 0)
+                    | (pl.col("mol_annotation").arr.sum() > 0)
                 )
-                
+
                 for i, class_name in enumerate(FLAT_CLASSES):
-                    pos_count = filtered_df.filter(pl.col("mol_annotation").arr.get(i) == 1.0).height
-                    in_bounds = filtered_df.filter(pl.col("possible_targets").arr.get(i) == 1.0).height
-                    print(f"  Class {class_name}: {pos_count} positive, {in_bounds} in bounds")
+                    pos_count = filtered_df.filter(
+                        pl.col("mol_annotation").arr.get(i) == 1.0
+                    ).height
+                    in_bounds = filtered_df.filter(
+                        pl.col("possible_targets").arr.get(i) == 1.0
+                    ).height
+                    print(
+                        f"  Class {class_name}: {pos_count} positive, {in_bounds} in bounds"
+                    )
             else:
                 filtered_df = df
-                
+
             elapsed = perf_counter() - t0
-            print(f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s")
+            print(
+                f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s"
+            )
             return filtered_df
 
     # @staticmethod

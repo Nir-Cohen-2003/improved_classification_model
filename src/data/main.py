@@ -1,13 +1,16 @@
+import logging
 from pathlib import Path
-from ..configs import DataConfig, ModelConfig
+from ..configs import FinetuneDataConfig, FinetuneModelConfig
 from .lightning_spectral_datamodule import SpectralLightningDataModule
+
+logger = logging.getLogger(__name__)
 
 def main():
     spectral_path = "/home/analytit_admin/dev/tidy_amphetamines/data/raw_data/NIST_hr_msms.parquet"
     lmdb_dir = "/home/analytit_admin/dev/tidy_amphetamines/data/lmdb_splits"
 
-    data_config = DataConfig(batch_size=64)
-    model_config = ModelConfig()
+    data_config = FinetuneDataConfig(batch_size=64)
+    model_config = FinetuneModelConfig()
 
     dm = SpectralLightningDataModule(
         spectral_library_path=spectral_path,
@@ -17,7 +20,6 @@ def main():
         batch_size=64,
         lmdb_dir=lmdb_dir,
         force_rebuild=False,  # set True to re-generate LMDBs
-        train_annotation=data_config.mol_annotation,
         target_classes=None,
     )
 
@@ -33,8 +35,8 @@ def main():
         try:
             print("Batch size (len):", len(batch))
             print(batch)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Failed to print batch info: {e}")
         if i >= 0:
             break
 

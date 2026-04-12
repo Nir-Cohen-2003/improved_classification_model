@@ -9,7 +9,7 @@ from typing import List, Optional
 import torch
 import torch.nn as nn
 
-from src.configs.definitions import MLPHeadConfig
+from ..configs.definitions import MLPHeadConfig
 
 
 class HeadPretrainMLP(nn.Module):

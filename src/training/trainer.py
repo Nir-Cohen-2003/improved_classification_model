@@ -1,23 +1,26 @@
 import argparse
+import logging
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 # Enable Tensor Core mixed-precision matmul for better throughput.
 # Choose "medium" (safer) or "high" (faster, less precise).
 try:
     torch.set_float32_matmul_precision("medium")  # or "high"
-except Exception:
-    # older PyTorch / unsupported backends will raise — ignore safely
-    pass
+except Exception as e:
+    # older PyTorch / unsupported backends will raise
+    logger.warning(f"Failed to set float32 matmul precision: {e}")
 import csv
 import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
-import lightning as pl
+import lightning as ptl
 import numpy as np
-import polars as polars
+import polars as pl
 import torch.nn as nn
 import torchmetrics as tm
 from lightning.pytorch.callbacks import (
@@ -28,10 +31,7 @@ from lightning.pytorch.callbacks import (
 )
 from lightning.pytorch.loggers import CSVLogger
 
-from src.configs import (
-    DataConfig,
-    ModelConfig,
-    TrainingConfig,
+from ..configs import (
     FinetuneDataConfig,
     FinetuneModelConfig,
     FinetuneTrainingConfig,
@@ -39,14 +39,14 @@ from src.configs import (
     PretrainHeadConfig,
     PretrainHeadTrainingConfig,
 )
-from src.data.lightning_spectral_datamodule import SpectralLightningDataModule
-from src.data.mol_annotation import CLASS_TO_TOPLEVEL, FLAT_CLASSES
-from src.data.head_pretrain_data import HeadPretrainDataset, load_smiles_and_labels_from_file
-from src.model.simple_gnn import SimpleGNNClassifier
-from src.model.stage1_model import SpectralFingerprintRegressor
-from src.model.head_pretrain_mlp import HeadPretrainMLP
-from src.training.stage1_module import Stage1LitModule
-from src.training.head_pretrain_module import HeadPretrainLitModule
+from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
+from ..data.mol_annotation import CLASS_TO_TOPLEVEL, FLAT_CLASSES
+from ..data.head_pretrain_data import HeadPretrainDataset, load_smiles_and_labels_from_file
+from ..model.simple_gnn import SimpleGNNClassifier
+from ..model.stage1_model import SpectralFingerprintRegressor
+from ..model.head_pretrain_mlp import HeadPretrainMLP
+from .stage1_module import Stage1LitModule
+from .head_pretrain_module import HeadPretrainLitModule
 
 
 class FocalLoss(nn.Module):
@@ -119,11 +119,11 @@ class FocalLoss(nn.Module):
             return focal_loss
 
 
-class GNNLitModule(pl.LightningModule):
+class GNNLitModule(ptl.LightningModule):
     def __init__(
         self,
         model: torch.nn.Module,
-        training_config: TrainingConfig,
+        training_config: FinetuneTrainingConfig,
         class_weight: torch.Tensor | None = None,
         batch_size: int = 32,
         target_indices: list[int] | None = None,
@@ -370,8 +370,8 @@ class GNNLitModule(pl.LightningModule):
             m["recall"].update(probs, y_bin)
             try:
                 m["auroc"].update(probs, y_bin)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Failed to update AUROC metric: {e}")
             m["specificity"].update(probs, y_bin)
             m["f1"].update(probs, y_bin)
             m["fbeta"].update(probs, y_bin)
@@ -597,7 +597,7 @@ class GNNLitModule(pl.LightningModule):
             for i in range(probs.shape[1]):
                 data[f"prob_class_{i}"] = probs[:, i]
 
-        df = polars.DataFrame(data)
+        df = pl.DataFrame(data)
 
         if self.logger and self.logger.log_dir:
             if getattr(self, "test_focus_class", None) is not None:
@@ -843,7 +843,7 @@ class EpochMetricsLogger(Callback):
         self.csv_path = None
         self.per_class_dir = None
 
-    def on_train_epoch_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
+    def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
         # Get the log directory from the logger
         if trainer.logger is None:
             return
@@ -934,7 +934,7 @@ class EpochMetricsLogger(Callback):
 
 
 class FinalMetricsWriter(Callback):
-    def on_fit_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
+    def on_fit_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
         log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
         if log_dir is None:
             # Without a logger, downstream tools cannot locate results; fail fast.
@@ -1008,7 +1008,7 @@ class FinalMetricsWriter(Callback):
         }
         (log_dir / "final_metrics.json").write_text(json.dumps(payload, indent=2))
 
-    def on_test_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule):
+    def on_test_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
         log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
         if log_dir is None:
             raise RuntimeError(
@@ -1318,7 +1318,7 @@ def _train_head_pretrain(
     data_cfg: HeadPretrainDataConfig,
     model_cfg: PretrainHeadConfig,
     training_cfg: PretrainHeadTrainingConfig,
-) -> Tuple[pl.Trainer, pl.LightningModule, None]:
+) -> Tuple[ptl.Trainer, ptl.LightningModule, None]:
     """
     Train MLP head on molecular embeddings (Stage 2).
     
@@ -1546,7 +1546,7 @@ def _train_head_pretrain(
         print(f"[train_head_pretrain] Loaded weights from checkpoint")
     
     # Create trainer
-    trainer = pl.Trainer(
+    trainer = ptl.Trainer(
         max_epochs=max_epochs,
         accelerator="auto",
         devices="auto",
@@ -1609,15 +1609,15 @@ def _dataclass_to_dict(obj):
 
 
 def train_from_configs(
-    data_cfg: DataConfig,
-    model_cfg: ModelConfig,
-    training_cfg: TrainingConfig,
+    data_cfg: FinetuneDataConfig,
+    model_cfg: FinetuneModelConfig,
+    training_cfg: FinetuneTrainingConfig,
     stage: str = "finetune",
     spectral_library: Optional[Path] = None,
     pubchem: Optional[Path] = None,
     lmdb_dir: Optional[str] = None,
     generate_data_only: bool = False,
-) -> Tuple[Optional[pl.Trainer], Optional[pl.LightningModule], Optional[SpectralLightningDataModule]]:
+) -> Tuple[Optional[ptl.Trainer], Optional[ptl.LightningModule], Optional[SpectralLightningDataModule]]:
     """
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
     """
@@ -1660,7 +1660,7 @@ def train_from_configs(
         batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
         barlow_exclusive_batches=use_exclusive_batches,
-        train_annotation=getattr(training_cfg, 'train_annotation', getattr(data_cfg, 'mol_annotation', 'all_classes')),
+        train_annotation=getattr(training_cfg, 'train_annotation', None),
         target_classes=getattr(training_cfg, 'target_classes', None),
     )
 
@@ -1687,7 +1687,7 @@ def train_from_configs(
         if not data_cfg.fingerprint_params:
             raise ValueError(
                 "data_cfg.fingerprint_params must be defined for Stage 1 pretraining to determine fingerprint dimensions. "
-                "Ensure that fingerprint_params is configured in your DataConfig."
+                "Ensure that fingerprint_params is configured in your FinetuneDataConfig."
             )
 
         fp_dim = getattr(data_cfg.fingerprint_params, "n_bits", None)
@@ -1956,7 +1956,7 @@ def train_from_configs(
             f"[train_from_configs] Starting fresh training for {training_cfg.epochs} epochs based on current config"
         )
 
-    trainer = pl.Trainer(
+    trainer = ptl.Trainer(
         max_epochs=max_epochs,
         accelerator="auto",
         devices="auto",

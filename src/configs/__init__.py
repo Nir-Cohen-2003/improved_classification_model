@@ -53,14 +53,6 @@ from .definitions import (
     load_head_config_from_checkpoint,
 )
 
-# Legacy compatibility (deprecated)
-from .definitions import (
-    DataConfig,
-    ModelConfig,
-    TrainingConfig,
-    load_json_to_dataclass,
-)
-
 __all__ = [
     # Stage 1
     "EncoderPretrainDataConfig",
@@ -83,9 +75,4 @@ __all__ = [
     "compute_config_hash",
     "load_encoder_config_from_checkpoint",
     "load_head_config_from_checkpoint",
-    # Legacy (deprecated)
-    "DataConfig",
-    "ModelConfig",
-    "TrainingConfig",
-    "load_json_to_dataclass",
 ]

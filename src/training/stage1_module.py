@@ -1,3 +1,4 @@
+import logging
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -5,7 +6,9 @@ import lightning as L
 from typing import Optional, Tuple, List, Dict
 from torch_geometric.data import Data
 
-from ..configs import TrainingConfig, ModelConfig, DataConfig
+from ..configs import PretrainEncoderTrainingConfig, PretrainEncoderConfig, EncoderPretrainDataConfig
+
+logger = logging.getLogger(__name__)
 from ..model.stage1_model import SpectralFingerprintRegressor
 from ..data.augmentation import SpectralAugmenter
 
@@ -156,9 +159,9 @@ class NTXentLoss(nn.Module):
 class Stage1LitModule(L.LightningModule):
     def __init__(
         self,
-        model_config: ModelConfig,
-        training_config: TrainingConfig,
-        data_config: DataConfig,
+        model_config: PretrainEncoderConfig,
+        training_config: PretrainEncoderTrainingConfig,
+        data_config: EncoderPretrainDataConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         fingerprint_dim: int = 2048,
@@ -304,7 +307,11 @@ class Stage1LitModule(L.LightningModule):
             else:
                 # If targets don't match (e.g. classification target vs fp prediction), warn or skip?
                 # Assuming batch.y is the fingerprint if we are in Pretraining mode
-                pass
+                logger.warning(
+                    f"Skipping fingerprint loss: shape mismatch. "
+                    f"targets shape: {targets.shape if targets is not None else 'None'}, "
+                    f"fp_pred_1 shape: {fp_pred_1.shape}"
+                )
 
         self.log("train/loss", total_loss, batch_size=batch.num_graphs, on_step=True, on_epoch=True)
         return total_loss

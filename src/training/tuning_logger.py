@@ -9,7 +9,7 @@ import fcntl
 import os
 import tempfile
 from typing import Dict, Any, Optional
-from ..configs import DataConfig, ModelConfig, TrainingConfig, TuningConfig
+from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig, TuningConfig
 
 
 class TuningStudyLogger:
@@ -46,9 +46,9 @@ class TuningStudyLogger:
         return self.log_dir
     
     def save_study_metadata(self, tuning_cfg: TuningConfig, 
-                           data_cfg: DataConfig,
-                           model_cfg: ModelConfig,
-                           training_cfg: TrainingConfig) -> None:
+                           data_cfg: FinetuneDataConfig,
+                           model_cfg: FinetuneModelConfig,
+                           training_cfg: FinetuneTrainingConfig) -> None:
         """Save study-level metadata."""
         metadata = {
             "study_name": self.study_name,
@@ -144,9 +144,9 @@ class TuningStudyLogger:
             json.dump(results, f, indent=2)
     
     def save_trial_config(self, trial_number: int,
-                         data_cfg: DataConfig,
-                         model_cfg: ModelConfig,
-                         training_cfg: TrainingConfig) -> None:
+                          data_cfg: FinetuneDataConfig,
+                          model_cfg: FinetuneModelConfig,
+                          training_cfg: FinetuneTrainingConfig) -> None:
         """Save configuration used for a specific trial."""
         trial_dir = self.get_log_dir() / f"trial_{trial_number}"
         trial_dir.mkdir(parents=True, exist_ok=True)
@@ -161,9 +161,9 @@ class TuningStudyLogger:
             json.dump(config, f, indent=2)
 
     def save_best_trial_config(self, trial_number: int,
-                              data_cfg: DataConfig,
-                              model_cfg: ModelConfig,
-                              training_cfg: TrainingConfig) -> None:
+                              data_cfg: FinetuneDataConfig,
+                              model_cfg: FinetuneModelConfig,
+                              training_cfg: FinetuneTrainingConfig) -> None:
         """Save configuration used for the best trial to study root."""
         config = {
             "trial_number": trial_number,

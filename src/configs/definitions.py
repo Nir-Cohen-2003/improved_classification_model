@@ -8,12 +8,15 @@ of concerns across the pretraining and finetuning pipeline.
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field, is_dataclass, fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union
 
 import yaml
-from hrms_utils.rdkit import FingerprintParams
+from parallel_rdkit.fingerprint import FingerprintParams
+
+logger = logging.getLogger(__name__)
 
 
 def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
@@ -61,14 +64,14 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
     if not hasattr(inst, "n_bits") and hasattr(inst, "fpSize"):
         try:
             object.__setattr__(inst, "n_bits", inst.fpSize)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Failed to set n_bits attribute on FingerprintParams: {e}")
 
     if not hasattr(inst, "fingerprint_type") and hasattr(inst, "fp_type"):
         try:
             object.__setattr__(inst, "fingerprint_type", inst.fp_type)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Failed to set fingerprint_type attribute on FingerprintParams: {e}")
 
     return inst
 
@@ -747,45 +750,3 @@ def load_head_config_from_checkpoint(checkpoint_dir: str) -> PretrainHeadConfig:
     return load_yaml_to_dataclass(config_path, PretrainHeadConfig)
 
 
-# =============================================================================
-# Legacy Compatibility
-# =============================================================================
-
-# Type aliases for backward compatibility
-DataConfig = FinetuneDataConfig
-ModelConfig = FinetuneModelConfig
-TrainingConfig = FinetuneTrainingConfig
-
-
-def load_json_to_dataclass(path: Path | None, cls: Type[T]) -> T:
-    """
-    Legacy JSON loader - redirects to YAML loader for backward compatibility.
-    
-    DEPRECATED: Use load_yaml_to_dataclass instead.
-    """
-    import warnings
-    warnings.warn(
-        "load_json_to_dataclass is deprecated. Use load_yaml_to_dataclass from src.configs.definitions instead.",
-        DeprecationWarning,
-        stacklevel=2
-    )
-    
-    if path is None:
-        return cls()
-    
-    # Try to load JSON, converting to dict format expected by dataclass loader
-    try:
-        with open(path, 'r') as f:
-            data = json.load(f)
-    except Exception as e:
-        print(f"[error] Failed to read JSON config file {path}: {e}")
-        return cls()
-    
-    # Filter and create instance
-    if not is_dataclass(cls):
-        raise RuntimeError(f"{cls} is not a dataclass")
-    
-    valid_keys = {f.name for f in dataclass_fields(cls)}
-    filtered_data = {k: v for k, v in data.items() if k in valid_keys}
-    
-    return cls(**filtered_data)

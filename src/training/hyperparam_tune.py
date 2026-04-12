@@ -8,9 +8,9 @@ from typing import Literal, Dict, Any
 from dataclasses import asdict
 from lightning.pytorch.callbacks import ModelCheckpoint
 from ..configs import (
-    DataConfig,
-    ModelConfig,
-    TrainingConfig,
+    FinetuneDataConfig,
+    FinetuneModelConfig,
+    FinetuneTrainingConfig,
     TuningConfig,
     GNNArchitectureConfig,
     load_yaml_to_dataclass,
@@ -38,9 +38,9 @@ def parse_args():
     return p.parse_args()
 
 def build_objective(dm: SpectralLightningDataModule,
-                    base_data_cfg: DataConfig,
-                    base_model_cfg: ModelConfig,
-                    base_training_cfg: TrainingConfig,
+                    base_data_cfg: FinetuneDataConfig,
+                    base_model_cfg: FinetuneModelConfig,
+                    base_training_cfg: FinetuneTrainingConfig,
                     tuning_cfg: TuningConfig,
                     study_logger: TuningStudyLogger,
                     checkpoint_path: Path | None = None,
@@ -155,7 +155,7 @@ def build_objective(dm: SpectralLightningDataModule,
         encoder_arch_cfg.pooling_gt_concat_heads = getattr(base_arch, 'pooling_gt_concat_heads', False)
         
         # Create model config with nested encoder architecture
-        model_cfg = ModelConfig(
+    model_cfg = FinetuneModelConfig(
             encoder_architecture=encoder_arch_cfg,
             num_classes=getattr(base_model_cfg, 'num_classes', 2),
         )
@@ -168,7 +168,7 @@ def build_objective(dm: SpectralLightningDataModule,
             load_mode if load_mode else "from_scratch"
         )
         
-        training_cfg = TrainingConfig(
+    training_cfg = FinetuneTrainingConfig(
             epochs=tuning_cfg.epochs_per_trial,
             lr=lr,
             optimizer=optimizer,
@@ -346,9 +346,9 @@ def run_test_evaluation(
     study: optuna.Study,
     study_logger: TuningStudyLogger,
     dm: SpectralLightningDataModule,
-    base_data_cfg: DataConfig,
-    base_model_cfg: ModelConfig,
-    base_training_cfg: TrainingConfig,
+    base_data_cfg: FinetuneDataConfig,
+    base_model_cfg: FinetuneModelConfig,
+    base_training_cfg: FinetuneTrainingConfig,
     tuning_cfg: TuningConfig,
     checkpoint_path: Path | None,
 ) -> None:
@@ -368,10 +368,10 @@ def run_test_evaluation(
     loading_from_checkpoint = checkpoint_path is not None
     
     # Reconstruct best configs
-    data_cfg = DataConfig(**base_data_cfg.__dict__)
+    data_cfg = FinetuneDataConfig(**base_data_cfg.__dict__)
     
     # Model config - use base or tuned values
-    model_cfg = ModelConfig(
+    model_cfg = FinetuneModelConfig(
         conv_type=best_params.get("conv_type", base_model_cfg.conv_type),
         node_featurizer_type=best_params.get("node_featurizer_type", base_model_cfg.node_featurizer_type),
         edge_featurizer_type=best_params.get("edge_featurizer_type", base_model_cfg.edge_featurizer_type),
@@ -386,7 +386,7 @@ def run_test_evaluation(
         pooling_transformer_dim_feedforward=best_params.get("pooling_transformer_dim_feedforward", base_model_cfg.pooling_transformer_dim_feedforward),
     )
     
-    training_cfg = TrainingConfig(
+    training_cfg = FinetuneTrainingConfig(
         epochs=base_training_cfg.epochs,  # Use full epochs for test, not tuning epochs
         lr=best_params.get("lr", base_training_cfg.lr),
         optimizer=best_params.get("optimizer", base_training_cfg.optimizer),
@@ -509,9 +509,9 @@ def main():
     args = parse_args()
 
     # Load configs from YAML files
-    data_cfg = load_yaml_to_dataclass(args.data_config, DataConfig)
-    model_cfg = load_yaml_to_dataclass(args.model_config, ModelConfig)
-    training_cfg = load_yaml_to_dataclass(args.training_config, TrainingConfig)
+    data_cfg = load_yaml_to_dataclass(args.data_config, FinetuneDataConfig)
+    model_cfg = load_yaml_to_dataclass(args.model_config, FinetuneModelConfig)
+    training_cfg = load_yaml_to_dataclass(args.training_config, FinetuneTrainingConfig)
     tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
 
     # Create study logger for versioning and structured output
@@ -533,7 +533,7 @@ def main():
         data_config=data_cfg,
         batch_size=training_cfg.batch_size,
         lmdb_dir=str(args.lmdb_dir),
-        train_annotation=getattr(training_cfg, 'train_annotation', getattr(data_cfg, 'mol_annotation', 'all_classes')),
+        train_annotation=getattr(training_cfg, 'train_annotation', None),
         target_classes=getattr(training_cfg, 'target_classes', None),
     )
     dm.prepare_data()

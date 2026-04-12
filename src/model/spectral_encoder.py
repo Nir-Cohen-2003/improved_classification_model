@@ -5,8 +5,9 @@ import torch_geometric.nn as gnn
 from torch import Tensor
 from torch_geometric.data import Batch, Data
 
-from ..configs import ModelConfig
-from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurizer
+from typing import Union
+from ..configs import FinetuneModelConfig, PretrainEncoderConfig
+from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurifier
 from .GTConv import GTConv
 from .TGTConv import TGTConv
 
@@ -133,12 +134,25 @@ class TGTPool(nn.Module):
 class SpectralEncoder(nn.Module):
     def __init__(
         self,
-        config: ModelConfig,
+        config: Union[FinetuneModelConfig, PretrainEncoderConfig],
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
     ):
         super().__init__()
-        formula_length = config.formula_length
+        # Extract architecture config from either FinetuneModelConfig or PretrainEncoderConfig
+        if hasattr(config, 'encoder_architecture'):
+            # FinetuneModelConfig: encoder_architecture contains GNNArchitectureConfig
+            arch = config.encoder_architecture
+        elif hasattr(config, 'architecture'):
+            # PretrainEncoderConfig: architecture contains GNNArchitectureConfig
+            arch = config.architecture
+        else:
+            raise ValueError(
+                f"Config must have either 'encoder_architecture' (FinetuneModelConfig) "
+                f"or 'architecture' (PretrainEncoderConfig). Got config type: {type(config).__name__}"
+            )
+
+        formula_length = arch.formula_length
 
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
             norm_vec_formula_elements = torch.tensor(
@@ -153,7 +167,7 @@ class SpectralEncoder(nn.Module):
 
         # Node featurizer over (formula + DBE)
         self.node_featurizer = get_graph_featurizer(
-            featurizer_type=config.node_featurizer_type,
+            featurizer_type=arch.node_featurizer_type,
             formula_length=formula_length,
             norm_vec_formula_elements=norm_vec_formula_elements,
             max_dbe_val=max_dbe_val,
@@ -162,7 +176,7 @@ class SpectralEncoder(nn.Module):
 
         # Determine passthrough node dims (intensity, energy, ion_mode one-hot, etc.)
         # Raw node layout expected: formula_length + 1(DBE) + passthrough
-        raw_node_dim = config.node_feature_dim
+        raw_node_dim = arch.node_feature_dim
         processed_core = formula_length + 1
         inferred_passthrough = max(0, raw_node_dim - processed_core)
         # Graph builder convention: intensity(1)+energy(1)+ion_mode(2)=4
@@ -171,26 +185,26 @@ class SpectralEncoder(nn.Module):
         self.expected_input_dim = node_feature_dim
 
         # Edge featurizer (formula only) unless all_to_all
-        if config.graph_type == "undirected_tree":
+        if arch.graph_type == "undirected_tree":
             self.edge_has_direction = False
             edge_formula_len = (
-                config.edge_feature_dim
+                arch.edge_feature_dim
             )  # equals formula_length per config
-        elif config.graph_type == "anti_directed_tree":
+        elif arch.graph_type == "anti_directed_tree":
             self.edge_has_direction = True
             # edge_feature_dim = direction(1) + formula_length
-            edge_formula_len = config.edge_feature_dim - 1
+            edge_formula_len = arch.edge_feature_dim - 1
         else:
             self.edge_has_direction = False
             edge_formula_len = 0  # all_to_all: no edge attrs
 
-        if config.graph_type == "all_to_all":
+        if arch.graph_type == "all_to_all":
             self.edge_featurizer = None
             edge_feature_dim = 0
         else:
             self.edge_featurizer = (
                 get_graph_featurizer(
-                    featurizer_type=config.edge_featurizer_type,
+                    featurizer_type=arch.edge_featurizer_type,
                     formula_length=edge_formula_len,
                     norm_vec_formula_elements=norm_vec_formula_elements[
                         :edge_formula_len
@@ -198,7 +212,7 @@ class SpectralEncoder(nn.Module):
                     max_dbe_val=max_dbe_val,
                     include_dbe=False,
                 )
-                if edge_formula_len > 0 and config.edge_featurizer_type != "none"
+                if edge_formula_len > 0 and arch.edge_featurizer_type != "none"
                 else get_graph_featurizer(
                     featurizer_type="none",
                     formula_length=edge_formula_len,
@@ -220,82 +234,82 @@ class SpectralEncoder(nn.Module):
         layer_out_dims = []  # Track output dimension of each layer
         current_in_dim = node_feature_dim
 
-        for i in range(config.depth):
-            if config.conv_type == "GCN":
-                convs.append(gnn.GCNConv(current_in_dim, config.hidden_dim))
-                out_dim = config.hidden_dim
-            elif config.conv_type == "GAT":
+        for i in range(arch.depth):
+            if arch.conv_type == "GCN":
+                convs.append(gnn.GCNConv(current_in_dim, arch.hidden_dim))
+                out_dim = arch.hidden_dim
+            elif arch.conv_type == "GAT":
                 convs.append(
                     gnn.GATConv(
                         current_in_dim,
-                        config.hidden_dim,
+                        arch.hidden_dim,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
                     )
                 )
-                out_dim = config.hidden_dim
-            elif config.conv_type == "GIN":
+                out_dim = arch.hidden_dim
+            elif arch.conv_type == "GIN":
                 nn_seq = nn.Sequential(
-                    nn.Linear(current_in_dim, config.hidden_dim),
+                    nn.Linear(current_in_dim, arch.hidden_dim),
                     nn.ReLU(),
-                    nn.Linear(config.hidden_dim, config.hidden_dim),
+                    nn.Linear(arch.hidden_dim, arch.hidden_dim),
                 )
                 convs.append(gnn.GINConv(nn_seq))
-                out_dim = config.hidden_dim
-            elif config.conv_type == "Transformer":
-                heads = config.gnn_heads
-                concat = config.gnn_concat_heads
+                out_dim = arch.hidden_dim
+            elif arch.conv_type == "Transformer":
+                heads = arch.gnn_heads
+                concat = arch.gnn_concat_heads
                 convs.append(
                     gnn.TransformerConv(
                         current_in_dim,
-                        config.hidden_dim,  # Each head has this many features
+                        arch.hidden_dim,  # Each head has this many features
                         heads=heads,
-                        dropout=config.gnn_dropout
-                        if config.gnn_dropout is not None
-                        else config.dropout,
+                        dropout=arch.gnn_dropout
+                        if arch.gnn_dropout is not None
+                        else arch.dropout,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
                         concat=concat,
                     )
                 )
                 # Output dimension depends on concat setting
-                out_dim = config.hidden_dim * heads if concat else config.hidden_dim
-            elif config.conv_type in ("GraphSAGE", "SAGE"):
-                convs.append(gnn.SAGEConv(current_in_dim, config.hidden_dim))
-                out_dim = config.hidden_dim
-            elif config.conv_type == "GTConv":
+                out_dim = arch.hidden_dim * heads if concat else arch.hidden_dim
+            elif arch.conv_type in ("GraphSAGE", "SAGE"):
+                convs.append(gnn.SAGEConv(current_in_dim, arch.hidden_dim))
+                out_dim = arch.hidden_dim
+            elif arch.conv_type == "GTConv":
                 convs.append(
                     GTConv(
                         in_channels=current_in_dim,
-                        out_channels=config.hidden_dim,
+                        out_channels=arch.hidden_dim,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
-                        heads=config.gnn_heads,
-                        gate=config.gt_gate,
-                        qkv_bias=config.gt_qkv_bias,
-                        dropout=config.gnn_dropout if config.gnn_dropout is not None else config.dropout,
-                        ffn_expansion=config.gnn_ffn_expansion,
-                        aggregators=config.gt_aggregators,
-                        concat=config.gnn_concat_heads,
+                        heads=arch.gnn_heads,
+                        gate=arch.gt_gate,
+                        qkv_bias=arch.gt_qkv_bias,
+                        dropout=arch.gnn_dropout if arch.gnn_dropout is not None else arch.dropout,
+                        ffn_expansion=arch.gnn_ffn_expansion,
+                        aggregators=arch.gt_aggregators,
+                        concat=arch.gnn_concat_heads,
                     )
                 )
-                out_dim = config.hidden_dim * config.gnn_heads if config.gnn_concat_heads else config.hidden_dim
-            elif config.conv_type == "TGTConv":
+                out_dim = arch.hidden_dim * arch.gnn_heads if arch.gnn_concat_heads else arch.hidden_dim
+            elif arch.conv_type == "TGTConv":
                 convs.append(
                     TGTConv(
                         in_channels=current_in_dim,
-                        out_channels=config.hidden_dim,
+                        out_channels=arch.hidden_dim,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
-                        heads=config.gnn_heads,
-                        gate=config.tgt_gate,
-                        bias=config.tgt_bias,
-                        qkv_bias=config.tgt_qkv_bias,
-                        dropout=config.gnn_dropout if config.gnn_dropout is not None else config.dropout,
-                        ffn_expansion=config.gnn_ffn_expansion,
-                        concat=config.gnn_concat_heads,
-                        tgt_pair_hidden_dim=config.tgt_pair_hidden_dim,
+                        heads=arch.gnn_heads,
+                        gate=arch.tgt_gate,
+                        bias=arch.tgt_bias,
+                        qkv_bias=arch.tgt_qkv_bias,
+                        dropout=arch.gnn_dropout if arch.gnn_dropout is not None else arch.dropout,
+                        ffn_expansion=arch.gnn_ffn_expansion,
+                        concat=arch.gnn_concat_heads,
+                        tgt_pair_hidden_dim=arch.tgt_pair_hidden_dim,
                     )
                 )
-                out_dim = config.hidden_dim * config.gnn_heads if config.gnn_concat_heads else config.hidden_dim
+                out_dim = arch.hidden_dim * arch.gnn_heads if arch.gnn_concat_heads else arch.hidden_dim
             else:
-                raise ValueError(f"Unknown conv_type: {config.conv_type}")
+                raise ValueError(f"Unknown conv_type: {arch.conv_type}")
 
             layer_out_dims.append(out_dim)
             current_in_dim = out_dim  # Next layer's input is this layer's output
@@ -305,78 +319,78 @@ class SpectralEncoder(nn.Module):
         self.norms = nn.ModuleList([nn.LayerNorm(dim) for dim in layer_out_dims])
 
         # Pooling uses the final layer's output dimension
-        final_dim = layer_out_dims[-1] if layer_out_dims else config.hidden_dim
-        if config.pooling == "TopK":
+        final_dim = layer_out_dims[-1] if layer_out_dims else arch.hidden_dim
+        if arch.pooling == "TopK":
             self.pool = TopKPool(final_dim)
-        elif config.pooling == "SAG":
+        elif arch.pooling == "SAG":
             self.pool = SAGPool(final_dim)
-        elif config.pooling == "Transformer":
+        elif arch.pooling == "Transformer":
             # Transformer layer requires d_model (final_dim) to be divisible by nhead
-            if final_dim % config.pooling_transformer_heads != 0:
+            if final_dim % arch.pooling_transformer_heads != 0:
                 raise ValueError(
                     f"TransformerPool error: final_dim ({final_dim}) must be divisible by "
-                    f"pooling_transformer_heads ({config.pooling_transformer_heads}). "
-                    f"Current final_dim is determined by hidden_dim={config.hidden_dim} "
-                    f"and gnn_concat_heads={config.gnn_concat_heads}. "
+                    f"pooling_transformer_heads ({arch.pooling_transformer_heads}). "
+                    f"Current final_dim is determined by hidden_dim={arch.hidden_dim} "
+                    f"and gnn_concat_heads={arch.gnn_concat_heads}. "
                     f"Please adjust hidden_dim or pooling_transformer_heads in your config."
                 )
             self.pool = TransformerPool(
                 in_channels=final_dim,
-                num_heads=config.pooling_transformer_heads,
-                dim_feedforward=config.pooling_transformer_dim_feedforward,
-                dropout_rate=config.pooling_transformer_dropout
-                if config.pooling_transformer_dropout is not None
-                else config.dropout,
+                num_heads=arch.pooling_transformer_heads,
+                dim_feedforward=arch.pooling_transformer_dim_feedforward,
+                dropout_rate=arch.pooling_transformer_dropout
+                if arch.pooling_transformer_dropout is not None
+                else arch.dropout,
             )
-        elif config.pooling == "GTPool":
-            if final_dim % config.pooling_transformer_heads != 0:
+        elif arch.pooling == "GTPool":
+            if final_dim % arch.pooling_transformer_heads != 0:
                 raise ValueError(
                     f"GTPool error: final_dim ({final_dim}) must be divisible by "
-                    f"pooling_transformer_heads ({config.pooling_transformer_heads}). "
+                    f"pooling_transformer_heads ({arch.pooling_transformer_heads}). "
                     f"Please adjust hidden_dim or pooling_transformer_heads in your config."
                 )
             self.pool = GTPool(
                 in_channels=final_dim,
                 out_channels=final_dim,
-                num_heads=config.pooling_transformer_heads,
-                dropout_rate=config.pooling_transformer_dropout
-                if config.pooling_transformer_dropout is not None
-                else config.dropout,
-                gate=config.gt_gate,
-                qkv_bias=config.gt_qkv_bias,
-                ffn_expansion=config.pooling_gt_ffn_expansion,
-                aggregators=config.gt_pooling_aggregators,
-                concat=config.pooling_gt_concat_heads,
+                num_heads=arch.pooling_transformer_heads,
+                dropout_rate=arch.pooling_transformer_dropout
+                if arch.pooling_transformer_dropout is not None
+                else arch.dropout,
+                gate=arch.gt_gate,
+                qkv_bias=arch.gt_qkv_bias,
+                ffn_expansion=arch.pooling_gt_ffn_expansion,
+                aggregators=arch.gt_pooling_aggregators,
+                concat=arch.pooling_gt_concat_heads,
             )
-            if config.pooling_gt_concat_heads:
-                final_dim = final_dim * config.pooling_transformer_heads
-        elif config.pooling == "TGTPool":
-            if final_dim % config.pooling_transformer_heads != 0:
+            if arch.pooling_gt_concat_heads:
+                final_dim = final_dim * arch.pooling_transformer_heads
+        elif arch.pooling == "TGTPool":
+            if final_dim % arch.pooling_transformer_heads != 0:
                 raise ValueError(
                     f"TGTPool error: final_dim ({final_dim}) must be divisible by "
-                    f"pooling_transformer_heads ({config.pooling_transformer_heads}). "
+                    f"pooling_transformer_heads ({arch.pooling_transformer_heads}). "
                     f"Please adjust hidden_dim or pooling_transformer_heads in your config."
                 )
             self.pool = TGTPool(
                 in_channels=final_dim,
                 out_channels=final_dim,
-                num_heads=config.pooling_transformer_heads,
-                dropout_rate=config.pooling_transformer_dropout
-                if config.pooling_transformer_dropout is not None
-                else config.dropout,
-                gate=config.tgt_gate,
-                bias=config.tgt_bias,
-                qkv_bias=config.tgt_qkv_bias,
-                ffn_expansion=config.pooling_gt_ffn_expansion,
-                concat=config.pooling_gt_concat_heads,
-                tgt_pair_hidden_dim=config.tgt_pair_hidden_dim,
+                num_heads=arch.pooling_transformer_heads,
+                dropout_rate=arch.pooling_transformer_dropout
+                if arch.pooling_transformer_dropout is not None
+                else arch.dropout,
+                gate=arch.tgt_gate,
+                bias=arch.tgt_bias,
+                qkv_bias=arch.tgt_qkv_bias,
+                ffn_expansion=arch.pooling_gt_ffn_expansion,
+                concat=arch.pooling_gt_concat_heads,
+                tgt_pair_hidden_dim=arch.tgt_pair_hidden_dim,
             )
-            if config.pooling_gt_concat_heads:
-                final_dim = final_dim * config.pooling_transformer_heads
+            if arch.pooling_gt_concat_heads:
+                final_dim = final_dim * arch.pooling_transformer_heads
         else:
-            raise ValueError(f"Unknown pooling: {config.pooling}")
+            raise ValueError(f"Unknown pooling: {arch.pooling}")
 
-        self.dropout = nn.Dropout(config.dropout)
+        self.dropout = nn.Dropout(arch.dropout)
 
         # Save output dimension for heads
         self.output_dim = final_dim

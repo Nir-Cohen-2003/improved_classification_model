@@ -77,35 +77,6 @@ env = { MKL_THREADING_LAYER = "GNU" }
 cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --tuning-config configs/finetune/tuning.yaml --checkpoint-path PATH/TO/PRETRAIN_ENCODER/best_model.ckpt --load-mode encoder_only"
 env = { MKL_THREADING_LAYER = "GNU" }
 
-# =============================================================================
-# Legacy Tasks (deprecated, use new stage-specific tasks above)
-# =============================================================================
-[tasks.train-stage1]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --stage pretrain"
-env = { MKL_THREADING_LAYER = "GNU" }
-
-[tasks.train-stage2-from-scratch]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --stage finetune --load-mode from_scratch"
-env = { MKL_THREADING_LAYER = "GNU" }
-
-[tasks.train-stage2-from-checkpoint]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_checkpoint.json --stage finetune"
-env = { MKL_THREADING_LAYER = "GNU" }
-
-[tasks.train-stage2-resume]
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
-]
-cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_continue_finetuned.json --stage finetune --checkpoint-path {{ checkpoint_path }} --load-mode resume"
-env = { MKL_THREADING_LAYER = "GNU" }
-
-[tasks.tune-stage1]
-cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage1/data.json --model-config configs/stage1/model.json --training-config configs/stage1/training.json --tuning-config configs/stage1/tuning.json"
-env = { MKL_THREADING_LAYER = "GNU" }
-
-[tasks.tune-stage2]
-cmd = "python -m src.training.hyperparam_tune --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/stage2/data.json --model-config configs/stage2/model.json --training-config configs/stage2/training_from_scratch.json --tuning-config configs/stage2/tuning.json"
-env = { MKL_THREADING_LAYER = "GNU" }
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
@@ -147,3 +118,4 @@ numba= "*"
 pyyaml = ">=6.0"
 
 mol-embed-service = {path = "../mol_embed_service"}
+parallel_rdkit= {path="../parallel_rdkit"}

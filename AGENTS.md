@@ -30,3 +30,8 @@ This document outlines the strict protocols for AI agents and contributors worki
 * **Architecture:** Graph Neural Networks (GNN).
 * **Goal:** Prediction of molecular properties (fingerprints, classes).
 * **Structure:** Multi-step training procedure.
+
+## VI. Import Conventions
+* **Polars:** Import as `pl` (`import polars as pl`).
+* **PyTorch Lightning:** Import as `ptl` (`import lightning as ptl` or `import pytorch_lightning as ptl`).
+* These libraries cannot share the same alias due to naming conflicts.

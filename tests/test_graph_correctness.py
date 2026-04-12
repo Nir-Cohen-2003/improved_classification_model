@@ -16,7 +16,7 @@ import numpy as np
 import polars as pl
 import torch
 
-from src.configs import DataConfig
+from src.configs import FinetuneDataConfig
 from src.data.graph_building.graph_builder import get_graphs
 
 # ---------------------------------------------------------------------------
@@ -183,7 +183,7 @@ def test_small_batch_graphs_by_hand():
     Print results for manual verification.
     """
     df = make_test_dataframe(SPECTRA, n_repeats=1)
-    data_config = DataConfig(
+    data_config = FinetuneDataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
         annotations_to_generate=["class"],
@@ -271,7 +271,7 @@ def test_parallel_matches_sequential():
     """
     # --- Single-process reference (3 spectra) ---
     df_small = make_test_dataframe(SPECTRA, n_repeats=1)
-    data_config = DataConfig(
+    data_config = FinetuneDataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
         annotations_to_generate=["class"],
@@ -384,7 +384,7 @@ def test_single_graph_repeated():
         ]
     )
 
-    data_config = DataConfig(
+    data_config = FinetuneDataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
         annotations_to_generate=["class"],
@@ -444,7 +444,7 @@ def test_random_parallel_sampling():
     """
     N_REPEATS = 500  # 500 * 3 = 1500 graphs
     df_large = make_test_dataframe(SPECTRA, n_repeats=N_REPEATS)
-    data_config = DataConfig(
+    data_config = FinetuneDataConfig(
         formula_length=FORMULA_LENGTH,
         graph_type="undirected_tree",
         annotations_to_generate=["class"],

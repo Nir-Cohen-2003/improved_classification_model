@@ -4,12 +4,12 @@ import torch.nn.functional as F
 from torch_geometric.data import Data
 from .spectral_encoder import SpectralEncoder
 from .mlp_heads import create_mlp_head
-from ..configs import ModelConfig
+from ..configs import PretrainEncoderConfig
 
 class SpectralFingerprintRegressor(nn.Module):
     def __init__(
         self,
-        config: ModelConfig,
+        config: PretrainEncoderConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         fingerprint_dim: int = 2048,
@@ -18,25 +18,25 @@ class SpectralFingerprintRegressor(nn.Module):
     ):
         super().__init__()
         self.encoder = SpectralEncoder(config, norm_vec_formula_elements, max_dbe_val)
-        
+
         # Fingerprint head: MLP projecting latent dim -> fingerprint dim
         self.fingerprint_head = create_mlp_head(
             input_dim=self.encoder.output_dim,
             output_dim=fingerprint_dim,
-            num_layers=config.head_num_layers,
-            dropout_rate=config.dropout,
-            use_layer_norm=config.head_use_layer_norm,
+            num_layers=config.fingerprint_head.num_layers,
+            dropout_rate=config.fingerprint_head.dropout,
+            use_layer_norm=config.fingerprint_head.use_layer_norm,
         )
-        
+
         # Projection head: MLP projecting latent dim -> embedding dim (for Barlow Twins)
         # Only created if SSL is enabled
         if use_projection_head:
             self.projection_head = create_mlp_head(
                 input_dim=self.encoder.output_dim,
                 output_dim=projection_dim,
-                num_layers=config.head_num_layers,
-                dropout_rate=config.dropout,
-                use_layer_norm=config.head_use_layer_norm,
+                num_layers=config.projection_head.num_layers,
+                dropout_rate=config.projection_head.dropout,
+                use_layer_norm=config.projection_head.use_layer_norm,
             )
         else:
             self.projection_head = None

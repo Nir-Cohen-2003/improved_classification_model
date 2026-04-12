@@ -9,7 +9,8 @@ import polars as pl
 import torch
 from torch_geometric.data import Data
 
-from ...configs import DataConfig
+from ...configs import EncoderPretrainDataConfig, HeadPretrainDataConfig, FinetuneDataConfig
+from typing import Union
 from .edge_generation import compute_edges_parallel
 
 # ---------------------------------------------------------------------------
@@ -279,9 +280,12 @@ def _build_graph_arrays_chunk_vectorized_wrapper(args: tuple) -> dict:
     return _build_graph_arrays_chunk_vectorized(*args)
 
 
+DataConfigType = Union[EncoderPretrainDataConfig, HeadPretrainDataConfig, FinetuneDataConfig]
+
+
 def get_graphs(
     data: pl.DataFrame | pl.LazyFrame,
-    data_config: DataConfig,
+    data_config: DataConfigType,
     inference: bool = False,
 ) -> List[Data]:
     """

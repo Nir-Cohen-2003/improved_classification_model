@@ -10,7 +10,7 @@ import torch
 from hrms_utils.formats import annotate_chromatogram_with_formulas, get_chromatogram
 from torch_geometric.loader import DataLoader as PyGDataLoader
 
-from ..configs import DataConfig, ModelConfig, TrainingConfig
+from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.graph_building.graph_builder import get_graphs
 from ..data.mol_annotation import FLAT_CLASSES
@@ -47,9 +47,9 @@ def _load_configs(ckpt_dir: Path):
     cfg_path = ckpt_dir / "configs_used.json"
     with open(cfg_path, "r") as fh:
         payload = json.load(fh)
-    data_cfg = DataConfig(**payload["data_config"])
-    model_cfg = ModelConfig(**payload["model_config"])
-    training_cfg = TrainingConfig(**payload["training_config"])
+    data_cfg = FinetuneDataConfig(**payload["data_config"])
+    model_cfg = FinetuneModelConfig(**payload["model_config"])
+    training_cfg = FinetuneTrainingConfig(**payload["training_config"])
     # ensure consistency (training pipeline mutated these)
     # Handle both old and new config structures
     if hasattr(model_cfg, 'encoder_architecture'):
@@ -70,6 +70,29 @@ def _load_configs(ckpt_dir: Path):
         target_names = ["amphetamine"]
 
     return data_cfg, model_cfg, training_cfg, target_names
+
+
+def _load_bounds(ckpt_dir: Path) -> dict:
+    bounds_path = ckpt_dir / "bounds_meta.json"
+    with open(bounds_path, "r") as fh:
+        return json.load(fh)
+
+
+def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
+    """
+    Load the Lightning checkpoint and extract only the underlying model.* parameters.
+
+    We strip the 'model.' prefix so they match SimpleGNNClassifier's state_dict.
+    We fail fast if no model.* keys are present because that implies an incompatible checkpoint.
+    """
+    raw = torch.load(ckpt_path, map_location="cpu")
+    if "state_dict" not in raw:
+        raise RuntimeError(f"Checkpoint {ckpt_path} missing 'state_dict'.")
+    state_dict = raw["state_dict"]
+    model_state = {k.removeprefix("model."): v for k, v in state_dict.items() if k.startswith("model.")}
+    if not model_state:
+        raise RuntimeError("No model.* keys found in checkpoint; cannot load model weights.")
+    return model_state
 
 
 def run_inference(

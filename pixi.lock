@@ -340,6 +340,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-64/zstandard-0.24.0-py312h3fa7853_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb8e6e7a_2.conda
       - conda: ../mol_embed_service
+      - conda: ../parallel_rdkit
 packages:
 - conda: https://prefix.dev/conda-forge/linux-64/_openmp_mutex-4.5-4_kmp_llvm.conda
   build_number: 4
@@ -3269,6 +3270,21 @@ packages:
   license_family: BSD
   size: 15108897
   timestamp: 1755779512007
+- conda: ../parallel_rdkit
+  name: parallel_rdkit
+  version: 0.5.0
+  build: hb0f4dca_0
+  subdir: linux-64
+  variants:
+    target_platform: linux-64
+  depends:
+  - python >=3.8
+  - rdkit
+  - numpy
+  - libstdcxx >=15
+  - libgcc >=15
+  - libboost >=1.86.0,<1.87.0a0
+  license: Apache-2.0
 - conda: https://prefix.dev/conda-forge/noarch/parso-0.8.5-pyhcf101f3_0.conda
   sha256: 30de7b4d15fbe53ffe052feccde31223a236dae0495bab54ab2479de30b2990f
   md5: a110716cdb11cf51482ff4000dc253d7

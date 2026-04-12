@@ -4,7 +4,6 @@ from pathlib import Path
 from dataclasses import asdict, is_dataclass, fields as dataclass_fields, MISSING as DATACLASS_MISSING, Field
 from typing import get_origin, get_args, Union
 
-# Try to import from new configs module first, fall back to legacy
 from ..configs import (
     EncoderPretrainDataConfig,
     PretrainEncoderConfig,
@@ -16,11 +15,6 @@ from ..configs import (
     PretrainHeadConfig,
     PretrainHeadTrainingConfig,
     load_yaml_to_dataclass,
-    # Legacy compatibility
-    DataConfig,
-    ModelConfig,
-    TrainingConfig,
-    load_json_to_dataclass,
 )
 from .trainer import train_from_configs
 
@@ -111,26 +105,11 @@ def detect_config_format(path: Path) -> str:
             return 'yaml'  # Default to YAML
 
 
-def load_config_with_fallback(path: Path | None, cls, legacy_cls=None):
-    """Load config from file, trying YAML first, falling back to JSON for legacy."""
+def load_config_with_fallback(path: Path | None, cls):
+    """Load config from YAML file."""
     if path is None:
         return cls()
-    
-    fmt = detect_config_format(path)
-    
-    if fmt == 'yaml':
-        return load_yaml_to_dataclass(path, cls)
-    else:
-        # Legacy JSON loading
-        if legacy_cls is not None:
-            warnings.warn(
-                f"Loading legacy JSON config from {path}. "
-                "Please migrate to YAML format.",
-                DeprecationWarning
-            )
-            return load_json_to_dataclass(path, legacy_cls)
-        else:
-            return load_json_to_dataclass(path, cls)
+    return load_yaml_to_dataclass(path, cls)
 
 
 def main():
@@ -228,13 +207,13 @@ Examples:
     # Load appropriate config classes based on stage
     if args.stage == "pretrain":
         data_cfg = load_config_with_fallback(
-            args.data_config, EncoderPretrainDataConfig, DataConfig
+            args.data_config, EncoderPretrainDataConfig
         )
         model_cfg = load_config_with_fallback(
-            args.model_config, PretrainEncoderConfig, ModelConfig
+            args.model_config, PretrainEncoderConfig
         )
         training_cfg = load_config_with_fallback(
-            args.training_config, PretrainEncoderTrainingConfig, TrainingConfig
+            args.training_config, PretrainEncoderTrainingConfig
         )
         
         # Override CLI args for pretrain stage
@@ -270,13 +249,13 @@ Examples:
             
     elif args.stage == "finetune":
         data_cfg = load_config_with_fallback(
-            args.data_config, FinetuneDataConfig, DataConfig
+            args.data_config, FinetuneDataConfig
         )
         model_cfg = load_config_with_fallback(
-            args.model_config, FinetuneModelConfig, ModelConfig
+            args.model_config, FinetuneModelConfig
         )
         training_cfg = load_config_with_fallback(
-            args.training_config, FinetuneTrainingConfig, TrainingConfig
+            args.training_config, FinetuneTrainingConfig
         )
         
         # Override CLI args for finetune stage

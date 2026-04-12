@@ -5,15 +5,18 @@ This module trains an MLP head on molecular embeddings (fingerprint, ChemBERTa, 
 to predict class annotations. Supports multi-label classification, focal loss,
 and per-class metrics.
 """
+import logging
 from typing import Dict, List, Optional, Union
 
-import lightning as pl
+import lightning as ptl
 import polars as pl
 import torch
 import torch.nn as nn
 import torchmetrics as tm
 
-from src.configs.definitions import PretrainHeadTrainingConfig
+from ..configs.definitions import PretrainHeadTrainingConfig
+
+logger = logging.getLogger(__name__)
 
 
 class FocalLoss(nn.Module):
@@ -79,7 +82,7 @@ class FocalLoss(nn.Module):
             return focal_loss
 
 
-class HeadPretrainLitModule(pl.LightningModule):
+class HeadPretrainLitModule(ptl.LightningModule):
     """
     PyTorch Lightning module for head pretraining on embeddings.
     
@@ -426,8 +429,8 @@ class HeadPretrainLitModule(pl.LightningModule):
             m["recall"].update(probs, y_bin)
             try:
                 m["auroc"].update(probs, y_bin)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Failed to update AUROC metric: {e}")
             m["specificity"].update(probs, y_bin)
             m["f1"].update(probs, y_bin)
             m["fbeta"].update(probs, y_bin)

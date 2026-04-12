@@ -6,6 +6,7 @@ on molecular embeddings (fingerprint, ChemBERTa, CDDD).
 """
 import hashlib
 import json
+import logging
 import warnings
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple, Union
@@ -16,7 +17,9 @@ import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-from hrms_utils.rdkit import FingerprintParams, get_fingerprints_for_smiles_batch
+from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
+
+logger = logging.getLogger(__name__)
 
 # Try to import mol_embed_service for ChemBERTa/CDDD embeddings
 try:
@@ -148,8 +151,8 @@ class EmbeddingCache:
             try:
                 cache_file.unlink()
                 removed_count += 1
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"Failed to delete cache file {cache_file}: {e}")
         
         return removed_count
 
@@ -328,7 +331,7 @@ class HeadPretrainDataset(Dataset):
     
     def _generate_fingerprint_embeddings(self) -> np.ndarray:
         """
-        Generate fingerprint embeddings using hrms_utils.
+        Generate fingerprint embeddings using parallel_rdkit.
         
         Returns:
             Numpy array of fingerprint embeddings
@@ -340,9 +343,9 @@ class HeadPretrainDataset(Dataset):
             batch_smiles = self.smiles[i:i + self.batch_size]
             
             try:
-                fps = get_fingerprints_for_smiles_batch(
+                fps, valid_mask = get_fp_list(
                     batch_smiles,
-                    fingerprint_params=self.fingerprint_params,
+                    params=self.fingerprint_params,
                 )
                 embeddings.extend(fps)
             except Exception as e:
