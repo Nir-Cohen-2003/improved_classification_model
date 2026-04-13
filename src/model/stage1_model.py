@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -7,6 +9,8 @@ from .mlp_heads import create_mlp_head
 from ..configs import PretrainEncoderConfig
 
 class SpectralFingerprintRegressor(nn.Module):
+    projection_head: Optional[nn.Module]
+    
     def __init__(
         self,
         config: PretrainEncoderConfig,
@@ -15,8 +19,8 @@ class SpectralFingerprintRegressor(nn.Module):
         fingerprint_dim: int = 2048,
         projection_dim: int = 128,
         use_projection_head: bool = True,
-        node_feature_dim: int = None,
-        edge_feature_dim: int = None,
+        node_feature_dim: Optional[int] = None,
+        edge_feature_dim: Optional[int] = None,
     ):
         super().__init__()
         self.encoder = SpectralEncoder(

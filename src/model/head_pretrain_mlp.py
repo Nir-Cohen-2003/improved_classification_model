@@ -13,6 +13,8 @@ from ..configs.definitions import MLPHeadConfig
 
 
 class HeadPretrainMLP(nn.Module):
+    mlp: nn.Sequential
+    
     """
     MLP head for pretraining on molecular embeddings.
     
@@ -73,7 +75,7 @@ class HeadPretrainMLP(nn.Module):
             self.hidden_dims = [input_dim] * (head_config.num_layers - 1)
         
         # Build layers
-        layers = []
+        layers: List[nn.Module] = []
         in_dim = input_dim
         
         for i, hidden_dim in enumerate(self.hidden_dims):

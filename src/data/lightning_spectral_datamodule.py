@@ -661,6 +661,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(
             "[SpectralLightningDataModule] _prepare_data_granular: Splitting graphs from full_graphs.lmdb..."
         )
+        sid_to_idx = None
         for split, split_df in [
             ("train", train_df),
             ("val", val_df),
@@ -671,7 +672,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 and split_df is not None
                 and len(split_df) > 0
             ):
-                self._split_graphs_to_lmdb(split, split_df)
+                sid_to_idx = self._split_graphs_to_lmdb(split, split_df, sid_to_idx)
 
         elapsed = perf_counter() - t0
         print(
@@ -1081,13 +1082,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(
             "[SpectralLightningDataModule] prepare_data: Splitting graphs to train/val/test.lmdb..."
         )
+        sid_to_idx = None
         for split_name, split_df in [
             ("train", train_df),
             ("val", val_df),
             ("test", test_df),
         ]:
             if split_df is not None and len(split_df) > 0:
-                self._split_graphs_to_lmdb(split_name, split_df)
+                sid_to_idx = self._split_graphs_to_lmdb(split_name, split_df, sid_to_idx)
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] prepare_data: END — took {elapsed:.3f}s")
@@ -1159,40 +1161,47 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         except Exception as e:
             raise ValueError(f"full_graphs.lmdb validation failed: {e}")
 
-    def _split_graphs_to_lmdb(self, split_name: str, split_df: pl.DataFrame):
-        """Split graphs from full_graphs.lmdb to a split-specific LMDB."""
+    def _split_graphs_to_lmdb(self, split_name: str, split_df: pl.DataFrame, sid_to_idx: dict = None):
+        """Split graphs from full_graphs.lmdb to a split-specific LMDB in the exact order of split_df."""
         num_rows = len(split_df)
         if num_rows == 0:
             print(
                 f"[SpectralLightningDataModule] _split_graphs_to_lmdb: split='{split_name}' is empty, skipping."
             )
-            return
+            return sid_to_idx
 
         print(
             f"[SpectralLightningDataModule] _split_graphs_to_lmdb: Splitting {num_rows} graphs "
             f"for split='{split_name}'"
         )
 
-        # Get spectrum_ids for this split
-        split_spectrum_ids = set(split_df["spectrum_id"].to_list())
-
         # Open full_graphs.lmdb
         full_graphs_dataset = LMDBGraphDataset(
             str(self.full_graphs_path), readonly=True
         )
 
-        # Filter graphs by spectrum_id and write to split LMDB
+        if sid_to_idx is None:
+            print(
+                f"[SpectralLightningDataModule] _split_graphs_to_lmdb: Building spectrum_id mapping from full_graphs.lmdb..."
+            )
+            sid_to_idx = {}
+            for i in range(len(full_graphs_dataset)):
+                graph = full_graphs_dataset[i]
+                if hasattr(graph, "spectrum_id"):
+                    sid_to_idx[int(graph.spectrum_id.item())] = i
+
+        # Filter graphs by spectrum_id and write to split LMDB in split_df order
         path_str = str(self.lmdb_paths[split_name])
         split_graphs = []
         total = 0
+        
+        valid_sids = []
 
-        for i in range(len(full_graphs_dataset)):
-            graph = full_graphs_dataset[i]
-            if (
-                hasattr(graph, "spectrum_id")
-                and graph.spectrum_id in split_spectrum_ids
-            ):
+        for sid in split_df["spectrum_id"].to_list():
+            if sid in sid_to_idx:
+                graph = full_graphs_dataset[sid_to_idx[sid]]
                 split_graphs.append(graph)
+                valid_sids.append(sid)
 
                 # Write in batches to avoid memory issues
                 if len(split_graphs) >= 10000:
@@ -1215,6 +1224,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             f"[SpectralLightningDataModule] _split_graphs_to_lmdb: Finished split='{split_name}' "
             f"with {total} graphs"
         )
+        
+        # If any graphs were dropped (because they were None in _build_full_graphs), 
+        # rewrite the parquet file to exactly match the valid graphs
+        if total < num_rows:
+            print(
+                f"[SpectralLightningDataModule] _split_graphs_to_lmdb: split='{split_name}' dropped "
+                f"{num_rows - total} graphs (likely invalid/None). Rewriting {split_name}.parquet to match."
+            )
+            split_df = split_df.filter(pl.col("spectrum_id").is_in(valid_sids))
+            split_path = self.lmdb_dir / f"{split_name}.parquet"
+            split_df.write_parquet(split_path)
 
         # Compute and save metadata
         is_multilabel = self.train_annotation == "all_classes"
@@ -1270,6 +1290,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(
             f"[SpectralLightningDataModule] _split_graphs_to_lmdb: Wrote metadata for split='{split_name}' to {meta_path}"
         )
+        return sid_to_idx
 
     def setup(self, stage=None):
         t0 = perf_counter()
@@ -1865,6 +1886,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"[SpectralLightningDataModule] restrict_negatives_to_positive_bounds: END (rows reduced from {df.height} to {filtered_df.height}) — took {elapsed:.3f}s"
             )
             return filtered_df
+        
+        # Handle unknown annotation types
+        raise ValueError(
+            f"Unknown train_annotation type: {self.train_annotation}. "
+            f"Expected one of: 'fingerprint', 'class', 'all_classes'. "
+            f"This function only supports filtering for class-based annotations."
+        )
 
     # @staticmethod
     # def is_in_bounds(formula_arrays, min_arr, max_arr):

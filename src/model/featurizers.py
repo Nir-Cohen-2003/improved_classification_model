@@ -115,14 +115,21 @@ class LearnedFeaturizer(BaseFeaturizer):
             self.formula_embedders.append(nn.Embedding(max_val + 1, component_embedding_dim))
         if include_dbe:
             dbe_classes = int(self.max_dbe_val.item() * 2) + 1
-            self.dbe_embedder = nn.Embedding(dbe_classes, component_embedding_dim)
+            self.dbe_embedder: Optional[nn.Embedding] = nn.Embedding(dbe_classes, component_embedding_dim)
         else:
-            self.dbe_embedder = None
+            self.dbe_embedder: Optional[nn.Embedding] = None
 
     def embed_formula_component(self, x, component_idx, max_val):
         idx = x.squeeze(-1).long().clamp(0, max_val)
         return self.formula_embedders[component_idx](idx)
     def embed_dbe_component(self, x, max_val):
+        if self.dbe_embedder is None:
+            raise RuntimeError(
+                f"DBE embedder is None but embed_dbe_component was called. "
+                f"This happened because include_dbe=False was set during initialization "
+                f"but a DBE component embedding was requested. "
+                f"Either set include_dbe=True or remove DBE from the featurization."
+            )
         indices = (x.squeeze(-1) * 2).long()
         num_classes = int(max_val * 2) + 1
         indices = indices.clamp(0, num_classes - 1)
@@ -243,10 +250,20 @@ def get_graph_featurizer(
         raise ValueError(f"Unknown featurizer_type {featurizer_type}")
     cls = cls_map[featurizer_type]
     if cls is LearnedFeaturizer:
+        if component_embedding_dim is None:
+            raise ValueError(
+                f"component_embedding_dim must be provided for LearnedFeaturizer, "
+                f"but got None. Please specify a valid integer value."
+            )
         return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, component_embedding_dim)
     if issubclass(cls, _BaseFourierVariantFeaturizer):
         return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, num_frequencies_per_component=num_fourier_frequencies)
     if cls is RBFFeaturizer:
+        if num_rbf_kernels is None:
+            raise ValueError(
+                f"num_rbf_kernels must be provided for RBFFeaturizer, "
+                f"but got None. Please specify a valid integer value."
+            )
         return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, num_rbf_kernels)
     return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe)
 

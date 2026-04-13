@@ -1,5 +1,5 @@
 import math
-from typing import List, Optional, Union, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import nn
@@ -12,6 +12,16 @@ from .mlp_heads import create_mlp_head
 
 
 class GTConv(MessagePassing):
+    res_proj: nn.Module
+    WE_logits: Optional[nn.Linear]
+    WE_value: Optional[nn.Linear]
+    WOe: Optional[nn.Linear]
+    ffn_e: Optional[nn.Module]
+    norm0e: Optional[nn.LayerNorm]
+    norm1e: Optional[nn.LayerNorm]
+    n_gate: Optional[nn.Linear]
+    e_gate: Optional[nn.Linear]
+    
     def __init__(
         self,
         in_channels: int,
@@ -22,7 +32,7 @@ class GTConv(MessagePassing):
         qkv_bias: bool,
         dropout: float,
         ffn_expansion: int,
-        aggregators: List[str],
+        aggregators: Sequence[str],
         concat: bool = False,
     ):
         """

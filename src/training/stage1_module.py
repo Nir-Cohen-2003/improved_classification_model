@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import lightning as L
-from typing import Optional, Tuple, List, Dict
+from typing import Optional, Tuple, List, Dict, Union
 from torch_geometric.data import Data
 
 from ..configs import PretrainEncoderTrainingConfig, PretrainEncoderConfig, EncoderPretrainDataConfig
@@ -157,6 +157,10 @@ class NTXentLoss(nn.Module):
 
 
 class Stage1LitModule(L.LightningModule):
+    ssl_criterion: Optional[Union[BarlowTwinsLoss, NTXentLoss]]
+    fp_criterion: Union[TanimotoLoss, CosineLoss, nn.BCEWithLogitsLoss]
+    augmenter: Optional[SpectralAugmenter]
+    
     def __init__(
         self,
         model_config: PretrainEncoderConfig,

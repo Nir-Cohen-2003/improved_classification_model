@@ -3,6 +3,8 @@ import torch.nn as nn
 from torch_geometric.data import Data
 from .spectral_encoder import SpectralEncoder
 from .mlp_heads import create_mlp_head
+from typing import Optional
+
 from ..configs import FinetuneModelConfig
 
 class SimpleGNNClassifier(nn.Module):
@@ -11,8 +13,8 @@ class SimpleGNNClassifier(nn.Module):
         config: FinetuneModelConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
-        node_feature_dim: int = None,
-        edge_feature_dim: int = None,
+        node_feature_dim: Optional[int] = None,
+        edge_feature_dim: Optional[int] = None,
     ):
         super().__init__()
         self.encoder = SpectralEncoder(

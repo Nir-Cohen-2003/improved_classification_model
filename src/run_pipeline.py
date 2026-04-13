@@ -68,7 +68,18 @@ def run_stage(
     )
 
     # Return Best Model Path
+    if trainer.checkpoint_callback is None:
+        raise RuntimeError(
+            f"Trainer checkpoint_callback is None. "
+            f"This usually happens when ModelCheckpoint callback was not configured. "
+            f"Please ensure checkpointing is enabled in the training configuration."
+        )
     best_model_path = trainer.checkpoint_callback.best_model_path
+    if not best_model_path:
+        raise RuntimeError(
+            f"No best model path found in checkpoint_callback. "
+            f"This may happen if training was interrupted before any checkpoint was saved."
+        )
     print(f"\n[Stage: {stage_name}] Complete. Best model: {best_model_path}")
     return best_model_path
 

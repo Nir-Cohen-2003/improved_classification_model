@@ -6,6 +6,7 @@ to predict class annotations. Supports multi-label classification, focal loss,
 and per-class metrics.
 """
 import logging
+from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 import lightning as ptl

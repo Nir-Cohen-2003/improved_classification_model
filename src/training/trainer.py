@@ -461,11 +461,11 @@ class GNNLitModule(ptl.LightningModule):
         if pt is not None:
             pt = pt.to(logits.device)
 
-        # Apply target slicing if configured
-        if self.target_indices is not None:
+        # Apply target slicing if configured and not already sliced by dataloader
+        if self.target_indices is not None and y.shape[1] > len(self.target_indices):
             # y is [B, N_all_classes], slice to [B, N_targets]
             y = y[:, self.target_indices]
-            if pt is not None:
+            if pt is not None and pt.shape[1] > len(self.target_indices):
                 pt = pt[:, self.target_indices]
 
         loss = self._compute_loss(logits, y, pt)
@@ -492,9 +492,9 @@ class GNNLitModule(ptl.LightningModule):
         if pt is not None:
             pt = pt.to(logits.device)
 
-        if self.target_indices is not None:
+        if self.target_indices is not None and y.shape[1] > len(self.target_indices):
             y = y[:, self.target_indices]
-            if pt is not None:
+            if pt is not None and pt.shape[1] > len(self.target_indices):
                 pt = pt[:, self.target_indices]
 
         loss = self._compute_loss(logits, y, pt)
@@ -520,9 +520,9 @@ class GNNLitModule(ptl.LightningModule):
         if pt is not None:
             pt = pt.to(logits.device)
 
-        if self.target_indices is not None:
+        if self.target_indices is not None and y.shape[1] > len(self.target_indices):
             y = y[:, self.target_indices]
-            if pt is not None:
+            if pt is not None and pt.shape[1] > len(self.target_indices):
                 pt = pt[:, self.target_indices]
 
         loss = self._compute_loss(logits, y, pt)
@@ -833,43 +833,42 @@ class GNNLitModule(ptl.LightningModule):
 
 
 # Persist final metrics next to metrics.csv for robust, script-friendly reading.
-class EpochMetricsLogger(Callback):
+class PerClassMetricsCSVLogger(Callback):
     """
-    Callback to log per-epoch metrics to CSV files.
-    - epoch_metrics.csv: General metrics (macro averages, loss)
-    - per_class_metrics/*.csv: Metrics for each individual class
+    Callback to log per-class epoch metrics to individual CSV files.
+    This callback works alongside per-class ModelCheckpoint callbacks to ensure
+    each class has its own metrics history CSV file.
     """
 
-    def __init__(self):
-        self.epoch_metrics = []
-        self.per_class_metrics = {}  # {classname: [ {epoch: 1, train_precision: ...}, ... ]}
-        self.csv_path = None
-        self.per_class_dir = None
+    def __init__(self, per_class_dir: Path | str, target_names: list[str]):
+        """
+        Args:
+            per_class_dir: Directory where per-class CSV files will be saved
+            target_names: List of class names to track metrics for
+        """
+        self.per_class_dir = Path(per_class_dir)
+        self.target_names = target_names
+        self.per_class_metrics: dict[str, list[dict]] = {c: [] for c in target_names}
+        self.fbeta_metric_name = "fbeta_1.0"  # Default, will be updated
+
+        # Ensure directory exists
+        self.per_class_dir.mkdir(parents=True, exist_ok=True)
+
+    def setup(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule, stage: str | None = None):
+        # Get the fbeta metric name from the module if available
+        if hasattr(pl_module, "fbeta_metric_name"):
+            self.fbeta_metric_name = pl_module.fbeta_metric_name
 
     def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        # Get the log directory from the logger
-        if trainer.logger is None:
-            return
-
-        log_dir = Path(trainer.logger.log_dir)
-        if self.csv_path is None:
-            self.csv_path = log_dir / "epoch_metrics.csv"
-            # For finetuning, we also want per-class metrics
-            training_cfg = getattr(pl_module, "training_config", None)
-            if training_cfg and getattr(training_cfg, "stage", None) == "finetune":
-                self.per_class_dir = log_dir / "per_class_metrics"
-                self.per_class_dir.mkdir(parents=True, exist_ok=True)
-
-        # Collect metrics for this epoch
+        """Write per-class metrics at the end of each training epoch (after validation)."""
         epoch = trainer.current_epoch + 1
-        general_data = {"epoch": epoch}
-
-        target_names = getattr(pl_module, "target_names", []) or []
-        fbeta_name = getattr(pl_module, "fbeta_metric_name", "fbeta")
+        fbeta_name = self.fbeta_metric_name
         per_class_metric_bases = ["recall", "fpr", "precision", "f1", fbeta_name]
 
-        # Initialize per-class data for this epoch
-        this_epoch_per_class = {c: {"epoch": epoch} for c in target_names}
+        # Initialize data for this epoch for all classes
+        this_epoch_per_class: dict[str, dict] = {
+            c: {"epoch": epoch} for c in self.target_names
+        }
 
         # Extract train and val metrics from callback_metrics
         for key, value in trainer.callback_metrics.items():
@@ -879,48 +878,92 @@ class EpochMetricsLogger(Callback):
             split, full_name = key.split("/", 1)
             val = value.item() if hasattr(value, "item") else float(value)
 
-            # Identify if it's per-class
-            is_per_class = False
-            if self.per_class_dir and target_names:
-                for cname in target_names:
-                    if full_name.endswith(f"_{cname}"):
-                        base = full_name[: -(len(cname) + 1)]
-                        if base in per_class_metric_bases:
-                            this_epoch_per_class[cname][f"{split}_{base}"] = val
-                            is_per_class = True
-                            break
+            # Check if this is a per-class metric
+            for cname in self.target_names:
+                if full_name.endswith(f"_{cname}"):
+                    base = full_name[: -(len(cname) + 1)]
+                    if base in per_class_metric_bases:
+                        this_epoch_per_class[cname][f"{split}_{base}"] = val
+                    break
 
-            if not is_per_class:
-                # Add to general metrics
-                general_data[f"{split}_{full_name}"] = val
+        # Append to history and write CSV for each class
+        for cname, data in this_epoch_per_class.items():
+            self.per_class_metrics[cname].append(data)
+
+            # Only write if we have metrics for this class this epoch
+            if len(data) > 1:  # more than just 'epoch'
+                safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
+                class_csv_path = self.per_class_dir / f"{safe_cname}.csv"
+                self._write_csv(class_csv_path, self.per_class_metrics[cname])
+
+    def _write_csv(self, path: Path, data_list: list[dict]):
+        """Write metrics data to a CSV file."""
+        if not data_list:
+            return
+
+        # Determine fieldnames
+        fieldnames = ["epoch"]
+        all_metrics: set[str] = set()
+        for row in data_list:
+            all_metrics.update(row.keys())
+        all_metrics.discard("epoch")
+
+        # Sort: train_ then val_
+        train_metrics = sorted([m for m in all_metrics if m.startswith("train_")])
+        val_metrics = sorted([m for m in all_metrics if m.startswith("val_")])
+        fieldnames.extend(train_metrics + val_metrics)
+
+        with open(path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(data_list)
+
+
+class EpochMetricsLogger(Callback):
+    """
+    Callback to log per-epoch metrics to CSV files.
+    - epoch_metrics.csv: General metrics (macro averages, loss)
+    """
+
+    def __init__(self):
+        self.epoch_metrics = []
+        self.csv_path = None
+
+    def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        # Get the log directory from the logger
+        if trainer.logger is None:
+            return
+
+        log_dir = Path(trainer.logger.log_dir)
+        if self.csv_path is None:
+            self.csv_path = log_dir / "epoch_metrics.csv"
+
+        # Collect metrics for this epoch
+        epoch = trainer.current_epoch + 1
+        general_data = {"epoch": epoch}
+
+        # Extract train and val metrics from callback_metrics
+        for key, value in trainer.callback_metrics.items():
+            if not (key.startswith("train/") or key.startswith("val/")):
+                continue
+
+            split, full_name = key.split("/", 1)
+            val = value.item() if hasattr(value, "item") else float(value)
+            general_data[f"{split}_{full_name}"] = val
 
         self.epoch_metrics.append(general_data)
 
         # Write general CSV
         self._write_csv(self.csv_path, self.epoch_metrics)
 
-        # Handle per-class
-        if self.per_class_dir and target_names:
-            for cname, data in this_epoch_per_class.items():
-                if cname not in self.per_class_metrics:
-                    self.per_class_metrics[cname] = []
-                self.per_class_metrics[cname].append(data)
-
-                # Only write if we actually have metrics for this class this epoch
-                if len(data) > 1:  # more than just 'epoch'
-                    safe_cname = (
-                        cname.replace("/", "_").replace(" ", "_").replace(":", "_")
-                    )
-                    class_csv_path = self.per_class_dir / f"{safe_cname}.csv"
-                    self._write_csv(class_csv_path, self.per_class_metrics[cname])
-
-    def _write_csv(self, path, data_list):
+    def _write_csv(self, path: Path, data_list: list[dict]):
+        """Write metrics data to a CSV file."""
         if not data_list:
             return
 
         # Determine fieldnames
         fieldnames = ["epoch"]
-        all_metrics = set()
+        all_metrics: set[str] = set()
         for row in data_list:
             all_metrics.update(row.keys())
         all_metrics.discard("epoch")
@@ -1545,6 +1588,14 @@ def _train_head_pretrain(
     if target_indices is not None and lit.target_names is not None:
         per_class_dir = ckpt_dir / "per_class_metrics"
         per_class_dir.mkdir(parents=True, exist_ok=True)
+
+        # Add per-class CSV logger callback
+        per_class_csv_logger = PerClassMetricsCSVLogger(
+            per_class_dir=per_class_dir,
+            target_names=lit.target_names,
+        )
+        callbacks.append(per_class_csv_logger)
+
         for cname in lit.target_names:
             safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
             cb = ModelCheckpoint(
@@ -1975,9 +2026,18 @@ def train_from_configs(
     callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
 
     per_class_cbs = {}
+    per_class_csv_logger = None
     if stage == "finetune" and getattr(lit, "target_names", None) is not None:
         per_class_dir = ckpt_dir / "per_class_metrics"
         per_class_dir.mkdir(parents=True, exist_ok=True)
+
+        # Add per-class CSV logger callback
+        per_class_csv_logger = PerClassMetricsCSVLogger(
+            per_class_dir=per_class_dir,
+            target_names=lit.target_names,
+        )
+        callbacks.append(per_class_csv_logger)
+
         for cname in lit.target_names or []:
             safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
             cb = ModelCheckpoint(

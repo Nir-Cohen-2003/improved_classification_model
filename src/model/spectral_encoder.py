@@ -1,4 +1,4 @@
-from typing import Union
+from typing import List, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -133,13 +133,17 @@ class TGTPool(nn.Module):
 
 
 class SpectralEncoder(nn.Module):
+    convs: nn.ModuleList
+    norms: nn.ModuleList
+    pool: nn.Module
+    
     def __init__(
         self,
         config: Union[FinetuneModelConfig, PretrainEncoderConfig],
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
-        node_feature_dim: int = None,
-        edge_feature_dim: int = None,
+        node_feature_dim: Optional[int] = None,
+        edge_feature_dim: Optional[int] = None,
     ):
         super().__init__()
         # Extract architecture config from either FinetuneModelConfig or PretrainEncoderConfig
@@ -246,8 +250,8 @@ class SpectralEncoder(nn.Module):
         self.edge_feature_dim = edge_feature_dim
 
         # Convolutions with dynamic dimension tracking
-        convs = []
-        layer_out_dims = []  # Track output dimension of each layer
+        convs: List[nn.Module] = []
+        layer_out_dims: List[int] = []  # Track output dimension of each layer
         current_in_dim = node_feature_dim
 
         for i in range(arch.depth):

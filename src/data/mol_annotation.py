@@ -65,7 +65,14 @@ NESTED_PATTERNS = {
         "non_classical": "CCCCCc1ccc(c(c1)O)[CH]2CCC[CH](C2)O",
         "aminoalkylindole": "CCCn3cc(cc3)C(=O)c1cccc2ccccc12",
     },
-    # "benzodiazepine": {"imidazo": "", "1,5": "", "2,3": "", "thein": "", "oxa": ""},
+    "benzodiazepine": {
+        "1,4": "c1cc([c,C](c2ccccc2)=N[c,C]3)c(cc1)N[c,C]3",
+        "traizo": "CC1=NN=C2CN=C(c3[c,n]cccc3)c3ccccc3N12",
+        "1,5": "c3ccc1c(N(CCCN1)c2ccccc2)c3",
+        "2,3": "C1c2ccccc2C(=NN=C1)c1ccccc1",
+        "thein": "c4ccccc4C2=NCc1nncn1c3sccc23",
+        # "oxa": ""
+    },
 }
 
 
@@ -90,10 +97,10 @@ FLAT_CLASSES, CLASS_TO_TOPLEVEL, PATTERNS_FLAT = get_all_classes_patterns()
 def annotation_column_name(annotation_type: str) -> str:
     """
     Returns the column name for a given annotation type in parquet files.
-    
+
     Args:
         annotation_type: One of "fingerprint", "all_classes", or "class_<name>"
-    
+
     Returns:
         The column name to use in annotation parquet files
     """
@@ -106,6 +113,7 @@ def annotation_column_name(annotation_type: str) -> str:
         return f"mol_annotation_class_{class_name}"
     else:
         raise ValueError(f"Unknown annotation_type: {annotation_type}")
+
 
 # def is_amphetamine(smiles: str) -> np.typing.NDArray[np.float32]:
 #     '''checks if smiles contains amphetamine substructure, not including Cathinones, returns an np array of type float32 and shape (2,0)

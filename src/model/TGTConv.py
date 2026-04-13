@@ -7,6 +7,9 @@ import torch.nn.functional as F
 from torch_geometric.utils import to_dense_batch, to_dense_adj
 
 class TGTConv(nn.Module):
+    W_e: Optional[nn.Linear]
+    res_proj: nn.Module
+    
     def __init__(
         self,
         in_channels: int,
