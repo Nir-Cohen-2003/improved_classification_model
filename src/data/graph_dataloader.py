@@ -42,7 +42,7 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
 
     raw = {
         "x": graph.x.cpu().numpy(),
-        "ei": graph.edge_index.cpu().numpy(),
+        "ei": graph.edge_index.as_tensor().cpu().numpy() if hasattr(graph.edge_index, "as_tensor") else graph.edge_index.cpu().numpy(),
         "ea": edge_attr_np,
         "e": float(_to_scalar(graph.energy)),
         "sid": int(_to_scalar(graph.spectrum_id)),
