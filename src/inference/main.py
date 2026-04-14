@@ -48,6 +48,11 @@ def _load_configs(ckpt_dir: Path):
     with open(cfg_path, "r") as fh:
         payload = json.load(fh)
     data_cfg = FinetuneDataConfig(**payload["data_config"])
+    
+    # Handle backwards compatibility for num_classes
+    if "num_classes" in payload.get("model_config", {}):
+        payload["model_config"].pop("num_classes")
+        
     model_cfg = FinetuneModelConfig(**payload["model_config"])
     training_cfg = FinetuneTrainingConfig(**payload["training_config"])
     # ensure consistency (training pipeline mutated these)
@@ -63,13 +68,16 @@ def _load_configs(ckpt_dir: Path):
     # Resolve target_names (logic mirror from trainer.py)
     if training_cfg.target_classes is not None:
         target_names = training_cfg.target_classes
+        num_classes = len(target_names)
     elif "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
         target_names = FLAT_CLASSES
+        num_classes = len(FLAT_CLASSES)
     else:
         # Legacy fallback
         target_names = ["amphetamine"]
+        num_classes = 2
 
-    return data_cfg, model_cfg, training_cfg, target_names
+    return data_cfg, model_cfg, training_cfg, target_names, num_classes
 
 
 def _load_bounds(ckpt_dir: Path) -> dict:
@@ -108,7 +116,7 @@ def run_inference(
     if not checkpoint_dir.is_dir():
         raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
 
-    data_cfg, model_cfg, training_cfg, target_names = _load_configs(checkpoint_dir)
+    data_cfg, model_cfg, training_cfg, target_names, num_classes = _load_configs(checkpoint_dir)
     bounds = _load_bounds(checkpoint_dir)
 
     ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
@@ -187,6 +195,7 @@ def run_inference(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
+        num_classes=num_classes,
     )
     # Load only model.* weights
     model_state = _load_model_state_from_checkpoint(ckpt_path)

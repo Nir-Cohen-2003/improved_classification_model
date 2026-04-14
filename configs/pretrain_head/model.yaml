@@ -30,7 +30,6 @@ model_config:
     dropout: 0.1
   
   # Number of output classes
-  num_classes: 2
   
   # Checkpoint directory for saving head checkpoints
   # checkpoint_dir: logs/head_pretrain

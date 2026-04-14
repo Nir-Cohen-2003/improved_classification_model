@@ -199,7 +199,6 @@ def build_objective(
         # Create model config with nested encoder architecture
         model_cfg = FinetuneModelConfig(
             encoder_architecture=encoder_arch_cfg,
-            num_classes=getattr(base_model_cfg, "num_classes", 2),
         )
 
         # Validate load_mode is one of the allowed values
@@ -265,9 +264,6 @@ def build_objective(
             class_names = [class_name, "negative"]
             num_classes = 2
 
-        # Update model config with the correct number of classes
-        model_cfg.num_classes = num_classes
-
         train_meta = dm.split_meta["train"]
         if target_indices is not None and train_meta.get("is_multilabel"):
             full_weights = compute_class_weight_from_meta(
@@ -286,7 +282,7 @@ def build_objective(
         norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
         max_dbe = dm.featurizer_meta.get("max_dbe_val")
         model = SimpleGNNClassifier(
-            model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe
+            model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe, num_classes=num_classes
         )
 
         # Load weights from checkpoint if specified
@@ -474,7 +470,6 @@ def run_test_evaluation(
 
     model_cfg = FinetuneModelConfig(
         encoder_architecture=encoder_arch_cfg,
-        num_classes=getattr(base_model_cfg, "num_classes", 2),
     )
 
     training_cfg = FinetuneTrainingConfig(
@@ -510,14 +505,14 @@ def run_test_evaluation(
             else:
                 raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
         class_names = training_cfg.target_classes
-        model_cfg.num_classes = len(target_indices)
+        num_classes = len(target_indices)
     elif "all_classes" in getattr(data_cfg, "annotations_to_generate", []):
         class_names = FLAT_CLASSES
-        model_cfg.num_classes = len(FLAT_CLASSES)
+        num_classes = len(FLAT_CLASSES)
     else:
         class_name = "amphetamine"
         class_names = [class_name, "negative"]
-        model_cfg.num_classes = 2
+        num_classes = 2
 
     train_meta = dm.split_meta["train"]
     if target_indices is not None and train_meta.get("is_multilabel"):
@@ -537,7 +532,7 @@ def run_test_evaluation(
     norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
     max_dbe = dm.featurizer_meta.get("max_dbe_val")
     model = SimpleGNNClassifier(
-        model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe
+        model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe, num_classes=num_classes
     )
 
     # Load checkpoint

@@ -329,7 +329,6 @@ class PretrainHeadConfig:
     head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
     
     # Output classes
-    num_classes: int = 2
     
     # Checkpoint configuration
     checkpoint_dir: Optional[str] = None
@@ -474,7 +473,6 @@ class FinetuneModelConfig:
     
     # Classification head
     head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
-    num_classes: int = 2
     
     # Checkpoint loading
     encoder_checkpoint_dir: Optional[str] = None

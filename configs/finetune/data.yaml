@@ -15,11 +15,8 @@ data_config:
     piprazine_phenyl: 300
     piprazine_benzyl: 300
     benzodiazepine_thein: 500
-    benzodiazepine_1,4: 500
-
-  per_class_elemental_bounds:
-    amphetamine:
-      C: [0, 20]
+    benzodiazepine_1,4: 400
+    amphetamine: 400
 
   # Data loading settings
   ion_mode: P

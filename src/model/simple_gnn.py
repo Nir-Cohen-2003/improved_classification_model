@@ -13,6 +13,7 @@ class SimpleGNNClassifier(nn.Module):
         config: FinetuneModelConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
+        num_classes: int = 2,
         node_feature_dim: Optional[int] = None,
         edge_feature_dim: Optional[int] = None,
     ):
@@ -25,7 +26,7 @@ class SimpleGNNClassifier(nn.Module):
 
         self.classifier = create_mlp_head(
             input_dim=self.encoder.output_dim,
-            output_dim=config.num_classes,
+            output_dim=num_classes,
             num_layers=config.head.num_layers,
             dropout_rate=config.head.dropout,
             use_layer_norm=config.head.use_layer_norm,

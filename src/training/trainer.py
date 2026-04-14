@@ -1428,7 +1428,7 @@ def _train_head_pretrain(
                 else [f"class_{i}" for i in range(num_classes)]
             )
         else:
-            num_classes = model_cfg.num_classes
+            num_classes = 2
             target_names = None
 
     # 4. Determine embedding type and parameters
@@ -1860,16 +1860,16 @@ def train_from_configs(
                     raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
 
             class_names = training_cfg.target_classes
-            model_cfg.num_classes = len(target_indices)
+            num_classes = len(target_indices)
         elif "all_classes" in getattr(data_cfg, "annotations_to_generate", []):
             # Multi-label mode: predict all 25 classes from FLAT_CLASSES
             class_names = FLAT_CLASSES
-            model_cfg.num_classes = len(FLAT_CLASSES)
+            num_classes = len(FLAT_CLASSES)
         else:
             # Standard mode (legacy fallback if mol_annotation="class")
             class_name = "amphetamine"
             class_names = [class_name, "negative"]
-            model_cfg.num_classes = 2
+            num_classes = 2
 
         train_meta = dm.split_meta["train"]
 
@@ -1896,6 +1896,7 @@ def train_from_configs(
             model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
+            num_classes=num_classes,
             node_feature_dim=node_feature_dim,
             edge_feature_dim=edge_feature_dim,
         )
