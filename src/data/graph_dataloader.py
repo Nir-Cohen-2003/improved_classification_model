@@ -32,10 +32,10 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
             raise ValueError(
                 f"Graph missing required attribute '{attr}' for serialization. "
                 f"Graph has attributes: {list(graph.keys())}. "
-                f"Spectrum ID: {getattr(graph, 'spectrum_id', 'unknown')}"
+                f"Spectrum ID: {graph.spectrum_id}"
             )
 
-    edge_attr = getattr(graph, "edge_attr", None)
+    edge_attr = graph.edge_attr
     edge_attr_np = None
     if edge_attr is not None:
         edge_attr_np = edge_attr.cpu().numpy()

@@ -85,6 +85,12 @@ training_config:
   start_focal_loss: 25
   focal_gamma: 2.0
 
+  # Asymmetric Loss
+  use_asl: true
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 1.0
+  asl_clip: 0.05
+
   # Checkpoint loading (from_scratch = train entire model from scratch)
   load_mode: from_scratch
   # checkpoint_path: null

@@ -273,11 +273,11 @@ def _get_fingerprint_batch(args) -> List[List[int]]:
     RDLogger.DisableLog("rdApp.*")
     results = []
 
-    # Extract params safely (assuming params object has these attrs or we fallback)
-    n_bits = getattr(params, "n_bits", 2048)
-    radius = getattr(params, "radius", 2)
+    # Extract params
+    n_bits = params.n_bits
+    radius = params.radius
     # Support 'fingerprint_type' or 'fp_type'
-    fp_type = getattr(params, "fingerprint_type", getattr(params, "fp_type", "morgan"))
+    fp_type = params.fingerprint_type
 
     for s in smiles_batch:
         try:
@@ -328,15 +328,14 @@ def get_fingerprint_polars(
     flattened = list(chain(*batch_results))
 
     # Determine shape for polars Array type
-    # Use the length of the first result or fallback to params.n_bits
-    n_bits = getattr(params, "n_bits", 2048)
+    n_bits = params.n_bits
     # Check if we got any results to verify size (e.g. if MACCS was used, size is 167)
     if flattened and len(flattened) > 0:
         actual_len = len(flattened[0])
-        if actual_len != n_bits and getattr(params, "fingerprint_type", "") != "maccs":
+        if actual_len != n_bits and params.fingerprint_type != "maccs":
             # Warn or adjust? For now just use actual_len
             n_bits = actual_len
-        elif getattr(params, "fingerprint_type", "") == "maccs":
+        elif params.fingerprint_type == "maccs":
             n_bits = 167
 
     return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)))

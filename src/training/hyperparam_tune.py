@@ -80,11 +80,11 @@ def build_objective(
         )
 
         positive_threshold = base_training_cfg.positive_threshold
-        fbeta_beta = getattr(base_training_cfg, "fbeta_beta", 3.0)
-        freeze_encoder = getattr(base_training_cfg, "freeze_encoder", False)
+        fbeta_beta = base_training_cfg.fbeta_beta
+        freeze_encoder = base_training_cfg.freeze_encoder
 
-        # Get encoder architecture config (handles both old and new config structures)
-        encoder_arch = getattr(base_model_cfg, "encoder_architecture", base_model_cfg)
+        # Get encoder architecture config
+        encoder_arch = base_model_cfg.encoder_architecture
 
         if loading_from_checkpoint:
             # When loading from checkpoint, encoder architecture is FIXED
@@ -172,20 +172,16 @@ def build_objective(
         base_arch = encoder_arch
         encoder_arch_cfg.formula_length = data_cfg.formula_length
         encoder_arch_cfg.graph_type = data_cfg.graph_type
-        encoder_arch_cfg.gnn_dropout = getattr(base_arch, "gnn_dropout", None)
-        encoder_arch_cfg.gnn_ffn_expansion = getattr(base_arch, "gnn_ffn_expansion", 4)
-        encoder_arch_cfg.gnn_concat_heads = getattr(
-            base_arch, "gnn_concat_heads", False
-        )
-        encoder_arch_cfg.gt_gate = getattr(base_arch, "gt_gate", True)
-        encoder_arch_cfg.gt_qkv_bias = getattr(base_arch, "gt_qkv_bias", False)
-        encoder_arch_cfg.gt_aggregators = getattr(base_arch, "gt_aggregators", ["sum"])
-        encoder_arch_cfg.gt_pooling_aggregators = getattr(
-            base_arch, "gt_pooling_aggregators", ["sum"]
-        )
-        encoder_arch_cfg.tgt_gate = getattr(base_arch, "tgt_gate", True)
-        encoder_arch_cfg.tgt_bias = getattr(base_arch, "tgt_bias", True)
-        encoder_arch_cfg.tgt_qkv_bias = getattr(base_arch, "tgt_qkv_bias", False)
+        encoder_arch_cfg.gnn_dropout = base_arch.gnn_dropout
+        encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
+        encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
+        encoder_arch_cfg.gt_gate = base_arch.gt_gate
+        encoder_arch_cfg.gt_qkv_bias = base_arch.gt_qkv_bias
+        encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
+        encoder_arch_cfg.gt_pooling_aggregators = base_arch.gt_pooling_aggregators
+        encoder_arch_cfg.tgt_gate = base_arch.tgt_gate
+        encoder_arch_cfg.tgt_bias = base_arch.tgt_bias
+        encoder_arch_cfg.tgt_qkv_bias = base_arch.tgt_qkv_bias
         encoder_arch_cfg.tgt_pair_hidden_dim = getattr(
             base_arch, "tgt_pair_hidden_dim", 64
         )
@@ -256,16 +252,18 @@ def build_objective(
                     raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
             class_names = training_cfg.target_classes
             num_classes = len(target_indices)
-        elif "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
+        elif "all_classes" in data_cfg.annotations_to_generate:
+            # Multi-label mode: predict all 25 classes from FLAT_CLASSES
             class_names = FLAT_CLASSES
             num_classes = len(FLAT_CLASSES)
         else:
+            # Standard mode (legacy fallback if mol_annotation="class")
             class_name = "amphetamine"
             class_names = [class_name, "negative"]
             num_classes = 2
 
         train_meta = dm.split_meta["train"]
-        if target_indices is not None and train_meta.get("is_multilabel"):
+        if target_indices is not None and train_meta["is_multilabel"]:
             full_weights = compute_class_weight_from_meta(
                 train_meta,
                 false_negative_penalty=false_neg_penalty,
@@ -279,8 +277,8 @@ def build_objective(
                 class_names=class_names,
             )
 
-        norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
-        max_dbe = dm.featurizer_meta.get("max_dbe_val")
+        norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
+        max_dbe = dm.featurizer_meta["max_dbe_val"]
         model = SimpleGNNClassifier(
             model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe, num_classes=num_classes
         )
@@ -305,7 +303,7 @@ def build_objective(
             batch_size=training_cfg.batch_size,
             target_indices=target_indices,
             flat_classes=FLAT_CLASSES
-            if "all_classes" in getattr(data_cfg, "annotations_to_generate", [])
+            if "all_classes" in data_cfg.annotations_to_generate
             else None,
         )
 
@@ -443,7 +441,7 @@ def run_test_evaluation(
 
     # Model config - use base or tuned values
     # Build encoder architecture config with tuned parameters
-    base_arch = getattr(base_model_cfg, "encoder_architecture", base_model_cfg)
+    base_arch = base_model_cfg.encoder_architecture
     encoder_arch_cfg = GNNArchitectureConfig(
         conv_type=best_params.get("conv_type", base_arch.conv_type),
         node_featurizer_type=best_params.get(
@@ -506,7 +504,7 @@ def run_test_evaluation(
                 raise ValueError(f"Target class '{t}' not found in FLAT_CLASSES")
         class_names = training_cfg.target_classes
         num_classes = len(target_indices)
-    elif "all_classes" in getattr(data_cfg, "annotations_to_generate", []):
+    elif "all_classes" in data_cfg.annotations_to_generate:
         class_names = FLAT_CLASSES
         num_classes = len(FLAT_CLASSES)
     else:
@@ -515,7 +513,7 @@ def run_test_evaluation(
         num_classes = 2
 
     train_meta = dm.split_meta["train"]
-    if target_indices is not None and train_meta.get("is_multilabel"):
+    if target_indices is not None and train_meta["is_multilabel"]:
         full_weights = compute_class_weight_from_meta(
             train_meta,
             false_negative_penalty=training_cfg.false_negative_penalty_factor,
@@ -529,8 +527,8 @@ def run_test_evaluation(
             class_names=class_names,
         )
 
-    norm_vec = dm.featurizer_meta.get("norm_vec_formula_elements")
-    max_dbe = dm.featurizer_meta.get("max_dbe_val")
+    norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
+    max_dbe = dm.featurizer_meta["max_dbe_val"]
     model = SimpleGNNClassifier(
         model_cfg, norm_vec_formula_elements=norm_vec, max_dbe_val=max_dbe, num_classes=num_classes
     )
@@ -562,7 +560,7 @@ def run_test_evaluation(
         batch_size=training_cfg.batch_size,
         target_indices=target_indices,
         flat_classes=FLAT_CLASSES
-        if "all_classes" in getattr(data_cfg, "annotations_to_generate", [])
+        if "all_classes" in data_cfg.annotations_to_generate
         else None,
     )
 
@@ -642,8 +640,8 @@ def main():
         data_config=data_cfg,
         batch_size=training_cfg.batch_size,
         lmdb_dir=str(args.lmdb_dir),
-        train_annotation=getattr(training_cfg, "train_annotation", None),
-        target_classes=getattr(training_cfg, "target_classes", None),
+        train_annotation=training_cfg.train_annotation,
+        target_classes=training_cfg.target_classes,
     )
     dm.prepare_data()
     dm.setup()

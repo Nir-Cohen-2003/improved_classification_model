@@ -758,9 +758,9 @@ class HeadPretrainLitModule(ptl.LightningModule):
         """Configure optimizer and learning rate scheduler."""
         cfg = self.training_config
         
-        # Get learning rate from config (support both old and new naming)
-        lr = getattr(cfg, 'lr', getattr(cfg, 'head_pretrain_lr', 1e-3))
-        optimizer_name = getattr(cfg, 'optimizer', getattr(cfg, 'head_pretrain_optimizer', 'adam'))
+        # Get learning rate and optimizer from config
+        lr = cfg.lr
+        optimizer_name = cfg.optimizer
         
         if optimizer_name.lower() == "adam":
             opt = torch.optim.Adam(self.parameters(), lr=lr)

@@ -69,7 +69,7 @@ def _load_configs(ckpt_dir: Path):
     if training_cfg.target_classes is not None:
         target_names = training_cfg.target_classes
         num_classes = len(target_names)
-    elif "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
+    elif "all_classes" in data_cfg.annotations_to_generate:
         target_names = FLAT_CLASSES
         num_classes = len(FLAT_CLASSES)
     else:
@@ -228,7 +228,7 @@ def run_inference(
             if logits.shape[1] == 1:
                 # Binary classification logic (sigmoid)
                 probs = torch.sigmoid(logits).cpu().numpy()
-            elif training_cfg.target_classes is not None or "all_classes" in getattr(data_cfg, 'annotations_to_generate', []):
+            elif training_cfg.target_classes is not None or "all_classes" in data_cfg.annotations_to_generate:
                 # Multi-label logic (sigmoid)
                 probs = torch.sigmoid(logits).cpu().numpy()
             else:

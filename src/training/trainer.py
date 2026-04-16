@@ -122,6 +122,49 @@ class FocalLoss(nn.Module):
             return focal_loss
 
 
+class AsymmetricLoss(nn.Module):
+    """
+    Asymmetric Loss for highly imbalanced multi-label classification.
+    
+    This loss uses decoupled focusing parameters (gamma_neg, gamma_pos) to
+    aggressively down-weight easy negative samples while retaining gradient
+    from positive samples. It also uses a probability margin (clip) to completely
+    discard negative samples with predicted probability < clip.
+    """
+    def __init__(self, gamma_neg=4.0, gamma_pos=1.0, clip=0.05, eps=1e-8):
+        super().__init__()
+        self.gamma_neg = gamma_neg
+        self.gamma_pos = gamma_pos
+        self.clip = clip
+        self.eps = eps
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        # Calculate probabilities
+        xs_pos = torch.sigmoid(logits)
+        xs_neg = 1.0 - xs_pos
+
+        # Basic BCE computation
+        los_pos = targets * torch.log(xs_pos.clamp(min=self.eps))
+        los_neg = (1 - targets) * torch.log(xs_neg.clamp(min=self.eps))
+        loss = los_pos + los_neg
+
+        # Asymmetric Focusing with margin for negative classes
+        if self.clip is not None and self.clip > 0:
+            xs_neg = (xs_neg + self.clip).clamp(max=1.0)
+        
+        # PT represents the probability of correct prediction
+        pt0 = xs_pos * targets
+        pt1 = xs_neg * (1 - targets)
+        pt = pt0 + pt1
+        
+        # Apply decoupled gammas
+        one_sided_gamma = self.gamma_pos * targets + self.gamma_neg * (1 - targets)
+        one_sided_w = torch.pow(1.0 - pt, one_sided_gamma)
+        
+        loss *= one_sided_w
+        return -loss
+
+
 class GNNLitModule(ptl.LightningModule):
     def __init__(
         self,
@@ -292,9 +335,21 @@ class GNNLitModule(ptl.LightningModule):
     def _get_loss(self):
         if self.loss_fn is None:
             if self.is_multilabel:
-                weight = self.class_weight if self.class_weight is not None else None
-                self.loss_fn = nn.BCEWithLogitsLoss(pos_weight=weight, reduction="none")
-                self._using_focal_loss = False
+                cfg = self.training_config
+                if cfg.use_asl:
+                    self.loss_fn = AsymmetricLoss(
+                        gamma_neg=cfg.asl_gamma_neg,
+                        gamma_pos=cfg.asl_gamma_pos,
+                        clip=cfg.asl_clip,
+                    )
+                    self._using_focal_loss = False
+                    print(
+                        f"[GNNLitModule] Using AsymmetricLoss (gamma_neg={cfg.asl_gamma_neg}, gamma_pos={cfg.asl_gamma_pos}, clip={cfg.asl_clip})"
+                    )
+                else:
+                    weight = self.class_weight if self.class_weight is not None else None
+                    self.loss_fn = nn.BCEWithLogitsLoss(pos_weight=weight, reduction="none")
+                    self._using_focal_loss = False
             else:
                 cfg = self.training_config
                 if cfg.use_focal_loss and cfg.stage == "finetune":
@@ -457,7 +512,7 @@ class GNNLitModule(ptl.LightningModule):
     def training_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
-        pt = getattr(batch, "possible_targets", None)
+        pt = batch.possible_targets
         if pt is not None:
             pt = pt.to(logits.device)
 
@@ -488,7 +543,7 @@ class GNNLitModule(ptl.LightningModule):
     def validation_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
-        pt = getattr(batch, "possible_targets", None)
+        pt = batch.possible_targets
         if pt is not None:
             pt = pt.to(logits.device)
 
@@ -516,7 +571,7 @@ class GNNLitModule(ptl.LightningModule):
     def test_step(self, batch, batch_idx):
         logits = self(batch)
         y = batch.y.to(logits.device)
-        pt = getattr(batch, "possible_targets", None)
+        pt = batch.possible_targets
         if pt is not None:
             pt = pt.to(logits.device)
 
@@ -603,7 +658,7 @@ class GNNLitModule(ptl.LightningModule):
         df = pl.DataFrame(data)
 
         if self.logger and self.logger.log_dir:
-            if getattr(self, "test_focus_class", None) is not None:
+            if self.test_focus_class is not None:
                 safe_cname = (
                     self.test_focus_class.replace("/", "_")
                     .replace(" ", "_")
@@ -662,7 +717,7 @@ class GNNLitModule(ptl.LightningModule):
                     if self.target_names is not None:
                         target_names = self.target_names
                         focus_class = (
-                            getattr(self, "test_focus_class", None)
+                            self.test_focus_class
                             if split == "test"
                             else None
                         )
@@ -803,7 +858,7 @@ class GNNLitModule(ptl.LightningModule):
                 self.fbeta_metric_name: 0.0,
             }
 
-        if getattr(self, "test_focus_class", None) is None or split != "test":
+        if self.test_focus_class is None or split != "test":
             for k, v in out.items():
                 # Prog bar true for macro avg, false for per class (handled above)
                 self.log(
@@ -1078,7 +1133,7 @@ class FinalMetricsWriter(Callback):
             "epoch": pl_module.current_epoch,
         }
 
-        if getattr(pl_module, "test_focus_class", None) is not None:
+        if pl_module.test_focus_class is not None:
             safe_cname = (
                 pl_module.test_focus_class.replace("/", "_")
                 .replace(" ", "_")
@@ -1386,10 +1441,10 @@ def _train_head_pretrain(
     print(f"[train_head_pretrain] Starting Stage 2 head pretraining")
 
     # 1. Validate data config has source_file
-    if not getattr(data_cfg, "source_file", None):
+    if not data_cfg.source_file:
         raise ValueError(
             f"head_pretrain stage requires data_cfg.source_file to be set. "
-            f"Current value: {getattr(data_cfg, 'source_file', None)}"
+            f"Current value: {data_cfg.source_file}"
         )
 
     source_file = Path(data_cfg.source_file)
@@ -1436,8 +1491,8 @@ def _train_head_pretrain(
     print(f"[train_head_pretrain] Using embedding type: {embedding_type}")
 
     # 5. Create train/val split
-    train_ratio = getattr(data_cfg, "train_split_ratio", 0.8)
-    val_ratio = getattr(data_cfg, "val_split_ratio", 0.2)
+    train_ratio = data_cfg.train_split_ratio
+    val_ratio = data_cfg.val_split_ratio
 
     total_samples = len(smiles)
     train_size = int(total_samples * train_ratio)
@@ -1464,8 +1519,8 @@ def _train_head_pretrain(
         embedding_type=embedding_type,
         embedding_cache_dir=data_cfg.cache_dir,
         fingerprint_params=data_cfg.fingerprint_params,
-        batch_size=getattr(data_cfg, "embedding_batch_size", 256),
-        device=getattr(data_cfg, "embedding_device", "cuda"),
+        batch_size=data_cfg.embedding_batch_size,
+        device=data_cfg.embedding_device,
     )
 
     val_dataset = HeadPretrainDataset(
@@ -1474,16 +1529,12 @@ def _train_head_pretrain(
         embedding_type=embedding_type,
         embedding_cache_dir=data_cfg.cache_dir,
         fingerprint_params=data_cfg.fingerprint_params,
-        batch_size=getattr(data_cfg, "embedding_batch_size", 256),
-        device=getattr(data_cfg, "embedding_device", "cuda"),
+        batch_size=data_cfg.embedding_batch_size,
+        device=data_cfg.embedding_device,
     )
 
     # 7. Create dataloaders
-    batch_size = getattr(
-        training_cfg,
-        "batch_size",
-        getattr(training_cfg, "head_pretrain_batch_size", 256),
-    )
+    batch_size = training_cfg.batch_size
 
     train_loader = DataLoader(
         train_dataset,
@@ -1610,9 +1661,7 @@ def _train_head_pretrain(
 
     # Handle resume logic
     ckpt_path = None
-    max_epochs = getattr(
-        training_cfg, "epochs", getattr(training_cfg, "head_pretrain_epochs", 50)
-    )
+    max_epochs = training_cfg.epochs
 
     if training_cfg.load_mode == "resume" and training_cfg.checkpoint_path:
         # Load weights but start fresh training
@@ -1739,7 +1788,7 @@ def train_from_configs(
     # Automatically determine if we need molecule-exclusive batches (only for Barlow Twins pretraining)
     use_exclusive_batches = (
         stage == "pretrain"
-        and getattr(training_cfg, "ssl_method", None) == "barlow_twins"
+        and training_cfg.ssl_method == "barlow_twins"
     )
     if use_exclusive_batches:
         print(
@@ -1753,8 +1802,8 @@ def train_from_configs(
         batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
         barlow_exclusive_batches=use_exclusive_batches,
-        train_annotation=getattr(training_cfg, "train_annotation", None),
-        target_classes=getattr(training_cfg, "target_classes", None),
+        train_annotation=training_cfg.train_annotation,
+        target_classes=training_cfg.target_classes,
     )
 
     dm.prepare_data()
@@ -1787,12 +1836,7 @@ def train_from_configs(
                 "Ensure that fingerprint_params is configured in your FinetuneDataConfig."
             )
 
-        fp_dim = getattr(data_cfg.fingerprint_params, "n_bits", None)
-        if fp_dim is None:
-            raise ValueError(
-                "data_cfg.fingerprint_params must expose an 'n_bits' attribute to determine fingerprint dimensions. "
-                f"Got fingerprint_params: {data_cfg.fingerprint_params}"
-            )
+        fp_dim = data_cfg.fingerprint_params.n_bits
 
         model = SpectralFingerprintRegressor(
             config=model_cfg,
@@ -1861,7 +1905,7 @@ def train_from_configs(
 
             class_names = training_cfg.target_classes
             num_classes = len(target_indices)
-        elif "all_classes" in getattr(data_cfg, "annotations_to_generate", []):
+        elif "all_classes" in data_cfg.annotations_to_generate:
             # Multi-label mode: predict all 25 classes from FLAT_CLASSES
             class_names = FLAT_CLASSES
             num_classes = len(FLAT_CLASSES)
@@ -1959,7 +2003,7 @@ def train_from_configs(
                 target_indices=target_indices,
                 flat_classes=FLAT_CLASSES,
             )
-        elif "all_classes" in getattr(data_cfg, "annotations_to_generate", []):
+        elif "all_classes" in data_cfg.annotations_to_generate:
             lit = GNNLitModule(
                 model,
                 training_cfg,
@@ -2028,7 +2072,7 @@ def train_from_configs(
 
     per_class_cbs = {}
     per_class_csv_logger = None
-    if stage == "finetune" and getattr(lit, "target_names", None) is not None:
+    if stage == "finetune" and lit.target_names is not None:
         per_class_dir = ckpt_dir / "per_class_metrics"
         per_class_dir.mkdir(parents=True, exist_ok=True)
 

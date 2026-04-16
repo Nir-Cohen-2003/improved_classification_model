@@ -76,7 +76,7 @@ def field_is_optional(f: Field) -> bool:
 
     # If there's a default_factory, attempt to call it to see if it yields None.
     if f.default is DATACLASS_MISSING:
-        default_factory = getattr(f, "default_factory", DATACLASS_MISSING)
+        default_factory = f.default_factory
         if default_factory is not DATACLASS_MISSING and callable(default_factory):
             try:
                 default_val = default_factory()

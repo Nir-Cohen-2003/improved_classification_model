@@ -436,7 +436,7 @@ class SpectralEncoder(nn.Module):
         x_raw: Tensor = batch.x  # type: ignore
         edge_index: Tensor = batch.edge_index  # type: ignore
         batch_idx: Tensor = batch.batch  # type: ignore
-        edge_attr_raw: Tensor | None = getattr(batch, "edge_attr", None)
+        edge_attr_raw: Tensor | None = batch.edge_attr
 
         # Node split
         formula = x_raw[:, : self.node_featurizer.formula_length]

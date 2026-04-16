@@ -212,7 +212,7 @@ class Stage1LitModule(L.LightningModule):
             else:
                 self.ssl_criterion = NTXentLoss(
                     temperature=training_config.temperature,
-                    positive_mode=getattr(training_config, 'positive_mode', 'both')
+                    positive_mode=training_config.positive_mode
                 )
         else:
             self.augmenter = None
@@ -223,7 +223,7 @@ class Stage1LitModule(L.LightningModule):
         # Using MSE or BCEWithLogits. If fingerprints are bits, BCEWithLogits is good.
         # If fingerprints are counts or similar, MSE.
         # RDKit fingerprints are usually bit vectors.
-        loss_type = getattr(training_config, 'fingerprint_loss_type', 'bce')
+        loss_type = training_config.fingerprint_loss_type
         if loss_type == 'tanimoto':
             self.fp_criterion = TanimotoLoss()
         elif loss_type == 'cosine':
@@ -280,7 +280,7 @@ class Stage1LitModule(L.LightningModule):
                     loss_ssl = self.ssl_criterion(proj_1, proj_2)
                 else:  # contrastive
                     # Use mol_label for SupCon if available
-                    mol_labels = getattr(batch, "mol_label", None)
+                    mol_labels = batch.mol_label
                     loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=mol_labels)
                     
                 self.log("train/loss_ssl", loss_ssl, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)

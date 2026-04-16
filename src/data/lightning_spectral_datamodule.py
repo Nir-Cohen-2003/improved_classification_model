@@ -141,12 +141,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # 1. Graph Hash
         graph_payload = {
             "spectral_library_path": str(self.spectral_library_path.resolve()),
-            "formula_length": getattr(self.data_config, "formula_length", 12),
-            "graph_type": getattr(self.data_config, "graph_type", "undirected_tree"),
-            "ion_mode": getattr(self.data_config, "ion_mode", "P"),
-            "positional_encoding_type": getattr(self.data_config, "positional_encoding_type", None),
-            "positional_encoding_dim": getattr(self.data_config, "positional_encoding_dim", None),
-            "num_edge_features": getattr(self.data_config, "num_edge_features", 7),
+            "formula_length": self.data_config.formula_length,
+            "graph_type": self.data_config.graph_type,
+            "ion_mode": self.data_config.ion_mode,
+            "positional_encoding_type": self.data_config.positional_encoding_type,
+            "positional_encoding_dim": self.data_config.positional_encoding_dim,
+            "num_edge_features": self.data_config.num_edge_features,
         }
         graph_fingerprint = hashlib.sha256(
             json.dumps(graph_payload, sort_keys=True, default=str).encode()
@@ -215,11 +215,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             "needs_full_regeneration": False,
         }
 
-        formula_length = getattr(self.data_config, "formula_length", 12)
+        formula_length = self.data_config.formula_length
 
         # Get fingerprint params for schema generation
-        fp_params = getattr(self.data_config, "fingerprint_params", None)
-        n_bits = getattr(fp_params, "n_bits", 2048) if fp_params else 2048
+        fp_params = self.data_config.fingerprint_params
+        n_bits = fp_params.n_bits
 
         schema_kwargs = {
             "formula_length": formula_length,
@@ -469,7 +469,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             with open(featurizer_meta_path, "r") as fh:
                 featurizer_meta = json.load(fh)
         else:
-            graph_type = getattr(self.data_config, "graph_type", "undirected_tree")
+            graph_type = self.data_config.graph_type
             featurizer_meta = self.compute_featurizer_meta(
                 df, self.data_config.formula_length, graph_type
             )
@@ -532,7 +532,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             "[SpectralLightningDataModule] _prepare_data_granular: Re-splitting data..."
         )
 
-        if getattr(self.data_config, "existing_split_dir", None):
+        if self.data_config.existing_split_dir:
             # Use existing splits
             existing_dir = Path(self.data_config.existing_split_dir)
             print(
@@ -563,7 +563,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 stratify_col = ann_col
                 dropped_cols = []
 
-                if getattr(self.data_config, "stratify_by_classes", False):
+                if self.data_config.stratify_by_classes:
                     if self.train_annotation != "all_classes":
                         temp_df = temp_df.with_columns(
                             pl.col("smiles")
@@ -622,11 +622,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     test_df = new_test_df
 
         # Sort training data if configured
-        if getattr(self.data_config, "sort_by_mass", False) and train_df is not None:
+        if self.data_config.sort_by_mass and train_df is not None:
             train_df = train_df.sort(["precursor_mass", "mol_label"])
 
         # Validate and save regenerated split parquets
-        formula_length = getattr(self.data_config, "formula_length", 12)
+        formula_length = self.data_config.formula_length
         print(
             "[SpectralLightningDataModule] _prepare_data_granular: Saving regenerated split parquets..."
         )
@@ -764,7 +764,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             df = df.rename({"NIST_ID": "spectrum_id", "PrecursorMZ": "precursor_mass"})
 
         if "Ion_mode" in df.columns:
-            target_mode = getattr(self.data_config, "ion_mode", "P")
+            target_mode = self.data_config.ion_mode
             print(f"[SpectralLightningDataModule] _prepare_base_graphs: Filtering for Ion_mode='{target_mode}'")
             initial_count = df.height
             df = df.filter(pl.col("Ion_mode") == target_mode)
@@ -787,8 +787,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         
         # Compute featurizer meta
         print("[SpectralLightningDataModule] _prepare_base_graphs: Computing featurizer metadata...")
-        graph_type = getattr(self.data_config, "graph_type", "undirected_tree")
-        formula_length = getattr(self.data_config, "formula_length", 12)
+        graph_type = self.data_config.graph_type
+        formula_length = self.data_config.formula_length
         featurizer_meta = self.compute_featurizer_meta(df, formula_length, graph_type)
         with open(featurizer_meta_path, "w") as fh:
             json.dump(featurizer_meta, fh)
@@ -862,7 +862,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         df.write_parquet(self.lmdb_dir / "full_dataset.parquet")
 
         print("[SpectralLightningDataModule] prepare_data: Splitting data...")
-        if getattr(self.data_config, "existing_split_dir", None):
+        if self.data_config.existing_split_dir:
             existing_dir = Path(self.data_config.existing_split_dir)
             print(f"[SpectralLightningDataModule] prepare_data: Using existing splits from {existing_dir}")
 
@@ -880,13 +880,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             val_df = get_split_from_existing("val")
             test_df = get_split_from_existing("test")
 
-        elif getattr(self.data_config, "splitting_method", "random") == "multilabel_stratified":
+        elif self.data_config.splitting_method == "multilabel_stratified":
             temp_df = df
             ann_col = annotation_column_name(self.train_annotation)
             stratify_col = ann_col
             dropped_cols = []
 
-            if getattr(self.data_config, "stratify_by_classes", False):
+            if self.data_config.stratify_by_classes:
                 if self.train_annotation != "all_classes":
                     print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Computing temporary class annotations for stratification.")
                     temp_df = temp_df.with_columns(
@@ -911,7 +911,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 test_fraction=self.test_fraction,
                 validate_fraction=self.val_fraction,
                 positive_column=stratify_col,
-                random_seed=getattr(self.data_config, "splitting_seed", 42),
+                random_seed=self.data_config.splitting_seed,
             )
 
             if dropped_cols:
@@ -925,15 +925,15 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 column=self.split_column,
                 test_fraction=self.test_fraction,
                 validate_fraction=self.val_fraction,
-                random_seed=getattr(self.data_config, "splitting_seed", 42),
-                splitting_method=getattr(self.data_config, "splitting_method", "random"),
+                random_seed=self.data_config.splitting_seed,
+                splitting_method=self.data_config.splitting_method,
             )
 
-        if getattr(self.data_config, "sort_by_mass", False) and train_df is not None:
+        if self.data_config.sort_by_mass and train_df is not None:
             print("[SpectralLightningDataModule] prepare_data: Sorting training data by precursor_mass (Mass Sorting) and mol_label")
             train_df = train_df.sort(["precursor_mass", "mol_label"])
 
-        formula_length = getattr(self.data_config, "formula_length", 12)
+        formula_length = self.data_config.formula_length
         for split_name, split_df in [("train", train_df), ("val", val_df), ("test", test_df)]:
             if split_df is not None:
                 errors = validate_dataframe(
@@ -1438,9 +1438,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Determine annotation type
         if self.train_annotation == "class":
-            # If mol_annotation is "class" but no class_name is provided, we default to amphetamine
-            # though this mode is now deprecated in favor of "all_classes" + training-time slicing.
-            class_name = getattr(self.data_config, "class_name", "amphetamine")
+            # If mol_annotation is "class", class_name must be provided in config.
+            class_name = self.data_config.target_class
             df = df.with_columns(
                 pl.col("smiles")
                 .map_batches(
@@ -1471,12 +1470,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         elif self.train_annotation == "fingerprint":
             params = self.data_config.fingerprint_params
             # Determine output shape
-            n_bits = getattr(params, "n_bits", None)
-            if n_bits is None:
-                raise ValueError(
-                    f"fingerprint_params must expose an 'n_bits' attribute when mol_annotation='fingerprint'. "
-                    f"Got fingerprint_params: {params}"
-                )
+            n_bits = params.n_bits
 
             df = df.with_columns(
                 pl.col("smiles")
@@ -1550,15 +1544,15 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             pos_class = df.filter(pl.col(ann_col).arr.get(0) == 1.0)
             
             # Apply max_mass filter on positives before calculating elemental bounds
-            per_class_max_mass = getattr(self.data_config, "per_class_max_mass", {}) or {}
-            per_class_elemental_bounds = getattr(self.data_config, "per_class_elemental_bounds", {}) or {}
-            target_class = getattr(self.data_config, "target_class", None)
-            
+            per_class_max_mass = self.data_config.per_class_max_mass or {}
+            per_class_elemental_bounds = self.data_config.per_class_elemental_bounds or {}
+            target_class = self.data_config.target_class
+
             # Try to get max_mass for the specific class if available, else 'global'
             max_mass = per_class_max_mass.get("global")
             if max_mass is None and target_class:
                 max_mass = per_class_max_mass.get(target_class)
-                
+
             if max_mass is None and "global" in per_class_elemental_bounds:
                 max_mass = per_class_elemental_bounds["global"].get("max_mass")
             if max_mass is None and target_class and target_class in per_class_elemental_bounds:
@@ -1594,8 +1588,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 "[SpectralLightningDataModule] train_annotation='all_classes': Calculating bounds per specific class."
             )
             ann_col = annotation_column_name(self.train_annotation)
-            per_class_max_mass = getattr(self.data_config, "per_class_max_mass", {}) or {}
-            per_class_elemental_bounds = getattr(self.data_config, "per_class_elemental_bounds", {}) or {}
+            per_class_max_mass = self.data_config.per_class_max_mass or {}
+            per_class_elemental_bounds = self.data_config.per_class_elemental_bounds or {}
 
             for idx, class_name in enumerate(FLAT_CLASSES):
                 pos_class = df.filter(pl.col(ann_col).arr.get(idx) == 1.0)
@@ -1641,7 +1635,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         bounds_path = self.lmdb_dir / "bounds_meta.json"
 
         # Override with manually defined bounds if any
-        if getattr(self.data_config, "per_class_elemental_bounds", None):
+        if self.data_config.per_class_elemental_bounds:
             for class_name, custom_bounds in self.data_config.per_class_elemental_bounds.items():
                 # If we are training a single class, its specific custom bounds should apply to 'global'
                 if self.train_annotation == "class" and hasattr(self.data_config, "target_class"):
@@ -1666,7 +1660,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Add per-class max_mass to bounds
         # per_class_max_mass has already been applied for filtering, but we need to ensure it's saved in the output.
-        per_class_max_mass = getattr(self.data_config, "per_class_max_mass", None)
+        per_class_max_mass = self.data_config.per_class_max_mass
         if per_class_max_mass:
             for class_name, max_mass in per_class_max_mass.items():
                 if class_name in bounds:
