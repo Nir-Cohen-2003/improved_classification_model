@@ -80,23 +80,23 @@ def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
     Filters an inference dataframe based on pre-calculated formula, DBE, and mass bounds.
     If multiple top-level bounds are given (from 'all_classes'), it keeps the union.
     """
+    if not bounds:
+        return df
+
     if "global" in bounds:
         min_formula, max_formula = bounds["global"].get("min_formula"), bounds["global"].get("max_formula")
         min_dbe, max_dbe = bounds["global"].get("min_dbe"), bounds["global"].get("max_dbe")
         max_mass = bounds["global"].get("max_mass")
         
-        if any(b is None for b in [min_formula, max_formula, min_dbe, max_dbe]):
-            print("[WARNING] Invalid global bounds provided for inference; skipping filter.")
-            return df
-            
-        initial_rows = df.height
-        cond = (
-            pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_formula, max_formula), return_dtype=pl.Boolean) &
-            pl.col("DBE").is_between(min_dbe, max_dbe)
-        )
+        cond = pl.lit(True)
+        if min_formula is not None and max_formula is not None:
+            cond = cond & pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_formula, max_formula), return_dtype=pl.Boolean)
+        if min_dbe is not None and max_dbe is not None:
+            cond = cond & pl.col("DBE").is_between(min_dbe, max_dbe)
         if max_mass is not None:
             cond = cond & (pl.col("precursor_mass") <= max_mass)
-        
+            
+        initial_rows = df.height
         filtered_df = df.filter(cond)
         print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
         return filtered_df
@@ -106,17 +106,23 @@ def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
         is_valid = None
         
         for class_name, cbounds in bounds.items():
+            if not cbounds:
+                continue
+
             min_f, max_f = cbounds.get("min_formula"), cbounds.get("max_formula")
             min_d, max_d = cbounds.get("min_dbe"), cbounds.get("max_dbe")
             max_m = cbounds.get("max_mass")
             
-            if any(b is None for b in [min_f, max_f, min_d, max_d]):
-                continue
+            if all(b is None for b in [min_f, max_f, min_d, max_d, max_m]):
+                # If there are literally no bound values in the dict, it means this class is unconstrained
+                is_valid = pl.lit(True)
+                break
                 
-            cond = (
-                pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean) &
-                pl.col("DBE").is_between(min_d, max_d)
-            )
+            cond = pl.lit(True)
+            if min_f is not None and max_f is not None:
+                cond = cond & pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean)
+            if min_d is not None and max_d is not None:
+                cond = cond & pl.col("DBE").is_between(min_d, max_d)
             if max_m is not None:
                 cond = cond & (pl.col("precursor_mass") <= max_m)
             
