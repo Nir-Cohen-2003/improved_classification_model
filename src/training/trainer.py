@@ -131,12 +131,15 @@ class AsymmetricLoss(nn.Module):
     from positive samples. It also uses a probability margin (clip) to completely
     discard negative samples with predicted probability < clip.
     """
-    def __init__(self, gamma_neg=4.0, gamma_pos=1.0, clip=0.05, eps=1e-8):
+    def __init__(self, gamma_neg=4.0, gamma_pos=1.0, clip=0.05, eps=1e-8, pos_penalty=1.0, fbeta_alpha=0.0, beta=4.0):
         super().__init__()
         self.gamma_neg = gamma_neg
         self.gamma_pos = gamma_pos
         self.clip = clip
         self.eps = eps
+        self.pos_penalty = pos_penalty
+        self.fbeta_alpha = fbeta_alpha
+        self.beta = beta
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         # Calculate probabilities
@@ -144,7 +147,7 @@ class AsymmetricLoss(nn.Module):
         xs_neg = 1.0 - xs_pos
 
         # Basic BCE computation
-        los_pos = targets * torch.log(xs_pos.clamp(min=self.eps))
+        los_pos = targets * torch.log(xs_pos.clamp(min=self.eps)) * self.pos_penalty
         los_neg = (1 - targets) * torch.log(xs_neg.clamp(min=self.eps))
         loss = los_pos + los_neg
 
@@ -162,7 +165,24 @@ class AsymmetricLoss(nn.Module):
         one_sided_w = torch.pow(1.0 - pt, one_sided_gamma)
         
         loss *= one_sided_w
-        return -loss
+        asl_loss = -loss.mean()
+
+        if self.fbeta_alpha > 0:
+            beta_sq = self.beta ** 2
+            # Compute True Positives, False Positives, False Negatives continuously
+            tp = (xs_pos * targets).sum(dim=0)
+            fp = (xs_pos * (1 - targets)).sum(dim=0)
+            fn = ((1 - xs_pos) * targets).sum(dim=0)
+            
+            # Calculate continuous F-beta
+            fbeta_score = ((1 + beta_sq) * tp) / ((1 + beta_sq) * tp + beta_sq * fn + fp + self.eps)
+            
+            # Loss is 1 - F-beta (macro averaged across classes)
+            soft_fbeta_loss = 1.0 - fbeta_score.mean()
+            
+            return asl_loss + (self.fbeta_alpha * soft_fbeta_loss)
+
+        return asl_loss
 
 
 class GNNLitModule(ptl.LightningModule):
@@ -342,10 +362,13 @@ class GNNLitModule(ptl.LightningModule):
                         gamma_neg=cfg.asl_gamma_neg,
                         gamma_pos=cfg.asl_gamma_pos,
                         clip=cfg.asl_clip,
+                        pos_penalty=cfg.asl_false_negative_penalty_factor,
+                        fbeta_alpha=cfg.fbeta_loss_alpha,
+                        beta=cfg.fbeta_beta
                     )
                     self._using_focal_loss = False
                     print(
-                        f"[GNNLitModule] Using AsymmetricLoss (gamma_neg={cfg.asl_gamma_neg}, gamma_pos={cfg.asl_gamma_pos}, clip={cfg.asl_clip})"
+                        f"[GNNLitModule] Using AsymmetricLoss (gamma_neg={cfg.asl_gamma_neg}, gamma_pos={cfg.asl_gamma_pos}, clip={cfg.asl_clip}, pos_penalty={cfg.asl_false_negative_penalty_factor}, fbeta_alpha={cfg.fbeta_loss_alpha}, beta={cfg.fbeta_beta})"
                     )
                 else:
                     weight = self.class_weight if self.class_weight is not None else None
