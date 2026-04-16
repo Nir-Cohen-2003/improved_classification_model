@@ -2052,7 +2052,11 @@ def train_from_configs(
         )
 
     # --- Create logger first to lock in version so we can derive checkpoint dir early ---
-    logger = CSVLogger(save_dir="logs", name=f"gnn_{stage}")
+    import os
+    save_dir = os.environ.get("CUSTOM_LOG_DIR", "logs")
+    log_name = os.environ.get("CUSTOM_LOG_NAME", f"gnn_{stage}")
+    log_version = os.environ.get("CUSTOM_LOG_VERSION", None)
+    logger = CSVLogger(save_dir=save_dir, name=log_name, version=log_version)
     # CHANGED: place checkpoints directly in logger.log_dir (next to metrics.csv)
     ckpt_dir = Path(logger.log_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
