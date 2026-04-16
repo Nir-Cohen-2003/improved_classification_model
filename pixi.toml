@@ -119,3 +119,5 @@ pyyaml = ">=6.0"
 
 mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}
+altair = ">=6.0.0,<7"
+marimo = ">=0.23.1,<0.24"

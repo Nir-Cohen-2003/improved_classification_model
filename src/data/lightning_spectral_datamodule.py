@@ -17,6 +17,10 @@ import torch
 from torch_geometric.data import Batch, Dataset
 from torch_geometric.loader import DataLoader as PyGDataLoader
 
+from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
+from parallel_rdkit.fingerprint import FingerprintParams
+
+
 from .batch_utils import MoleculeExclusiveSampler
 from .data_preprocessing import apply_bounds_filter, prepare_spectral_library
 from .dataset_splitting import (
@@ -54,7 +58,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self,
         spectral_library_path: str | Path,
         pubchem_path: str | Path | None,
-        data_config,
+        data_config: EncoderPretrainDataConfig | FinetuneDataConfig,
         test_fraction: float = 0.1,
         val_fraction: float = 0.1,
         batch_size: int = 32,
@@ -218,8 +222,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         formula_length = self.data_config.formula_length
 
         # Get fingerprint params for schema generation
-        fp_params = self.data_config.fingerprint_params
-        n_bits = fp_params.n_bits
+        fp_params: FingerprintParams | None = getattr(self.data_config, "fingerprint_params", None)
+        n_bits = fp_params.fpSize if fp_params is not None else None
 
         schema_kwargs = {
             "formula_length": formula_length,

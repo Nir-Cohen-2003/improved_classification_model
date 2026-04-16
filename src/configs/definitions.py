@@ -61,21 +61,6 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
             f"error={exc}"
         ) from exc
 
-    # Ensure compatibility with code expecting n_bits or fingerprint_type attributes
-    if not hasattr(inst, "n_bits") and hasattr(inst, "fpSize"):
-        try:
-            object.__setattr__(inst, "n_bits", inst.fpSize)
-        except Exception as e:
-            logger.warning(f"Failed to set n_bits attribute on FingerprintParams: {e}")
-
-    if not hasattr(inst, "fingerprint_type") and hasattr(inst, "fp_type"):
-        try:
-            object.__setattr__(inst, "fingerprint_type", inst.fp_type)
-        except Exception as e:
-            logger.warning(
-                f"Failed to set fingerprint_type attribute on FingerprintParams: {e}"
-            )
-
     return inst
 
 

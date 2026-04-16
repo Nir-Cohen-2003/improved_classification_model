@@ -88,7 +88,7 @@ training_config:
   # Asymmetric Loss
   use_asl: true
   asl_gamma_neg: 4.0
-  asl_gamma_pos: 1.0
+  asl_gamma_pos: 0.0
   asl_clip: 0.05
 
   # Checkpoint loading (from_scratch = train entire model from scratch)

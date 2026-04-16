@@ -179,6 +179,7 @@ class GNNLitModule(ptl.LightningModule):
         self.model = model
         self.training_config = training_config
         self.flat_classes = flat_classes
+        self.test_focus_class = None
 
         if target_indices is not None:
             self.register_buffer(
