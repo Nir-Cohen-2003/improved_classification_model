@@ -69,6 +69,10 @@ args = [
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --checkpoint-path {{ checkpoint_path }} --load-mode resume"
 env = { MKL_THREADING_LAYER = "GNU" }
 
+[tasks.explore-finetune-losses]
+cmd = "python scripts/explore_finetune_losses.py"
+env = { MKL_THREADING_LAYER = "GNU" }
+
 [tasks.tune-finetune]
 cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --tuning-config configs/finetune/tuning.yaml"
 env = { MKL_THREADING_LAYER = "GNU" }
