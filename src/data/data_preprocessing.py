@@ -77,67 +77,35 @@ def prepare_chromatogram(chromatogram:pl.DataFrame) -> pl.DataFrame:
 
 def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
     """
-    Filters an inference dataframe based on pre-calculated formula, DBE, and mass bounds.
-    If multiple top-level bounds are given (from 'all_classes'), it keeps the union.
+    Adds boolean columns per class indicating if the spectrum passed the class's bounds.
+    Does NOT filter out rows.
     """
     if not bounds:
         return df
 
-    if "global" in bounds:
-        min_formula, max_formula = bounds["global"].get("min_formula"), bounds["global"].get("max_formula")
-        min_dbe, max_dbe = bounds["global"].get("min_dbe"), bounds["global"].get("max_dbe")
-        max_mass = bounds["global"].get("max_mass")
+    # If global is present, we just treat it as a class named 'global' for the sake of logic
+    # though usually we have actual class names
+    
+    for class_name, cbounds in bounds.items():
+        if not cbounds:
+            df = df.with_columns(pl.lit(True).alias(f"pass_bounds_{class_name}"))
+            continue
+
+        min_f, max_f = cbounds.get("min_formula"), cbounds.get("max_formula")
+        min_d, max_d = cbounds.get("min_dbe"), cbounds.get("max_dbe")
+        max_m = cbounds.get("max_mass")
         
         cond = pl.lit(True)
-        if min_formula is not None and max_formula is not None:
-            cond = cond & pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_formula, max_formula), return_dtype=pl.Boolean)
-        if min_dbe is not None and max_dbe is not None:
-            cond = cond & pl.col("DBE").is_between(min_dbe, max_dbe)
-        if max_mass is not None:
-            cond = cond & (pl.col("precursor_mass") <= max_mass)
+        if min_f is not None and max_f is not None:
+            cond = cond & pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean)
+        if min_d is not None and max_d is not None:
+            cond = cond & pl.col("DBE").is_between(min_d, max_d)
+        if max_m is not None:
+            cond = cond & (pl.col("precursor_mass") <= max_m)
             
-        initial_rows = df.height
-        filtered_df = df.filter(cond)
-        print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
-        return filtered_df
-        
-    else:
-        initial_rows = df.height
-        is_valid = None
-        
-        for class_name, cbounds in bounds.items():
-            if not cbounds:
-                continue
+        df = df.with_columns(cond.alias(f"pass_bounds_{class_name}"))
 
-            min_f, max_f = cbounds.get("min_formula"), cbounds.get("max_formula")
-            min_d, max_d = cbounds.get("min_dbe"), cbounds.get("max_dbe")
-            max_m = cbounds.get("max_mass")
-            
-            if all(b is None for b in [min_f, max_f, min_d, max_d, max_m]):
-                # If there are literally no bound values in the dict, it means this class is unconstrained
-                is_valid = pl.lit(True)
-                break
-                
-            cond = pl.lit(True)
-            if min_f is not None and max_f is not None:
-                cond = cond & pl.col("Formula_array").map_batches(lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean)
-            if min_d is not None and max_d is not None:
-                cond = cond & pl.col("DBE").is_between(min_d, max_d)
-            if max_m is not None:
-                cond = cond & (pl.col("precursor_mass") <= max_m)
-            
-            if is_valid is None:
-                is_valid = cond
-            else:
-                is_valid = is_valid | cond
-                
-        if is_valid is None:
-            print("[WARNING] No valid bounds found; skipping filter.")
-            return df
-            
-        filtered_df = df.filter(is_valid)
-        print(f"[apply_bounds_filter] Filtered inference data from {initial_rows} to {filtered_df.height} rows.")
-        return filtered_df
+    return df
 
 
 def is_in_bounds(formula_arrays, min_arr, max_arr):

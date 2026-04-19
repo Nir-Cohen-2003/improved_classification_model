@@ -2066,6 +2066,11 @@ def train_from_configs(
     if not target_bounds_path.exists():
         with open(target_bounds_path, "w") as fh:
             json.dump(dm.bounds, fh, indent=2)
+            
+    target_featurizer_meta_path = ckpt_dir / "featurizer_meta.json"
+    if not target_featurizer_meta_path.exists():
+        with open(target_featurizer_meta_path, "w") as fh:
+            json.dump(dm.featurizer_meta, fh, indent=2)
 
     configs_path = ckpt_dir / "configs_used.json"
     cfg_payload = {

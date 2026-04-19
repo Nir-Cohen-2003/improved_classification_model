@@ -73,6 +73,10 @@ env = { MKL_THREADING_LAYER = "GNU" }
 cmd = "python scripts/explore_finetune_losses.py"
 env = { MKL_THREADING_LAYER = "GNU" }
 
+[tasks.view-exploration-results]
+cmd = "marimo run notebooks/exploration_results.py"
+env = { MKL_THREADING_LAYER = "GNU" }
+
 [tasks.tune-finetune]
 cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --tuning-config configs/finetune/tuning.yaml"
 env = { MKL_THREADING_LAYER = "GNU" }
@@ -89,8 +93,9 @@ args = [
   # { "arg" = "version", "default" = "7" },
   { "arg" = "input_path", "default" = "/home/analytit_admin/Data/raw_data/iibr_data/methamphetamine_in_plasma/250120_04amph.txt" },
   { "arg" = "output_path", "default" = "inference_results" },
+  { "arg" = "classes", "default" = "all" },
 ]
-cmd = "python -m src.inference.main --checkpoint-dir logs/{{checkpoint}} --input {{ input_path }} --output {{ output_path }}"
+cmd = "python -m src.inference.main --checkpoint-dir logs/{{checkpoint}} --input {{ input_path }} --output {{ output_path }} --classes {{classes}}"
 env = { MKL_THREADING_LAYER = "GNU" }
 
 [dependencies]
