@@ -23,10 +23,10 @@ BCE_THRESHOLDS = []  # [0.3, 0.5, 0.7]
 BCE_PENALTIES = []  # [1.0, 1.5, 2.0]
 
 # ASL Parameters
-ASL_GAMMA_POS = [0.0, 1.0]
-ASL_GAMMA_NEG = [4.0, 6.0]
-ASL_FN_PENALTIES = [1.0, 2.0]
-ASL_FBETA_ALPHAS = [0.0, 0.5]
+ASL_GAMMA_POS = [0.0]
+ASL_GAMMA_NEG = [6.0, 8.0, 10.0]
+ASL_FN_PENALTIES = [1.0, 2.0, 3.0]
+ASL_FBETA_ALPHAS = [0.0]
 
 # =============================================================================
 # Setup Directories and Runs
@@ -108,7 +108,6 @@ def main():
         with open(temp_config_path, "w") as f:
             yaml.dump(config, f)
 
-
         # Build command
         cmd = [
             "python",
@@ -126,20 +125,18 @@ def main():
             "from_scratch",
         ]
 
-# Run subprocess
+        # Run subprocess
         env = os.environ.copy()
         env["MKL_THREADING_LAYER"] = "GNU"
         env["CUSTOM_LOG_DIR"] = "logs"
         env["CUSTOM_LOG_NAME"] = f"{STUDY_NAME}_{date_str}"
         env["CUSTOM_LOG_VERSION"] = name
-        
+
         try:
             subprocess.run(cmd, env=env, check=True)
         except subprocess.CalledProcessError as e:
             print(f"[!] Run {name} failed with exit code {e.returncode}")
             continue
-
-
 
     # Cleanup temporary config
     if os.path.exists(temp_config_path):

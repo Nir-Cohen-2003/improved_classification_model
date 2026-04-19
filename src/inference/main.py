@@ -1,8 +1,8 @@
 import argparse
 import json
 import re
-from pathlib import Path
 from dataclasses import fields
+from pathlib import Path
 from typing import ChainMap, Optional
 
 import numpy as np
@@ -49,31 +49,42 @@ def _filter_kwargs(cls, kwargs):
     valid_keys = {f.name for f in fields(cls)}
     return {k: v for k, v in kwargs.items() if k in valid_keys}
 
+
 def _load_configs(ckpt_dir: Path):
     cfg_path = ckpt_dir / "configs_used.json"
     with open(cfg_path, "r") as fh:
         payload = json.load(fh)
-        
+
     data_kwargs = payload.get("data_config", {})
     data_cfg = FinetuneDataConfig(**_filter_kwargs(FinetuneDataConfig, data_kwargs))
-    
+
     # Handle backwards compatibility for num_classes
     model_kwargs = payload.get("model_config", {})
     if "num_classes" in model_kwargs:
         model_kwargs.pop("num_classes")
-        
-    if "encoder_architecture" in model_kwargs and isinstance(model_kwargs["encoder_architecture"], dict):
-        model_kwargs["encoder_architecture"] = GNNArchitectureConfig(**_filter_kwargs(GNNArchitectureConfig, model_kwargs["encoder_architecture"]))
+
+    if "encoder_architecture" in model_kwargs and isinstance(
+        model_kwargs["encoder_architecture"], dict
+    ):
+        model_kwargs["encoder_architecture"] = GNNArchitectureConfig(
+            **_filter_kwargs(
+                GNNArchitectureConfig, model_kwargs["encoder_architecture"]
+            )
+        )
     if "head" in model_kwargs and isinstance(model_kwargs["head"], dict):
-        model_kwargs["head"] = MLPHeadConfig(**_filter_kwargs(MLPHeadConfig, model_kwargs["head"]))
-        
+        model_kwargs["head"] = MLPHeadConfig(
+            **_filter_kwargs(MLPHeadConfig, model_kwargs["head"])
+        )
+
     model_cfg = FinetuneModelConfig(**_filter_kwargs(FinetuneModelConfig, model_kwargs))
-    
+
     training_kwargs = payload.get("training_config", {})
-    training_cfg = FinetuneTrainingConfig(**_filter_kwargs(FinetuneTrainingConfig, training_kwargs))
+    training_cfg = FinetuneTrainingConfig(
+        **_filter_kwargs(FinetuneTrainingConfig, training_kwargs)
+    )
     # ensure consistency (training pipeline mutated these)
     # Handle both old and new config structures
-    if hasattr(model_cfg, 'encoder_architecture'):
+    if hasattr(model_cfg, "encoder_architecture"):
         model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
         model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
     else:
@@ -113,9 +124,15 @@ def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
     if "state_dict" not in raw:
         raise RuntimeError(f"Checkpoint {ckpt_path} missing 'state_dict'.")
     state_dict = raw["state_dict"]
-    model_state = {k.removeprefix("model."): v for k, v in state_dict.items() if k.startswith("model.")}
+    model_state = {
+        k.removeprefix("model."): v
+        for k, v in state_dict.items()
+        if k.startswith("model.")
+    }
     if not model_state:
-        raise RuntimeError("No model.* keys found in checkpoint; cannot load model weights.")
+        raise RuntimeError(
+            "No model.* keys found in checkpoint; cannot load model weights."
+        )
     return model_state
 
 
@@ -132,7 +149,9 @@ def run_inference(
     if not checkpoint_dir.is_dir():
         raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
 
-    data_cfg, model_cfg, training_cfg, target_names, num_classes = _load_configs(checkpoint_dir)
+    data_cfg, model_cfg, training_cfg, target_names, num_classes = _load_configs(
+        checkpoint_dir
+    )
     bounds = _load_bounds(checkpoint_dir)
 
     ckpt_path = _find_checkpoint_file(checkpoint_dir, checkpoint_name)
@@ -217,24 +236,28 @@ def run_inference(
 
     with open(featurizer_meta_path, "r") as fh:
         meta = json.load(fh)
-        
+
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
 
     if not norm_vec or max_dbe is None:
-        raise ValueError(f"featurizer_meta.json in {checkpoint_dir} is malformed or missing keys.")
+        raise ValueError(
+            f"featurizer_meta.json in {checkpoint_dir} is malformed or missing keys."
+        )
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
 
-    print(f"[inference] Instantiating SimpleGNNClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val})")
+    print(
+        f"[inference] Instantiating SimpleGNNClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val})"
+    )
     model = SimpleGNNClassifier(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         num_classes=num_classes,
     )
-    
+
     print(f"[inference] Loading trained weights from {ckpt_path.name}")
     model_state = _load_model_state_from_checkpoint(ckpt_path)
     model.load_state_dict(model_state, strict=True)
@@ -260,7 +283,9 @@ def run_inference(
     spectrum_ids = []
     all_probs = []
     num_batches = len(loader)
-    print(f"[inference] Starting prediction loop ({len(graphs)} graphs over {num_batches} batches)")
+    print(
+        f"[inference] Starting prediction loop ({len(graphs)} graphs over {num_batches} batches)"
+    )
     with torch.no_grad():
         for i, batch in enumerate(loader):
             if (i + 1) % max(1, num_batches // 10) == 0 or (i + 1) == num_batches:
@@ -270,13 +295,16 @@ def run_inference(
             if logits.shape[1] == 1:
                 # Binary classification logic (sigmoid)
                 probs = torch.sigmoid(logits).cpu().numpy()
-            elif training_cfg.target_classes is not None or "all_classes" in data_cfg.annotations_to_generate:
+            elif (
+                training_cfg.target_classes is not None
+                or "all_classes" in data_cfg.annotations_to_generate
+            ):
                 # Multi-label logic (sigmoid)
                 probs = torch.sigmoid(logits).cpu().numpy()
             else:
                 # Legacy multi-class logic (softmax)
                 probs = torch.softmax(logits, dim=1).cpu().numpy()
-            
+
             spectrum_ids.extend(batch.spectrum_id.cpu().numpy())
             all_probs.append(probs)
 
@@ -296,7 +324,7 @@ def run_inference(
 
     results = pl.DataFrame(res_cols)
     results = results.join(other=chromatogram, on="spectrum_id", how="left")
-    
+
     # Overwrite scores with -1 for classes that failed bounds
     for cname in target_names:
         if focus_class and cname != focus_class:
@@ -319,21 +347,21 @@ def run_inference(
         # We want to join it with the scores
         score_cols = [c for c in results.columns if c.startswith("score_")]
         heuristic_results = heuristic_results.join(
-            results.select(["spectrum_id"] + score_cols), 
-            on="spectrum_id", 
-            how="left"
+            results.select(["spectrum_id"] + score_cols), on="spectrum_id", how="left"
         )
         # Final cleanup: if a class lacks fragmentation rules, it shouldn't be here?
-        # The prompt said: "for those with, apply and put it into the new file. 
+        # The prompt said: "for those with, apply and put it into the new file.
         # if a class lacks fragmentation rules, don't have a column for it in the file with fragmentation rules."
         # This implies we might want to drop score columns for classes without rules in heuristic file.
         for cname in active_targets:
             col_name = f"score_{cname}"
-            if cname not in FRAGMENTATION_RULES and col_name in heuristic_results.columns:
+            if (
+                cname not in FRAGMENTATION_RULES
+                and col_name in heuristic_results.columns
+            ):
                 heuristic_results = heuristic_results.drop(col_name)
 
     return results, heuristic_results, chromatogram_all, chromatogram_filtered
-
 
 
 def _parse_args():
@@ -372,25 +400,31 @@ def _parse_args():
 def _get_safe_cname(cname: str) -> str:
     return cname.replace("/", "_").replace(" ", "_").replace(":", "_")
 
+
 if __name__ == "__main__":
     args = _parse_args()
     from pathlib import Path
+
     import polars as pl
-    
+
     ckpt_dir = Path(args.checkpoint_dir)
-    
+
     if "all" in args.classes and len(args.classes) == 1:
         print("[inference] Running global optimal model.")
-        results, heuristic_results, chromatogram_all, chromatogram_filtered = run_inference(
-            chromatogram_path=args.input,
-            checkpoint_dir=args.checkpoint_dir,
-            batch_size=args.batch_size,
-            checkpoint_name=args.checkpoint_name,
+        results, heuristic_results, chromatogram_all, chromatogram_filtered = (
+            run_inference(
+                chromatogram_path=args.input,
+                checkpoint_dir=args.checkpoint_dir,
+                batch_size=args.batch_size,
+                checkpoint_name=args.checkpoint_name,
+            )
         )
     else:
         # Load configs to get all target names
-        data_cfg, model_cfg, training_cfg, target_names, num_classes = _load_configs(ckpt_dir)
-        
+        data_cfg, model_cfg, training_cfg, target_names, num_classes = _load_configs(
+            ckpt_dir
+        )
+
         per_class_dir = ckpt_dir / "per_class_metrics"
         available_models = {}
         if per_class_dir.exists():
@@ -401,25 +435,31 @@ if __name__ == "__main__":
                 for cname in target_names:
                     if _get_safe_cname(cname) == safe_cname:
                         available_models[cname] = p.name
-        
+
         if "all_optimized" in args.classes:
             classes_to_run = list(available_models.keys())
             if not classes_to_run:
-                print("[inference] Error: 'all_optimized' requested but no per-class models found in per_class_metrics/.")
+                print(
+                    "[inference] Error: 'all_optimized' requested but no per-class models found in per_class_metrics/."
+                )
                 exit(1)
-            print(f"[inference] Running all {len(classes_to_run)} optimized per-class models.")
+            print(
+                f"[inference] Running all {len(classes_to_run)} optimized per-class models."
+            )
         else:
             classes_to_run = args.classes
-            
+
         results_list = []
         heuristic_list = []
         chromatogram_all, chromatogram_filtered = None, None
-        
+
         for cname in classes_to_run:
             if cname not in available_models:
-                print(f"[inference] Error: No per-class model found for '{cname}'. Available: {list(available_models.keys())}")
+                print(
+                    f"[inference] Error: No per-class model found for '{cname}'. Available: {list(available_models.keys())}"
+                )
                 continue
-                
+
             ckpt_name = f"per_class_metrics/{available_models[cname]}"
             print(f"\n--- Inferring class: {cname} ---")
             res, heur, chrom_all, chrom_filt = run_inference(
@@ -428,20 +468,20 @@ if __name__ == "__main__":
                 batch_size=args.batch_size,
                 checkpoint_name=ckpt_name,
             )
-            
+
             # keep chroms from the first run
             if chromatogram_all is None:
                 chromatogram_all = chrom_all
                 chromatogram_filtered = chrom_filt
-                
+
             results_list.append(res)
             if not heur.is_empty():
                 heuristic_list.append(heur)
-                
+
         if not results_list:
             print("[inference] No inference results generated.")
             exit(1)
-            
+
         # Merge results
         results = results_list[0]
         for r in results_list[1:]:
@@ -449,8 +489,10 @@ if __name__ == "__main__":
             # Note: r might have score_X columns, only keep spectrum_id and score_X
             score_cols = [c for c in r.columns if c.startswith("score_")]
             if score_cols:
-                results = results.join(r.select(["spectrum_id"] + score_cols), on="spectrum_id", how="left")
-                
+                results = results.join(
+                    r.select(["spectrum_id"] + score_cols), on="spectrum_id", how="left"
+                )
+
         if heuristic_list:
             # Similar for heuristics, though they might have original columns too
             heuristic_results = heuristic_list[0]
@@ -459,7 +501,11 @@ if __name__ == "__main__":
                 score_cols = [c for c in h.columns if c.startswith("score_")]
                 # Also drop overlapping score columns if any? Should not happen since models are per-class
                 if score_cols:
-                    heuristic_results = heuristic_results.join(h.select(["spectrum_id"] + score_cols), on="spectrum_id", how="left")
+                    heuristic_results = heuristic_results.join(
+                        h.select(["spectrum_id"] + score_cols),
+                        on="spectrum_id",
+                        how="left",
+                    )
         else:
             heuristic_results = pl.DataFrame()
 
@@ -468,21 +514,29 @@ if __name__ == "__main__":
     print(f"  -> Writing main predictions: {args.output}.parquet/xlsx")
     results.write_parquet(args.output + ".parquet")
     results.write_excel(args.output + ".xlsx")
-    
+
     if heuristic_results is not None and not heuristic_results.is_empty():
-        print(f"  -> Writing heuristic predictions: {args.output}_heuristic.parquet/xlsx")
+        print(
+            f"  -> Writing heuristic predictions: {args.output}_heuristic.parquet/xlsx"
+        )
         heuristic_results.write_parquet(args.output + "_heuristic.parquet")
         heuristic_results.write_excel(args.output + "_heuristic.xlsx")
     else:
-        print("  -> No spectra passed fragmentation rules for the active classes (heuristic files skipped).")
+        print(
+            "  -> No spectra passed fragmentation rules for the active classes (heuristic files skipped)."
+        )
 
     if chromatogram_all is not None:
-        print(f"  -> Writing full chromatogram trace: {args.output}_all_peaks.parquet/xlsx")
+        print(
+            f"  -> Writing full chromatogram trace: {args.output}_all_peaks.parquet/xlsx"
+        )
         chromatogram_all.write_parquet(args.output + "_all_peaks.parquet")
         chromatogram_all.write_excel(args.output + "_all_peaks.xlsx")
     if chromatogram_filtered is not None:
-        print(f"  -> Writing bounds-filtered chromatogram trace: {args.output}_filtered_peaks.parquet/xlsx")
+        print(
+            f"  -> Writing bounds-filtered chromatogram trace: {args.output}_filtered_peaks.parquet/xlsx"
+        )
         chromatogram_filtered.write_parquet(args.output + "_filtered_peaks.parquet")
         chromatogram_filtered.write_excel(args.output + "_filtered_peaks.xlsx")
-        
-    print("[inference] ✨ Task completely finished.")
+
+    print("[inference] Task completely finished.")
