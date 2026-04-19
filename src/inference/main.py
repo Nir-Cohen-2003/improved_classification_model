@@ -227,6 +227,7 @@ def run_inference(
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
 
+    print(f"[inference] Instantiating SimpleGNNClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val})")
     model = SimpleGNNClassifier(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
@@ -234,7 +235,7 @@ def run_inference(
         num_classes=num_classes,
     )
     
-    # Load model weights
+    print(f"[inference] Loading trained weights from {ckpt_path.name}")
     model_state = _load_model_state_from_checkpoint(ckpt_path)
     model.load_state_dict(model_state, strict=True)
     model.to(device)
@@ -258,8 +259,12 @@ def run_inference(
 
     spectrum_ids = []
     all_probs = []
+    num_batches = len(loader)
+    print(f"[inference] Starting prediction loop ({len(graphs)} graphs over {num_batches} batches)")
     with torch.no_grad():
-        for batch in loader:
+        for i, batch in enumerate(loader):
+            if (i + 1) % max(1, num_batches // 10) == 0 or (i + 1) == num_batches:
+                print(f"[inference]   Processed batch {i + 1}/{num_batches}...")
             batch = batch.to(device)
             logits = model(batch)
             if logits.shape[1] == 1:
@@ -458,19 +463,26 @@ if __name__ == "__main__":
         else:
             heuristic_results = pl.DataFrame()
 
+    print(f"\n[inference] Successfully completed inference. Writing results to disk...")
     # args.output is without file suffix
+    print(f"  -> Writing main predictions: {args.output}.parquet/xlsx")
     results.write_parquet(args.output + ".parquet")
     results.write_excel(args.output + ".xlsx")
     
     if heuristic_results is not None and not heuristic_results.is_empty():
+        print(f"  -> Writing heuristic predictions: {args.output}_heuristic.parquet/xlsx")
         heuristic_results.write_parquet(args.output + "_heuristic.parquet")
         heuristic_results.write_excel(args.output + "_heuristic.xlsx")
     else:
-        print("[inference] No spectra passed fragmentation rules for the active classes.")
+        print("  -> No spectra passed fragmentation rules for the active classes (heuristic files skipped).")
 
     if chromatogram_all is not None:
+        print(f"  -> Writing full chromatogram trace: {args.output}_all_peaks.parquet/xlsx")
         chromatogram_all.write_parquet(args.output + "_all_peaks.parquet")
         chromatogram_all.write_excel(args.output + "_all_peaks.xlsx")
     if chromatogram_filtered is not None:
+        print(f"  -> Writing bounds-filtered chromatogram trace: {args.output}_filtered_peaks.parquet/xlsx")
         chromatogram_filtered.write_parquet(args.output + "_filtered_peaks.parquet")
         chromatogram_filtered.write_excel(args.output + "_filtered_peaks.xlsx")
+        
+    print("[inference] ✨ Task completely finished.")

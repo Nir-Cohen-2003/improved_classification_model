@@ -88,14 +88,7 @@ env = { MKL_THREADING_LAYER = "GNU" }
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
-args = [
-  { "arg" = "checkpoint", "default" = "gnn_finetune/version_20" },
-  # { "arg" = "version", "default" = "7" },
-  { "arg" = "input_path", "default" = "/home/analytit_admin/Data/raw_data/iibr_data/methamphetamine_in_plasma/250120_04amph.txt" },
-  { "arg" = "output_path", "default" = "inference_results" },
-  { "arg" = "classes", "default" = "all" },
-]
-cmd = "python -m src.inference.main --checkpoint-dir logs/{{checkpoint}} --input {{ input_path }} --output {{ output_path }} --classes {{classes}}"
+cmd = "python -m src.inference.main --input /home/analytit_admin/Data/raw_data/iibr_data/methamphetamine_in_plasma/250120_04amph.txt --output inference_results"
 env = { MKL_THREADING_LAYER = "GNU" }
 
 [dependencies]
