@@ -17,7 +17,7 @@ test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py", env
 # file = "python "
 data = { cmd = "python -m src.data.main", env = { MKL_THREADING_LAYER = "GNU" } }
 train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json", env = { MKL_THREADING_LAYER = "GNU" } }
-
+ensemble_test = "python scripts/evaluate_ensemble.py"
 # =============================================================================
 # Stage 1: Pretrain Encoder (was train-stage1)
 # =============================================================================
@@ -90,6 +90,8 @@ env = { MKL_THREADING_LAYER = "GNU" }
 [tasks.infer]
 cmd = "python -m src.inference.main --input /home/analytit_admin/Data/raw_data/iibr_data/methamphetamine_in_plasma/250120_04amph.txt --output inference_results"
 env = { MKL_THREADING_LAYER = "GNU" }
+
+
 
 [dependencies]
 python = "3.12.*"
