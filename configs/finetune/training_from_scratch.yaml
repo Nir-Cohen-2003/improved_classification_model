@@ -90,7 +90,6 @@ training_config:
   asl_gamma_neg: 4.0
   asl_gamma_pos: 0.0
   asl_clip: 0.05
-  # asl_false_negative_penalty_factor: 1.0  # Raw multiplier on positive ASL loss (ignores class imbalance)
   # fbeta_loss_alpha: 0.0                   # Weight of the continuous Soft F-Beta loss (0 = disabled)
 
   # Checkpoint loading (from_scratch = train entire model from scratch)

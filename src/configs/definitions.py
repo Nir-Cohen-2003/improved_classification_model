@@ -417,7 +417,6 @@ class PretrainHeadTrainingConfig:
     asl_gamma_neg: float = 4.0
     asl_gamma_pos: float = 0.0  # lower gamma_poss means stringer recall emphasis.
     asl_clip: float = 0.05
-    asl_false_negative_penalty_factor: float = 1.0
     fbeta_loss_alpha: float = 0.0
 
     # Early stopping
@@ -585,7 +584,6 @@ class FinetuneTrainingConfig:
     asl_gamma_neg: float = 4.0
     asl_gamma_pos: float = 0.0
     asl_clip: float = 0.05
-    asl_false_negative_penalty_factor: float = 1.0
     fbeta_loss_alpha: float = 0.0
 
     # Checkpoint loading

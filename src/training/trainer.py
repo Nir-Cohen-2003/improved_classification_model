@@ -358,17 +358,23 @@ class GNNLitModule(ptl.LightningModule):
             if self.is_multilabel:
                 cfg = self.training_config
                 if cfg.use_asl:
+                    pos_penalty = cfg.false_negative_penalty_factor
+                    if isinstance(pos_penalty, dict):
+                        raise ValueError(
+                            f"ASymmetricLoss does not support per-class false_negative_penalty_factor. "
+                            f"Got dict with keys {list(pos_penalty.keys())}. Use a float instead."
+                        )
                     self.loss_fn = AsymmetricLoss(
                         gamma_neg=cfg.asl_gamma_neg,
                         gamma_pos=cfg.asl_gamma_pos,
                         clip=cfg.asl_clip,
-                        pos_penalty=cfg.asl_false_negative_penalty_factor,
+                        pos_penalty=pos_penalty,
                         fbeta_alpha=cfg.fbeta_loss_alpha,
                         beta=cfg.fbeta_beta
                     )
                     self._using_focal_loss = False
                     print(
-                        f"[GNNLitModule] Using AsymmetricLoss (gamma_neg={cfg.asl_gamma_neg}, gamma_pos={cfg.asl_gamma_pos}, clip={cfg.asl_clip}, pos_penalty={cfg.asl_false_negative_penalty_factor}, fbeta_alpha={cfg.fbeta_loss_alpha}, beta={cfg.fbeta_beta})"
+                        f"[GNNLitModule] Using AsymmetricLoss (gamma_neg={cfg.asl_gamma_neg}, gamma_pos={cfg.asl_gamma_pos}, clip={cfg.asl_clip}, pos_penalty={pos_penalty}, fbeta_alpha={cfg.fbeta_loss_alpha}, beta={cfg.fbeta_beta})"
                     )
                 else:
                     weight = self.class_weight if self.class_weight is not None else None

@@ -17,7 +17,7 @@ def _():
 def _():
     # Set this to your exploration directory
     # Example: "logs/loss_exploration_2026_04_16"
-    EXPLORATION_DIR = "logs/loss_exploration_2026_04_16"
+    EXPLORATION_DIR = "logs/loss_exploration_2026_04_20"
     return (EXPLORATION_DIR,)
 
 
@@ -61,12 +61,12 @@ def _(Path, json, pl):
                 loss_type = "ASL"
                 gamma_pos = training_config.get("asl_gamma_pos", None)
                 gamma_neg = training_config.get("asl_gamma_neg", None)
-                fn_penalty = training_config.get("asl_false_negative_penalty_factor", None)
             else:
                 loss_type = "BCE"
                 gamma_pos = None
                 gamma_neg = None
-                fn_penalty = training_config.get("false_negative_penalty_factor", None)
+
+            fn_penalty = training_config.get("false_negative_penalty_factor", None)
 
             # Build result row
             row = {
@@ -199,10 +199,24 @@ def _():
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    it seems that gamma_pos=1 is not better, and sometimes slightly worse than gamma_pos=0.
-    gamma_neg and negative have similar effects, maybe simply keep the negative penalty at and just vary gamma_pos. still, it did show beneficial effect to increase the negative penalty from 1 to 2 with gamma_pos=6, but need to consider gamma_pos=8 etc.
-    alpha>0 seems detrimental, we can keep it at 0.
+    based on 2026_04_16:
+    It seems that gamma_pos=1 is not better, and sometimes slightly worse than gamma_pos=0.
+    gamma_neg and negative have similar effects, maybe simply keep the negative penalty at and just vary gamma_pos. still, it did show a beneficial effect to increase the negative penalty from 1 to 2 with gamma_pos=6, but we need to consider gamma_pos=8 etc.
+    alpha>0 seems detrimental; we can keep it at 0.
+    based on 2026_04_20:
+    using gamma_neg of 10 and 15 was worse for f4 than 6, so 4-6 is a good range, probably, maybe 8 as maximum.
+    Increasing the false negative penalty improved f4 without hurting f1 too much, and thus is probably better as a knob than the gamma_neg.
+    gamma_pox of 2 did little compared to 0- it hurt f1 a bit, improved f4 a bit, leave it at 0.
+    conclusions:
+    - gamma_pos: 0
+    - gamma_neg: 4-6
+    - false_negative_penalty_factor: a good control knob, between 1 and 5
     """)
+    return
+
+
+@app.cell
+def _():
     return
 
 

@@ -16,16 +16,16 @@ STUDY_NAME = "loss_exploration"
 EPOCHS = 60
 
 # Learning Rates (applied to both BCE and ASL)
-LEARNING_RATES = [5e-4]  # [1e-3, 3e-4]
+LEARNING_RATES = [5e-4]
 
 # BCE Parameters
 BCE_THRESHOLDS = []  # [0.3, 0.5, 0.7]
 BCE_PENALTIES = []  # [1.0, 1.5, 2.0]
 
 # ASL Parameters
-ASL_GAMMA_POS = [0.0]
-ASL_GAMMA_NEG = [6.0, 8.0, 10.0]
-ASL_FN_PENALTIES = [1.0, 2.0, 3.0]
+ASL_GAMMA_POS = [0.0, 2.0]
+ASL_GAMMA_NEG = [6.0, 10.0, 15.0]
+ASL_FN_PENALTIES = [1.0, 3.0, 5.0]
 ASL_FBETA_ALPHAS = [0.0]
 
 # =============================================================================
@@ -68,7 +68,7 @@ def main():
             "use_focal_loss": False,
             "asl_gamma_pos": g_pos,
             "asl_gamma_neg": g_neg,
-            "asl_false_negative_penalty_factor": fn_pen,
+            "false_negative_penalty_factor": fn_pen,
             "fbeta_loss_alpha": alpha,
             "positive_threshold": 0.5,  # standard threshold for ASL metrics
             "epochs": EPOCHS,
