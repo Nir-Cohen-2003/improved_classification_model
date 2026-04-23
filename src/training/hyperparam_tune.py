@@ -55,10 +55,14 @@ def build_objective(
 ):
 
     def objective(trial: optuna.Trial):
-        # Determine if we're loading from checkpoint (encoder-only or strict mode)
-        loading_from_checkpoint = checkpoint_path is not None and load_mode in (
-            "encoder_only",
-            "strict",
+        # Determine if we're loading from checkpoint (any mode that loads weights)
+        if checkpoint_path is not None and load_mode is None:
+            raise ValueError(
+                f"checkpoint_path was provided ({checkpoint_path}) but load_mode is None. "
+                f"Please specify a load_mode (e.g., 'encoder_only', 'strict', 'resume')."
+            )
+        loading_from_checkpoint = (
+            checkpoint_path is not None and load_mode != "from_scratch"
         )
 
         # Sample hyperparameters
@@ -68,6 +72,12 @@ def build_objective(
         )
         optimizer = trial.suggest_categorical(
             "optimizer", list(tuning_cfg.optimizer_choices)
+        )
+        momentum = trial.suggest_float(
+            "momentum", tuning_cfg.momentum_min, tuning_cfg.momentum_max
+        )
+        weight_decay = trial.suggest_float(
+            "weight_decay", tuning_cfg.weight_decay_min, tuning_cfg.weight_decay_max
         )
         batch_size = trial.suggest_categorical(
             "batch_size", list(tuning_cfg.batch_size_choices)
@@ -86,6 +96,12 @@ def build_objective(
         # Get encoder architecture config
         encoder_arch = base_model_cfg.encoder_architecture
 
+        # Helper: only sample categorical if explicit choices are provided
+        def _tune_cat(trial, name, choices, base_value):
+            if choices:
+                return trial.suggest_categorical(name, list(choices))
+            return base_value
+
         if loading_from_checkpoint:
             # When loading from checkpoint, encoder architecture is FIXED
             # Use base model config values - do not tune these
@@ -103,51 +119,121 @@ def build_objective(
             pooling_transformer_dim_feedforward = (
                 encoder_arch.pooling_transformer_dim_feedforward
             )
+            pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
+            pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
+            gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
+            tgt_gate = encoder_arch.tgt_gate
+            tgt_bias = encoder_arch.tgt_bias
+            tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
         else:
-            # When training from scratch, encoder architecture IS tunable
-            hidden_dim = trial.suggest_categorical(
-                "hidden_dim", list(tuning_cfg.hidden_dim_choices)
+            # When training from scratch, encoder architecture IS tunable,
+            # but ONLY for parameters that have explicit choices in tuning_cfg.
+            hidden_dim = _tune_cat(
+                trial, "hidden_dim", tuning_cfg.hidden_dim_choices, encoder_arch.hidden_dim
             )
             depth = trial.suggest_int(
                 "depth", tuning_cfg.depth_min, tuning_cfg.depth_max
             )
-            conv_type = trial.suggest_categorical(
-                "conv_type", list(tuning_cfg.conv_type_choices)
+            conv_type = _tune_cat(
+                trial, "conv_type", tuning_cfg.conv_type_choices, encoder_arch.conv_type
             )
-            pooling = trial.suggest_categorical(
-                "pooling", list(tuning_cfg.pooling_choices)
+            pooling = _tune_cat(
+                trial, "pooling", tuning_cfg.pooling_choices, encoder_arch.pooling
             )
-            node_featurizer_type = trial.suggest_categorical(
-                "node_featurizer_type", list(tuning_cfg.node_featurizer_type_choices)
+            node_featurizer_type = _tune_cat(
+                trial,
+                "node_featurizer_type",
+                tuning_cfg.node_featurizer_type_choices,
+                encoder_arch.node_featurizer_type,
             )
-            edge_featurizer_type = trial.suggest_categorical(
-                "edge_featurizer_type", list(tuning_cfg.edge_featurizer_type_choices)
+            edge_featurizer_type = _tune_cat(
+                trial,
+                "edge_featurizer_type",
+                tuning_cfg.edge_featurizer_type_choices,
+                encoder_arch.edge_featurizer_type,
             )
 
-            # Sample gnn_heads ONLY if Transformer is among conv_type choices
-            # and validate it's only given when conv_type is Transformer
-            if conv_type == "Transformer":
+            # gnn_heads is required by Transformer, GTConv, and TGTConv
+            head_using_convs = {"Transformer", "GTConv", "TGTConv"}
+            if conv_type in head_using_convs and tuning_cfg.gnn_heads_choices:
                 gnn_heads = trial.suggest_categorical(
                     "gnn_heads", list(tuning_cfg.gnn_heads_choices)
                 )
             else:
                 gnn_heads = encoder_arch.gnn_heads
 
-            # Sample pooling transformer parameters
-            if pooling == "Transformer":
+            # Pooling transformer params: Transformer, GTPool, and TGTPool all use heads
+            transformer_poolings = {"Transformer", "GTPool", "TGTPool"}
+            if pooling in transformer_poolings and tuning_cfg.pooling_transformer_heads_choices:
                 pooling_transformer_heads = trial.suggest_categorical(
                     "pooling_transformer_heads",
                     list(tuning_cfg.pooling_transformer_heads_choices),
                 )
+            else:
+                pooling_transformer_heads = encoder_arch.pooling_transformer_heads
+
+            if pooling == "Transformer" and tuning_cfg.pooling_transformer_dim_feedforward_choices:
                 pooling_transformer_dim_feedforward = trial.suggest_categorical(
                     "pooling_transformer_dim_feedforward",
                     list(tuning_cfg.pooling_transformer_dim_feedforward_choices),
                 )
             else:
-                pooling_transformer_heads = encoder_arch.pooling_transformer_heads
                 pooling_transformer_dim_feedforward = (
                     encoder_arch.pooling_transformer_dim_feedforward
                 )
+
+            # GTPool / TGTPool shared params
+            if pooling in ("GTPool", "TGTPool"):
+                if tuning_cfg.pooling_gt_ffn_expansion_choices:
+                    pooling_gt_ffn_expansion = trial.suggest_categorical(
+                        "pooling_gt_ffn_expansion",
+                        list(tuning_cfg.pooling_gt_ffn_expansion_choices),
+                    )
+                else:
+                    pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
+
+                if tuning_cfg.pooling_gt_concat_heads_choices:
+                    pooling_gt_concat_heads = trial.suggest_categorical(
+                        "pooling_gt_concat_heads",
+                        list(tuning_cfg.pooling_gt_concat_heads_choices),
+                    )
+                else:
+                    pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
+
+                if pooling == "GTPool" and tuning_cfg.gt_pooling_aggregators_choices:
+                    gt_pooling_aggregators = trial.suggest_categorical(
+                        "gt_pooling_aggregators",
+                        list(tuning_cfg.gt_pooling_aggregators_choices),
+                    )
+                else:
+                    gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
+            else:
+                pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
+                pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
+                gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
+
+            # TGT-specific params (used by TGTConv conv and TGTPool pooling)
+            tgt_using = conv_type == "TGTConv" or pooling == "TGTPool"
+            if tgt_using and tuning_cfg.tgt_gate_choices:
+                tgt_gate = trial.suggest_categorical(
+                    "tgt_gate", list(tuning_cfg.tgt_gate_choices)
+                )
+            else:
+                tgt_gate = encoder_arch.tgt_gate
+
+            if tgt_using and tuning_cfg.tgt_bias_choices:
+                tgt_bias = trial.suggest_categorical(
+                    "tgt_bias", list(tuning_cfg.tgt_bias_choices)
+                )
+            else:
+                tgt_bias = encoder_arch.tgt_bias
+
+            if tgt_using and tuning_cfg.tgt_pair_hidden_dim_choices:
+                tgt_pair_hidden_dim = trial.suggest_categorical(
+                    "tgt_pair_hidden_dim", list(tuning_cfg.tgt_pair_hidden_dim_choices)
+                )
+            else:
+                tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
 
         # Clone configs
         from copy import deepcopy
@@ -166,9 +252,15 @@ def build_objective(
             gnn_heads=gnn_heads,
             pooling_transformer_heads=pooling_transformer_heads,
             pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward,
+            pooling_gt_ffn_expansion=pooling_gt_ffn_expansion,
+            pooling_gt_concat_heads=pooling_gt_concat_heads,
+            gt_pooling_aggregators=gt_pooling_aggregators,
+            tgt_gate=tgt_gate,
+            tgt_bias=tgt_bias,
+            tgt_pair_hidden_dim=tgt_pair_hidden_dim,
         )
 
-        # Copy other architecture params from base config
+        # Copy remaining architecture params from base config
         base_arch = encoder_arch
         encoder_arch_cfg.formula_length = data_cfg.formula_length
         encoder_arch_cfg.graph_type = data_cfg.graph_type
@@ -178,19 +270,8 @@ def build_objective(
         encoder_arch_cfg.gt_gate = base_arch.gt_gate
         encoder_arch_cfg.gt_qkv_bias = base_arch.gt_qkv_bias
         encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
-        encoder_arch_cfg.gt_pooling_aggregators = base_arch.gt_pooling_aggregators
-        encoder_arch_cfg.tgt_gate = base_arch.tgt_gate
-        encoder_arch_cfg.tgt_bias = base_arch.tgt_bias
         encoder_arch_cfg.tgt_qkv_bias = base_arch.tgt_qkv_bias
-        encoder_arch_cfg.tgt_pair_hidden_dim = getattr(
-            base_arch, "tgt_pair_hidden_dim", 64
-        )
-        encoder_arch_cfg.pooling_gt_ffn_expansion = getattr(
-            base_arch, "pooling_gt_ffn_expansion", 4
-        )
-        encoder_arch_cfg.pooling_gt_concat_heads = getattr(
-            base_arch, "pooling_gt_concat_heads", False
-        )
+        encoder_arch_cfg.pooling_transformer_dropout = base_arch.pooling_transformer_dropout
 
         # Create model config with nested encoder architecture
         model_cfg = FinetuneModelConfig(
@@ -198,23 +279,28 @@ def build_objective(
         )
 
         # Validate load_mode is one of the allowed values
-        if load_mode is not None and load_mode not in (
+        allowed_load_modes = (
             "from_scratch",
             "resume",
             "encoder_only",
             "strict",
-        ):
+            "finetuned_encoder",
+            "finetuned_full",
+            "encoder_and_head",
+            "head_only",
+        )
+        if load_mode is not None and load_mode not in allowed_load_modes:
             raise ValueError(
-                f"Invalid load_mode: {load_mode}. Must be one of: from_scratch, resume, encoder_only, strict"
+                f"Invalid load_mode: {load_mode}. Must be one of: {allowed_load_modes}"
             )
-        validated_load_mode: Literal[
-            "from_scratch", "resume", "encoder_only", "strict"
-        ] = load_mode if load_mode else "from_scratch"
+        validated_load_mode = load_mode if load_mode else "from_scratch"
 
         training_cfg = FinetuneTrainingConfig(
             epochs=tuning_cfg.epochs_per_trial,
             lr=lr,
             optimizer=optimizer,
+            momentum=momentum,
+            weight_decay=weight_decay,
             scheduler=None,
             false_negative_penalty_factor=false_neg_penalty,
             positive_threshold=positive_threshold,
@@ -333,15 +419,12 @@ def build_objective(
         trainer.fit(lit, datamodule=dm)
 
         # Ensure validation was run and get ALL validation metrics
-        try:
-            val_results = trainer.validate(lit, datamodule=dm, verbose=False)
-            val_metrics_raw = (
-                val_results[0]
-                if isinstance(val_results, (list, tuple)) and len(val_results) > 0
-                else {}
-            )
-        except Exception:
-            val_metrics_raw = {}
+        val_results = trainer.validate(lit, datamodule=dm, verbose=False)
+        val_metrics_raw = (
+            val_results[0]
+            if isinstance(val_results, (list, tuple)) and len(val_results) > 0
+            else {}
+        )
 
         # Extract all validation metrics from both val_results and callback_metrics
         val_metrics: Dict[str, float] = {}
@@ -358,7 +441,12 @@ def build_objective(
                 )
 
         # Get the objective value (fbeta) for optuna
-        fbeta_value = val_metrics.get(val_fbeta_key, float("-inf"))
+        if val_fbeta_key not in val_metrics:
+            raise RuntimeError(
+                f"Objective metric '{val_fbeta_key}' not found in validation metrics. "
+                f"Available metrics: {sorted(val_metrics.keys())}"
+            )
+        fbeta_value = val_metrics[val_fbeta_key]
 
         # Save trial config and results thread-safely
         trial_params = {
@@ -382,6 +470,12 @@ def build_objective(
                     "gnn_heads": gnn_heads,
                     "pooling_transformer_heads": pooling_transformer_heads,
                     "pooling_transformer_dim_feedforward": pooling_transformer_dim_feedforward,
+                    "pooling_gt_ffn_expansion": pooling_gt_ffn_expansion,
+                    "pooling_gt_concat_heads": pooling_gt_concat_heads,
+                    "gt_pooling_aggregators": gt_pooling_aggregators,
+                    "tgt_gate": tgt_gate,
+                    "tgt_bias": tgt_bias,
+                    "tgt_pair_hidden_dim": tgt_pair_hidden_dim,
                 }
             )
 
@@ -433,38 +527,63 @@ def run_test_evaluation(
     best_trial = study.best_trial
     best_params = best_trial.params
 
-    # Determine if we were loading from checkpoint during tuning
-    loading_from_checkpoint = checkpoint_path is not None
-
     # Reconstruct best configs
     data_cfg = FinetuneDataConfig(**base_data_cfg.__dict__)
+
+    # Helper: use tuned value if present, otherwise fall back to base explicitly
+    def _best_or_base(name, base_value):
+        return best_params[name] if name in best_params else base_value
 
     # Model config - use base or tuned values
     # Build encoder architecture config with tuned parameters
     base_arch = base_model_cfg.encoder_architecture
     encoder_arch_cfg = GNNArchitectureConfig(
-        conv_type=best_params.get("conv_type", base_arch.conv_type),
-        node_featurizer_type=best_params.get(
+        conv_type=_best_or_base("conv_type", base_arch.conv_type),
+        node_featurizer_type=_best_or_base(
             "node_featurizer_type", base_arch.node_featurizer_type
         ),
-        edge_featurizer_type=best_params.get(
+        edge_featurizer_type=_best_or_base(
             "edge_featurizer_type", base_arch.edge_featurizer_type
         ),
-        hidden_dim=best_params.get("hidden_dim", base_arch.hidden_dim),
-        depth=best_params.get("depth", base_arch.depth),
-        pooling=best_params.get("pooling", base_arch.pooling),
+        hidden_dim=_best_or_base("hidden_dim", base_arch.hidden_dim),
+        depth=_best_or_base("depth", base_arch.depth),
+        pooling=_best_or_base("pooling", base_arch.pooling),
         formula_length=data_cfg.formula_length,
         graph_type=data_cfg.graph_type,
-        dropout=best_params.get("dropout", base_arch.dropout),
-        gnn_heads=best_params.get("gnn_heads", base_arch.gnn_heads),
-        pooling_transformer_heads=best_params.get(
+        dropout=_best_or_base("dropout", base_arch.dropout),
+        gnn_heads=_best_or_base("gnn_heads", base_arch.gnn_heads),
+        pooling_transformer_heads=_best_or_base(
             "pooling_transformer_heads", base_arch.pooling_transformer_heads
         ),
-        pooling_transformer_dim_feedforward=best_params.get(
+        pooling_transformer_dim_feedforward=_best_or_base(
             "pooling_transformer_dim_feedforward",
             base_arch.pooling_transformer_dim_feedforward,
         ),
+        pooling_gt_ffn_expansion=_best_or_base(
+            "pooling_gt_ffn_expansion", base_arch.pooling_gt_ffn_expansion
+        ),
+        pooling_gt_concat_heads=_best_or_base(
+            "pooling_gt_concat_heads", base_arch.pooling_gt_concat_heads
+        ),
+        gt_pooling_aggregators=_best_or_base(
+            "gt_pooling_aggregators", base_arch.gt_pooling_aggregators
+        ),
+        tgt_gate=_best_or_base("tgt_gate", base_arch.tgt_gate),
+        tgt_bias=_best_or_base("tgt_bias", base_arch.tgt_bias),
+        tgt_pair_hidden_dim=_best_or_base(
+            "tgt_pair_hidden_dim", base_arch.tgt_pair_hidden_dim
+        ),
     )
+
+    # Copy remaining architecture params from base config
+    encoder_arch_cfg.gnn_dropout = base_arch.gnn_dropout
+    encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
+    encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
+    encoder_arch_cfg.gt_gate = base_arch.gt_gate
+    encoder_arch_cfg.gt_qkv_bias = base_arch.gt_qkv_bias
+    encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
+    encoder_arch_cfg.tgt_qkv_bias = base_arch.tgt_qkv_bias
+    encoder_arch_cfg.pooling_transformer_dropout = base_arch.pooling_transformer_dropout
 
     model_cfg = FinetuneModelConfig(
         encoder_architecture=encoder_arch_cfg,
@@ -472,16 +591,18 @@ def run_test_evaluation(
 
     training_cfg = FinetuneTrainingConfig(
         epochs=base_training_cfg.epochs,  # Use full epochs for test, not tuning epochs
-        lr=best_params.get("lr", base_training_cfg.lr),
-        optimizer=best_params.get("optimizer", base_training_cfg.optimizer),
+        lr=_best_or_base("lr", base_training_cfg.lr),
+        optimizer=_best_or_base("optimizer", base_training_cfg.optimizer),
+        momentum=_best_or_base("momentum", base_training_cfg.momentum),
+        weight_decay=_best_or_base("weight_decay", base_training_cfg.weight_decay),
         scheduler=None,
-        false_negative_penalty_factor=best_params.get(
+        false_negative_penalty_factor=_best_or_base(
             "false_negative_penalty_factor",
             base_training_cfg.false_negative_penalty_factor,
         ),
         positive_threshold=base_training_cfg.positive_threshold,
         early_stop_patience=base_training_cfg.early_stop_patience,
-        batch_size=best_params.get("batch_size", base_training_cfg.batch_size),
+        batch_size=_best_or_base("batch_size", base_training_cfg.batch_size),
         fbeta_beta=base_training_cfg.fbeta_beta,
         freeze_encoder=False,  # Don't freeze for evaluation
         target_classes=base_training_cfg.target_classes,
@@ -534,23 +655,31 @@ def run_test_evaluation(
     )
 
     # Load checkpoint
-    try:
-        checkpoint = torch.load(str(checkpoint_path), map_location="cpu")
-        state_dict = checkpoint.get("state_dict", checkpoint)
+    checkpoint = torch.load(
+        str(checkpoint_path), map_location="cpu", weights_only=False
+    )
+    if not isinstance(checkpoint, dict):
+        raise TypeError(
+            f"Expected checkpoint to be a dict, got {type(checkpoint).__name__}. "
+            f"checkpoint_path={checkpoint_path}"
+        )
+    state_dict = checkpoint.get("state_dict")
+    if state_dict is None:
+        raise ValueError(
+            f"Checkpoint does not contain 'state_dict'. "
+            f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
+        )
 
-        # Remove 'model.' prefix if present
-        new_state_dict = {}
-        for k, v in state_dict.items():
-            if k.startswith("model."):
-                new_state_dict[k.replace("model.", "")] = v
-            else:
-                new_state_dict[k] = v
+    # Remove 'model.' prefix if present
+    new_state_dict = {}
+    for k, v in state_dict.items():
+        if k.startswith("model."):
+            new_state_dict[k.replace("model.", "")] = v
+        else:
+            new_state_dict[k] = v
 
-        model.load_state_dict(new_state_dict, strict=True)
-        print(f"[Tuning] Loaded best model checkpoint from {checkpoint_path}")
-    except Exception as e:
-        print(f"[Tuning] Error loading checkpoint: {e}")
-        return
+    model.load_state_dict(new_state_dict, strict=True)
+    print(f"[Tuning] Loaded best model checkpoint from {checkpoint_path}")
 
     # Create lightning module
     lit = GNNLitModule(

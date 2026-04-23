@@ -763,12 +763,12 @@ class HeadPretrainLitModule(ptl.LightningModule):
         optimizer_name = cfg.optimizer
         
         if optimizer_name.lower() == "adam":
-            opt = torch.optim.Adam(self.parameters(), lr=lr)
+            opt = torch.optim.Adam(self.parameters(), lr=lr, weight_decay=cfg.weight_decay)
         elif optimizer_name.lower() == "sgd":
-            opt = torch.optim.SGD(self.parameters(), lr=lr, momentum=0.9)
+            opt = torch.optim.SGD(self.parameters(), lr=lr, momentum=cfg.momentum, weight_decay=cfg.weight_decay)
         elif optimizer_name.lower() == "adamw":
-            opt = torch.optim.AdamW(self.parameters(), lr=lr)
+            opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=cfg.weight_decay)
         else:
-            opt = torch.optim.Adam(self.parameters(), lr=lr)
+            opt = torch.optim.Adam(self.parameters(), lr=lr, weight_decay=cfg.weight_decay)
         
         return opt

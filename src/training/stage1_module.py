@@ -232,11 +232,25 @@ class Stage1LitModule(L.LightningModule):
             self.fp_criterion = nn.BCEWithLogitsLoss() 
 
     def configure_optimizers(self):
-        optimizer_cls = getattr(torch.optim, self.training_config.optimizer.capitalize())
-        optimizer = optimizer_cls(self.parameters(), lr=self.training_config.lr)
+        cfg = self.training_config
+        opt_name = cfg.optimizer.lower()
+        lr = cfg.lr
+        wd = cfg.weight_decay
+
+        if opt_name == "adam":
+            optimizer = torch.optim.Adam(self.parameters(), lr=lr, weight_decay=wd)
+        elif opt_name == "adamw":
+            optimizer = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=wd)
+        elif opt_name == "sgd":
+            optimizer = torch.optim.SGD(self.parameters(), lr=lr, momentum=cfg.momentum, weight_decay=wd)
+        else:
+            raise ValueError(
+                f"Unsupported optimizer '{cfg.optimizer}' in Stage 1 training config. "
+                f"Supported optimizers: adam, adamw, sgd."
+            )
         
-        if self.training_config.scheduler:
-             scheduler_cls = getattr(torch.optim.lr_scheduler, self.training_config.scheduler)
+        if cfg.scheduler:
+             scheduler_cls = getattr(torch.optim.lr_scheduler, cfg.scheduler)
              scheduler = scheduler_cls(optimizer) # Add args if needed
              return [optimizer], [scheduler]
              

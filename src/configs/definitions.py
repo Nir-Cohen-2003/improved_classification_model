@@ -236,6 +236,8 @@ class PretrainEncoderTrainingConfig:
     epochs: int = 100
     lr: float = 1e-3
     optimizer: str = "adam"
+    momentum: float = 0.9
+    weight_decay: float = 0.0
     scheduler: Optional[str] = None
     batch_size: int = 64
 
@@ -398,6 +400,8 @@ class PretrainHeadTrainingConfig:
     lr: float = 1e-3  # Maps to head_pretrain_lr
     batch_size: int = 256  # Maps to head_pretrain_batch_size
     optimizer: str = "adam"  # Maps to head_pretrain_optimizer
+    momentum: float = 0.9
+    weight_decay: float = 0.0
 
     # NEW: Target classes for multi-label (from Stage 3)
     target_classes: Optional[List[str]] = None
@@ -553,6 +557,8 @@ class FinetuneTrainingConfig:
     epochs: int = 100
     lr: float = 1e-3
     optimizer: str = "adam"
+    momentum: float = 0.9
+    weight_decay: float = 0.0
     scheduler: Optional[str] = None
     batch_size: int = 256
 
@@ -624,19 +630,23 @@ class TuningConfig:
     storage: Optional[str] = None
     n_jobs: int = 1
     seed: Optional[int] = 42
-    epochs_per_trial: int = 30
+    epochs_per_trial: int = 100
 
     # Search spaces
     lr_min: float = 1e-5
     lr_max: float = 1e-2
-    hidden_dim_choices: List[int] = field(default_factory=lambda: [64, 128, 256])
+    hidden_dim_choices: List[int] = field(default_factory=list)
     depth_min: int = 2
     depth_max: int = 5
     dropout_min: float = 0.0
     dropout_max: float = 0.3
     optimizer_choices: List[str] = field(default_factory=lambda: ["adam", "sgd"])
-    conv_type_choices: List[str] = field(default_factory=lambda: ["GCN", "GAT", "GIN"])
-    pooling_choices: List[str] = field(default_factory=lambda: ["TopK", "SAG"])
+    momentum_min: float = 0.0
+    momentum_max: float = 0.99
+    weight_decay_min: float = 0.0
+    weight_decay_max: float = 0.1
+    conv_type_choices: List[str] = field(default_factory=list)
+    pooling_choices: List[str] = field(default_factory=list)
     batch_size_choices: List[int] = field(default_factory=lambda: [256])
     false_neg_penalty_min: float = 0.5
     false_neg_penalty_max: float = 5.0
@@ -644,27 +654,21 @@ class TuningConfig:
     # TGT specific choices
     tgt_gate_choices: List[bool] = field(default_factory=lambda: [True, False])
     tgt_bias_choices: List[bool] = field(default_factory=lambda: [True, False])
-    tgt_pair_hidden_dim_choices: List[int] = field(default_factory=lambda: [32, 64])
+    tgt_pair_hidden_dim_choices: List[int] = field(default_factory=list)
 
     # Node / edge featurizer choices
-    node_featurizer_type_choices: List[str] = field(default_factory=lambda: ["pos-cos"])
-    edge_featurizer_type_choices: List[str] = field(default_factory=lambda: ["none"])
+    node_featurizer_type_choices: List[str] = field(default_factory=list)
+    edge_featurizer_type_choices: List[str] = field(default_factory=list)
 
     # GNN/Transformer shared tuning
-    gnn_heads_choices: List[int] = field(default_factory=lambda: [4, 8, 16])
-    pooling_transformer_heads_choices: List[int] = field(default_factory=lambda: [4, 8])
-    pooling_transformer_dim_feedforward_choices: List[int] = field(
-        default_factory=lambda: [32, 64]
-    )
-    pooling_gt_ffn_expansion_choices: List[int] = field(
-        default_factory=lambda: [2, 4, 8]
-    )
+    gnn_heads_choices: List[int] = field(default_factory=list)
+    pooling_transformer_heads_choices: List[int] = field(default_factory=list)
+    pooling_transformer_dim_feedforward_choices: List[int] = field(default_factory=list)
+    pooling_gt_ffn_expansion_choices: List[int] = field(default_factory=list)
     pooling_gt_concat_heads_choices: List[bool] = field(
         default_factory=lambda: [True, False]
     )
-    gt_pooling_aggregators_choices: List[List[str]] = field(
-        default_factory=lambda: [["sum"], ["sum", "mean", "max"]]
-    )
+    gt_pooling_aggregators_choices: List[List[str]] = field(default_factory=list)
 
     # Legacy field retained for backward compatibility
     featurizer_type_choices: List[str] = field(default_factory=list)

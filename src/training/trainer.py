@@ -909,11 +909,11 @@ class GNNLitModule(ptl.LightningModule):
     def configure_optimizers(self):
         cfg = self.training_config
         if cfg.optimizer.lower() == "adam":
-            opt = torch.optim.Adam(self.parameters(), lr=cfg.lr)
+            opt = torch.optim.Adam(self.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
         elif cfg.optimizer.lower() == "sgd":
-            opt = torch.optim.SGD(self.parameters(), lr=cfg.lr, momentum=0.9)
+            opt = torch.optim.SGD(self.parameters(), lr=cfg.lr, momentum=cfg.momentum, weight_decay=cfg.weight_decay)
         else:
-            opt = torch.optim.Adam(self.parameters(), lr=cfg.lr)
+            opt = torch.optim.Adam(self.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
         return opt
 
 

@@ -88,7 +88,7 @@ env = { MKL_THREADING_LAYER = "GNU" }
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
-cmd = "python -m src.inference.main --input /home/analytit_admin/Data/raw_data/iibr_data/methamphetamine_in_plasma/250120_04amph.txt --output inference_results"
+cmd = "python -m src.inference.main --output inference_results"
 env = { MKL_THREADING_LAYER = "GNU" }
 
 
