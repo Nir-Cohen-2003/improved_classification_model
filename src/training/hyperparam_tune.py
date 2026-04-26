@@ -125,6 +125,7 @@ def build_objective(
             transformer_gate = encoder_arch.transformer_gate
             transformer_qkv_bias = encoder_arch.transformer_qkv_bias
             tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
+            rgt_iterations = encoder_arch.rgt_iterations
         else:
             # When training from scratch, encoder architecture IS tunable,
             # but ONLY for parameters that have explicit choices in tuning_cfg.
@@ -153,8 +154,8 @@ def build_objective(
                 encoder_arch.edge_featurizer_type,
             )
 
-            # gnn_heads is required by Transformer, GTConv, and TGTConv
-            head_using_convs = {"Transformer", "GTConv", "TGTConv"}
+            # gnn_heads is required by Transformer, GTConv, TGTConv, and RGTConv
+            head_using_convs = {"Transformer", "GTConv", "TGTConv", "RGTConv"}
             if conv_type in head_using_convs and tuning_cfg.gnn_heads_choices:
                 gnn_heads = trial.suggest_categorical(
                     "gnn_heads", list(tuning_cfg.gnn_heads_choices)
@@ -212,8 +213,8 @@ def build_objective(
                 pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
                 gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
 
-            # Transformer-like gate / qkv_bias (used by GTConv, TGTConv, GTPool, TGTPool)
-            transformer_using = conv_type in ("GTConv", "TGTConv") or pooling in ("GTPool", "TGTPool")
+            # Transformer-like gate / qkv_bias (used by GTConv, TGTConv, RGTConv, GTPool, TGTPool)
+            transformer_using = conv_type in ("GTConv", "TGTConv", "RGTConv") or pooling in ("GTPool", "TGTPool")
             if transformer_using and tuning_cfg.transformer_gate_choices:
                 transformer_gate = trial.suggest_categorical(
                     "transformer_gate", list(tuning_cfg.transformer_gate_choices)
@@ -236,6 +237,15 @@ def build_objective(
                 )
             else:
                 tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
+
+            # RGTConv-specific iterations
+            rgt_using = conv_type == "RGTConv"
+            if rgt_using and tuning_cfg.rgt_iterations_choices:
+                rgt_iterations = trial.suggest_categorical(
+                    "rgt_iterations", list(tuning_cfg.rgt_iterations_choices)
+                )
+            else:
+                rgt_iterations = encoder_arch.rgt_iterations
 
         # Clone configs
         from copy import deepcopy
@@ -260,6 +270,7 @@ def build_objective(
             transformer_gate=transformer_gate,
             transformer_qkv_bias=transformer_qkv_bias,
             tgt_pair_hidden_dim=tgt_pair_hidden_dim,
+            rgt_iterations=rgt_iterations,
         )
 
         # Copy remaining architecture params from base config
@@ -476,6 +487,7 @@ def build_objective(
                     "transformer_gate": transformer_gate,
                     "transformer_qkv_bias": transformer_qkv_bias,
                     "tgt_pair_hidden_dim": tgt_pair_hidden_dim,
+                    "rgt_iterations": rgt_iterations,
                 }
             )
 
@@ -512,7 +524,7 @@ def validate_architecture_config(arch: GNNArchitectureConfig) -> None:
     In tuning mode, Optuna catches this and marks the trial as failed.
     In training mode, this same validation is enforced inside the model layers.
     """
-    head_convs = {"GAT", "Transformer", "GTConv", "TGTConv"}
+    head_convs = {"GAT", "Transformer", "GTConv", "TGTConv", "RGTConv"}
 
     # Head-based convolutions require hidden_dim to be divisible by gnn_heads when concat=False
     if arch.conv_type in head_convs and not arch.gnn_concat_heads:
@@ -614,6 +626,9 @@ def run_test_evaluation(
         ),
         tgt_pair_hidden_dim=_best_or_base(
             "tgt_pair_hidden_dim", base_arch.tgt_pair_hidden_dim
+        ),
+        rgt_iterations=_best_or_base(
+            "rgt_iterations", base_arch.rgt_iterations
         ),
     )
 

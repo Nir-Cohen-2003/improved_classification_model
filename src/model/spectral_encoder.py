@@ -10,6 +10,7 @@ from torch_geometric.data import Batch, Data
 from ..configs import FinetuneModelConfig, PretrainEncoderConfig
 from .featurizers import MAX_DBE_VAL, NORM_VEC_FORMULA_ELEMENTS, get_graph_featurizer
 from .GTConv import GTConv
+from .RGTConv import RGTConv
 from .TGTConv import TGTConv
 
 
@@ -341,6 +342,27 @@ class SpectralEncoder(nn.Module):
                     if arch.gnn_concat_heads
                     else arch.hidden_dim
                 )
+            elif arch.conv_type == "RGTConv":
+                convs.append(
+                    RGTConv(
+                        in_channels=current_in_dim,
+                        out_channels=arch.hidden_dim,
+                        edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
+                        heads=arch.gnn_heads,
+                        gate=arch.transformer_gate,
+                        qkv_bias=arch.transformer_qkv_bias,
+                        dropout=arch.dropout,
+                        ffn_expansion=arch.gnn_ffn_expansion,
+                        aggregators=arch.gt_aggregators,
+                        concat=arch.gnn_concat_heads,
+                        num_iterations=arch.rgt_iterations,
+                    )
+                )
+                out_dim = (
+                    arch.hidden_dim * arch.gnn_heads
+                    if arch.gnn_concat_heads
+                    else arch.hidden_dim
+                )
             else:
                 raise ValueError(f"Unknown conv_type: {arch.conv_type}")
 
@@ -484,6 +506,12 @@ class SpectralEncoder(nn.Module):
                     x = res
             elif isinstance(conv, TGTConv):
                 res = conv(x, edge_index, edge_attr=edge_attr, batch=batch_idx)
+                if isinstance(res, tuple):
+                    x, edge_attr = res
+                else:
+                    x = res
+            elif isinstance(conv, RGTConv):
+                res = conv(x, edge_index, edge_attr=edge_attr)
                 if isinstance(res, tuple):
                     x, edge_attr = res
                 else:

@@ -55,6 +55,12 @@ tuning_config:
     - true
     - false
 
+  # RGTConv
+  rgt_iterations_choices:
+    - 2
+    - 3
+    - 4
+
   # Featurizers
   node_featurizer_type_choices:
     - pos-cos

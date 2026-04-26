@@ -20,3 +20,4 @@ runs/
 .opencode/plans/
 drug_classes_output/
 .opencode
+notebooks/__marimo__/

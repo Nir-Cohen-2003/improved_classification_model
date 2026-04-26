@@ -75,7 +75,7 @@ class GNNArchitectureConfig:
 
     # Core architecture
     conv_type: Literal[
-        "GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv", "TGTConv"
+        "GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv", "TGTConv", "RGTConv"
     ] = "GCN"
     node_featurizer_type: Literal[
         "onehot",
@@ -125,6 +125,9 @@ class GNNArchitectureConfig:
 
     # TGTConv-specific configuration
     tgt_pair_hidden_dim: int = 64
+
+    # RGTConv-specific configuration
+    rgt_iterations: int = 2
 
     # Transformer pooling configuration
     pooling_transformer_heads: int = 4
@@ -654,6 +657,7 @@ class TuningConfig:
         default_factory=lambda: [True, False]
     )
     tgt_pair_hidden_dim_choices: List[int] = field(default_factory=list)
+    rgt_iterations_choices: List[int] = field(default_factory=list)
 
     # Node / edge featurizer choices
     node_featurizer_type_choices: List[str] = field(default_factory=list)

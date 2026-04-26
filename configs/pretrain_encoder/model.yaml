@@ -27,6 +27,9 @@ model_config:
     
     # TGTConv specific (not used with GTConv, but included for completeness)
     tgt_pair_hidden_dim: 64
+
+    # RGTConv specific (not used with GTConv, but included for completeness)
+    rgt_iterations: 2
     
     # Transformer pooling
     pooling_transformer_heads: 8
