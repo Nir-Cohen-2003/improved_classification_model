@@ -9,11 +9,11 @@ tuning_config:
   n_jobs: 1
   seed: 42
   epochs_per_trial: 5
-  
+
   # Learning rate
   lr_min: 1.0e-05
   lr_max: 0.005
-  
+
   # Architecture
   hidden_dim_choices:
     - 8
@@ -23,30 +23,30 @@ tuning_config:
   depth_max: 3
   dropout_min: 0.0
   dropout_max: 0.2
-  
+
   # Optimizer
   optimizer_choices:
     - adam
-  
+    - sgd
+
   # GNN type
   conv_type_choices:
-    - GCN
-    - GIN
-    - GraphSAGE
-  
+    - GTConv
+
   # Pooling
   pooling_choices:
     - TopK
     - SAG
-  
+    - GTPool
+
   # Batch size
   batch_size_choices:
-    - 256
-  
+    - 64
+
   # False negative penalty
   false_neg_penalty_min: 0.5
-  false_neg_penalty_max: 2.0
-  
+  false_neg_penalty_max: 3.0
+
   # Transformer-like shared choices (only used when conv_type or pooling is transformer-based)
   transformer_gate_choices:
     - true
@@ -58,20 +58,25 @@ tuning_config:
   # Featurizers
   node_featurizer_type_choices:
     - pos-cos
-    - none
+    - learned
+    - onehot
+    - rbf
   edge_featurizer_type_choices:
-    - none
-  
+    - learned
+    - pos-cos
+    - onehot
+    - rbf
+
   # Checkpoint settings for transfer learning
   # checkpoint_path: null
   # load_mode: from_scratch
   # freeze_encoder: false
-  
+
   notes: |
     When checkpoint_path is set with load_mode='encoder_only' or 'strict':
-    (1) Encoder architecture is FIXED to match checkpoint (hidden_dim, depth, 
+    (1) Encoder architecture is FIXED to match checkpoint (hidden_dim, depth,
         conv_type, pooling, featurizers are NOT tuned)
-    (2) freeze_encoder controls whether encoder weights are frozen (true) or 
+    (2) freeze_encoder controls whether encoder weights are frozen (true) or
         fine-tuned (false).
-    When load_mode='from_scratch', all parameters including encoder architecture 
+    When load_mode='from_scratch', all parameters including encoder architecture
     are tunable, and freeze_encoder must be false.

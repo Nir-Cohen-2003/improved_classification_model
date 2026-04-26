@@ -29,10 +29,10 @@ def parse_args():
         description="Hyperparameter tuning (maximize val fbeta)"
     )
     p.add_argument(
-        "--spectral-library", dest="spectral_library", type=Path, required=True
+        "--spectral-library", dest="spectral_library", type=Path, default=None
     )
-    p.add_argument("--pubchem", dest="pubchem", type=Path, required=False)
-    p.add_argument("--lmdb-dir", dest="lmdb_dir", type=Path, required=True)
+    p.add_argument("--pubchem", dest="pubchem", type=Path, default=None)
+    p.add_argument("--lmdb-dir", dest="lmdb_dir", type=Path, default=None)
     p.add_argument("--data-config", type=Path, default=None)
     p.add_argument("--model-config", type=Path, default=None)
     p.add_argument("--training-config", type=Path, default=None)
@@ -270,6 +270,9 @@ def build_objective(
         encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
         encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
 
+        # Validate architecture compatibility before model construction
+        validate_architecture_config(encoder_arch_cfg)
+
         # Create model config with nested encoder architecture
         model_cfg = FinetuneModelConfig(
             encoder_architecture=encoder_arch_cfg,
@@ -502,6 +505,44 @@ def build_objective(
     return objective
 
 
+def validate_architecture_config(arch: GNNArchitectureConfig) -> None:
+    """Validate architecture hyperparameter compatibility before model construction.
+
+    Raises ValueError with detailed context if sampled parameters are incompatible.
+    In tuning mode, Optuna catches this and marks the trial as failed.
+    In training mode, this same validation is enforced inside the model layers.
+    """
+    head_convs = {"GAT", "Transformer", "GTConv", "TGTConv"}
+
+    # Head-based convolutions require hidden_dim to be divisible by gnn_heads when concat=False
+    if arch.conv_type in head_convs and not arch.gnn_concat_heads:
+        if arch.hidden_dim % arch.gnn_heads != 0:
+            raise ValueError(
+                f"Architecture validation failed: hidden_dim ({arch.hidden_dim}) must be divisible by "
+                f"gnn_heads ({arch.gnn_heads}) when conv_type='{arch.conv_type}' and "
+                f"gnn_concat_heads=False. "
+                f"Please adjust hidden_dim_choices or gnn_heads in tuning config."
+            )
+
+    # Determine the output dimension of the final conv layer
+    if arch.conv_type in head_convs and arch.gnn_concat_heads:
+        final_dim = arch.hidden_dim * arch.gnn_heads
+    else:
+        final_dim = arch.hidden_dim
+
+    # Transformer-based poolings require final_dim to be divisible by pooling_transformer_heads
+    transformer_poolings = {"Transformer", "GTPool", "TGTPool"}
+    if arch.pooling in transformer_poolings:
+        if final_dim % arch.pooling_transformer_heads != 0:
+            raise ValueError(
+                f"Architecture validation failed: final_dim ({final_dim}) must be divisible by "
+                f"pooling_transformer_heads ({arch.pooling_transformer_heads}) when pooling='{arch.pooling}'. "
+                f"final_dim is determined by hidden_dim={arch.hidden_dim}, conv_type='{arch.conv_type}', "
+                f"gnn_heads={arch.gnn_heads}, and gnn_concat_heads={arch.gnn_concat_heads}. "
+                f"Please adjust pooling_transformer_heads or hidden_dim in tuning config."
+            )
+
+
 def run_test_evaluation(
     study: optuna.Study,
     study_logger: TuningStudyLogger,
@@ -580,6 +621,8 @@ def run_test_evaluation(
     encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
     encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
     encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
+
+    validate_architecture_config(encoder_arch_cfg)
 
     model_cfg = FinetuneModelConfig(
         encoder_architecture=encoder_arch_cfg,
@@ -746,6 +789,25 @@ def main():
     training_cfg = load_yaml_to_dataclass(args.training_config, FinetuneTrainingConfig)
     tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
 
+    # Resolve spectral library path from CLI or data config
+    spectral_library = args.spectral_library
+    if spectral_library is None:
+        if hasattr(data_cfg, "spectral_library_path") and data_cfg.spectral_library_path:
+            spectral_library = Path(data_cfg.spectral_library_path)
+        else:
+            raise ValueError(
+                "spectral_library must be provided either via --spectral-library "
+                f"or in data config (spectral_library_path), but got None. data_config={args.data_config}"
+            )
+
+    # Resolve LMDB directory from CLI or data config
+    lmdb_dir = args.lmdb_dir
+    if lmdb_dir is None:
+        if hasattr(data_cfg, "lmdb_dir") and data_cfg.lmdb_dir:
+            lmdb_dir = Path(data_cfg.lmdb_dir)
+        else:
+            lmdb_dir = Path("data/lmdb_splits")
+
     # Create study logger for versioning and structured output
     study_logger = TuningStudyLogger(study_name=tuning_cfg.study_name)
     print(f"[Tuning] Logging to: {study_logger.get_log_dir()}")
@@ -760,11 +822,11 @@ def main():
 
     # Build datamodule once
     dm = SpectralLightningDataModule(
-        spectral_library_path=args.spectral_library,
+        spectral_library_path=spectral_library,
         pubchem_path=args.pubchem,
         data_config=data_cfg,
         batch_size=training_cfg.batch_size,
-        lmdb_dir=str(args.lmdb_dir),
+        lmdb_dir=str(lmdb_dir),
         train_annotation=training_cfg.train_annotation,
         target_classes=training_cfg.target_classes,
     )
@@ -791,7 +853,27 @@ def main():
         args.checkpoint_path,
         args.load_mode,
     )
-    study.optimize(obj, n_trials=tuning_cfg.trials, n_jobs=tuning_cfg.n_jobs)
+    study.optimize(
+        obj,
+        n_trials=tuning_cfg.trials,
+        n_jobs=tuning_cfg.n_jobs,
+        catch=(ValueError, RuntimeError),
+    )
+
+    # Check if any trials completed successfully
+    completed_trials = [
+        t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
+    ]
+    if not completed_trials:
+        print("\n" + "=" * 60)
+        print("TUNING COMPLETE - NO SUCCESSFUL TRIALS")
+        print("=" * 60)
+        print(
+            f"All {len(study.trials)} trial(s) failed. Check logs and tuning config compatibility."
+        )
+        print(f"Log directory: {study_logger.get_log_dir()}")
+        print("=" * 60)
+        return
 
     fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
     print("\n" + "=" * 60)

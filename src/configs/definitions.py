@@ -644,13 +644,15 @@ class TuningConfig:
     weight_decay_max: float = 0.1
     conv_type_choices: List[str] = field(default_factory=list)
     pooling_choices: List[str] = field(default_factory=list)
-    batch_size_choices: List[int] = field(default_factory=lambda: [256])
+    batch_size_choices: List[int] = field(default_factory=lambda: [64])
     false_neg_penalty_min: float = 0.5
     false_neg_penalty_max: float = 5.0
 
     # Transformer-like shared choices
     transformer_gate_choices: List[bool] = field(default_factory=lambda: [True, False])
-    transformer_qkv_bias_choices: List[bool] = field(default_factory=lambda: [True, False])
+    transformer_qkv_bias_choices: List[bool] = field(
+        default_factory=lambda: [True, False]
+    )
     tgt_pair_hidden_dim_choices: List[int] = field(default_factory=list)
 
     # Node / edge featurizer choices
