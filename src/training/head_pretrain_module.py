@@ -181,6 +181,8 @@ class HeadPretrainLitModule(ptl.LightningModule):
             "test": {},
         }
         self.test_step_outputs = []
+        self.prediction_prefix = "test"
+        self._skip_prediction_metrics = False
     
     def _setup_metrics(self):
         """Initialize torchmetrics for training, validation, and testing."""
@@ -542,17 +544,18 @@ class HeadPretrainLitModule(ptl.LightningModule):
             y = y[:, self.target_indices]
         
         loss = self._compute_loss(logits, y)
-        self._update_metrics("test", logits, y)
-        
-        self.log(
-            "test/loss",
-            loss,
-            prog_bar=True,
-            on_step=False,
-            on_epoch=True,
-            batch_size=self.batch_size,
-            sync_dist=True,
-        )
+        if not self._skip_prediction_metrics:
+            self._update_metrics("test", logits, y)
+            
+            self.log(
+                "test/loss",
+                loss,
+                prog_bar=True,
+                on_step=False,
+                on_epoch=True,
+                batch_size=self.batch_size,
+                sync_dist=True,
+            )
         
         # Store outputs for test epoch end
         self.test_step_outputs.append({
@@ -562,7 +565,8 @@ class HeadPretrainLitModule(ptl.LightningModule):
     
     def on_test_epoch_end(self):
         """Finalize test epoch metrics and save predictions."""
-        self._finalize_epoch_split("test")
+        if not self._skip_prediction_metrics:
+            self._finalize_epoch_split("test")
         
         if not self.test_step_outputs:
             return
@@ -608,9 +612,9 @@ class HeadPretrainLitModule(ptl.LightningModule):
         
         # Save predictions
         if self.logger and self.logger.log_dir:
-            out_path = Path(self.logger.log_dir) / "test_predictions.parquet"
+            out_path = Path(self.logger.log_dir) / f"{self.prediction_prefix}_predictions.parquet"
             df.write_parquet(out_path)
-            print(f"[HeadPretrainLitModule] Saved test predictions to {out_path}")
+            print(f"[HeadPretrainLitModule] Saved {self.prediction_prefix} predictions to {out_path}")
         
         self.test_step_outputs.clear()
     

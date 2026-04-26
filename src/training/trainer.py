@@ -352,6 +352,8 @@ class GNNLitModule(ptl.LightningModule):
             "test": {},
         }
         self.test_step_outputs = []
+        self.prediction_prefix = "test"
+        self._skip_prediction_metrics = False
 
     def _get_loss(self):
         if self.loss_fn is None:
@@ -611,17 +613,18 @@ class GNNLitModule(ptl.LightningModule):
                 pt = pt[:, self.target_indices]
 
         loss = self._compute_loss(logits, y, pt)
-        self._update_metrics("test", logits, y, pt)
-        bs = self.batch_size
-        self.log(
-            "test/loss",
-            loss,
-            prog_bar=True,
-            on_step=False,
-            on_epoch=True,
-            batch_size=bs,
-            sync_dist=True,
-        )
+        if not self._skip_prediction_metrics:
+            self._update_metrics("test", logits, y, pt)
+            bs = self.batch_size
+            self.log(
+                "test/loss",
+                loss,
+                prog_bar=True,
+                on_step=False,
+                on_epoch=True,
+                batch_size=bs,
+                sync_dist=True,
+            )
 
         if not hasattr(batch, "spectrum_id"):
             raise RuntimeError(
@@ -637,7 +640,8 @@ class GNNLitModule(ptl.LightningModule):
         )
 
     def on_test_epoch_end(self):
-        self._finalize_epoch_split("test")
+        if not self._skip_prediction_metrics:
+            self._finalize_epoch_split("test")
 
         if not self.test_step_outputs:
             return
@@ -697,12 +701,12 @@ class GNNLitModule(ptl.LightningModule):
                 out_path = (
                     Path(self.logger.log_dir)
                     / "per_class_metrics"
-                    / f"test_predictions_{safe_cname}.parquet"
+                    / f"{self.prediction_prefix}_predictions_{safe_cname}.parquet"
                 )
             else:
-                out_path = Path(self.logger.log_dir) / "test_predictions.parquet"
+                out_path = Path(self.logger.log_dir) / f"{self.prediction_prefix}_predictions.parquet"
             df.write_parquet(out_path)
-            print(f"[GNNLitModule] Saved test predictions to {out_path}")
+            print(f"[GNNLitModule] Saved {self.prediction_prefix} predictions to {out_path}")
 
         self.test_step_outputs.clear()
 
@@ -1715,8 +1719,17 @@ def _train_head_pretrain(
     print(f"[train_head_pretrain] Starting training for {max_epochs} epochs")
     trainer.fit(lit, train_dataloaders=train_loader, val_dataloaders=val_loader)
 
-    # 13. Test with best model
+    # 13. Save val predictions and test with best model
     if ckpt_cb.best_model_path:
+        print(
+            f"[train_head_pretrain] Saving val predictions with best model at {ckpt_cb.best_model_path}"
+        )
+        lit.prediction_prefix = "val"
+        lit._skip_prediction_metrics = True
+        trainer.test(lit, dataloaders=val_loader, ckpt_path=ckpt_cb.best_model_path)
+        lit.prediction_prefix = "test"
+        lit._skip_prediction_metrics = False
+
         print(
             f"[train_head_pretrain] Testing with best model at {ckpt_cb.best_model_path}"
         )
@@ -1729,13 +1742,22 @@ def _train_head_pretrain(
 
     # Test per-class best models
     if per_class_cbs:
-        print("\n[train_head_pretrain] Testing per-class best models")
+        print("\n[train_head_pretrain] Saving val predictions and testing per-class best models")
         for cname, cb in per_class_cbs.items():
             if cb.best_model_path:
                 print(
-                    f"[train_head_pretrain] Testing per-class best model for {cname} at {cb.best_model_path}"
+                    f"[train_head_pretrain] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
                 )
                 lit.test_focus_class = cname
+                lit.prediction_prefix = "val"
+                lit._skip_prediction_metrics = True
+                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path)
+
+                print(
+                    f"[train_head_pretrain] Testing per-class best model for {cname} at {cb.best_model_path}"
+                )
+                lit.prediction_prefix = "test"
+                lit._skip_prediction_metrics = False
                 trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path)
         lit.test_focus_class = None
 
@@ -2164,6 +2186,15 @@ def train_from_configs(
     # CHANGED: run test using the best saved checkpoint
     if ckpt_cb.best_model_path:
         print(
+            f"[train_from_configs] Saving val predictions with best model at {ckpt_cb.best_model_path}"
+        )
+        lit.prediction_prefix = "val"
+        lit._skip_prediction_metrics = True
+        trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=ckpt_cb.best_model_path)
+        lit.prediction_prefix = "test"
+        lit._skip_prediction_metrics = False
+
+        print(
             f"[train_from_configs] Testing with best model at {ckpt_cb.best_model_path}"
         )
         trainer.test(lit, datamodule=dm, ckpt_path=ckpt_cb.best_model_path)
@@ -2174,13 +2205,22 @@ def train_from_configs(
         trainer.test(lit, datamodule=dm)
 
     if stage == "finetune" and per_class_cbs:
-        print("\n[train_from_configs] Testing per-class best models")
+        print("\n[train_from_configs] Saving val predictions and testing per-class best models")
         for cname, cb in per_class_cbs.items():
             if cb.best_model_path:
                 print(
-                    f"[train_from_configs] Testing per-class best model for {cname} at {cb.best_model_path}"
+                    f"[train_from_configs] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
                 )
                 lit.test_focus_class = cname
+                lit.prediction_prefix = "val"
+                lit._skip_prediction_metrics = True
+                trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=cb.best_model_path)
+
+                print(
+                    f"[train_from_configs] Testing per-class best model for {cname} at {cb.best_model_path}"
+                )
+                lit.prediction_prefix = "test"
+                lit._skip_prediction_metrics = False
                 trainer.test(lit, datamodule=dm, ckpt_path=cb.best_model_path)
         lit.test_focus_class = None
 
