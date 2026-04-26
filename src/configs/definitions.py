@@ -112,26 +112,23 @@ class GNNArchitectureConfig:
 
     # GNN/Transformer shared configuration
     gnn_heads: int = 4
-    gnn_dropout: Optional[float] = None
     gnn_ffn_expansion: int = 4
     gnn_concat_heads: bool = False
 
+    # Transformer-like convolution shared configuration
+    transformer_gate: bool = True
+    transformer_qkv_bias: bool = False
+
     # GTConv-specific configuration
-    gt_gate: bool = True
-    gt_qkv_bias: bool = False
     gt_aggregators: List[str] = field(default_factory=lambda: ["sum"])
     gt_pooling_aggregators: List[str] = field(default_factory=lambda: ["sum"])
 
     # TGTConv-specific configuration
-    tgt_gate: bool = True
-    tgt_bias: bool = True
-    tgt_qkv_bias: bool = False
     tgt_pair_hidden_dim: int = 64
 
     # Transformer pooling configuration
     pooling_transformer_heads: int = 4
     pooling_transformer_dim_feedforward: int = 32
-    pooling_transformer_dropout: Optional[float] = None
     pooling_gt_ffn_expansion: int = 4
     pooling_gt_concat_heads: bool = False
 
@@ -651,9 +648,9 @@ class TuningConfig:
     false_neg_penalty_min: float = 0.5
     false_neg_penalty_max: float = 5.0
 
-    # TGT specific choices
-    tgt_gate_choices: List[bool] = field(default_factory=lambda: [True, False])
-    tgt_bias_choices: List[bool] = field(default_factory=lambda: [True, False])
+    # Transformer-like shared choices
+    transformer_gate_choices: List[bool] = field(default_factory=lambda: [True, False])
+    transformer_qkv_bias_choices: List[bool] = field(default_factory=lambda: [True, False])
     tgt_pair_hidden_dim_choices: List[int] = field(default_factory=list)
 
     # Node / edge featurizer choices

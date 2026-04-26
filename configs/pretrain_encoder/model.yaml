@@ -17,18 +17,15 @@ model_config:
     gnn_concat_heads: false
     gnn_ffn_expansion: 2
     
-    # GTConv specific
-    gt_gate: true
-    gt_qkv_bias: false
+    # Transformer-like shared
+    transformer_gate: true
+    transformer_qkv_bias: false
     gt_aggregators:
       - sum
     gt_pooling_aggregators:
       - sum
     
     # TGTConv specific (not used with GTConv, but included for completeness)
-    tgt_gate: true
-    tgt_bias: true
-    tgt_qkv_bias: false
     tgt_pair_hidden_dim: 64
     
     # Transformer pooling

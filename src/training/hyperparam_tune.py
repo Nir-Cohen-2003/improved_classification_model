@@ -122,8 +122,8 @@ def build_objective(
             pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
             pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
             gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
-            tgt_gate = encoder_arch.tgt_gate
-            tgt_bias = encoder_arch.tgt_bias
+            transformer_gate = encoder_arch.transformer_gate
+            transformer_qkv_bias = encoder_arch.transformer_qkv_bias
             tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
         else:
             # When training from scratch, encoder architecture IS tunable,
@@ -212,22 +212,24 @@ def build_objective(
                 pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
                 gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
 
-            # TGT-specific params (used by TGTConv conv and TGTPool pooling)
+            # Transformer-like gate / qkv_bias (used by GTConv, TGTConv, GTPool, TGTPool)
+            transformer_using = conv_type in ("GTConv", "TGTConv") or pooling in ("GTPool", "TGTPool")
+            if transformer_using and tuning_cfg.transformer_gate_choices:
+                transformer_gate = trial.suggest_categorical(
+                    "transformer_gate", list(tuning_cfg.transformer_gate_choices)
+                )
+            else:
+                transformer_gate = encoder_arch.transformer_gate
+
+            if transformer_using and tuning_cfg.transformer_qkv_bias_choices:
+                transformer_qkv_bias = trial.suggest_categorical(
+                    "transformer_qkv_bias", list(tuning_cfg.transformer_qkv_bias_choices)
+                )
+            else:
+                transformer_qkv_bias = encoder_arch.transformer_qkv_bias
+
+            # TGT-specific pair hidden dim (used by TGTConv conv and TGTPool pooling)
             tgt_using = conv_type == "TGTConv" or pooling == "TGTPool"
-            if tgt_using and tuning_cfg.tgt_gate_choices:
-                tgt_gate = trial.suggest_categorical(
-                    "tgt_gate", list(tuning_cfg.tgt_gate_choices)
-                )
-            else:
-                tgt_gate = encoder_arch.tgt_gate
-
-            if tgt_using and tuning_cfg.tgt_bias_choices:
-                tgt_bias = trial.suggest_categorical(
-                    "tgt_bias", list(tuning_cfg.tgt_bias_choices)
-                )
-            else:
-                tgt_bias = encoder_arch.tgt_bias
-
             if tgt_using and tuning_cfg.tgt_pair_hidden_dim_choices:
                 tgt_pair_hidden_dim = trial.suggest_categorical(
                     "tgt_pair_hidden_dim", list(tuning_cfg.tgt_pair_hidden_dim_choices)
@@ -255,8 +257,8 @@ def build_objective(
             pooling_gt_ffn_expansion=pooling_gt_ffn_expansion,
             pooling_gt_concat_heads=pooling_gt_concat_heads,
             gt_pooling_aggregators=gt_pooling_aggregators,
-            tgt_gate=tgt_gate,
-            tgt_bias=tgt_bias,
+            transformer_gate=transformer_gate,
+            transformer_qkv_bias=transformer_qkv_bias,
             tgt_pair_hidden_dim=tgt_pair_hidden_dim,
         )
 
@@ -264,14 +266,9 @@ def build_objective(
         base_arch = encoder_arch
         encoder_arch_cfg.formula_length = data_cfg.formula_length
         encoder_arch_cfg.graph_type = data_cfg.graph_type
-        encoder_arch_cfg.gnn_dropout = base_arch.gnn_dropout
         encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
         encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
-        encoder_arch_cfg.gt_gate = base_arch.gt_gate
-        encoder_arch_cfg.gt_qkv_bias = base_arch.gt_qkv_bias
         encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
-        encoder_arch_cfg.tgt_qkv_bias = base_arch.tgt_qkv_bias
-        encoder_arch_cfg.pooling_transformer_dropout = base_arch.pooling_transformer_dropout
 
         # Create model config with nested encoder architecture
         model_cfg = FinetuneModelConfig(
@@ -473,8 +470,8 @@ def build_objective(
                     "pooling_gt_ffn_expansion": pooling_gt_ffn_expansion,
                     "pooling_gt_concat_heads": pooling_gt_concat_heads,
                     "gt_pooling_aggregators": gt_pooling_aggregators,
-                    "tgt_gate": tgt_gate,
-                    "tgt_bias": tgt_bias,
+                    "transformer_gate": transformer_gate,
+                    "transformer_qkv_bias": transformer_qkv_bias,
                     "tgt_pair_hidden_dim": tgt_pair_hidden_dim,
                 }
             )
@@ -568,22 +565,21 @@ def run_test_evaluation(
         gt_pooling_aggregators=_best_or_base(
             "gt_pooling_aggregators", base_arch.gt_pooling_aggregators
         ),
-        tgt_gate=_best_or_base("tgt_gate", base_arch.tgt_gate),
-        tgt_bias=_best_or_base("tgt_bias", base_arch.tgt_bias),
+        transformer_gate=_best_or_base(
+            "transformer_gate", base_arch.transformer_gate
+        ),
+        transformer_qkv_bias=_best_or_base(
+            "transformer_qkv_bias", base_arch.transformer_qkv_bias
+        ),
         tgt_pair_hidden_dim=_best_or_base(
             "tgt_pair_hidden_dim", base_arch.tgt_pair_hidden_dim
         ),
     )
 
     # Copy remaining architecture params from base config
-    encoder_arch_cfg.gnn_dropout = base_arch.gnn_dropout
     encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
     encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
-    encoder_arch_cfg.gt_gate = base_arch.gt_gate
-    encoder_arch_cfg.gt_qkv_bias = base_arch.gt_qkv_bias
     encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
-    encoder_arch_cfg.tgt_qkv_bias = base_arch.tgt_qkv_bias
-    encoder_arch_cfg.pooling_transformer_dropout = base_arch.pooling_transformer_dropout
 
     model_cfg = FinetuneModelConfig(
         encoder_architecture=encoder_arch_cfg,

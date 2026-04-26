@@ -17,9 +17,9 @@ model_config:
     gnn_concat_heads: false
     gnn_ffn_expansion: 2
 
-    # GTConv specific
-    gt_gate: true
-    gt_qkv_bias: false
+    # Transformer-like shared
+    transformer_gate: true
+    transformer_qkv_bias: false
     gt_aggregators:
       - sum
     gt_pooling_aggregators:

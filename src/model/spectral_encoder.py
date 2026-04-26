@@ -263,10 +263,17 @@ class SpectralEncoder(nn.Module):
                     gnn.GATConv(
                         current_in_dim,
                         arch.hidden_dim,
+                        heads=arch.gnn_heads,
+                        concat=arch.gnn_concat_heads,
+                        dropout=arch.dropout,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
                     )
                 )
-                out_dim = arch.hidden_dim
+                out_dim = (
+                    arch.hidden_dim * arch.gnn_heads
+                    if arch.gnn_concat_heads
+                    else arch.hidden_dim
+                )
             elif arch.conv_type == "GIN":
                 nn_seq = nn.Sequential(
                     nn.Linear(current_in_dim, arch.hidden_dim),
@@ -283,9 +290,7 @@ class SpectralEncoder(nn.Module):
                         current_in_dim,
                         arch.hidden_dim,  # Each head has this many features
                         heads=heads,
-                        dropout=arch.gnn_dropout
-                        if arch.gnn_dropout is not None
-                        else arch.dropout,
+                        dropout=arch.dropout,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
                         concat=concat,
                     )
@@ -302,11 +307,9 @@ class SpectralEncoder(nn.Module):
                         out_channels=arch.hidden_dim,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
                         heads=arch.gnn_heads,
-                        gate=arch.gt_gate,
-                        qkv_bias=arch.gt_qkv_bias,
-                        dropout=arch.gnn_dropout
-                        if arch.gnn_dropout is not None
-                        else arch.dropout,
+                        gate=arch.transformer_gate,
+                        qkv_bias=arch.transformer_qkv_bias,
+                        dropout=arch.dropout,
                         ffn_expansion=arch.gnn_ffn_expansion,
                         aggregators=arch.gt_aggregators,
                         concat=arch.gnn_concat_heads,
@@ -324,12 +327,10 @@ class SpectralEncoder(nn.Module):
                         out_channels=arch.hidden_dim,
                         edge_dim=edge_feature_dim if edge_feature_dim > 0 else None,
                         heads=arch.gnn_heads,
-                        gate=arch.tgt_gate,
-                        bias=arch.tgt_bias,
-                        qkv_bias=arch.tgt_qkv_bias,
-                        dropout=arch.gnn_dropout
-                        if arch.gnn_dropout is not None
-                        else arch.dropout,
+                        gate=arch.transformer_gate,
+                        bias=arch.transformer_qkv_bias,
+                        qkv_bias=arch.transformer_qkv_bias,
+                        dropout=arch.dropout,
                         ffn_expansion=arch.gnn_ffn_expansion,
                         concat=arch.gnn_concat_heads,
                         tgt_pair_hidden_dim=arch.tgt_pair_hidden_dim,
@@ -370,9 +371,7 @@ class SpectralEncoder(nn.Module):
                 in_channels=final_dim,
                 num_heads=arch.pooling_transformer_heads,
                 dim_feedforward=arch.pooling_transformer_dim_feedforward,
-                dropout_rate=arch.pooling_transformer_dropout
-                if arch.pooling_transformer_dropout is not None
-                else arch.dropout,
+                dropout_rate=arch.dropout,
             )
         elif arch.pooling == "GTPool":
             if final_dim % arch.pooling_transformer_heads != 0:
@@ -385,11 +384,9 @@ class SpectralEncoder(nn.Module):
                 in_channels=final_dim,
                 out_channels=final_dim,
                 num_heads=arch.pooling_transformer_heads,
-                dropout_rate=arch.pooling_transformer_dropout
-                if arch.pooling_transformer_dropout is not None
-                else arch.dropout,
-                gate=arch.gt_gate,
-                qkv_bias=arch.gt_qkv_bias,
+                dropout_rate=arch.dropout,
+                gate=arch.transformer_gate,
+                qkv_bias=arch.transformer_qkv_bias,
                 ffn_expansion=arch.pooling_gt_ffn_expansion,
                 aggregators=arch.gt_pooling_aggregators,
                 concat=arch.pooling_gt_concat_heads,
@@ -407,12 +404,10 @@ class SpectralEncoder(nn.Module):
                 in_channels=final_dim,
                 out_channels=final_dim,
                 num_heads=arch.pooling_transformer_heads,
-                dropout_rate=arch.pooling_transformer_dropout
-                if arch.pooling_transformer_dropout is not None
-                else arch.dropout,
-                gate=arch.tgt_gate,
-                bias=arch.tgt_bias,
-                qkv_bias=arch.tgt_qkv_bias,
+                dropout_rate=arch.dropout,
+                gate=arch.transformer_gate,
+                bias=arch.transformer_qkv_bias,
+                qkv_bias=arch.transformer_qkv_bias,
                 ffn_expansion=arch.pooling_gt_ffn_expansion,
                 concat=arch.pooling_gt_concat_heads,
                 tgt_pair_hidden_dim=arch.tgt_pair_hidden_dim,

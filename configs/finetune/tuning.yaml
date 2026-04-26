@@ -47,6 +47,14 @@ tuning_config:
   false_neg_penalty_min: 0.5
   false_neg_penalty_max: 2.0
   
+  # Transformer-like shared choices (only used when conv_type or pooling is transformer-based)
+  transformer_gate_choices:
+    - true
+    - false
+  transformer_qkv_bias_choices:
+    - true
+    - false
+
   # Featurizers
   node_featurizer_type_choices:
     - pos-cos
