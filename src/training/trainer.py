@@ -1317,9 +1317,11 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     # We are loading into the inner model (SimpleGNNClassifier or SpectralFingerprintRegressor).
 
     new_state_dict = {}
+    is_lightning = any(k.startswith("model.") for k in state_dict.keys())
     for k, v in state_dict.items():
-        if k.startswith("model."):
-            new_state_dict[k.replace("model.", "")] = v
+        if is_lightning:
+            if k.startswith("model."):
+                new_state_dict[k.replace("model.", "", 1)] = v
         else:
             new_state_dict[k] = v
 

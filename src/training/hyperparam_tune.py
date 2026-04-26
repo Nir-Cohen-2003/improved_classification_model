@@ -724,13 +724,16 @@ def run_test_evaluation(
             f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
         )
 
-    # Remove 'model.' prefix if present
+    # Remove 'model.' prefix if present and only keep model keys
     new_state_dict = {}
+    is_lightning = any(k.startswith("model.") for k in state_dict.keys())
     for k, v in state_dict.items():
-        if k.startswith("model."):
-            new_state_dict[k.replace("model.", "")] = v
+        if is_lightning:
+            if k.startswith("model."):
+                new_state_dict[k.replace("model.", "", 1)] = v
         else:
             new_state_dict[k] = v
+
 
     model.load_state_dict(new_state_dict, strict=True)
     print(f"[Tuning] Loaded best model checkpoint from {checkpoint_path}")
