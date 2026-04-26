@@ -21,3 +21,4 @@ runs/
 drug_classes_output/
 .opencode
 notebooks/__marimo__/
+tuning_results.json
