@@ -7,6 +7,7 @@ of concerns across the pretraining and finetuning pipeline.
 """
 
 import hashlib
+import inspect
 import json
 import logging
 from dataclasses import dataclass, field, is_dataclass
@@ -29,9 +30,6 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
 
     # Map common aliases to FingerprintParams fields
     mapping = {
-        "n_bits": "fpSize",
-        "nBits": "fpSize",
-        "fingerprint_bits": "fpSize",
         "fingerprint_type": "fp_type",
         "type": "fp_type",
     }
@@ -49,7 +47,13 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
         if hasattr(FingerprintParams, "from_dict"):
             inst = FingerprintParams.from_dict(mapped_params)
         else:
-            valid_keys = {f.name for f in dataclass_fields(FingerprintParams)}
+            valid_keys = {
+                p.name
+                for p in inspect.signature(
+                    FingerprintParams.__init__
+                ).parameters.values()
+                if p.name != "self"
+            }
             filtered_params = {
                 k: v for k, v in mapped_params.items() if k in valid_keys
             }
@@ -169,13 +173,16 @@ class EncoderPretrainDataConfig:
 
     # Fingerprint configuration
     fingerprint_params: Optional[FingerprintParams] = None
-    fingerprint_bits: Optional[int] = None
 
     # Data loading and splitting
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
     splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
+
+    # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
+    per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
+    per_class_max_mass: Optional[Dict[str, float]] = None
 
     # Local additions (preserved from original config.py)
     stratify_by_classes: bool = True
@@ -192,12 +199,7 @@ class EncoderPretrainDataConfig:
             self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
         if "fingerprint" in self.annotations_to_generate:
             if self.fingerprint_params is None:
-                if self.fingerprint_bits is not None:
-                    self.fingerprint_params = _build_fingerprint_params(
-                        {"n_bits": self.fingerprint_bits}
-                    )
-                else:
-                    self.fingerprint_params = _build_fingerprint_params({})
+                self.fingerprint_params = _build_fingerprint_params({})
 
 
 @dataclass
@@ -264,7 +266,7 @@ class PretrainEncoderTrainingConfig:
     aug_prob: float = 0.5
     aug_noise_std: float = 0.05
 
-    # Checkpointing (for compatibility with main.py)
+    target_classes: Optional[List[str]] = None
     checkpoint_dir: Optional[str] = None
     checkpoint_path: Optional[str] = None
     load_mode: Literal["from_scratch", "resume", "encoder_only", "strict"] = (

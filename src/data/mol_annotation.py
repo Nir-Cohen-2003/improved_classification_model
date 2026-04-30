@@ -1,13 +1,15 @@
 """this file holds functions relevant to molecular labeling- taking a smiles and adding some label, be it fingerprint, amphetamine or not, or any other molecular label."""
 
-from concurrent.futures import ProcessPoolExecutor
-from itertools import batched, chain
-from typing import Any, Iterable, List
+import os
+import tempfile
+from typing import Any, List
 
 import numpy as np
 import polars as pl
+from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
+from parallel_rdkit.mol import sanitize_smiles_parallel
+from parallel_rdkit.screen_smarts import screen_smarts
 from rdkit import Chem, RDLogger
-from rdkit.Chem import AllChem
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -115,227 +117,99 @@ def annotation_column_name(annotation_type: str) -> str:
         raise ValueError(f"Unknown annotation_type: {annotation_type}")
 
 
-# def is_amphetamine(smiles: str) -> np.typing.NDArray[np.float32]:
-#     '''checks if smiles contains amphetamine substructure, not including Cathinones, returns an np array of type float32 and shape (2,0)
-#     '''
-#     if smiles is None:
-#         raise ValueError("smiles string is None, what do you want me to do?")
-#     amphetamine = Chem.MolFromSmarts('[NH,NH2][CH1]([CH3,CH2CH3])[CH2]c1ccccc1') # restricts to methyl or ethyl group
-#     mol = Chem.MolFromSmiles(smiles)
-#     if mol is None:
-#         raise ValueError(f"Invalid smiles: {smiles!r}")
-#     has_amphetamine_substructure = mol.HasSubstructMatch(amphetamine)
-#     if has_amphetamine_substructure:
-#         return np.array([1.0, 0.0], dtype=np.float32)  # Amphetamine
-#     else:
-#         return np.array([0.0, 1.0], dtype=np.float32)  # Not Amphetamine
+def _screen_smarts_aligned(smiles_list: List[str], smarts_list: List[str]) -> np.ndarray:
+    """
+    Run parallel_rdkit.screen_smarts while preserving 1:1 row alignment.
 
+    screen_smarts drops invalid/empty SMILES, so we:
+      1. sanitize to identify invalid entries (preserves length),
+      2. replace invalid/empty/None entries with a dummy valid SMILES,
+      3. call screen_smarts on the safe list,
+      4. zero out rows that were originally invalid.
 
-# def _is_amphetamine_batch(smiles_batch: List[str]) -> List[List[float]]:
-#     RDLogger.DisableLog('rdApp.*')
-#     amphetamine = Chem.MolFromSmarts('[NH,NH2][CH1]([CH3,CH2CH3])[CH2]c1ccccc1')
-#     results: List[List[float]] = []
-#     for s in smiles_batch:
-#         try:
-#             if s is None:
-#                 # preserve previous behavior of raising on None when called per-item;
-#                 # for batch processing treat None as not-amphetamine
-#                 results.append([0.0, 1.0])
-#                 continue
-#             mol = Chem.MolFromSmiles(s)
-#             if mol is None:
-#                 # invalid smiles -> treat as not-amphetamine
-#                 results.append([0.0, 1.0])
-#                 continue
-#             has_amphetamine = mol.HasSubstructMatch(amphetamine)
-#             if has_amphetamine:
-#                 results.append([1.0, 0.0])
-#             else:
-#                 results.append([0.0, 1.0])
-#         except Exception as e:
-#             # don't crash the whole pool for a single bad smiles; log and mark as not-amphetamine
-#             print(f"Error checking smiles {s}: {e}")
-#             results.append([0.0, 1.0])
-#     return results
+    Returns an N x M float32 array (N = len(smiles_list), M = len(smarts_list)).
+    """
+    # Normalize None -> ""
+    cleaned = [s if s is not None else "" for s in smiles_list]
+
+    # Sanitize preserves length but returns "" for invalid SMILES
+    sanitized = sanitize_smiles_parallel(cleaned)
+    valid_mask = np.array([s != "" for s in sanitized], dtype=bool)
+
+    # Replace invalid entries with a dummy valid SMILES so screen_smarts doesn't drop rows
+    safe_smiles = [s if valid else "C" for s, valid in zip(sanitized, valid_mask)]
+
+    # Write safe SMILES to a temp file (one per line)
+    fd, tmp_path = tempfile.mkstemp(suffix=".smi")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            for s in safe_smiles:
+                fh.write(s + "\n")
+
+        result = screen_smarts(smarts_list, tmp_path, mode="direct")
+    finally:
+        os.unlink(tmp_path)
+
+    # screen_smarts returns bool array of shape (N, M)
+    result = result.astype(np.float32)
+    result[~valid_mask, :] = 0.0
+    return result
 
 
 def is_class_polars(
-    smiles_series: pl.Series, class_name: str, batch_size: int = 1000
+    smiles_series: pl.Series, class_name: str
 ) -> pl.Series:
     """
-    Parallelized check for a specific chemical class (e.g., 'amphetamine', 'cathinone').
-    Dispatcher function that calls the specific worker based on class_name.
+    Parallelized check for a specific chemical class (e.g. 'amphetamine', 'cathinone').
+    Returns a Polars Series of Float32 arrays of shape (2,) — [positive, negative].
     """
-    smiles_iterable = (x for x in smiles_series)
-    batches = list(batched(smiles_iterable, batch_size))
-
-    # We need to pass the class_name to the worker.
-    # Use functools.partial or just a tuple arg.
-    batch_args = [(b, class_name) for b in batches]
-
-    with ProcessPoolExecutor() as executor:
-        batch_results = list(executor.map(_is_class_batch, batch_args))
-
-    flattened = list(chain(*batch_results))
-    return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(2,)))
-
-
-def _is_class_batch(args) -> List[List[float]]:
-    smiles_batch, class_name = args
-    RDLogger.DisableLog("rdApp.*")
-
-    # Define SMARTS patterns for supported classes
-    patterns = PATTERNS_FLAT
-
-    if class_name not in patterns:
-        # Fallback or error? For now, treat as "not found" (all negatives) or raise.
-        # Ideally should validate config earlier.
-        print(
-            f"Warning: Unknown class_name '{class_name}'. defaulting to all-negative."
+    if class_name not in PATTERNS_FLAT:
+        raise ValueError(
+            f"Unknown class_name '{class_name}'. Known classes: {list(PATTERNS_FLAT.keys())}"
         )
-        return [[0.0, 1.0] for _ in smiles_batch]
 
-    mol_pattern = Chem.MolFromSmarts(patterns[class_name])
+    smarts = PATTERNS_FLAT[class_name]
+    result = _screen_smarts_aligned(smiles_series.to_list(), [smarts])
 
-    results = []
-    for s in smiles_batch:
-        try:
-            if s is None:
-                results.append([0.0, 1.0])
-                continue
-            mol = Chem.MolFromSmiles(s)
-            if mol is None:
-                results.append([0.0, 1.0])
-                continue
+    # result is (N, 1) bool-ish; expand to one-hot (N, 2)
+    n = result.shape[0]
+    out = np.zeros((n, 2), dtype=np.float32)
+    out[:, 0] = result[:, 0]
+    out[:, 1] = 1.0 - result[:, 0]
 
-            if mol.HasSubstructMatch(mol_pattern):
-                results.append([1.0, 0.0])  # Positive (Is Class)
-            else:
-                results.append([0.0, 1.0])  # Negative (Not Class)
-        except Exception:
-            results.append([0.0, 1.0])
-    return results
+    return pl.Series(
+        values=out,
+        dtype=pl.Array(inner=pl.Float32, shape=(2,)),
+    )
 
 
 def is_all_classes_polars(
-    smiles_series: pl.Series, batch_size: int = 1000
+    smiles_series: pl.Series
 ) -> pl.Series:
     """
     Parallelized check for all chemical classes in FLAT_CLASSES.
     Returns a Polars Series of Float32 arrays of length len(FLAT_CLASSES).
     """
-    smiles_iterable = (x for x in smiles_series)
-    batches = list(batched(smiles_iterable, batch_size))
+    smarts_list = [PATTERNS_FLAT[c] for c in FLAT_CLASSES]
+    result = _screen_smarts_aligned(smiles_series.to_list(), smarts_list)
 
-    batch_args = [(b,) for b in batches]
-
-    with ProcessPoolExecutor() as executor:
-        batch_results = list(executor.map(_is_all_classes_batch, batch_args))
-
-    flattened = list(chain(*batch_results))
-    n_classes = len(FLAT_CLASSES)
     return pl.Series(
-        values=flattened, dtype=pl.Array(inner=pl.Float32, shape=(n_classes,))
+        values=result.astype(np.float32),
+        dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
     )
 
 
-def _is_all_classes_batch(args) -> List[List[float]]:
-    smiles_batch = args[0]
-    RDLogger.DisableLog("rdApp.*")
-
-    mol_patterns = [Chem.MolFromSmarts(PATTERNS_FLAT[c]) for c in FLAT_CLASSES]
-    n_classes = len(FLAT_CLASSES)
-
-    results = []
-    for s in smiles_batch:
-        try:
-            if s is None:
-                results.append([0.0] * n_classes)
-                continue
-            mol = Chem.MolFromSmiles(s)
-            if mol is None:
-                results.append([0.0] * n_classes)
-                continue
-
-            res = [1.0 if mol.HasSubstructMatch(p) else 0.0 for p in mol_patterns]
-            results.append(res)
-        except Exception:
-            results.append([0.0] * n_classes)
-    return results
-
-
-def _get_fingerprint_batch(args) -> List[List[int]]:
-    """
-    Worker function to compute fingerprints for a batch of smiles.
-    args is a tuple (smiles_batch, params).
-    """
-    smiles_batch, params = args
-    RDLogger.DisableLog("rdApp.*")
-    results = []
-
-    # Extract params
-    n_bits = params.n_bits
-    radius = params.radius
-    # Support 'fingerprint_type' or 'fp_type'
-    fp_type = params.fingerprint_type
-
-    for s in smiles_batch:
-        try:
-            if s is None:
-                results.append([0] * n_bits)
-                continue
-
-            mol = Chem.MolFromSmiles(s)
-            if mol is None:
-                results.append([0] * n_bits)
-                continue
-
-            if fp_type == "morgan":
-                fp = AllChem.GetMorganFingerprintAsBitVect(mol, radius, nBits=n_bits)
-                results.append([int(x) for x in fp])
-            elif fp_type == "maccs":
-                from rdkit.Chem import MACCSkeys
-
-                fp = MACCSkeys.GenMACCSKeys(mol)
-                # MACCS is usually 167 bits
-                results.append([int(x) for x in fp])
-            else:
-                # Default to Morgan if unknown
-                fp = AllChem.GetMorganFingerprintAsBitVect(mol, radius, nBits=n_bits)
-                results.append([int(x) for x in fp])
-
-        except Exception:
-            results.append([0] * n_bits)
-    return results
-
-
 def get_fingerprint_polars(
-    smiles_series: pl.Series, params: Any, batch_size: int = 1000
+    smiles_series: pl.Series, params: FingerprintParams
 ) -> pl.Series:
     """
-    Parallelized fingerprint generation.
+    Parallelized fingerprint generation using parallel_rdkit.
     Returns a polars Series of int8 arrays (fingerprints).
     """
-    smiles_iterable = (x for x in smiles_series)
-    batches = list(batched(smiles_iterable, batch_size))
-
-    # Create args for each batch
-    batch_args = [(b, params) for b in batches]
-
-    with ProcessPoolExecutor() as executor:
-        batch_results = list(executor.map(_get_fingerprint_batch, batch_args))
-
-    flattened = list(chain(*batch_results))
-
-    # Determine shape for polars Array type
-    n_bits = params.n_bits
-    # Check if we got any results to verify size (e.g. if MACCS was used, size is 167)
-    if flattened and len(flattened) > 0:
-        actual_len = len(flattened[0])
-        if actual_len != n_bits and params.fingerprint_type != "maccs":
-            # Warn or adjust? For now just use actual_len
-            n_bits = actual_len
-        elif params.fingerprint_type == "maccs":
-            n_bits = 167
-
-    return pl.Series(values=flattened, dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)))
+    smiles_list = [s if s is not None else "" for s in smiles_series.to_list()]
+    fps, _valid = get_fp_list(smiles_list, params)
+    # fps is (N, fpSize) float32; invalid SMILES are already zero-padded by get_fp_list
+    return pl.Series(
+        values=fps.astype(np.int8),
+        dtype=pl.Array(inner=pl.Int8, shape=(params.fpSize,)),
+    )

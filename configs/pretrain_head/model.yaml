@@ -8,7 +8,7 @@ model_config:
   
   # Embedding dimensions (based on mol_embed_service specifications)
   # These are the actual output dimensions from each model:
-  # - fingerprint: 2048 (configurable via fingerprint_params.n_bits)
+  # - fingerprint: 2048 (configurable via fingerprint_params.fpSize)
   # - chemberta-v1: 768 (ZINC base)
   # - chemberta-v2: 384 (77M MLM)
   # - chemberta-v3: 384 (77M MTR)

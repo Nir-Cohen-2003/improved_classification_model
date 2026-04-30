@@ -570,15 +570,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 if self.data_config.stratify_by_classes:
                     if self.train_annotation != "all_classes":
                         temp_df = temp_df.with_columns(
-                            pl.col("smiles")
-                            .map_batches(
-                                function=lambda x: is_all_classes_polars(x),
-                                return_dtype=pl.Array(
-                                    inner=pl.Float32, shape=(len(FLAT_CLASSES),)
-                                ),
-                                is_elementwise=True,
-                            )
-                            .alias("_temp_class_annotation")
+                            is_all_classes_polars(temp_df["smiles"]).alias("_temp_class_annotation")
                         )
                         stratify_col = "_temp_class_annotation"
                         dropped_cols.append("_temp_class_annotation")
@@ -894,13 +886,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 if self.train_annotation != "all_classes":
                     print("[SpectralLightningDataModule] prepare_data: stratify_by_classes=True. Computing temporary class annotations for stratification.")
                     temp_df = temp_df.with_columns(
-                        pl.col("smiles")
-                        .map_batches(
-                            function=lambda x: is_all_classes_polars(x),
-                            return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
-                            is_elementwise=True,
-                        )
-                        .alias("_temp_class_annotation")
+                        is_all_classes_polars(temp_df["smiles"]).alias("_temp_class_annotation")
                     )
                     stratify_col = "_temp_class_annotation"
                     dropped_cols.append("_temp_class_annotation")
@@ -1445,14 +1431,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             # If mol_annotation is "class", class_name must be provided in config.
             class_name = self.data_config.target_class
             df = df.with_columns(
-                pl.col("smiles")
-                .map_batches(
-                    function=lambda x: is_class_polars(x, class_name),
-                    return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
-                    is_elementwise=True,
-                )
-                .over(pl.col("smiles"))
-                .alias(ann_col)
+                is_class_polars(df["smiles"], class_name).alias(ann_col)
             )
             print(
                 f"[SpectralLightningDataModule] add_annotation: Applied class annotation for '{class_name}' to column '{ann_col}'"
@@ -1460,30 +1439,17 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         elif self.train_annotation == "all_classes":
             df = df.with_columns(
-                pl.col("smiles")
-                .map_batches(
-                    function=lambda x: is_all_classes_polars(x),
-                    return_dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
-                    is_elementwise=True,
-                )
-                .alias(ann_col)
+                is_all_classes_polars(df["smiles"]).alias(ann_col)
             )
             print(
                 f"[SpectralLightningDataModule] add_annotation: Applied 'all_classes' annotation for {len(FLAT_CLASSES)} classes to column '{ann_col}'"
             )
         elif self.train_annotation == "fingerprint":
             params = self.data_config.fingerprint_params
-            # Determine output shape
-            n_bits = params.n_bits
+            n_bits = params.fpSize
 
             df = df.with_columns(
-                pl.col("smiles")
-                .map_batches(
-                    function=lambda x: get_fingerprint_polars(x, params),
-                    return_dtype=pl.Array(inner=pl.Int8, shape=(n_bits,)),
-                    is_elementwise=True,
-                )
-                .alias(ann_col)
+                get_fingerprint_polars(df["smiles"], params).alias(ann_col)
             )
             print(
                 f"[SpectralLightningDataModule] add_annotation: Applied 'fingerprint' annotation (size={n_bits}) to column '{ann_col}'"
@@ -1495,14 +1461,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             if self.train_annotation == "amphetamine":
                 # use class logic with amphetamine
                 df = df.with_columns(
-                    pl.col("smiles")
-                    .map_batches(
-                        function=lambda x: is_class_polars(x, "amphetamine"),
-                        return_dtype=pl.Array(inner=pl.Float32, shape=(2,)),
-                        is_elementwise=True,
-                    )
-                    .over(pl.col("smiles"))
-                    .alias(ann_col)
+                    is_class_polars(df["smiles"], "amphetamine").alias(ann_col)
                 )
                 print(
                     f"[SpectralLightningDataModule] add_annotation: Applied legacy 'amphetamine' annotation to column '{ann_col}'"

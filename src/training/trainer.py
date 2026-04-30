@@ -1890,7 +1890,7 @@ def train_from_configs(
                 "Ensure that fingerprint_params is configured in your FinetuneDataConfig."
             )
 
-        fp_dim = data_cfg.fingerprint_params.n_bits
+        fp_dim = data_cfg.fingerprint_params.fpSize
 
         model = SpectralFingerprintRegressor(
             config=model_cfg,

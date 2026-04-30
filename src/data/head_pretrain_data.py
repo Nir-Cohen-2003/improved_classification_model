@@ -70,8 +70,8 @@ class EmbeddingCache:
         if embedding_type == "fingerprint" and fingerprint_params is not None:
             # Include fingerprint parameters in hash
             fp_dict = {
-                "n_bits": fingerprint_params.n_bits,
-                "fp_type": fingerprint_params.fingerprint_type,
+                "fpSize": fingerprint_params.fpSize,
+                "fp_type": fingerprint_params.fp_type,
             }
             param_parts.append(json.dumps(fp_dict, sort_keys=True))
         

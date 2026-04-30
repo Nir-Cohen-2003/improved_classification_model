@@ -23,8 +23,8 @@ data_config:
   
   # Fingerprint params (if using fingerprint embeddings)
   fingerprint_params:
-    n_bits: 2048
-    fingerprint_type: morgan
+    fpSize: 2048
+    fp_type: morgan
   
   # Device for embedding generation
   embedding_device: cuda

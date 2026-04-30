@@ -33,9 +33,6 @@ data_config:
   # REQUIRED: Path to spectral library (no default, must be provided)
   spectral_library_path: data/processed_data/combined_library.parquet
 
-  # LMDB cache directory
-  # lmdb_dir: data/lmdb_splits
-
   # Embedding generation settings
   embedding_batch_size: 256
   embedding_device: cuda

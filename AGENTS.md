@@ -36,3 +36,13 @@ This document outlines the strict protocols for AI agents and contributors worki
 * **Polars:** Import as `pl` (`import polars as pl`).
 * **PyTorch Lightning:** Import as `ptl` (`import lightning as ptl` or `import pytorch_lightning as ptl`).
 * These libraries cannot share the same alias due to naming conflicts.
+
+## VII. Molecular Processing (`parallel_rdkit`)
+* **Mandatory Use:** All molecular fingerprinting, SMARTS screening, and SMILES sanitization **MUST** go through `parallel_rdkit`. Do **NOT** write custom `ProcessPoolExecutor` wrappers around RDKit operations.
+* **Approved APIs:**
+  * Fingerprints: `parallel_rdkit.fingerprint.get_fp_list(smiles_list, params)`
+  * SMARTS screening: `parallel_rdkit.screen_smarts.screen_smarts(smarts_list, smiles_file, mode="direct")`
+  * SMILES sanitization: `parallel_rdkit.mol.sanitize_smiles_parallel(smiles_list)`
+* **Rationale:** `parallel_rdkit` is already internally parallel and handles edge cases (invalid SMILES, alignment, zero-padding). Reintroducing custom process pools leads to deadlocks when combined with Polars `map_batches` (which runs inside its own thread pool) and wastes CPU by spawning nested workers.
+* **Past Incident:** A previous regression replaced `parallel_rdkit` with a manual `ProcessPoolExecutor` + RDKit implementation inside `map_batches`, causing a complete pipeline hang at the annotation step. This rule exists to prevent that regression from recurring.
+* **Integration with Polars:** Because `parallel_rdkit` is internally parallel, **never** invoke it inside `pl.col(...).map_batches(...)` or similar Polars lazy-evaluated UDFs. Call it directly on a `pl.Series` (or list) outside of `map_batches`, then assign the result back into the DataFrame with `df.with_columns(...)`.

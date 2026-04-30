@@ -115,13 +115,13 @@ pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
 pytorch_geometric = ">=2.6.1"
 
-hrms_utils = "==0.9.0"
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"
 numba= "*"
 pyyaml = ">=6.0"
-
-mol-embed-service = {path = "../mol_embed_service"}
-parallel_rdkit= {path="../parallel_rdkit"}
 altair = ">=6.0.0,<7"
 marimo = ">=0.23.1,<0.24"
+
+hrms_utils = "==0.9.0"
+mol-embed-service = {path = "../mol_embed_service"}
+parallel_rdkit= {path="../parallel_rdkit"}
