@@ -7,7 +7,7 @@ from typing import Optional, Tuple, List, Dict, Union
 from torch_geometric.data import Data
 
 from ..configs import PretrainEncoderTrainingConfig, PretrainEncoderConfig, EncoderPretrainDataConfig
-from .trainer import AsymmetricLoss
+from .losses import AsymmetricLoss
 
 logger = logging.getLogger(__name__)
 from ..model.stage1_model import SpectralFingerprintRegressor
