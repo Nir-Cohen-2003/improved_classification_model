@@ -260,7 +260,13 @@ class PretrainEncoderTrainingConfig:
 
     # Fingerprint loss parameters
     fingerprint_weight: float = 1.0
-    fingerprint_loss_type: Literal["bce", "tanimoto", "cosine"] = "cosine"
+    fingerprint_loss_type: Literal["bce", "tanimoto", "cosine", "asl"] = "cosine"
+
+    # ASL parameters (used when fingerprint_loss_type == "asl")
+    asl_gamma_neg: float = 4.0
+    asl_gamma_pos: float = 0.0
+    asl_clip: float = 0.05
+    asl_pos_penalty: float = 1.0
 
     # Augmentation
     aug_prob: float = 0.5

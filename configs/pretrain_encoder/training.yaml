@@ -25,8 +25,10 @@ training_config:
 
   # Fingerprint loss parameters
   fingerprint_weight: 1.0
-  fingerprint_loss_type: cosine # Options: bce, tanimoto, cosine
-
+  fingerprint_loss_type: asl # Options: bce, tanimoto, cosine, asl
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
   # Data augmentation
   aug_prob: 0.5
   aug_noise_std: 0.05

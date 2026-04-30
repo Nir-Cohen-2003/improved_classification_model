@@ -14,7 +14,6 @@ except Exception as e:
     logger.warning(f"Failed to set float32 matmul precision: {e}")
 import csv
 import json
-from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -1781,7 +1780,7 @@ def _train_head_pretrain(
 
 
 def _dataclass_to_dict(obj):
-    """Convert a dataclass to a dictionary."""
+    """Recursively convert a dataclass (or plain object) to plain dicts/lists."""
     if hasattr(obj, "__dataclass_fields__"):
         result = {}
         for field_name in obj.__dataclass_fields__:
@@ -1792,6 +1791,10 @@ def _dataclass_to_dict(obj):
         return [_dataclass_to_dict(x) for x in obj]
     elif isinstance(obj, dict):
         return {k: _dataclass_to_dict(v) for k, v in obj.items()}
+    elif isinstance(obj, Path):
+        return str(obj)
+    elif hasattr(obj, "__dict__"):
+        return {k: _dataclass_to_dict(v) for k, v in vars(obj).items()}
     else:
         return obj
 
@@ -2104,9 +2107,9 @@ def train_from_configs(
 
     configs_path = ckpt_dir / "configs_used.json"
     cfg_payload = {
-        "data_config": asdict(data_cfg),
-        "model_config": asdict(model_cfg),
-        "training_config": asdict(training_cfg),
+        "data_config": _dataclass_to_dict(data_cfg),
+        "model_config": _dataclass_to_dict(model_cfg),
+        "training_config": _dataclass_to_dict(training_cfg),
     }
     if not configs_path.exists():
         with open(configs_path, "w") as fh:

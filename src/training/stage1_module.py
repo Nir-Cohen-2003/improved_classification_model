@@ -7,6 +7,7 @@ from typing import Optional, Tuple, List, Dict, Union
 from torch_geometric.data import Data
 
 from ..configs import PretrainEncoderTrainingConfig, PretrainEncoderConfig, EncoderPretrainDataConfig
+from .trainer import AsymmetricLoss
 
 logger = logging.getLogger(__name__)
 from ..model.stage1_model import SpectralFingerprintRegressor
@@ -228,6 +229,13 @@ class Stage1LitModule(L.LightningModule):
             self.fp_criterion = TanimotoLoss()
         elif loss_type == 'cosine':
             self.fp_criterion = CosineLoss()
+        elif loss_type == 'asl':
+            self.fp_criterion = AsymmetricLoss(
+                gamma_neg=training_config.asl_gamma_neg,
+                gamma_pos=training_config.asl_gamma_pos,
+                clip=training_config.asl_clip,
+                pos_penalty=training_config.asl_pos_penalty,
+            )
         else:
             self.fp_criterion = nn.BCEWithLogitsLoss() 
 
