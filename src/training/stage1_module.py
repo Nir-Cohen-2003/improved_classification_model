@@ -178,7 +178,8 @@ class Stage1LitModule(L.LightningModule):
         self.model_config = model_config
         self.training_config = training_config
         self.data_config = data_config
-        
+        self.eval_prefix = "test"
+
         # Determine if SSL should be used
         self.use_ssl = training_config.use_ssl and training_config.ssl_weight > 0
         self.ssl_method = training_config.ssl_method
@@ -377,4 +378,4 @@ class Stage1LitModule(L.LightningModule):
         self._log_fp_metrics(batch, prefix="val")
 
     def test_step(self, batch, batch_idx):
-        self._log_fp_metrics(batch, prefix="test")
+        self._log_fp_metrics(batch, prefix=self.eval_prefix)

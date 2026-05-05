@@ -2128,19 +2128,68 @@ def train_from_configs(
 
     # CHANGED: run test using the best saved checkpoint
     if ckpt_cb.best_model_path:
-        print(
-            f"[train_from_configs] Saving val predictions with best model at {ckpt_cb.best_model_path}"
-        )
-        lit.prediction_prefix = "val"
-        lit._skip_prediction_metrics = True
-        trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=ckpt_cb.best_model_path)
-        lit.prediction_prefix = "test"
-        lit._skip_prediction_metrics = False
+        best_path = ckpt_cb.best_model_path
+        if stage == "pretrain":
+            print(
+                f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
+            )
+            lit.eval_prefix = "train"
+            trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
+            train_metrics = {
+                k.replace("train/", ""): (v.item() if hasattr(v, "item") else float(v))
+                for k, v in trainer.callback_metrics.items()
+                if k.startswith("train/")
+            }
 
-        print(
-            f"[train_from_configs] Testing with best model at {ckpt_cb.best_model_path}"
-        )
-        trainer.test(lit, datamodule=dm, ckpt_path=ckpt_cb.best_model_path)
+            lit.eval_prefix = "val"
+            trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
+            val_metrics = {
+                k.replace("val/", ""): (v.item() if hasattr(v, "item") else float(v))
+                for k, v in trainer.callback_metrics.items()
+                if k.startswith("val/")
+            }
+
+            lit.eval_prefix = "test"
+            trainer.test(lit, datamodule=dm, ckpt_path=best_path)
+            test_metrics = {
+                k.replace("test/", ""): (v.item() if hasattr(v, "item") else float(v))
+                for k, v in trainer.callback_metrics.items()
+                if k.startswith("test/")
+            }
+
+            payload = {
+                "train": train_metrics,
+                "val": val_metrics,
+                "test": test_metrics,
+                "epoch": lit.current_epoch,
+                "hparams": dict(lit.training_config.__dict__),
+            }
+            out_path = Path(logger.log_dir) / "final_metrics.json"
+            out_path.write_text(json.dumps(payload, indent=2))
+            print(
+                f"[train_from_configs] Saved combined best-model metrics to {out_path}"
+            )
+        else:
+            print(
+                f"[train_from_configs] Saving train predictions with best model at {best_path}"
+            )
+            lit.prediction_prefix = "train"
+            lit._skip_prediction_metrics = True
+            trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
+
+            print(
+                f"[train_from_configs] Saving val predictions with best model at {best_path}"
+            )
+            lit.prediction_prefix = "val"
+            lit._skip_prediction_metrics = True
+            trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
+            lit.prediction_prefix = "test"
+            lit._skip_prediction_metrics = False
+
+            print(
+                f"[train_from_configs] Testing with best model at {best_path}"
+            )
+            trainer.test(lit, datamodule=dm, ckpt_path=best_path)
     else:
         print(
             "[train_from_configs] No best checkpoint recorded; testing with current weights."
@@ -2148,13 +2197,20 @@ def train_from_configs(
         trainer.test(lit, datamodule=dm)
 
     if stage == "finetune" and per_class_cbs:
-        print("\n[train_from_configs] Saving val predictions and testing per-class best models")
+        print("\n[train_from_configs] Saving train/val predictions and testing per-class best models")
         for cname, cb in per_class_cbs.items():
             if cb.best_model_path:
                 print(
-                    f"[train_from_configs] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
+                    f"[train_from_configs] Saving train predictions for per-class best model {cname} at {cb.best_model_path}"
                 )
                 lit.test_focus_class = cname
+                lit.prediction_prefix = "train"
+                lit._skip_prediction_metrics = True
+                trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=cb.best_model_path)
+
+                print(
+                    f"[train_from_configs] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
+                )
                 lit.prediction_prefix = "val"
                 lit._skip_prediction_metrics = True
                 trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=cb.best_model_path)
