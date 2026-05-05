@@ -342,51 +342,39 @@ class Stage1LitModule(L.LightningModule):
         self.log("train/loss", total_loss, batch_size=batch.num_graphs, on_step=True, on_epoch=True)
         return total_loss
 
-    def validation_step(self, batch, batch_idx):
-        # Use predict() for inference (applies sigmoid)
+    def _log_fp_metrics(self, batch, prefix: str):
         fp_probs = self.model.predict(batch)
         targets = batch.y
-        
+
         if targets is not None and targets.shape == fp_probs.shape:
-            # Cosine Similarity
+            # Cosine Similarity (continuous)
             cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
-            self.log("val/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
-            
-            # Tanimoto Similarity (Continuous)
-            # T(A, B) = (A . B) / (|A|^2 + |B|^2 - A . B)
-            dot_prod = (fp_probs * targets).sum(dim=1)
-            a_sq = (fp_probs * fp_probs).sum(dim=1)
+            self.log(f"{prefix}/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+
+            # Tanimoto Similarity (rounded)
+            threshold = self.training_config.tanimoto_threshold
+            fp_rounded = (fp_probs >= threshold).float()
+            dot_prod = (fp_rounded * targets).sum(dim=1)
+            a_sq = (fp_rounded * fp_rounded).sum(dim=1)
             b_sq = (targets * targets).sum(dim=1)
-            
+
             denom = a_sq + b_sq - dot_prod
             tanimoto = dot_prod / (denom + 1e-6)
-            self.log("val/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
-            
-            # Loss - get logits from forward for BCEWithLogitsLoss
+            self.log(
+                f"{prefix}/tanimoto_sim",
+                tanimoto.mean(),
+                batch_size=batch.num_graphs,
+                on_epoch=True,
+                prog_bar=True,
+            )
+
+            # Loss (logits, continuous)
             fp_logits, _ = self.model(batch)
             loss_fp = self.fp_criterion(fp_logits, targets.float())
-            self.log("val/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
+            self.log(f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
+
+    def validation_step(self, batch, batch_idx):
+        self._log_fp_metrics(batch, prefix="val")
 
     def test_step(self, batch, batch_idx):
-        # Use predict() for inference (applies sigmoid)
-        fp_probs = self.model.predict(batch)
-        targets = batch.y
-        
-        if targets is not None and targets.shape == fp_probs.shape:
-            # Cosine Similarity
-            cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
-            self.log("test/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
-            
-            # Tanimoto Similarity (Continuous)
-            dot_prod = (fp_probs * targets).sum(dim=1)
-            a_sq = (fp_probs * fp_probs).sum(dim=1)
-            b_sq = (targets * targets).sum(dim=1)
-            
-            denom = a_sq + b_sq - dot_prod
-            tanimoto = dot_prod / (denom + 1e-6)
-            self.log("test/tanimoto_sim", tanimoto.mean(), batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
-            
-            # Loss - get logits from forward for BCEWithLogitsLoss
-            fp_logits, _ = self.model(batch)
-            loss_fp = self.fp_criterion(fp_logits, targets.float())
-            self.log("test/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
+        self._log_fp_metrics(batch, prefix="test")

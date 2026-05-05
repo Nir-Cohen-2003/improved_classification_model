@@ -3,45 +3,76 @@
 
 training_config:
   # Basic training parameters
-  epochs: 50
+  epochs: 100
   lr: 0.001
   optimizer: adam
   batch_size: 256
-  
+
   # Early stopping
   early_stop_patience: 10
   min_delta: 0
-  
+  use_asl: true
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
   # Target classes for multi-label classification
   target_classes:
     - amphetamine
+    # - aminoindane
+    - cathinone
+    # - cathines
+    # - tryptamine
+    # - phenethylamine
+    # - lysergamide
+    # - phenmetrazine_common
+    # - phenmetrazine_phenmetrazol_like
+    - piprazine_benzyl
+    - piprazine_phenyl
+    # - piprazine_benzoyl
+    # - phenidate_common
+    # - phenidate_piparadol_like
+    # - phencyclidine
+    # - orphine_common
+    # - orphine_spirorphine
+    # - nitazene
     - fentanyl_common
+    # - fentanyl_all_tails
+    # - fentanyl_car_oct_remi
+    # - fentanyl_benzyl
+    # - cannabinoid_classical
+    # - cannabinoid_non_classical
     - cannabinoid_aminoalkylindole
+    - benzodiazepine_1,4
+    - benzodiazepine_thein
+    # - benzodiazepine_2,3
+    # - benzodiazepine_1,5
+    # - benzodiazepine_traizo
+
   train_annotation: all_classes
-  
+
   # Class imbalance handling
   false_negative_penalty_factor: 1.5
   positive_threshold: 0.5
-  
+
   # F-beta score parameter
   fbeta_beta: 4.0
-  
+
   # Use formula to mask loss
   use_formula_to_mask_loss: true
-  
+
   # Focal loss
   use_focal_loss: false
   start_focal_loss: 25
   focal_gamma: 2.0
-  
+
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_only
-  checkpoint_path: logs/gnn_pretrain/version_4/best_model.ckpt
+  checkpoint_path: logs/gnn_pretrain/version_6/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
-  
+
   # Whether to freeze encoder weights
   freeze_encoder: false
-  
+
   # Checkpoint saving
   # checkpoint_dir: logs/gnn_finetune

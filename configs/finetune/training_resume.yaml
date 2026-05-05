@@ -1,5 +1,5 @@
-# Stage 3: Finetuning - Training Configuration (Resume Training)
-# This config is used when resuming training from a checkpoint
+# Stage 3: Finetuning - Training Configuration (Train from Scratch)
+# This config is used when training the entire model from scratch
 
 training_config:
   # Basic training parameters
@@ -7,35 +7,96 @@ training_config:
   lr: 0.001
   optimizer: adam
   batch_size: 256
-  
+
   # Early stopping
   early_stop_patience: 20
   min_delta: 0
-  
-  # Target classes for multi-label classification
-  # target_classes: null
+
+  # Train annotation mode
+  # Options:
+  #   - "all_classes": Use all 24 classes (default multi-label)
+  #   - "fingerprint": Use molecular fingerprint (not class-based)
+  #   - "class_<name>": Train on a single specific class
   train_annotation: all_classes
-  
+
+  # Target classes for multi-label classification
+  # Set to null (or omit) to train on ALL classes when train_annotation is "all_classes"
+  # Set to a list to train on only specific classes (subset of the 24 available)
+  # target_classes: null
+  #
+  # Example - Train on only stimulant-like classes:
+  # target_classes:
+  #   - amphetamine
+  #   - cathinone
+  #   - phenmetrazine_common
+  #   - phenidate_common
+  #
+  # Example - Train on only opioid-like classes:
+  # target_classes:
+  #   - fentanyl_common
+  #   - nitazene
+  #   - orphine_common
+
+  # Available train annotations (commented out for reference):
+  target_classes:
+    - amphetamine
+    # - aminoindane
+    - cathinone
+    # - cathines
+    # - tryptamine
+    # - phenethylamine
+    # - lysergamide
+    # - phenmetrazine_common
+    # - phenmetrazine_phenmetrazol_like
+    - piprazine_benzyl
+    - piprazine_phenyl
+    # - piprazine_benzoyl
+    # - phenidate_common
+    # - phenidate_piparadol_like
+    # - phencyclidine
+    # - orphine_common
+    # - orphine_spirorphine
+    # - nitazene
+    - fentanyl_common
+    # - fentanyl_all_tails
+    # - fentanyl_car_oct_remi
+    # - fentanyl_benzyl
+    # - cannabinoid_classical
+    # - cannabinoid_non_classical
+    - cannabinoid_aminoalkylindole
+    - benzodiazepine_1,4
+    - benzodiazepine_thein
+    # - benzodiazepine_2,3
+    # - benzodiazepine_1,5
+    # - benzodiazepine_traizo
+
   # Class imbalance handling
   false_negative_penalty_factor: 1.5
   positive_threshold: 0.5
-  
+
   # F-beta score parameter
   fbeta_beta: 4.0
-  
+
   # Use formula to mask loss
   use_formula_to_mask_loss: true
-  
+
   # Focal loss
   use_focal_loss: false
   start_focal_loss: 25
   focal_gamma: 2.0
-  
-  # Checkpoint loading (resume = load full training state)
+
+  # Asymmetric Loss
+  use_asl: true
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
+  # fbeta_loss_alpha: 0.0                   # Weight of the continuous Soft F-Beta loss (0 = disabled)
+
+  # Checkpoint loading (from_scratch = train entire model from scratch)
   load_mode: resume
-  checkpoint_path: logs/gnn_finetune/version_0/best_model.ckpt
+  checkpoint_path: logs/gnn_finetune/version_53/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
-  
+
   # Checkpoint saving
   # checkpoint_dir: logs/gnn_finetune

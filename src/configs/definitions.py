@@ -268,6 +268,10 @@ class PretrainEncoderTrainingConfig:
     asl_clip: float = 0.05
     asl_pos_penalty: float = 1.0
 
+    # Threshold for rounding predicted fingerprint bits when computing
+    # Tanimoto similarity during validation / test logging.
+    tanimoto_threshold: float = 0.5
+
     # Augmentation
     aug_prob: float = 0.5
     aug_noise_std: float = 0.05
