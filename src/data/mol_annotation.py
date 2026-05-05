@@ -1,8 +1,11 @@
 """this file holds functions relevant to molecular labeling- taking a smiles and adding some label, be it fingerprint, amphetamine or not, or any other molecular label."""
 
+import hashlib
+import json
 import os
 import tempfile
-from typing import Any, List
+from pathlib import Path
+from typing import Any, List, Optional
 
 import numpy as np
 import polars as pl
@@ -12,6 +15,19 @@ from parallel_rdkit.screen_smarts import screen_smarts
 from rdkit import Chem, RDLogger
 
 RDLogger.DisableLog("rdApp.*")
+
+# Embedding dimensions from mol_embed_service
+EMBEDDING_DIMS = {
+    "chemberta-v1": 768,
+    "chemberta-v2": 384,
+    "chemberta-v3": 384,
+    "cddd": 512,
+    "chemformer": 384,
+    "molformer": 768,
+}
+
+# All valid embedding model names
+EMBEDDING_MODELS = list(EMBEDDING_DIMS.keys())
 
 
 # Define nested SMARTS patterns for supported classes and subclasses
@@ -101,7 +117,8 @@ def annotation_column_name(annotation_type: str) -> str:
     Returns the column name for a given annotation type in parquet files.
 
     Args:
-        annotation_type: One of "fingerprint", "all_classes", or "class_<name>"
+        annotation_type: One of "fingerprint", "all_classes", "class_<name>",
+            or "embedding_<model_name>"
 
     Returns:
         The column name to use in annotation parquet files
@@ -113,6 +130,9 @@ def annotation_column_name(annotation_type: str) -> str:
     elif annotation_type.startswith("class_"):
         class_name = annotation_type[6:]  # Remove "class_" prefix
         return f"mol_annotation_class_{class_name}"
+    elif annotation_type.startswith("embedding_"):
+        model_name = annotation_type[len("embedding_"):]
+        return f"mol_annotation_embedding_{model_name}"
     else:
         raise ValueError(f"Unknown annotation_type: {annotation_type}")
 
@@ -196,6 +216,101 @@ def is_all_classes_polars(
     return pl.Series(
         values=result.astype(np.float32),
         dtype=pl.Array(inner=pl.Float32, shape=(len(FLAT_CLASSES),)),
+    )
+
+
+def _get_embedding_cache_path(
+    smiles_list: List[str],
+    model_name: str,
+    cache_dir: Optional[str],
+) -> Optional[Path]:
+    """Generate a deterministic cache path for embeddings."""
+    if cache_dir is None:
+        return None
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    smiles_str = "|".join(sorted(smiles_list))
+    smiles_hash = hashlib.md5(smiles_str.encode()).hexdigest()[:16]
+    cache_key = hashlib.md5(f"{model_name}|{smiles_hash}".encode()).hexdigest()[:16]
+    return cache_dir / f"embedding_{model_name}_{cache_key}.npy"
+
+
+def get_embedding_polars(
+    smiles_series: pl.Series,
+    model_name: str,
+    cache_dir: Optional[str] = None,
+    batch_size: int = 32,
+    device: str = "cuda",
+) -> pl.Series:
+    """
+    Generate molecular embeddings via mol_embed_service.
+
+    Called OUTSIDE of map_batches (AGENTS.md compliant).
+    Returns a Polars Series of Float32 arrays.
+    """
+    if model_name not in EMBEDDING_DIMS:
+        raise ValueError(
+            f"Unknown embedding model '{model_name}'. "
+            f"Supported models: {list(EMBEDDING_DIMS.keys())}"
+        )
+
+    dim = EMBEDDING_DIMS[model_name]
+    smiles_list = [s if s is not None else "" for s in smiles_series.to_list()]
+
+    # Try cache
+    cache_path = _get_embedding_cache_path(smiles_list, model_name, cache_dir)
+    if cache_path is not None and cache_path.exists():
+        embeddings = np.load(cache_path)
+        if embeddings.shape != (len(smiles_list), dim):
+            raise ValueError(
+                f"Cached embedding shape mismatch for {cache_path}: "
+                f"expected ({len(smiles_list)}, {dim}), got {embeddings.shape}"
+            )
+        return pl.Series(
+            values=embeddings.astype(np.float32),
+            dtype=pl.Array(inner=pl.Float32, shape=(dim,)),
+        )
+
+    # Generate embeddings
+    try:
+        from mol_embed_service import embed_smiles
+    except ImportError as exc:
+        raise ImportError(
+            f"mol_embed_service is required for embedding target '{model_name}'. "
+            f"Ensure it is installed in the pixi environment."
+        ) from exc
+
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:
+        temp_path = tmp.name
+
+    try:
+        embed_smiles(
+            smiles_list=smiles_list,
+            model=model_name,
+            output_path=temp_path,
+            batch_size=batch_size,
+            device=device,
+        )
+        embeddings = np.load(temp_path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+    if embeddings.shape != (len(smiles_list), dim):
+        raise ValueError(
+            f"Embedding generation shape mismatch for model '{model_name}': "
+            f"expected ({len(smiles_list)}, {dim}), got {embeddings.shape}. "
+            f"SMILES count: {len(smiles_list)}"
+        )
+
+    # Save cache
+    if cache_path is not None:
+        np.save(cache_path, embeddings)
+
+    return pl.Series(
+        values=embeddings.astype(np.float32),
+        dtype=pl.Array(inner=pl.Float32, shape=(dim,)),
     )
 
 

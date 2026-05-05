@@ -31,8 +31,10 @@ from .graph_building.graph_builder import get_graphs
 from .graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
+    EMBEDDING_DIMS,
     FLAT_CLASSES,
     annotation_column_name,
+    get_embedding_polars,
     get_fingerprint_polars,
     is_all_classes_polars,
     is_class_polars,
@@ -1446,6 +1448,11 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
         elif self.train_annotation == "fingerprint":
             params = self.data_config.fingerprint_params
+            if params is None:
+                raise ValueError(
+                    f"train_annotation='fingerprint' requires data_config.fingerprint_params, "
+                    f"but it is None."
+                )
             n_bits = params.fpSize
 
             df = df.with_columns(
@@ -1453,6 +1460,28 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
             print(
                 f"[SpectralLightningDataModule] add_annotation: Applied 'fingerprint' annotation (size={n_bits}) to column '{ann_col}'"
+            )
+
+        elif self.train_annotation.startswith("embedding_"):
+            model_name = self.train_annotation[len("embedding_"):]
+            if model_name not in EMBEDDING_DIMS:
+                raise ValueError(
+                    f"Unknown embedding model '{model_name}' in train_annotation. "
+                    f"Supported: {list(EMBEDDING_DIMS.keys())}"
+                )
+            dim = EMBEDDING_DIMS[model_name]
+            df = df.with_columns(
+                get_embedding_polars(
+                    df["smiles"],
+                    model_name=model_name,
+                    cache_dir=getattr(self.data_config, "embedding_cache_dir", None),
+                    batch_size=getattr(self.data_config, "embedding_batch_size", 32),
+                    device=getattr(self.data_config, "embedding_device", "cuda"),
+                ).alias(ann_col)
+            )
+            print(
+                f"[SpectralLightningDataModule] add_annotation: Applied embedding annotation "
+                f"(model={model_name}, dim={dim}) to column '{ann_col}'"
             )
 
         else:

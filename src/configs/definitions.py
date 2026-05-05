@@ -167,12 +167,27 @@ class EncoderPretrainDataConfig:
     num_edge_features: int = 7
 
     # What annotations to generate during data preparation
-    annotations_to_generate: List[Literal["fingerprint", "class", "all_classes"]] = (
-        field(default_factory=lambda: ["fingerprint"])
-    )
+    annotations_to_generate: List[
+        Literal[
+            "fingerprint",
+            "class",
+            "all_classes",
+            "embedding_chemberta-v1",
+            "embedding_chemberta-v2",
+            "embedding_chemberta-v3",
+            "embedding_cddd",
+            "embedding_chemformer",
+            "embedding_molformer",
+        ]
+    ] = field(default_factory=lambda: ["fingerprint"])
 
     # Fingerprint configuration
     fingerprint_params: Optional[FingerprintParams] = None
+
+    # Embedding generation settings (for mol_embed_service targets)
+    embedding_cache_dir: Optional[str] = None
+    embedding_batch_size: int = 32
+    embedding_device: str = "cuda"
 
     # Data loading and splitting
     sort_by_mass: bool = False
@@ -248,7 +263,17 @@ class PretrainEncoderTrainingConfig:
     min_delta: float = 0.0
 
     # Which annotation to train on (must be in annotations_to_generate)
-    train_annotation: Literal["fingerprint", "class", "all_classes"] = "fingerprint"
+    train_annotation: Literal[
+        "fingerprint",
+        "class",
+        "all_classes",
+        "embedding_chemberta-v1",
+        "embedding_chemberta-v2",
+        "embedding_chemberta-v3",
+        "embedding_cddd",
+        "embedding_chemformer",
+        "embedding_molformer",
+    ] = "fingerprint"
 
     # SSL parameters
     ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
@@ -261,6 +286,10 @@ class PretrainEncoderTrainingConfig:
     # Fingerprint loss parameters
     fingerprint_weight: float = 1.0
     fingerprint_loss_type: Literal["bce", "tanimoto", "cosine", "asl"] = "cosine"
+
+    # Embedding loss parameters (used for embedding targets only)
+    embedding_loss_type: Literal["mse", "cosine"] = "mse"
+    embedding_weight: float = 1.0
 
     # ASL parameters (used when fingerprint_loss_type == "asl")
     asl_gamma_neg: float = 4.0
@@ -284,9 +313,14 @@ class PretrainEncoderTrainingConfig:
     )
 
     def __post_init__(self):
-        if self.train_annotation not in ["fingerprint", "class", "all_classes"]:
+        valid_annotations = [
+            "fingerprint", "class", "all_classes",
+            "embedding_chemberta-v1", "embedding_chemberta-v2", "embedding_chemberta-v3",
+            "embedding_cddd", "embedding_chemformer", "embedding_molformer",
+        ]
+        if self.train_annotation not in valid_annotations:
             raise ValueError(
-                f"train_annotation must be one of 'fingerprint', 'class', 'all_classes', "
+                f"train_annotation must be one of {valid_annotations}, "
                 f"got {self.train_annotation}"
             )
 

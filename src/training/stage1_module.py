@@ -14,12 +14,23 @@ from ..model.stage1_model import SpectralFingerprintRegressor
 from ..data.augmentation import SpectralAugmenter
 
 class CosineLoss(nn.Module):
+    """Cosine loss for fingerprint targets (applies sigmoid to logits)."""
     def __init__(self):
         super().__init__()
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         probs = torch.sigmoid(logits)
         cos_sim = F.cosine_similarity(probs, targets.float(), dim=1)
+        return (1.0 - cos_sim).mean()
+
+
+class EmbeddingCosineLoss(nn.Module):
+    """Cosine loss for continuous embedding targets (no sigmoid)."""
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, pred: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
         return (1.0 - cos_sim).mean()
 
 class TanimotoLoss(nn.Module):
@@ -159,7 +170,7 @@ class NTXentLoss(nn.Module):
 
 class Stage1LitModule(L.LightningModule):
     ssl_criterion: Optional[Union[BarlowTwinsLoss, NTXentLoss]]
-    fp_criterion: Union[TanimotoLoss, CosineLoss, nn.BCEWithLogitsLoss]
+    fp_criterion: Union[TanimotoLoss, CosineLoss, EmbeddingCosineLoss, nn.BCEWithLogitsLoss, nn.MSELoss]
     augmenter: Optional[SpectralAugmenter]
     
     def __init__(
@@ -169,7 +180,7 @@ class Stage1LitModule(L.LightningModule):
         data_config: EncoderPretrainDataConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
-        fingerprint_dim: int = 2048,
+        target_dim: int = 2048,
         model: Optional[SpectralFingerprintRegressor] = None,
     ):
         super().__init__()
@@ -179,6 +190,9 @@ class Stage1LitModule(L.LightningModule):
         self.training_config = training_config
         self.data_config = data_config
         self.eval_prefix = "test"
+
+        # Determine if target is an embedding (continuous vector) or fingerprint (bit vector)
+        self.is_embedding_target = training_config.train_annotation.startswith("embedding_")
 
         # Determine if SSL should be used
         self.use_ssl = training_config.use_ssl and training_config.ssl_weight > 0
@@ -193,7 +207,7 @@ class Stage1LitModule(L.LightningModule):
                 config=model_config,
                 norm_vec_formula_elements=norm_vec_formula_elements,
                 max_dbe_val=max_dbe_val,
-                fingerprint_dim=fingerprint_dim,
+                target_dim=target_dim,
                 projection_dim=model_config.projection_dim,
                 use_projection_head=self.use_ssl,
             )
@@ -221,24 +235,38 @@ class Stage1LitModule(L.LightningModule):
             self.ssl_criterion = None
             print("[Stage1LitModule] SSL disabled: skipping projection head, augmenter, and SSL loss")
             
-        # Loss for fingerprint
-        # Using MSE or BCEWithLogits. If fingerprints are bits, BCEWithLogits is good.
-        # If fingerprints are counts or similar, MSE.
-        # RDKit fingerprints are usually bit vectors.
-        loss_type = training_config.fingerprint_loss_type
-        if loss_type == 'tanimoto':
-            self.fp_criterion = TanimotoLoss()
-        elif loss_type == 'cosine':
-            self.fp_criterion = CosineLoss()
-        elif loss_type == 'asl':
-            self.fp_criterion = AsymmetricLoss(
-                gamma_neg=training_config.asl_gamma_neg,
-                gamma_pos=training_config.asl_gamma_pos,
-                clip=training_config.asl_clip,
-                pos_penalty=training_config.asl_pos_penalty,
-            )
+        # Loss selection based on target type
+        if self.is_embedding_target:
+            # Embedding targets: only MSE or Cosine are allowed
+            embedding_loss_type = training_config.embedding_loss_type
+            if embedding_loss_type == "cosine":
+                self.fp_criterion = EmbeddingCosineLoss()
+                print(f"[Stage1LitModule] Using EmbeddingCosineLoss for target '{training_config.train_annotation}'")
+            elif embedding_loss_type == "mse":
+                self.fp_criterion = nn.MSELoss()
+                print(f"[Stage1LitModule] Using MSELoss for target '{training_config.train_annotation}'")
+            else:
+                raise ValueError(
+                    f"Invalid embedding_loss_type '{embedding_loss_type}' for embedding target. "
+                    f"Must be one of: 'mse', 'cosine'."
+                )
         else:
-            self.fp_criterion = nn.BCEWithLogitsLoss() 
+            # Fingerprint / class targets: existing loss selection
+            loss_type = training_config.fingerprint_loss_type
+            if loss_type == 'tanimoto':
+                self.fp_criterion = TanimotoLoss()
+            elif loss_type == 'cosine':
+                self.fp_criterion = CosineLoss()
+            elif loss_type == 'asl':
+                self.fp_criterion = AsymmetricLoss(
+                    gamma_neg=training_config.asl_gamma_neg,
+                    gamma_pos=training_config.asl_gamma_pos,
+                    clip=training_config.asl_clip,
+                    pos_penalty=training_config.asl_pos_penalty,
+                )
+            else:
+                self.fp_criterion = nn.BCEWithLogitsLoss() 
+            print(f"[Stage1LitModule] Using {self.fp_criterion.__class__.__name__} for target '{training_config.train_annotation}'")
 
     def configure_optimizers(self):
         cfg = self.training_config
@@ -312,30 +340,22 @@ class Stage1LitModule(L.LightningModule):
             # Just single forward pass for fingerprint prediction
             fp_pred_1, _ = self.model(batch)
 
-        # --- Fingerprint Loss ---
-        if self.training_config.fingerprint_weight > 0:
-            # batch.y might be the class label (amphetamine), we need the fingerprint.
-            # Check where fingerprint is stored.
-            # Plan says: "Ensure `mol_annotation="fingerprint"` logic ... works".
-            # If mol_annotation="fingerprint", then batch.y should be the fingerprint?
-            # Or is it a separate attribute?
-            # Standard GNN datasets usually put target in y.
-            
+        # --- Target Loss ---
+        target_weight = (
+            self.training_config.embedding_weight
+            if self.is_embedding_target
+            else self.training_config.fingerprint_weight
+        )
+        if target_weight > 0:
             targets = batch.y
-            
-            # Check dimensions
-            # fp_pred: [B, fp_dim]
-            # targets: [B, fp_dim] ?
             
             if targets is not None and targets.shape == fp_pred_1.shape:
                 loss_fp = self.fp_criterion(fp_pred_1, targets.float())
                 self.log("train/loss_fp", loss_fp, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)
-                total_loss += self.training_config.fingerprint_weight * loss_fp
+                total_loss += target_weight * loss_fp
             else:
-                # If targets don't match (e.g. classification target vs fp prediction), warn or skip?
-                # Assuming batch.y is the fingerprint if we are in Pretraining mode
                 logger.warning(
-                    f"Skipping fingerprint loss: shape mismatch. "
+                    f"Skipping target loss: shape mismatch. "
                     f"targets shape: {targets.shape if targets is not None else 'None'}, "
                     f"fp_pred_1 shape: {fp_pred_1.shape}"
                 )
@@ -344,10 +364,42 @@ class Stage1LitModule(L.LightningModule):
         return total_loss
 
     def _log_fp_metrics(self, batch, prefix: str):
-        fp_probs = self.model.predict(batch)
         targets = batch.y
 
-        if targets is not None and targets.shape == fp_probs.shape:
+        if targets is None:
+            return
+
+        if self.is_embedding_target:
+            # Embedding targets: raw predictions (no sigmoid)
+            fp_pred, _ = self.model(batch)
+            if targets.shape != fp_pred.shape:
+                logger.warning(
+                    f"Skipping embedding metrics: shape mismatch. "
+                    f"targets shape: {targets.shape}, fp_pred shape: {fp_pred.shape}"
+                )
+                return
+
+            # MSE
+            mse = F.mse_loss(fp_pred, targets.float())
+            self.log(f"{prefix}/mse", mse, batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+
+            # Cosine Similarity (no sigmoid)
+            cos_sim = F.cosine_similarity(fp_pred, targets.float(), dim=1).mean()
+            self.log(f"{prefix}/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+
+            # Loss (same as training)
+            loss_fp = self.fp_criterion(fp_pred, targets.float())
+            self.log(f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
+        else:
+            # Fingerprint targets: sigmoid + bit-based metrics
+            fp_probs = self.model.predict(batch)
+            if targets.shape != fp_probs.shape:
+                logger.warning(
+                    f"Skipping fingerprint metrics: shape mismatch. "
+                    f"targets shape: {targets.shape}, fp_probs shape: {fp_probs.shape}"
+                )
+                return
+
             # Cosine Similarity (continuous)
             cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
             self.log(f"{prefix}/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)

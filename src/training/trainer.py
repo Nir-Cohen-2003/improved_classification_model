@@ -1822,22 +1822,38 @@ def train_from_configs(
     print(f"[train_from_configs] Initializing model for stage='{stage}'")
 
     if stage == "pretrain":
-        # Stage 1: Pre-training (Fingerprints / SSL)
+        # Stage 1: Pre-training (Fingerprints / SSL / Embeddings)
 
-        # Check fingerprint dims
-        if not data_cfg.fingerprint_params:
-            raise ValueError(
-                "data_cfg.fingerprint_params must be defined for Stage 1 pretraining to determine fingerprint dimensions. "
-                "Ensure that fingerprint_params is configured in your FinetuneDataConfig."
-            )
-
-        fp_dim = data_cfg.fingerprint_params.fpSize
+        # Resolve target dimension based on annotation type
+        train_annotation = training_cfg.train_annotation
+        if train_annotation.startswith("embedding_"):
+            from ..data.mol_annotation import EMBEDDING_DIMS
+            model_name = train_annotation[len("embedding_"):]
+            if model_name not in EMBEDDING_DIMS:
+                raise ValueError(
+                    f"Unknown embedding model '{model_name}' in train_annotation. "
+                    f"Supported: {list(EMBEDDING_DIMS.keys())}"
+                )
+            target_dim = EMBEDDING_DIMS[model_name]
+            print(f"[train_from_configs] Embedding target: {model_name}, dim={target_dim}")
+        elif train_annotation == "fingerprint":
+            if not data_cfg.fingerprint_params:
+                raise ValueError(
+                    "data_cfg.fingerprint_params must be defined for Stage 1 pretraining when train_annotation='fingerprint'. "
+                    "Ensure that fingerprint_params is configured in your data config."
+                )
+            target_dim = data_cfg.fingerprint_params.fpSize
+            print(f"[train_from_configs] Fingerprint target: dim={target_dim}")
+        else:
+            # class / all_classes (not typical for Stage 1, but supported)
+            target_dim = 2  # placeholder, actual dims handled by head architecture if needed
+            print(f"[train_from_configs] Non-fingerprint target: {train_annotation}, dim={target_dim}")
 
         model = SpectralFingerprintRegressor(
             config=model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            fingerprint_dim=fp_dim,
+            target_dim=target_dim,
             projection_dim=model_cfg.projection_dim,
             node_feature_dim=node_feature_dim,
             edge_feature_dim=edge_feature_dim,
@@ -1871,7 +1887,7 @@ def train_from_configs(
             data_config=data_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            fingerprint_dim=fp_dim,
+            target_dim=target_dim,
             model=model,
         )
 
