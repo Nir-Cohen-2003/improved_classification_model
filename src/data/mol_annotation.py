@@ -91,6 +91,10 @@ NESTED_PATTERNS = {
         "thein": "c4ccccc4C2=NCc1nncn1c3sccc23",
         # "oxa": ""
     },
+    "utipioiod": {
+        "phenyl": "CN(C)[CH]1CCCC[CH]1NC(=O)c2ccccc2",
+        "benzyl": "CN(C)[CH]1CCCC[CH]1NC(=O)Cc2ccccc2",
+    },
 }
 
 
@@ -131,13 +135,15 @@ def annotation_column_name(annotation_type: str) -> str:
         class_name = annotation_type[6:]  # Remove "class_" prefix
         return f"mol_annotation_class_{class_name}"
     elif annotation_type.startswith("embedding_"):
-        model_name = annotation_type[len("embedding_"):]
+        model_name = annotation_type[len("embedding_") :]
         return f"mol_annotation_embedding_{model_name}"
     else:
         raise ValueError(f"Unknown annotation_type: {annotation_type}")
 
 
-def _screen_smarts_aligned(smiles_list: List[str], smarts_list: List[str]) -> np.ndarray:
+def _screen_smarts_aligned(
+    smiles_list: List[str], smarts_list: List[str]
+) -> np.ndarray:
     """
     Run parallel_rdkit.screen_smarts while preserving 1:1 row alignment.
 
@@ -176,9 +182,7 @@ def _screen_smarts_aligned(smiles_list: List[str], smarts_list: List[str]) -> np
     return result
 
 
-def is_class_polars(
-    smiles_series: pl.Series, class_name: str
-) -> pl.Series:
+def is_class_polars(smiles_series: pl.Series, class_name: str) -> pl.Series:
     """
     Parallelized check for a specific chemical class (e.g. 'amphetamine', 'cathinone').
     Returns a Polars Series of Float32 arrays of shape (2,) — [positive, negative].
@@ -203,9 +207,7 @@ def is_class_polars(
     )
 
 
-def is_all_classes_polars(
-    smiles_series: pl.Series
-) -> pl.Series:
+def is_all_classes_polars(smiles_series: pl.Series) -> pl.Series:
     """
     Parallelized check for all chemical classes in FLAT_CLASSES.
     Returns a Polars Series of Float32 arrays of length len(FLAT_CLASSES).

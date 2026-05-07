@@ -190,6 +190,7 @@ class Stage1LitModule(L.LightningModule):
         self.training_config = training_config
         self.data_config = data_config
         self.eval_prefix = "test"
+        self.test_focus_class = None
 
         # Determine if target is an embedding (continuous vector) or fingerprint (bit vector)
         self.is_embedding_target = training_config.train_annotation.startswith("embedding_")

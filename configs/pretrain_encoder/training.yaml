@@ -13,18 +13,12 @@ training_config:
   min_delta: 0
 
   # Which annotation to train on (must be in annotations_to_generate)
-  train_annotation: fingerprint
-
-  # SSL (Self-Supervised Learning) parameters
-  use_ssl: false
-  ssl_method: contrastive
-  ssl_weight: 0.0 # Set to >0 to enable SSL
-  ssl_start_epoch: 0
-  temperature: 0.1
-  positive_mode: both
+  train_annotation: embedding_chemberta-v3
+  embedding_loss_type: cosine # Options: mse, cosine
+  embedding_weight: 1.0
 
   # Fingerprint loss parameters
-  fingerprint_weight: 1.0
+  fingerprint_weight: 0.0
   fingerprint_loss_type: asl # Options: bce, tanimoto, cosine, asl
   asl_gamma_neg: 4.0
   asl_gamma_pos: 0.0
@@ -35,3 +29,10 @@ training_config:
   tanimoto_threshold: 0.15
   # Checkpoint directory
   # checkpoint_dir: logs/gnn_pretrain
+  # SSL (Self-Supervised Learning) parameters
+  use_ssl: false
+  ssl_method: contrastive
+  ssl_weight: 0.0 # Set to >0 to enable SSL
+  ssl_start_epoch: 0
+  temperature: 0.1
+  positive_mode: both

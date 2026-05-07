@@ -14,6 +14,12 @@ data_config:
   # What annotations to generate during data preparation
   annotations_to_generate:
     - fingerprint
+    - embedding_chemberta-v3
+    - embedding_chemberta-v2
+    - embedding_chemberta-v1
+    - embedding_chemformer
+    - embedding_molformer
+    - embedding_cddd
 
   # Fingerprint parameters for molecular representation
   fingerprint_params:

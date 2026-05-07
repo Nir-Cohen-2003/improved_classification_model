@@ -1299,10 +1299,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # load bounds (ensure exposed after resume)
         bounds_path = self.lmdb_dir / "bounds_meta.json"
-
-        with open(bounds_path, "r") as fh:
-            self.bounds = json.load(fh)
-        print(f"[SpectralLightningDataModule] setup: Loaded bounds from {bounds_path}")
+        if bounds_path.exists():
+            with open(bounds_path, "r") as fh:
+                self.bounds = json.load(fh)
+            print(f"[SpectralLightningDataModule] setup: Loaded bounds from {bounds_path}")
+        else:
+            self.bounds = {}
+            print(f"[SpectralLightningDataModule] setup: No bounds file at {bounds_path}, using empty bounds.")
 
         elapsed = perf_counter() - t0
         print(f"[SpectralLightningDataModule] setup: END — took {elapsed:.3f}s")

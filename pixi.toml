@@ -77,6 +77,10 @@ env = { MKL_THREADING_LAYER = "GNU" }
 cmd = "marimo run notebooks/exploration_results.py"
 env = { MKL_THREADING_LAYER = "GNU" }
 
+[tasks.run-pretraining-exploration]
+cmd = "python scripts/run_pretraining_exploration.py"
+env = { MKL_THREADING_LAYER = "GNU" }
+
 [tasks.tune-finetune]
 cmd = "python -m src.training.hyperparam_tune  --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --tuning-config configs/finetune/tuning.yaml"
 env = { MKL_THREADING_LAYER = "GNU" }
