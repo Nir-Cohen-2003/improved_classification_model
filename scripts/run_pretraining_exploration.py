@@ -11,7 +11,7 @@ import yaml
 # Exploration Configuration
 # =============================================================================
 
-EXPERIMENT_NAME = "pretraining_exploration_2026_05_07"
+EXPERIMENT_NAME = "pretraining_exploration_2026_05_10"
 
 TARGET_CLASSES = [
     "amphetamine",
@@ -133,6 +133,7 @@ def run_pretrain(target: str, env: dict) -> Path:
         "training_config": {
             "train_annotation": train_annotation,
             "early_stop_patience": 10,
+            "prediction_clip": 0.05 if target == "fingerprint" else 0.0,
         }
     }
 

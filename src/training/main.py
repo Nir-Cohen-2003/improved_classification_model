@@ -168,8 +168,6 @@ Examples:
                    help="Override SSL weight")
     p.add_argument("--ssl-start-epoch", type=int, default=None, 
                    help="Override SSL start epoch")
-    p.add_argument("--fingerprint-weight", type=float, default=None, 
-                   help="Override fingerprint loss weight")
     p.add_argument("--checkpoint-path", type=Path, default=None, 
                    help="Optional checkpoint path for resume/transfer")
     p.add_argument("--load-mode", type=str, default=None, 
@@ -225,8 +223,6 @@ Examples:
             training_cfg.ssl_weight = args.ssl_weight
         if args.ssl_start_epoch is not None and hasattr(training_cfg, 'ssl_start_epoch'):
             training_cfg.ssl_start_epoch = args.ssl_start_epoch
-        if args.fingerprint_weight is not None and hasattr(training_cfg, 'fingerprint_weight'):
-            training_cfg.fingerprint_weight = args.fingerprint_weight
             
     elif args.stage == "head_pretrain":
         data_cfg = load_config_with_fallback(

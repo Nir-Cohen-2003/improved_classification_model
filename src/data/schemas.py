@@ -103,7 +103,7 @@ def get_annotation_column_schema(annotation_type: str, n_classes: int = len(FLAT
 
 def get_full_dataset_schema(annotation_type: str, formula_length: int = 12, **kwargs) -> dict:
     """
-    Get the complete schema for full_dataset.parquet.
+    Get the minimal schema for target full_dataset.parquet.
     
     Args:
         annotation_type: The annotation type being used
@@ -113,40 +113,43 @@ def get_full_dataset_schema(annotation_type: str, formula_length: int = 12, **kw
     Returns:
         Dictionary mapping column names to dtypes
     """
-    schema = REQUIRED_BASE_COLUMNS.copy()
-    
-    # Update Formula_array shape based on formula_length
-    schema["Formula_array"] = pl.Array(pl.Int32, shape=(formula_length,))
-    schema["clean_spectrum_formula_array"] = pl.List(pl.Array(pl.Int64, shape=(formula_length,)))
-    
-    # Add annotation column
+    # Full dataset in target dir is just a concatenation of splits, so it has same columns
+    schema = {"spectrum_id": pl.UInt32}
     annotation_schema = get_annotation_column_schema(annotation_type, **kwargs)
     schema.update(annotation_schema)
     
+    if annotation_type in ("class", "all_classes") or annotation_type.startswith("class_"):
+        ann_col = list(annotation_schema.keys())[0]
+        schema["possible_targets"] = annotation_schema[ann_col]
+        
     return schema
 
 
 def get_split_schema(annotation_type: str, formula_length: int = 12, **kwargs) -> dict:
     """
-    Get the complete schema for split parquet files (train.parquet, val.parquet, test.parquet).
+    Get the minimal schema for target split parquet files (train.parquet, val.parquet, test.parquet).
     
-    Split files have the same columns as full_dataset plus possible_targets.
+    Split files now only contain spectrum_id and the requested annotations, plus possible_targets.
     
     Args:
-        annotation_type: The annotation type being used
+        annotation_type: The primary annotation type being used
         formula_length: Length of formula arrays (default 12)
         **kwargs: Additional arguments for annotation column (n_classes, n_bits)
     
     Returns:
         Dictionary mapping column names to dtypes
     """
-    schema = get_full_dataset_schema(annotation_type, formula_length, **kwargs)
+    schema = {"spectrum_id": pl.UInt32}
+    
+    # Add primary annotation column
+    annotation_schema = get_annotation_column_schema(annotation_type, **kwargs)
+    schema.update(annotation_schema)
     
     # Add possible_targets column (present in splits when using class/all_classes)
     if annotation_type in ("class", "all_classes") or annotation_type.startswith("class_"):
         # possible_targets has same shape as annotation
-        ann_col = list(get_annotation_column_schema(annotation_type, **kwargs).keys())[0]
-        ann_dtype = schema[ann_col]
+        ann_col = list(annotation_schema.keys())[0]
+        ann_dtype = annotation_schema[ann_col]
         schema["possible_targets"] = ann_dtype
     
     return schema

@@ -1,31 +1,46 @@
 import logging
+from typing import Dict, List, Optional, Tuple, Union
+
+import lightning as L
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import lightning as L
-from typing import Optional, Tuple, List, Dict, Union
 from torch_geometric.data import Data
 
-from ..configs import PretrainEncoderTrainingConfig, PretrainEncoderConfig, EncoderPretrainDataConfig
+from ..configs import (
+    EncoderPretrainDataConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
+)
 from .losses import AsymmetricLoss
 
 logger = logging.getLogger(__name__)
-from ..model.stage1_model import SpectralFingerprintRegressor
 from ..data.augmentation import SpectralAugmenter
+from ..model.stage1_model import SpectralFingerprintRegressor
+
 
 class CosineLoss(nn.Module):
     """Cosine loss for fingerprint targets (applies sigmoid to logits)."""
-    def __init__(self):
+
+    def __init__(self, prediction_clip: float = 0.0):
         super().__init__()
+        self.prediction_clip = prediction_clip
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         probs = torch.sigmoid(logits)
+        if self.prediction_clip > 0:
+            probs = torch.where(
+                probs < self.prediction_clip,
+                torch.zeros_like(probs),
+                probs,
+            )
         cos_sim = F.cosine_similarity(probs, targets.float(), dim=1)
         return (1.0 - cos_sim).mean()
 
 
 class EmbeddingCosineLoss(nn.Module):
     """Cosine loss for continuous embedding targets (no sigmoid)."""
+
     def __init__(self):
         super().__init__()
 
@@ -33,23 +48,55 @@ class EmbeddingCosineLoss(nn.Module):
         cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
         return (1.0 - cos_sim).mean()
 
+
 class TanimotoLoss(nn.Module):
-    def __init__(self):
+    def __init__(self, prediction_clip: float = 0.0):
         super().__init__()
+        self.prediction_clip = prediction_clip
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         # Expected logits, convert to probabilities
         probs = torch.sigmoid(logits)
-        
+        if self.prediction_clip > 0:
+            probs = torch.where(
+                probs < self.prediction_clip,
+                torch.zeros_like(probs),
+                probs,
+            )
+
         # Tanimoto Similarity (Continuous)
         dot_prod = (probs * targets).sum(dim=1)
         a_sq = (probs * probs).sum(dim=1)
         b_sq = (targets * targets).sum(dim=1)
-        
+
         denom = a_sq + b_sq - dot_prod
         tanimoto = dot_prod / (denom + 1e-6)
-        
+
         return (1.0 - tanimoto).mean()
+
+
+class ClippedBCEWithLogitsLoss(nn.Module):
+    """BCE loss with optional probability clipping for very low predictions."""
+
+    def __init__(self, prediction_clip: float = 0.0, eps: float = 1e-8):
+        super().__init__()
+        self.prediction_clip = prediction_clip
+        self.eps = eps
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        probs = torch.sigmoid(logits)
+        if self.prediction_clip > 0:
+            probs = torch.where(
+                probs < self.prediction_clip,
+                torch.zeros_like(probs),
+                probs,
+            )
+        loss = -(
+            targets * torch.log(probs.clamp(min=self.eps))
+            + (1.0 - targets) * torch.log((1.0 - probs).clamp(min=self.eps))
+        )
+        return loss.mean()
+
 
 class BarlowTwinsLoss(nn.Module):
     def __init__(self, lambda_coeff: float = 0.005):
@@ -69,9 +116,10 @@ class BarlowTwinsLoss(nn.Module):
         # Loss
         on_diag = torch.diagonal(c).add_(-1).pow_(2).sum()
         off_diag = off_diagonal(c).pow_(2).sum()
-        
+
         loss = on_diag + self.lambda_coeff * off_diag
         return loss
+
 
 def off_diagonal(x):
     # return a flattened view of the off-diagonal elements of a square matrix
@@ -79,13 +127,16 @@ def off_diagonal(x):
     assert n == m
     return x.flatten()[:-1].view(n - 1, n + 1)[:, 1:].flatten()
 
+
 class NTXentLoss(nn.Module):
     def __init__(self, temperature: float = 0.1, positive_mode: str = "both"):
         super().__init__()
         self.temperature = temperature
         self.positive_mode = positive_mode
 
-    def _create_augmentation_pairs(self, batch_size: int, device: torch.device) -> torch.Tensor:
+    def _create_augmentation_pairs(
+        self, batch_size: int, device: torch.device
+    ) -> torch.Tensor:
         """Creates mask where (i, i+B) and (i+B, i) are positive."""
         mask = torch.zeros(2 * batch_size, 2 * batch_size, device=device)
         for i in range(batch_size):
@@ -93,20 +144,29 @@ class NTXentLoss(nn.Module):
             mask[i + batch_size, i] = 1
         return mask
 
-    def _create_same_molecule_pairs(self, mol_labels: torch.Tensor, batch_size: int, device: torch.device) -> torch.Tensor:
+    def _create_same_molecule_pairs(
+        self, mol_labels: torch.Tensor, batch_size: int, device: torch.device
+    ) -> torch.Tensor:
         """Creates mask where same-molecule pairs are positive."""
         labels = mol_labels.view(-1, 1) == mol_labels.view(1, -1)
         full_labels = labels.repeat(2, 2).float()
         full_labels = full_labels - torch.eye(2 * batch_size, device=device)
         return full_labels
 
-    def _create_both_pairs(self, mol_labels: torch.Tensor, batch_size: int, device: torch.device) -> torch.Tensor:
+    def _create_both_pairs(
+        self, mol_labels: torch.Tensor, batch_size: int, device: torch.device
+    ) -> torch.Tensor:
         """Creates mask including both augmentation and same-molecule pairs."""
         aug_mask = self._create_augmentation_pairs(batch_size, device)
         mol_mask = self._create_same_molecule_pairs(mol_labels, batch_size, device)
         return torch.clamp(aug_mask + mol_mask, 0, 1)
 
-    def forward(self, z1: torch.Tensor, z2: torch.Tensor, mol_labels: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        z1: torch.Tensor,
+        z2: torch.Tensor,
+        mol_labels: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         z1: representations of view 1 (original)
         z2: representations of view 2 (augmented)
@@ -114,28 +174,30 @@ class NTXentLoss(nn.Module):
         """
         batch_size = z1.size(0)
         device = z1.device
-        
+
         # Normalize features
         z1 = F.normalize(z1, dim=1)
         z2 = F.normalize(z2, dim=1)
-        
+
         # Concatenate features: [2*B, D]
         features = torch.cat([z1, z2], dim=0)
-        
+
         # Similarity matrix: [2*B, 2*B]
         logits = torch.matmul(features, features.T) / self.temperature
-        
+
         # Mask self-similarity
         mask = torch.eye(2 * batch_size, dtype=torch.bool, device=device)
         logits = logits.masked_fill(mask, -9e15)
-        
+
         # Create positive pairs mask based on mode
         if self.positive_mode == "augmentation":
             # Only (i, i+B) pairs are positive
             pos_mask = self._create_augmentation_pairs(batch_size, device)
         elif self.positive_mode == "same_molecule":
             if mol_labels is None:
-                raise ValueError("mol_labels required for 'same_molecule' positive_mode")
+                raise ValueError(
+                    "mol_labels required for 'same_molecule' positive_mode"
+                )
             pos_mask = self._create_same_molecule_pairs(mol_labels, batch_size, device)
         elif self.positive_mode == "both":
             if mol_labels is None:
@@ -145,24 +207,28 @@ class NTXentLoss(nn.Module):
                 pos_mask = self._create_both_pairs(mol_labels, batch_size, device)
         else:
             raise ValueError(f"Unknown positive_mode: {self.positive_mode}")
-        
+
         # Log-sum-exp trick for numerical stability
         exp_logits = torch.exp(logits)
-        
+
         # Sum of all exp_logits (denominator)
         denom = exp_logits.sum(dim=1, keepdim=True)
-        
+
         # Log prob
         log_prob = logits - torch.log(denom + 1e-6)
-        
+
         # Compute mean log-likelihood over positive pairs
         mask_pos_pairs_sum = pos_mask.sum(dim=1)
-        
+
         # Avoid division by zero
-        mask_pos_pairs_sum = torch.where(mask_pos_pairs_sum > 0, mask_pos_pairs_sum, torch.ones_like(mask_pos_pairs_sum))
-        
+        mask_pos_pairs_sum = torch.where(
+            mask_pos_pairs_sum > 0,
+            mask_pos_pairs_sum,
+            torch.ones_like(mask_pos_pairs_sum),
+        )
+
         mean_log_prob_pos = (pos_mask * log_prob).sum(dim=1) / mask_pos_pairs_sum
-        
+
         # Loss
         loss = -mean_log_prob_pos.mean()
         return loss
@@ -170,9 +236,12 @@ class NTXentLoss(nn.Module):
 
 class Stage1LitModule(L.LightningModule):
     ssl_criterion: Optional[Union[BarlowTwinsLoss, NTXentLoss]]
-    fp_criterion: Union[TanimotoLoss, CosineLoss, EmbeddingCosineLoss, nn.BCEWithLogitsLoss, nn.MSELoss]
+    fp_criterion: Union[
+        TanimotoLoss, CosineLoss, EmbeddingCosineLoss, nn.BCEWithLogitsLoss,
+        ClippedBCEWithLogitsLoss, nn.MSELoss, AsymmetricLoss
+    ]
     augmenter: Optional[SpectralAugmenter]
-    
+
     def __init__(
         self,
         model_config: PretrainEncoderConfig,
@@ -184,8 +253,8 @@ class Stage1LitModule(L.LightningModule):
         model: Optional[SpectralFingerprintRegressor] = None,
     ):
         super().__init__()
-        self.save_hyperparameters(ignore=['norm_vec_formula_elements', 'max_dbe_val'])
-        
+        self.save_hyperparameters(ignore=["norm_vec_formula_elements", "max_dbe_val"])
+
         self.model_config = model_config
         self.training_config = training_config
         self.data_config = data_config
@@ -193,16 +262,20 @@ class Stage1LitModule(L.LightningModule):
         self.test_focus_class = None
 
         # Determine if target is an embedding (continuous vector) or fingerprint (bit vector)
-        self.is_embedding_target = training_config.train_annotation.startswith("embedding_")
+        self.is_embedding_target = training_config.train_annotation.startswith(
+            "embedding_"
+        )
 
         # Determine if SSL should be used
         self.use_ssl = training_config.use_ssl and training_config.ssl_weight > 0
         self.ssl_method = training_config.ssl_method
-        
+
         # Log if using Barlow Twins with exclusive batches (automatically enabled for Barlow Twins)
         if self.ssl_method == "barlow_twins":
-            print("[Stage1LitModule] Barlow Twins SSL method detected - molecule-exclusive batches will be used")
-        
+            print(
+                "[Stage1LitModule] Barlow Twins SSL method detected - molecule-exclusive batches will be used"
+            )
+
         if model is None:
             self.model = SpectralFingerprintRegressor(
                 config=model_config,
@@ -214,38 +287,45 @@ class Stage1LitModule(L.LightningModule):
             )
         else:
             self.model = model
-        
+
         if self.use_ssl:
             # Only create augmenter if SSL is enabled
             self.augmenter = SpectralAugmenter(
                 prob=training_config.aug_prob,
                 noise_std=training_config.aug_noise_std,
-                intensity_idx=data_config.formula_length + 1 # Assuming dbe is after formula
+                intensity_idx=data_config.formula_length
+                + 1,  # Assuming dbe is after formula
             )
-            
+
             # Only create SSL criterion if SSL is enabled
             if self.ssl_method == "barlow_twins":
                 self.ssl_criterion = BarlowTwinsLoss()
             else:
                 self.ssl_criterion = NTXentLoss(
                     temperature=training_config.temperature,
-                    positive_mode=training_config.positive_mode
+                    positive_mode=training_config.positive_mode,
                 )
         else:
             self.augmenter = None
             self.ssl_criterion = None
-            print("[Stage1LitModule] SSL disabled: skipping projection head, augmenter, and SSL loss")
-            
+            print(
+                "[Stage1LitModule] SSL disabled: skipping projection head, augmenter, and SSL loss"
+            )
+
         # Loss selection based on target type
         if self.is_embedding_target:
             # Embedding targets: only MSE or Cosine are allowed
             embedding_loss_type = training_config.embedding_loss_type
             if embedding_loss_type == "cosine":
                 self.fp_criterion = EmbeddingCosineLoss()
-                print(f"[Stage1LitModule] Using EmbeddingCosineLoss for target '{training_config.train_annotation}'")
+                print(
+                    f"[Stage1LitModule] Using EmbeddingCosineLoss for target '{training_config.train_annotation}'"
+                )
             elif embedding_loss_type == "mse":
                 self.fp_criterion = nn.MSELoss()
-                print(f"[Stage1LitModule] Using MSELoss for target '{training_config.train_annotation}'")
+                print(
+                    f"[Stage1LitModule] Using MSELoss for target '{training_config.train_annotation}'"
+                )
             else:
                 raise ValueError(
                     f"Invalid embedding_loss_type '{embedding_loss_type}' for embedding target. "
@@ -254,20 +334,33 @@ class Stage1LitModule(L.LightningModule):
         else:
             # Fingerprint / class targets: existing loss selection
             loss_type = training_config.fingerprint_loss_type
-            if loss_type == 'tanimoto':
-                self.fp_criterion = TanimotoLoss()
-            elif loss_type == 'cosine':
-                self.fp_criterion = CosineLoss()
-            elif loss_type == 'asl':
+            prediction_clip = training_config.prediction_clip
+            if loss_type == "tanimoto":
+                self.fp_criterion = TanimotoLoss(prediction_clip=prediction_clip)
+            elif loss_type == "cosine":
+                self.fp_criterion = CosineLoss(prediction_clip=prediction_clip)
+            elif loss_type == "asl":
+                # For pretraining, disable ASL's internal clip and use the universal
+                # prediction_clip instead.
                 self.fp_criterion = AsymmetricLoss(
                     gamma_neg=training_config.asl_gamma_neg,
                     gamma_pos=training_config.asl_gamma_pos,
-                    clip=training_config.asl_clip,
+                    clip=None,
                     pos_penalty=training_config.asl_pos_penalty,
+                    prediction_clip=prediction_clip,
                 )
             else:
-                self.fp_criterion = nn.BCEWithLogitsLoss() 
-            print(f"[Stage1LitModule] Using {self.fp_criterion.__class__.__name__} for target '{training_config.train_annotation}'")
+                if prediction_clip > 0:
+                    self.fp_criterion = ClippedBCEWithLogitsLoss(
+                        prediction_clip=prediction_clip
+                    )
+                else:
+                    self.fp_criterion = nn.BCEWithLogitsLoss()
+            print(
+                f"[Stage1LitModule] Using {self.fp_criterion.__class__.__name__} "
+                f"for target '{training_config.train_annotation}'"
+                f"(prediction_clip={prediction_clip})"
+            )
 
     def configure_optimizers(self):
         cfg = self.training_config
@@ -280,49 +373,56 @@ class Stage1LitModule(L.LightningModule):
         elif opt_name == "adamw":
             optimizer = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=wd)
         elif opt_name == "sgd":
-            optimizer = torch.optim.SGD(self.parameters(), lr=lr, momentum=cfg.momentum, weight_decay=wd)
+            optimizer = torch.optim.SGD(
+                self.parameters(), lr=lr, momentum=cfg.momentum, weight_decay=wd
+            )
         else:
             raise ValueError(
                 f"Unsupported optimizer '{cfg.optimizer}' in Stage 1 training config. "
                 f"Supported optimizers: adam, adamw, sgd."
             )
-        
+
         if cfg.scheduler:
-             scheduler_cls = getattr(torch.optim.lr_scheduler, cfg.scheduler)
-             scheduler = scheduler_cls(optimizer) # Add args if needed
-             return [optimizer], [scheduler]
-             
+            scheduler_cls = getattr(torch.optim.lr_scheduler, cfg.scheduler)
+            scheduler = scheduler_cls(optimizer)  # Add args if needed
+            return [optimizer], [scheduler]
+
         return optimizer
 
     def training_step(self, batch, batch_idx):
-        total_loss = 0.0
-        
+        total_loss = torch.tensor(0.0, device=self.device)
+
         if self.use_ssl:
             # 1. Augmentation View
             # Clone batch for augmentation
             # We need to deep copy the Data object to avoid modifying the original in place if we want it for View 1?
             # Data object structure: x, edge_index, etc.
             # We only modify x.
-            
+
             # View 1: Original
             # View 2: Augmented
-            
+
             batch_aug = batch.clone()
             if self.augmenter is None:
                 raise RuntimeError(
                     "Augmenter is required for SSL but was not initialized. "
                     f"use_ssl={self.use_ssl}, ssl_method={self.ssl_method}"
                 )
-            batch_aug.x = self.augmenter(batch_aug.x, formula_length=self.data_config.formula_length)
-            
+            batch_aug.x = self.augmenter(
+                batch_aug.x, formula_length=self.data_config.formula_length
+            )
+
             # Forward View 1
             fp_pred_1, proj_1 = self.model(batch)
-            
+
             # Forward View 2
             fp_pred_2, proj_2 = self.model(batch_aug)
-            
+
             # --- SSL Loss ---
-            if self.training_config.ssl_weight > 0 and self.current_epoch >= self.training_config.ssl_start_epoch:
+            if (
+                self.training_config.ssl_weight > 0
+                and self.current_epoch >= self.training_config.ssl_start_epoch
+            ):
                 if self.ssl_criterion is None:
                     raise RuntimeError(
                         "SSL criterion is required when ssl_weight > 0. "
@@ -334,34 +434,71 @@ class Stage1LitModule(L.LightningModule):
                     # Use mol_label for SupCon if available
                     mol_labels = batch.mol_label
                     loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=mol_labels)
-                    
-                self.log("train/loss_ssl", loss_ssl, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)
+
+                self.log(
+                    "train/loss_ssl",
+                    loss_ssl,
+                    batch_size=batch.num_graphs,
+                    on_step=True,
+                    on_epoch=True,
+                    prog_bar=True,
+                )
                 total_loss += self.training_config.ssl_weight * loss_ssl
         else:
             # Just single forward pass for fingerprint prediction
             fp_pred_1, _ = self.model(batch)
 
-        # --- Target Loss ---
-        target_weight = (
-            self.training_config.embedding_weight
-            if self.is_embedding_target
-            else self.training_config.fingerprint_weight
-        )
-        if target_weight > 0:
-            targets = batch.y
-            
-            if targets is not None and targets.shape == fp_pred_1.shape:
-                loss_fp = self.fp_criterion(fp_pred_1, targets.float())
-                self.log("train/loss_fp", loss_fp, batch_size=batch.num_graphs, on_step=True, on_epoch=True, prog_bar=True)
-                total_loss += target_weight * loss_fp
-            else:
-                logger.warning(
-                    f"Skipping target loss: shape mismatch. "
-                    f"targets shape: {targets.shape if targets is not None else 'None'}, "
-                    f"fp_pred_1 shape: {fp_pred_1.shape}"
-                )
+        # --- Target Loss (always active) ---
+        targets = batch.y
+        if targets is None:
+            raise RuntimeError(
+                f"Batch is missing targets (batch.y is None) during pretraining. "
+                f"train_annotation={self.training_config.train_annotation}"
+            )
+        if targets.shape != fp_pred_1.shape:
+            raise RuntimeError(
+                f"Target shape mismatch in training_step. "
+                f"Expected prediction shape {fp_pred_1.shape}, "
+                f"but got target shape {targets.shape}. "
+                f"train_annotation={self.training_config.train_annotation}"
+            )
 
-        self.log("train/loss", total_loss, batch_size=batch.num_graphs, on_step=True, on_epoch=True)
+        loss_fp = self.fp_criterion(fp_pred_1, targets.float())
+        self.log(
+            "train/loss_fp",
+            loss_fp,
+            batch_size=batch.num_graphs,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+        )
+        total_loss += loss_fp
+
+        if not total_loss.requires_grad:
+            ssl_active = (
+                self.use_ssl
+                and self.training_config.ssl_weight > 0
+                and self.current_epoch >= self.training_config.ssl_start_epoch
+            )
+            raise RuntimeError(
+                f"No trainable loss was computed in training_step. "
+                f"SSL active: {ssl_active}, "
+                f"is_embedding_target: {self.is_embedding_target}, "
+                f"batch.y shape: {(batch.y.shape if hasattr(batch, 'y') and batch.y is not None else 'None')}, "
+                f"fp_pred_1 shape: {fp_pred_1.shape}, "
+                f"ssl_weight={self.training_config.ssl_weight}, "
+                f"ssl_start_epoch={self.training_config.ssl_start_epoch}, "
+                f"current_epoch={self.current_epoch}. "
+                f"At least one loss component must be active and differentiable."
+            )
+
+        self.log(
+            "train/loss",
+            total_loss,
+            batch_size=batch.num_graphs,
+            on_step=True,
+            on_epoch=True,
+        )
         return total_loss
 
     def _log_fp_metrics(self, batch, prefix: str):
@@ -382,15 +519,28 @@ class Stage1LitModule(L.LightningModule):
 
             # MSE
             mse = F.mse_loss(fp_pred, targets.float())
-            self.log(f"{prefix}/mse", mse, batch_size=batch.num_graphs, on_epoch=True, prog_bar=True)
+            self.log(
+                f"{prefix}/mse",
+                mse,
+                batch_size=batch.num_graphs,
+                on_epoch=True,
+                prog_bar=True,
+            )
 
             # Cosine Similarity (no sigmoid)
             cos_sim = F.cosine_similarity(fp_pred, targets.float(), dim=1).mean()
-            self.log(f"{prefix}/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+            self.log(
+                f"{prefix}/cosine_sim",
+                cos_sim,
+                batch_size=batch.num_graphs,
+                on_epoch=True,
+            )
 
             # Loss (same as training)
             loss_fp = self.fp_criterion(fp_pred, targets.float())
-            self.log(f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
+            self.log(
+                f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True
+            )
         else:
             # Fingerprint targets: sigmoid + bit-based metrics
             fp_probs = self.model.predict(batch)
@@ -403,7 +553,12 @@ class Stage1LitModule(L.LightningModule):
 
             # Cosine Similarity (continuous)
             cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
-            self.log(f"{prefix}/cosine_sim", cos_sim, batch_size=batch.num_graphs, on_epoch=True)
+            self.log(
+                f"{prefix}/cosine_sim",
+                cos_sim,
+                batch_size=batch.num_graphs,
+                on_epoch=True,
+            )
 
             # Tanimoto Similarity (rounded)
             threshold = self.training_config.tanimoto_threshold
@@ -425,7 +580,9 @@ class Stage1LitModule(L.LightningModule):
             # Loss (logits, continuous)
             fp_logits, _ = self.model(batch)
             loss_fp = self.fp_criterion(fp_logits, targets.float())
-            self.log(f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True)
+            self.log(
+                f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True
+            )
 
     def validation_step(self, batch, batch_idx):
         self._log_fp_metrics(batch, prefix="val")

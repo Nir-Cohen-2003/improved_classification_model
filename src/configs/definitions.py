@@ -284,18 +284,22 @@ class PretrainEncoderTrainingConfig:
     positive_mode: Literal["augmentation", "same_molecule", "both"] = "both"
 
     # Fingerprint loss parameters
-    fingerprint_weight: float = 1.0
     fingerprint_loss_type: Literal["bce", "tanimoto", "cosine", "asl"] = "cosine"
 
     # Embedding loss parameters (used for embedding targets only)
     embedding_loss_type: Literal["mse", "cosine"] = "mse"
-    embedding_weight: float = 1.0
 
     # ASL parameters (used when fingerprint_loss_type == "asl")
     asl_gamma_neg: float = 4.0
     asl_gamma_pos: float = 0.0
     asl_clip: float = 0.05
     asl_pos_penalty: float = 1.0
+
+    # Universal prediction clipping for fingerprint pretraining.
+    # When > 0, predicted probabilities below this threshold are treated as 0
+    # in BCE, Cosine, Tanimoto, and ASL losses. Only valid when
+    # train_annotation == "fingerprint".
+    prediction_clip: float = 0.05
 
     # Threshold for rounding predicted fingerprint bits when computing
     # Tanimoto similarity during validation / test logging.
@@ -322,6 +326,12 @@ class PretrainEncoderTrainingConfig:
             raise ValueError(
                 f"train_annotation must be one of {valid_annotations}, "
                 f"got {self.train_annotation}"
+            )
+        if self.prediction_clip > 0 and self.train_annotation != "fingerprint":
+            raise ValueError(
+                f"prediction_clip ({self.prediction_clip}) is only supported when "
+                f"train_annotation is 'fingerprint', but got '{self.train_annotation}'. "
+                f"Either set train_annotation to 'fingerprint' or set prediction_clip to 0.0."
             )
 
 

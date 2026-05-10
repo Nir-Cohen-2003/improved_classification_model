@@ -21,6 +21,7 @@ class AsymmetricLoss(nn.Module):
         pos_penalty=1.0,
         fbeta_alpha=0.0,
         beta=4.0,
+        prediction_clip=0.0,
     ):
         super().__init__()
         self.gamma_neg = gamma_neg
@@ -30,11 +31,21 @@ class AsymmetricLoss(nn.Module):
         self.pos_penalty = pos_penalty
         self.fbeta_alpha = fbeta_alpha
         self.beta = beta
+        self.prediction_clip = prediction_clip
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         # Calculate probabilities
         xs_pos = torch.sigmoid(logits)
         xs_neg = 1.0 - xs_pos
+
+        # Universal prediction clip: treat very low positive probabilities as 0
+        if self.prediction_clip > 0:
+            xs_pos = torch.where(
+                xs_pos < self.prediction_clip,
+                torch.zeros_like(xs_pos),
+                xs_pos,
+            )
+            xs_neg = 1.0 - xs_pos
 
         # Basic BCE computation
         los_pos = targets * torch.log(xs_pos.clamp(min=self.eps)) * self.pos_penalty
