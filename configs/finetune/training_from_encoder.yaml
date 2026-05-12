@@ -67,7 +67,7 @@ training_config:
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_only
-  checkpoint_path: logs/gnn_pretrain/version_6/best_model.ckpt
+  checkpoint_path: logs/gnn_pretrain/version_14/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
 

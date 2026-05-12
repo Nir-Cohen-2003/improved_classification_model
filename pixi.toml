@@ -129,3 +129,7 @@ marimo = ">=0.23.1,<0.24"
 hrms_utils = "==0.9.0"
 mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}
+[pypi-dependencies]
+cddd-onnx = ">=0.1.0"
+onnxruntime-gpu = ">=1.24.3, <2"
+gmpy2 = "*"

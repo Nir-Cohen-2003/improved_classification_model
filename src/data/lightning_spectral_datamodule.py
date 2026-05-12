@@ -974,7 +974,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             all_valid = all(validation["valid"].values())
 
             if all_valid and validation["valid"].get("full_dataset", False):
-                if bounds_path.exists() and featurizer_meta_path.exists():
+                needs_bounds = self.train_annotation in ("class", "all_classes")
+                metadata_ready = (
+                    featurizer_meta_path.exists()
+                    and (not needs_bounds or bounds_path.exists())
+                )
+                if metadata_ready:
                     print(
                         "[SpectralLightningDataModule] prepare_data: All data files valid. Skipping generation."
                     )
@@ -985,7 +990,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     return
                 else:
                     print(
-                        f"[SpectralLightningDataModule] prepare_data: Data files valid but metadata files missing. bounds_exists={bounds_path.exists()}, featurizer_meta_exists={featurizer_meta_path.exists()}"
+                        f"[SpectralLightningDataModule] prepare_data: Data files valid but metadata files missing. "
+                        f"bounds_exists={bounds_path.exists()}, featurizer_meta_exists={featurizer_meta_path.exists()}, "
+                        f"needs_bounds={needs_bounds}"
                     )
 
             if validation["invalid_reasons"]:
@@ -1072,10 +1079,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 f"[SpectralLightningDataModule] prepare_data: train_annotation='{self.train_annotation}', skipping bounds filtering."
             )
-            if self.train_annotation == "fingerprint" and train_df is not None:
-                self.bounds = self._calculate_and_save_bounds(train_df)
-            else:
-                self.bounds = {}
+            self.bounds = {}
 
         # Update references after mask
         train_df = splits["train"]
@@ -1830,7 +1834,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     "min_dbe": None,
                     "max_dbe": None,
                 }
-        elif annotation_type == "all_classes":
+        elif self.train_annotation == "all_classes":
             print(
                 "[SpectralLightningDataModule] train_annotation='all_classes': Calculating bounds per specific class."
             )
@@ -1998,7 +2002,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
             return filtered_df
 
-        elif annotation_type == "all_classes":
+        elif self.train_annotation == "all_classes":
 
             def get_possible_targets(arr, dbe, mass):
                 pt = [0.0] * len(FLAT_CLASSES)
