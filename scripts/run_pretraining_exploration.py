@@ -11,7 +11,7 @@ import yaml
 # Exploration Configuration
 # =============================================================================
 
-EXPERIMENT_NAME = "pretraining_exploration_2026_05_10"
+EXPERIMENT_NAME = "pretraining_exploration_2026_05_12"
 
 TARGET_CLASSES = [
     "amphetamine",
@@ -28,8 +28,8 @@ ENCODER_TARGETS = [
     "chemberta-v2",
     "chemberta-v3",
     "cddd",
-    "chemformer",
-    "molformer",
+    # "chemformer",
+    # "molformer",
 ]
 
 BASE_PRETRAIN_DATA = Path("configs/pretrain_encoder/data.yaml")
@@ -117,8 +117,27 @@ def find_best_ckpt(log_dir: Path) -> Path | None:
 # =============================================================================
 
 
-def run_pretrain(target: str, env: dict) -> Path:
-    run_name = f"pretrain_{target}"
+def run_pretrain(
+    target: str,
+    env: dict,
+    loss_type: str | None = None,
+    clip: float | None = None,
+) -> Path:
+    if target == "fingerprint":
+        if loss_type is None or clip is None:
+            raise ValueError(
+                f"Fingerprint target requires both loss_type and clip. "
+                f"Got loss_type={loss_type}, clip={clip}."
+            )
+        run_name = f"pretrain_{target}_loss_{loss_type}_clip_{clip}"
+    else:
+        if loss_type is None:
+            raise ValueError(
+                f"Non-fingerprint target '{target}' requires loss_type. "
+                f"Got loss_type={loss_type}."
+            )
+        run_name = f"pretrain_{target}_loss_{loss_type}"
+
     log_dir = get_run_log_dir(run_name)
     ckpt = find_best_ckpt(log_dir)
     if ckpt is not None:
@@ -129,17 +148,36 @@ def run_pretrain(target: str, env: dict) -> Path:
     annotations = [train_annotation]
 
     data_overrides = {"data_config": {"annotations_to_generate": annotations}}
-    training_overrides = {
-        "training_config": {
-            "train_annotation": train_annotation,
-            "early_stop_patience": 10,
-            "prediction_clip": 0.05 if target == "fingerprint" else 0.0,
+    if target == "fingerprint":
+        training_overrides = {
+            "training_config": {
+                "train_annotation": train_annotation,
+                "early_stop_patience": 10,
+                "fingerprint_loss_type": loss_type,
+                "prediction_clip": clip,
+            }
         }
-    }
+    else:
+        training_overrides = {
+            "training_config": {
+                "train_annotation": train_annotation,
+                "early_stop_patience": 10,
+                "embedding_loss_type": loss_type,
+            }
+        }
 
-    temp_data = TEMP_CONFIG_DIR / f"pretrain_{target}_data.yaml"
-    temp_model = TEMP_CONFIG_DIR / f"pretrain_{target}_model.yaml"
-    temp_training = TEMP_CONFIG_DIR / f"pretrain_{target}_training.yaml"
+    if target == "fingerprint":
+        temp_data = TEMP_CONFIG_DIR / f"pretrain_{target}_{loss_type}_{clip}_data.yaml"
+        temp_model = (
+            TEMP_CONFIG_DIR / f"pretrain_{target}_{loss_type}_{clip}_model.yaml"
+        )
+        temp_training = (
+            TEMP_CONFIG_DIR / f"pretrain_{target}_{loss_type}_{clip}_training.yaml"
+        )
+    else:
+        temp_data = TEMP_CONFIG_DIR / f"pretrain_{target}_{loss_type}_data.yaml"
+        temp_model = TEMP_CONFIG_DIR / f"pretrain_{target}_{loss_type}_model.yaml"
+        temp_training = TEMP_CONFIG_DIR / f"pretrain_{target}_{loss_type}_training.yaml"
 
     make_temp_config(BASE_PRETRAIN_DATA, data_overrides, temp_data)
     shutil.copy(BASE_PRETRAIN_MODEL, temp_model)
@@ -330,18 +368,41 @@ def generate_csvs() -> None:
     # ------------------------------------------------------------------
     global_rows = []
     for target in ENCODER_TARGETS:
-        run_name = f"finetune_from_encoder_{target}"
-        metrics = parse_run_metrics(get_run_log_dir(run_name))
-        global_rows.append(
-            {
-                "run_name": run_name,
-                "run_type": "from_encoder",
-                "encoder_target": target,
-                "epoch": metrics["epoch"],
-                **extract_global(metrics, "val"),
-                **extract_global(metrics, "test"),
-            }
-        )
+        if target == "fingerprint":
+            for loss_type in ["bce", "cosine", "mse"]:
+                for clip in [0.0, 0.05]:
+                    run_key = f"{target}_loss_{loss_type}_clip_{clip}"
+                    run_name = f"finetune_from_encoder_{run_key}"
+                    metrics = parse_run_metrics(get_run_log_dir(run_name))
+                    global_rows.append(
+                        {
+                            "run_name": run_name,
+                            "run_type": "from_encoder",
+                            "encoder_target": target,
+                            "pretrain_loss": loss_type,
+                            "pretrain_clip": clip,
+                            "epoch": metrics["epoch"],
+                            **extract_global(metrics, "val"),
+                            **extract_global(metrics, "test"),
+                        }
+                    )
+        else:
+            for loss_type in ["cosine", "mse"]:
+                run_key = f"{target}_loss_{loss_type}"
+                run_name = f"finetune_from_encoder_{run_key}"
+                metrics = parse_run_metrics(get_run_log_dir(run_name))
+                global_rows.append(
+                    {
+                        "run_name": run_name,
+                        "run_type": "from_encoder",
+                        "encoder_target": target,
+                        "pretrain_loss": loss_type,
+                        "pretrain_clip": None,
+                        "epoch": metrics["epoch"],
+                        **extract_global(metrics, "val"),
+                        **extract_global(metrics, "test"),
+                    }
+                )
 
     run_name = "finetune_from_scratch"
     metrics = parse_run_metrics(get_run_log_dir(run_name))
@@ -350,6 +411,8 @@ def generate_csvs() -> None:
             "run_name": run_name,
             "run_type": "from_scratch",
             "encoder_target": None,
+            "pretrain_loss": None,
+            "pretrain_clip": None,
             "epoch": metrics["epoch"],
             **extract_global(metrics, "val"),
             **extract_global(metrics, "test"),
@@ -365,18 +428,41 @@ def generate_csvs() -> None:
     for class_name in TARGET_CLASSES:
         rows = []
         for target in ENCODER_TARGETS:
-            run_name = f"finetune_from_encoder_{target}"
-            metrics = parse_run_metrics(get_run_log_dir(run_name))
-            rows.append(
-                {
-                    "run_name": run_name,
-                    "run_type": "from_encoder",
-                    "encoder_target": target,
-                    "epoch": metrics["epoch"],
-                    **extract_class(metrics, "val", class_name),
-                    **extract_class(metrics, "test", class_name),
-                }
-            )
+            if target == "fingerprint":
+                for loss_type in ["bce", "cosine", "mse"]:
+                    for clip in [0.0, 0.05]:
+                        run_key = f"{target}_loss_{loss_type}_clip_{clip}"
+                        run_name = f"finetune_from_encoder_{run_key}"
+                        metrics = parse_run_metrics(get_run_log_dir(run_name))
+                        rows.append(
+                            {
+                                "run_name": run_name,
+                                "run_type": "from_encoder",
+                                "encoder_target": target,
+                                "pretrain_loss": loss_type,
+                                "pretrain_clip": clip,
+                                "epoch": metrics["epoch"],
+                                **extract_class(metrics, "val", class_name),
+                                **extract_class(metrics, "test", class_name),
+                            }
+                        )
+            else:
+                for loss_type in ["cosine", "mse"]:
+                    run_key = f"{target}_loss_{loss_type}"
+                    run_name = f"finetune_from_encoder_{run_key}"
+                    metrics = parse_run_metrics(get_run_log_dir(run_name))
+                    rows.append(
+                        {
+                            "run_name": run_name,
+                            "run_type": "from_encoder",
+                            "encoder_target": target,
+                            "pretrain_loss": loss_type,
+                            "pretrain_clip": None,
+                            "epoch": metrics["epoch"],
+                            **extract_class(metrics, "val", class_name),
+                            **extract_class(metrics, "test", class_name),
+                        }
+                    )
 
         run_name = "finetune_from_scratch"
         metrics = parse_run_metrics(get_run_log_dir(run_name))
@@ -385,6 +471,8 @@ def generate_csvs() -> None:
                 "run_name": run_name,
                 "run_type": "from_scratch",
                 "encoder_target": None,
+                "pretrain_loss": None,
+                "pretrain_clip": None,
                 "epoch": metrics["epoch"],
                 **extract_class(metrics, "val", class_name),
                 **extract_class(metrics, "test", class_name),
@@ -413,14 +501,34 @@ def main():
     print("PHASE A: Pretrain encoders")
     print("=" * 70)
     for target in ENCODER_TARGETS:
-        encoder_ckpts[target] = run_pretrain(target, base_env)
+        if target == "fingerprint":
+            for loss_type in ["bce", "cosine", "mse"]:
+                for clip in [0.0, 0.05]:
+                    run_key = f"{target}_loss_{loss_type}_clip_{clip}"
+                    encoder_ckpts[run_key] = run_pretrain(
+                        target, base_env, loss_type=loss_type, clip=clip
+                    )
+        else:
+            for loss_type in ["cosine", "mse"]:
+                run_key = f"{target}_loss_{loss_type}"
+                encoder_ckpts[run_key] = run_pretrain(
+                    target, base_env, loss_type=loss_type
+                )
 
     # Phase B: Finetune from each encoder
     print("\n" + "=" * 70)
     print("PHASE B: Finetune from pretrained encoders")
     print("=" * 70)
     for target in ENCODER_TARGETS:
-        run_finetune_from_encoder(target, encoder_ckpts[target], base_env)
+        if target == "fingerprint":
+            for loss_type in ["bce", "cosine", "mse"]:
+                for clip in [0.0, 0.05]:
+                    run_key = f"{target}_loss_{loss_type}_clip_{clip}"
+                    run_finetune_from_encoder(run_key, encoder_ckpts[run_key], base_env)
+        else:
+            for loss_type in ["cosine", "mse"]:
+                run_key = f"{target}_loss_{loss_type}"
+                run_finetune_from_encoder(run_key, encoder_ckpts[run_key], base_env)
 
     # Phase C: Finetune from scratch
     print("\n" + "=" * 70)

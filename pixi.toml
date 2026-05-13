@@ -95,6 +95,13 @@ env = { MKL_THREADING_LAYER = "GNU" }
 cmd = "python -m src.inference.main --output inference_results"
 env = { MKL_THREADING_LAYER = "GNU" }
 
+# =============================================================================
+# TabPFN / TabICL Classification with Frozen Encoder
+# =============================================================================
+[tasks.tabpfn-classify]
+cmd = "PYTHONPATH=. python scripts/tabpfn_classify.py --checkpoint-path logs/gnn_finetune/version_0 --lmdb-dir data/lmdb_splits --output-dir tabpfn_results"
+env = { MKL_THREADING_LAYER = "GNU" }
+
 
 
 [dependencies]
@@ -129,7 +136,9 @@ marimo = ">=0.23.1,<0.24"
 hrms_utils = "==0.9.0"
 mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}
+tabpfn = ">=8.0.0,<9"
 [pypi-dependencies]
 cddd-onnx = ">=0.1.0"
 onnxruntime-gpu = ">=1.24.3, <2"
 gmpy2 = "*"
+tabicl = {extras = ["finetune"]}
