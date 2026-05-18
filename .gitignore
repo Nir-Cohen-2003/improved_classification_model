@@ -24,3 +24,4 @@ notebooks/__marimo__/
 tuning_results.json
 configs/temp/
 .slim/deepwork/
+tabpfn_results/
