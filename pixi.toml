@@ -11,96 +11,134 @@ preview = ["pixi-build"]
 cuda = "12.8"
 
 [tasks]
-test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet", env = { MKL_THREADING_LAYER = "GNU" } }
-check = { cmd = "pyrefly check ./src", env = { MKL_THREADING_LAYER = "GNU" } }
-test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py", env = { MKL_THREADING_LAYER = "GNU" } }
+test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet",  }
+check = { cmd = "pyrefly check ./src",  }
+test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py",  }
 # file = "python "
-data = { cmd = "python -m src.data.main", env = { MKL_THREADING_LAYER = "GNU" } }
-train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json", env = { MKL_THREADING_LAYER = "GNU" } }
+data = { cmd = "python -m src.data.main",  }
+train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json",  }
 ensemble_test = "python scripts/evaluate_ensemble.py"
 # =============================================================================
 # Stage 1: Pretrain Encoder (was train-stage1)
 # =============================================================================
 [tasks.train-pretrain-encoder]
 cmd = "python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.tune-pretrain-encoder]
 cmd = "python -m src.training.hyperparam_tune --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml --tuning-config configs/pretrain_encoder/tuning.yaml"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 # =============================================================================
 # Stage 2: Pretrain Head (NEW)
 # =============================================================================
 [tasks.train-pretrain-head]
 cmd = "python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.resume-pretrain-head]
 args = [
   { "arg" = "checkpoint_path", "default" = "logs/head_pretrain/version_0/best_model.ckpt" },
 ]
 cmd = "python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --checkpoint-path {{ checkpoint_path }} --load-mode resume"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.tune-pretrain-head]
 cmd = "python -m src.training.hyperparam_tune --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml --tuning-config configs/pretrain_head/tuning.yaml"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 # =============================================================================
 # Stage 3: Finetune (was stage2)
 # =============================================================================
 [tasks.finetune-from-scratch]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --load-mode from_scratch"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.finetune-from-encoder]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.finetune-from-both]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --load-mode encoder_and_head"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.finetune-resume]
 args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
 ]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --checkpoint-path {{ checkpoint_path }} --load-mode resume"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.explore-finetune-losses]
 cmd = "python scripts/explore_finetune_losses.py"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.view-exploration-results]
 cmd = "marimo run notebooks/exploration_results.py"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.run-pretraining-exploration]
 cmd = "python scripts/run_pretraining_exploration.py"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.tune-finetune]
 cmd = "python -m src.training.hyperparam_tune  --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --tuning-config configs/finetune/tuning.yaml"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 [tasks.tune-finetune-from-encoder]
 cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --tuning-config configs/finetune/tuning.yaml --checkpoint-path PATH/TO/PRETRAIN_ENCODER/best_model.ckpt --load-mode encoder_only"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
 cmd = "python -m src.inference.main --output inference_results"
-env = { MKL_THREADING_LAYER = "GNU" }
+
 
 # =============================================================================
-# TabPFN / TabICL Classification with Frozen Encoder
+# TabPFN / TabICL Classification with Frozen Encoder (always ensemble)
 # =============================================================================
 [tasks.tabpfn-classify]
-cmd = "PYTHONPATH=. python scripts/tabpfn_classify.py --checkpoint-path logs/gnn_finetune/version_0 --lmdb-dir data/lmdb_splits --output-dir tabpfn_results"
-env = { MKL_THREADING_LAYER = "GNU" }
+cmd = "PYTHONPATH=. python scripts/tabpfn_classify.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_9" },
+  { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
+  { "arg" = "output_dir",     "default" = "tabpfn_results" },
+  { "arg" = "negatives_per_instance", "default" = "50000" },
+  { "arg" = "backend",        "default" = "tabicl" },
+]
+
+
+# =============================================================================
+# Ensemble: Finetuned GNN + Pre-computed TabICL/TabPFN Predictions
+# =============================================================================
+[tasks.tabpfn-finetuned-ensemble]
+cmd = "PYTHONPATH=. python scripts/tabpfn_finetuned_ensemble.py --finetuned-checkpoint {{ finetuned_checkpoint }} --tabpfn-results-dir {{ tabpfn_results_dir }} --data-config {{ data_config }} --output-dir {{ output_dir }} --threshold {{ threshold }} --force"
+args = [
+  { "arg" = "finetuned_checkpoint", "default" = "logs/gnn_finetune/version_0" },
+  { "arg" = "tabpfn_results_dir",   "default" = "tabpfn_results" },
+  { "arg" = "data_config",          "default" = "configs/finetune/data.yaml" },
+  { "arg" = "output_dir",           "default" = "ensemble_results" },
+  { "arg" = "threshold",            "default" = "0.5" },
+]
+
+
+# =============================================================================
+# TabPFN / TabICL Chromatogram Inference with Pre-Fitted Classifiers
+# =============================================================================
+[tasks.tabpfn-chromatogram]
+cmd = "PYTHONPATH=. python scripts/tabpfn_chromatogram.py --checkpoint-path {{ checkpoint_path }} --fitted-classifiers-dir {{ fitted_classifiers_dir }} --input {{ input }} --output {{ output }} --backend {{ backend }} --device {{ device }} --batch-size {{ batch_size }} --predict-batch-size {{ predict_batch_size }} --threshold {{ threshold }}"
+args = [
+  { "arg" = "checkpoint_path",         "default" = "logs/gnn_finetune/version_0" },
+  { "arg" = "fitted_classifiers_dir",  "default" = "tabpfn_results/fitted_classifiers" },
+  { "arg" = "input",                   "default" = "data/chromatogram.txt" },
+  { "arg" = "output",                  "default" = "tabpfn_chromatogram_results" },
+  { "arg" = "backend",                 "default" = "tabicl" },
+  { "arg" = "device",                  "default" = "cuda" },
+  { "arg" = "batch_size",              "default" = "256" },
+  { "arg" = "predict_batch_size",      "default" = "4096" },
+  { "arg" = "threshold",               "default" = "0.5" },
+]
 
 
 

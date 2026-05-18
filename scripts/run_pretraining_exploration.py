@@ -23,7 +23,7 @@ TARGET_CLASSES = [
 ]
 
 ENCODER_TARGETS = [
-    "fingerprint",
+    # "fingerprint",
     "chemberta-v1",
     "chemberta-v2",
     "chemberta-v3",

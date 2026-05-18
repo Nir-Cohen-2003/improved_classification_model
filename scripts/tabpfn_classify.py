@@ -4,418 +4,34 @@
 import argparse
 import json
 import logging
+import math
 import sys
-from dataclasses import fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import polars as pl
 import torch
-from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
-from torch_geometric.loader import DataLoader as PyGDataLoader
+import yaml
 
-from src.configs.definitions import (
-    FinetuneDataConfig,
-    FinetuneModelConfig,
-    FinetuneTrainingConfig,
-    GNNArchitectureConfig,
-    MLPHeadConfig,
+from src.common_tabpfn import (
+    build_balanced_context,
+    compute_aggregate_metrics,
+    extract_embeddings,
+    load_configs_from_checkpoint,
+    load_model,
+    save_classifier,
+    save_predictions,
+    _compute_split_metrics,
+    _get_safe_cname,
+    _predict_proba_batched,
+    _predict_proba_with_fallback,
+    _resolve_graphs_dir,
+    _resolve_targets_dir,
 )
-from src.data.graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
 from src.data.mol_annotation import FLAT_CLASSES, annotation_column_name
-from src.model.simple_gnn import SimpleGNNClassifier
-from src.training.trainer import load_weights
 
 logger = logging.getLogger(__name__)
-
-
-def _filter_kwargs(cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
-    valid_keys = {f.name for f in fields(cls)}
-    return {k: v for k, v in kwargs.items() if k in valid_keys}
-
-
-def load_configs_from_checkpoint(checkpoint_dir: Path) -> dict:
-    configs_path = checkpoint_dir / "configs_used.json"
-    if not configs_path.exists():
-        raise FileNotFoundError(
-            f"configs_used.json not found in {checkpoint_dir}. "
-            f"Expected files: configs_used.json, featurizer_meta.json, bounds_meta.json"
-        )
-    with open(configs_path, "r") as fh:
-        payload = json.load(fh)
-
-    featurizer_meta_path = checkpoint_dir / "featurizer_meta.json"
-    if not featurizer_meta_path.exists():
-        raise FileNotFoundError(
-            f"featurizer_meta.json not found in {checkpoint_dir}. "
-            f"Expected files: configs_used.json, featurizer_meta.json, bounds_meta.json"
-        )
-    with open(featurizer_meta_path, "r") as fh:
-        featurizer_meta = json.load(fh)
-
-    bounds_meta_path = checkpoint_dir / "bounds_meta.json"
-    if not bounds_meta_path.exists():
-        raise FileNotFoundError(
-            f"bounds_meta.json not found in {checkpoint_dir}. "
-            f"Expected files: configs_used.json, featurizer_meta.json, bounds_meta.json"
-        )
-    with open(bounds_meta_path, "r") as fh:
-        bounds = json.load(fh)
-
-    return {
-        "data_config": payload.get("data_config", {}),
-        "model_config": payload.get("model_config", {}),
-        "training_config": payload.get("training_config", {}),
-        "norm_vec": featurizer_meta.get("norm_vec_formula_elements"),
-        "max_dbe": featurizer_meta.get("max_dbe_val"),
-        "bounds": bounds,
-    }
-
-
-def load_encoder(checkpoint_dir: Path, device: str):
-    ckpt_path = checkpoint_dir / "best_model.ckpt"
-    if not ckpt_path.exists():
-        raise FileNotFoundError(
-            f"best_model.ckpt not found in {checkpoint_dir}. "
-            f"Training must produce this file."
-        )
-
-    configs = load_configs_from_checkpoint(checkpoint_dir)
-    data_kwargs = configs["data_config"]
-    model_kwargs = configs["model_config"]
-
-    if "num_classes" in model_kwargs:
-        model_kwargs.pop("num_classes")
-
-    if "encoder_architecture" in model_kwargs and isinstance(
-        model_kwargs["encoder_architecture"], dict
-    ):
-        model_kwargs["encoder_architecture"] = GNNArchitectureConfig(
-            **_filter_kwargs(GNNArchitectureConfig, model_kwargs["encoder_architecture"])
-        )
-    if "head" in model_kwargs and isinstance(model_kwargs["head"], dict):
-        model_kwargs["head"] = MLPHeadConfig(
-            **_filter_kwargs(MLPHeadConfig, model_kwargs["head"])
-        )
-
-    data_cfg = FinetuneDataConfig(**_filter_kwargs(FinetuneDataConfig, data_kwargs))
-    model_cfg = FinetuneModelConfig(**_filter_kwargs(FinetuneModelConfig, model_kwargs))
-    training_cfg = FinetuneTrainingConfig(
-        **_filter_kwargs(FinetuneTrainingConfig, configs["training_config"])
-    )
-
-    if hasattr(model_cfg, "encoder_architecture"):
-        model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
-        model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
-
-    if training_cfg.target_classes is not None:
-        target_names = training_cfg.target_classes
-    elif "all_classes" in data_cfg.annotations_to_generate:
-        target_names = FLAT_CLASSES
-    else:
-        target_names = ["amphetamine"]
-
-    num_classes = len(target_names)
-
-    norm_vec = configs["norm_vec"]
-    max_dbe = configs["max_dbe"]
-    if norm_vec is None or max_dbe is None:
-        raise ValueError(
-            f"featurizer_meta.json in {checkpoint_dir} is malformed. "
-            f"Missing 'norm_vec_formula_elements' or 'max_dbe_val'. "
-            f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
-        )
-
-    max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
-    max_dbe_val = float(max_dbe)
-
-    model = SimpleGNNClassifier(
-        model_cfg,
-        norm_vec_formula_elements=max_formula_vec,
-        max_dbe_val=max_dbe_val,
-        num_classes=num_classes,
-    )
-
-    load_weights(model, str(ckpt_path), mode="finetuned_full")
-
-    encoder = model.encoder
-    encoder.requires_grad_(False)
-    encoder.eval()
-    encoder.to(device)
-
-    if encoder.output_dim > 200:
-        logger.warning(
-            f"Encoder output dimension {encoder.output_dim} exceeds TabPFN-3 recommended "
-            f"limit of 200 features for 1M-sample contexts. Results may degrade."
-        )
-
-    return encoder, target_names, configs["bounds"]
-
-
-def _resolve_lmdb_dir(lmdb_dir: Path) -> Tuple[Path, Path]:
-    """
-    Resolve the LMDB directory (containing .lmdb files) and the annotation
-    directory (containing .parquet files). In this codebase LMDBs live in
-    graphs_* while annotated parquets live in targets_* subdirectories.
-
-    Returns:
-        (lmdb_graph_dir, annotation_dir)
-    """
-    has_lmdb = (lmdb_dir / "train.lmdb").exists()
-    has_parquet = (lmdb_dir / "train.parquet").exists()
-
-    if has_lmdb and has_parquet:
-        return lmdb_dir, lmdb_dir
-
-    # Case 1: user passed a targets_* dir -> LMDBs are in parent graphs_*
-    if lmdb_dir.name.startswith("targets_") and has_parquet:
-        parent = lmdb_dir.parent
-        if (parent / "train.lmdb").exists():
-            return parent, lmdb_dir
-        raise FileNotFoundError(
-            f"Parquets found in {lmdb_dir} but no LMDBs found in parent {parent}. "
-            f"Expected {parent}/train.lmdb."
-        )
-
-    # Case 2: user passed a graphs_* dir -> parquets are in child targets_*
-    if lmdb_dir.name.startswith("graphs_") and has_lmdb:
-        candidates = [
-            p for p in lmdb_dir.iterdir()
-            if p.is_dir() and p.name.startswith("targets_")
-            and (p / "train.parquet").exists()
-        ]
-        if len(candidates) == 1:
-            return lmdb_dir, candidates[0]
-        if len(candidates) > 1:
-            raise FileNotFoundError(
-                f"Multiple targets_* directories under {lmdb_dir}: "
-                f"{[c.name for c in candidates]}. "
-                f"Please pass the exact targets_* directory to --lmdb-dir."
-            )
-        raise FileNotFoundError(
-            f"LMDBs found in {lmdb_dir} but no targets_* subdirectory with parquets."
-        )
-
-    # Case 3: user passed the parent (e.g. data/lmdb_splits)
-    # Look for a single graphs_* directory, then a single targets_* inside it
-    graph_candidates = [
-        p for p in lmdb_dir.iterdir()
-        if p.is_dir() and p.name.startswith("graphs_")
-        and (p / "train.lmdb").exists()
-    ]
-    if len(graph_candidates) != 1:
-        raise FileNotFoundError(
-            f"Cannot resolve LMDB directory from {lmdb_dir}. "
-            f"Expected exactly one graphs_* directory, found "
-            f"{[p.name for p in graph_candidates] or 'none'}. "
-            f"Please pass the exact targets_* directory to --lmdb-dir."
-        )
-    graph_dir = graph_candidates[0]
-    target_candidates = [
-        p for p in graph_dir.iterdir()
-        if p.is_dir() and p.name.startswith("targets_")
-        and (p / "train.parquet").exists()
-    ]
-    if len(target_candidates) == 1:
-        return graph_dir, target_candidates[0]
-    if len(target_candidates) > 1:
-        raise FileNotFoundError(
-            f"Multiple targets_* directories under {graph_dir}: "
-            f"{[c.name for c in target_candidates]}. "
-            f"Please pass the exact targets_* directory to --lmdb-dir."
-        )
-    raise FileNotFoundError(
-        f"Cannot resolve LMDB directory from {lmdb_dir}. "
-        f"No targets_* subdirectory with parquets found under {graph_dir}."
-    )
-
-
-def extract_embeddings(
-    encoder,
-    lmdb_graph_dir: Path,
-    annotation_dir: Path,
-    split: str,
-    target_names: List[str],
-    batch_size: int,
-    device: str,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    lmdb_path = lmdb_graph_dir / f"{split}.lmdb"
-    parquet_path = annotation_dir / f"{split}.parquet"
-
-    if not lmdb_path.exists():
-        raise FileNotFoundError(
-            f"LMDB split not found: {lmdb_path}. Expected {split}.lmdb in {lmdb_graph_dir}."
-        )
-    if not parquet_path.exists():
-        raise FileNotFoundError(
-            f"Split parquet not found: {parquet_path}. Expected {split}.parquet in {annotation_dir}."
-        )
-
-    lmdb_ds = LMDBGraphDataset(str(lmdb_path), readonly=True)
-    annotation_df = pl.read_parquet(parquet_path)
-
-    if "mol_annotation_all_classes" in annotation_df.columns:
-        annotation_type = "all_classes"
-    else:
-        ann_cols = [
-            c for c in annotation_df.columns if c.startswith("mol_annotation_class_")
-        ]
-        if ann_cols:
-            annotation_type = ann_cols[0].replace("mol_annotation_", "")
-        else:
-            raise ValueError(
-                f"No annotation columns found in {parquet_path}. "
-                f"Expected 'mol_annotation_all_classes' or 'mol_annotation_class_*'. "
-                f"Available columns: {annotation_df.columns}"
-            )
-
-    possible_targets_df = (
-        annotation_df if "possible_targets" in annotation_df.columns else None
-    )
-
-    annotated = AnnotatedLMDBGraphDataset(
-        lmdb_dataset=lmdb_ds,
-        annotation_df=annotation_df,
-        annotation_type=annotation_type,
-        possible_targets_df=possible_targets_df,
-        target_classes=target_names,
-        flat_classes=FLAT_CLASSES,
-    )
-
-    if len(annotated) == 0:
-        raise ValueError(
-            f"Split '{split}' has 0 samples in LMDB at {lmdb_path}."
-        )
-
-    loader = PyGDataLoader(
-        annotated, batch_size=batch_size, shuffle=False, num_workers=0
-    )
-
-    all_X, all_y, all_pt, all_ids = [], [], [], []
-    with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            emb = encoder(batch)
-            all_X.append(emb.cpu().numpy())
-
-            y = batch.y.cpu().numpy()
-            if y.ndim == 2 and y.shape[1] == 1:
-                y = y.squeeze(1)
-            all_y.append(y)
-
-            pt = batch.possible_targets.cpu().numpy()
-            if pt.ndim == 2 and pt.shape[1] == 1:
-                pt = pt.squeeze(1)
-            all_pt.append(pt)
-
-            all_ids.append(batch.spectrum_id.cpu().numpy())
-
-    X = np.concatenate(all_X).astype(np.float32)
-    y = np.concatenate(all_y).astype(np.float32)
-    pt = np.concatenate(all_pt).astype(np.float32)
-    ids = np.concatenate(all_ids).astype(np.int64)
-    return X, y, pt, ids
-
-
-def build_balanced_context(
-    X: np.ndarray,
-    y: np.ndarray,
-    pt: np.ndarray,
-    class_idx: int,
-    max_context_size: int,
-    balance_ratio: float,
-    seed: int,
-) -> Tuple[np.ndarray, np.ndarray, int, int]:
-    if y.ndim == 1:
-        y_c = y
-    else:
-        y_c = y[:, class_idx]
-
-    if pt.ndim == 1:
-        pt_c = pt
-    else:
-        pt_c = pt[:, class_idx]
-
-    mask = pt_c > 0.5
-    X_cand = X[mask]
-    y_cand = y_c[mask]
-
-    if len(y_cand) == 0:
-        raise ValueError(
-            f"Class index {class_idx} has 0 candidate samples within bounds. "
-            f"Cannot build context."
-        )
-
-    positives = X_cand[y_cand == 1]
-    negatives = X_cand[y_cand == 0]
-
-    if len(positives) == 0:
-        raise ValueError(
-            f"Class index {class_idx} has 0 positive samples within bounds in training split. "
-            f"Cannot build context."
-        )
-
-    n_pos = min(int(max_context_size / (1 + balance_ratio)), len(positives))
-    n_neg = min(int(n_pos * balance_ratio), len(negatives))
-
-    rng = np.random.RandomState(seed)
-    pos_idx = rng.choice(len(positives), size=n_pos, replace=False)
-    neg_idx = rng.choice(len(negatives), size=n_neg, replace=False)
-
-    X_ctx = np.concatenate([positives[pos_idx], negatives[neg_idx]], axis=0)
-    y_ctx = np.concatenate(
-        [np.ones(n_pos, dtype=np.int64), np.zeros(n_neg, dtype=np.int64)]
-    )
-    return X_ctx, y_ctx, n_pos, n_neg
-
-
-def _specificity_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    tn = int(((y_true == 0) & (y_pred == 0)).sum())
-    fp = int(((y_true == 0) & (y_pred == 1)).sum())
-    if tn + fp == 0:
-        return 0.0
-    return float(tn / (tn + fp))
-
-
-def _compute_split_metrics(
-    y_true: np.ndarray, y_prob: np.ndarray, threshold: float
-) -> Optional[dict]:
-    if len(y_true) == 0:
-        return None
-
-    y_pred = (y_prob >= threshold).astype(np.int64)
-    n_pos = int((y_true == 1).sum())
-    n_neg = int((y_true == 0).sum())
-
-    if n_pos == 0 and n_neg == 0:
-        return None
-
-    precision = float(precision_score(y_true, y_pred, zero_division=0))
-    recall = float(recall_score(y_true, y_pred, zero_division=0))
-    f1 = float(f1_score(y_true, y_pred, zero_division=0))
-    specificity = _specificity_score(y_true, y_pred)
-
-    try:
-        auroc = float(roc_auc_score(y_true, y_prob))
-    except ValueError:
-        auroc = None
-
-    return {
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-        "auroc": auroc,
-        "specificity": specificity,
-        "n_pos": n_pos,
-        "n_neg": n_neg,
-        "n_in_bounds": len(y_true),
-        "threshold": threshold,
-    }
-
-
-def _get_safe_cname(cname: str) -> str:
-    return cname.replace("/", "_").replace(" ", "_").replace(":", "_")
 
 
 def fit_and_evaluate(
@@ -437,6 +53,8 @@ def fit_and_evaluate(
     balance_ratio: float,
     seed: int,
     device: str,
+    eval_splits: List[str],
+    predict_batch_size: int,
 ) -> Tuple[dict, dict]:
     try:
         X_ctx, y_ctx, ctx_pos, ctx_neg = build_balanced_context(
@@ -456,9 +74,7 @@ def fit_and_evaluate(
         clf = TabICLClassifier(kv_cache=True, device=device)
         ext = "pkl"
     else:
-        raise ValueError(
-            f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'."
-        )
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
 
     logger.info(
         f"[{class_name}] Fitting {backend} on context size {len(X_ctx)} "
@@ -486,8 +102,10 @@ def fit_and_evaluate(
         probs = np.zeros(len(y_c), dtype=np.float32)
 
         if mask.sum() > 0:
-            probs_masked = clf.predict_proba(X_split[mask])[:, 1]
-            probs[mask] = probs_masked.astype(np.float32)
+            probs_masked = _predict_proba_batched(
+                clf, X_split[mask], predict_batch_size
+            )
+            probs[mask] = probs_masked
 
         predictions[split_name] = {
             "probs": probs,
@@ -496,7 +114,7 @@ def fit_and_evaluate(
             "in_bounds": mask,
         }
 
-        if split_name in ("val", "test"):
+        if split_name in eval_splits:
             if mask.sum() > 0:
                 m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
                 if m is not None:
@@ -509,17 +127,7 @@ def fit_and_evaluate(
     if save_dir is not None:
         safe_name = _get_safe_cname(class_name)
         clf_path = save_dir / f"class_{safe_name}.{ext}"
-        if backend == "tabpfn":
-            from tabpfn.model_loading import save_fitted_tabpfn_model
-
-            save_fitted_tabpfn_model(clf, str(clf_path))
-        else:
-            clf.save(
-                str(clf_path),
-                save_model_weights=False,
-                save_training_data=True,
-                save_kv_cache=True,
-            )
+        save_classifier(clf, clf_path, backend)
 
     result = {
         **metrics,
@@ -531,121 +139,266 @@ def fit_and_evaluate(
     return result, predictions
 
 
-def compute_aggregate_metrics(
-    per_class_metrics: Dict[str, dict],
-    all_predictions: Dict[str, Dict[str, dict]],
-) -> dict:
-    aggregate: Dict[str, dict] = {}
+def fit_and_evaluate_ensemble(
+    backend: str,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    pt_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    pt_val: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    pt_test: np.ndarray,
+    class_idx: int,
+    class_name: str,
+    threshold: float,
+    save_dir: Optional[Path],
+    max_context_size: int,
+    negatives_per_instance: int,
+    balance_ratio: float,
+    seed: int,
+    device: str,
+    eval_splits: List[str],
+    predict_batch_size: int,
+    ensemble_predictions_dir: Path,
+) -> Tuple[dict, dict]:
+    """Fit an ensemble of classifiers on chunks of negatives and average predictions.
 
-    for split in ("val", "test"):
-        valid_classes = [
-            cname
-            for cname, m in per_class_metrics.items()
-            if not m.get("insufficient_data") and split in m
-        ]
+    NOTE: ``save_dir`` and ``balance_ratio`` are kept for API compatibility but are
+    unused in ensemble mode (classifiers are not persisted and balancing is replaced
+    by chunking).
+    """
+    # Extract positives and negatives from train split
+    if y_train.ndim == 1:
+        y_c = y_train
+    else:
+        y_c = y_train[:, class_idx]
 
-        n_skipped = sum(
-            1 for m in per_class_metrics.values() if m.get("insufficient_data")
+    if pt_train.ndim == 1:
+        pt_c = pt_train
+    else:
+        pt_c = pt_train[:, class_idx]
+
+    mask = pt_c > 0.5
+    X_cand = X_train[mask]
+    y_cand = y_c[mask]
+
+    if len(y_cand) == 0:
+        raise ValueError(
+            f"Class index {class_idx} has 0 candidate samples within bounds. "
+            f"Cannot build context."
         )
 
-        if not valid_classes:
-            aggregate[split] = {
-                "micro": None,
-                "macro": None,
-                "n_classes_evaluated": 0,
-                "n_classes_skipped": n_skipped,
-            }
+    positives = X_cand[y_cand == 1]
+    negatives = X_cand[y_cand == 0]
+
+    if len(positives) == 0:
+        raise ValueError(
+            f"Class index {class_idx} has 0 positive samples within bounds in training split. "
+            f"Cannot build context."
+        )
+
+    n_pos = len(positives)
+    n_neg_total = len(negatives)
+
+    # Determine chunk count
+    if n_neg_total == 0:
+        logger.warning(
+            f"[{class_name}] No negatives found. Falling back to single instance with only positives."
+        )
+        n_chunks = 1
+        chunks = [np.zeros((0, X_train.shape[1]), dtype=X_train.dtype)]
+    else:
+        n_per_chunk = negatives_per_instance
+        n_chunks = math.ceil(n_neg_total / n_per_chunk)
+        chunks = []
+        for i in range(n_chunks):
+            start = i * n_per_chunk
+            end = min(start + n_per_chunk, n_neg_total)
+            chunks.append(negatives[start:end])
+
+    instance_dir = ensemble_predictions_dir / _get_safe_cname(class_name)
+    instance_dir.mkdir(parents=True, exist_ok=True)
+
+    # Loop chunks
+    for i, chunk_neg in enumerate(chunks):
+        rng = np.random.RandomState(seed + i)
+
+        # Truncate negatives if total context would exceed max_context_size
+        if n_pos >= max_context_size:
+            logger.warning(
+                f"[{class_name}] Positives ({n_pos}) exceed max_context_size ({max_context_size}). "
+                f"Truncating positives for instance {i}."
+            )
+            pos_trunc = positives[:max_context_size]
+            X_ctx = pos_trunc
+            y_ctx = np.ones(len(pos_trunc), dtype=np.int64)
+        else:
+            max_neg = max_context_size - n_pos
+            if len(chunk_neg) > max_neg:
+                chunk_neg = chunk_neg[:max_neg]
+            X_ctx = np.concatenate([positives, chunk_neg], axis=0)
+            y_ctx = np.concatenate([
+                np.ones(n_pos, dtype=np.int64),
+                np.zeros(len(chunk_neg), dtype=np.int64)
+            ])
+
+        # Shuffle context so positives are not all at the top
+        if len(X_ctx) > 1:
+            shuffle_idx = rng.permutation(len(X_ctx))
+            X_ctx = X_ctx[shuffle_idx]
+            y_ctx = y_ctx[shuffle_idx]
+
+        logger.info(
+            f"[{class_name}] Fitting instance {i+1}/{n_chunks} on context size {len(X_ctx)} "
+            f"({n_pos} pos, {len(chunk_neg)} neg)"
+        )
+
+        if backend == "tabpfn":
+            from tabpfn import TabPFNClassifier
+            clf = TabPFNClassifier(device=device)
+        elif backend == "tabicl":
+            from tabicl import TabICLClassifier
+            clf = TabICLClassifier(kv_cache=True, device=device)
+        else:
+            raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+
+        try:
+            clf.fit(X_ctx, y_ctx)
+        except RuntimeError as exc:
+            logger.error(
+                f"[{class_name}] RuntimeError during fit of instance {i}: {exc}. Skipping chunk."
+            )
+            del clf
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             continue
 
-        # Macro average
-        macro = {}
-        for key in ("precision", "recall", "f1", "auroc"):
-            vals = [
-                per_class_metrics[c][split][key]
-                for c in valid_classes
-                if per_class_metrics[c][split].get(key) is not None
-            ]
-            macro[key] = float(np.mean(vals)) if vals else None
-
-        # Micro average: flatten all (sample, class) pairs for in-bounds samples
-        all_y_true = []
-        all_y_prob = []
-        all_y_pred = []
-        for cname in valid_classes:
-            split_preds = all_predictions[cname][split]
-            mask = split_preds["in_bounds"]
-            all_y_true.extend(split_preds["labels"][mask].tolist())
-            all_y_prob.extend(split_preds["probs"][mask].tolist())
-            all_y_pred.extend(split_preds["preds"][mask].tolist())
-
-        y_true_arr = np.array(all_y_true, dtype=np.int64)
-        y_prob_arr = np.array(all_y_prob, dtype=np.float32)
-        y_pred_arr = np.array(all_y_pred, dtype=np.int64)
-
-        micro = {
-            "precision": float(precision_score(y_true_arr, y_pred_arr, zero_division=0)),
-            "recall": float(recall_score(y_true_arr, y_pred_arr, zero_division=0)),
-            "f1": float(f1_score(y_true_arr, y_pred_arr, zero_division=0)),
+        # Predict on splits
+        splits = {
+            "train": (X_train, y_train, pt_train),
+            "val": (X_val, y_val, pt_val),
+            "test": (X_test, y_test, pt_test),
         }
+
+        instance_probs: Dict[str, np.ndarray] = {}
         try:
-            micro["auroc"] = float(roc_auc_score(y_true_arr, y_prob_arr))
-        except ValueError:
-            micro["auroc"] = None
+            for split_name, (X_split, y_split, pt_split) in splits.items():
+                if y_split.ndim == 1:
+                    pt_c_split = pt_split
+                else:
+                    pt_c_split = pt_split[:, class_idx]
 
-        aggregate[split] = {
-            "micro": micro,
-            "macro": macro,
-            "n_classes_evaluated": len(valid_classes),
-            "n_classes_skipped": n_skipped,
+                mask = pt_c_split > 0.5
+                probs = np.zeros(len(y_split), dtype=np.float32)
+
+                if mask.sum() > 0:
+                    probs_masked = _predict_proba_with_fallback(
+                        clf, X_split[mask], predict_batch_size, class_name, i, split_name
+                    )
+                    probs[mask] = probs_masked
+                instance_probs[split_name] = probs
+        except RuntimeError as exc:
+            logger.error(
+                f"[{class_name}] RuntimeError during predict of instance {i}: {exc}. Skipping chunk."
+            )
+            del clf
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            continue
+
+        for split_name, probs in instance_probs.items():
+            np.save(str(instance_dir / f"instance_{i:04d}_{split_name}.npy"), probs)
+
+        if save_dir is not None:
+            safe_name = _get_safe_cname(class_name)
+            ext = "tabpfn_fit" if backend == "tabpfn" else "pkl"
+            clf_path = save_dir / f"class_{safe_name}_instance_{i:04d}.{ext}"
+            save_classifier(clf, clf_path, backend)
+            meta_path = clf_path.with_suffix(".json")
+            meta = {
+                "backend": backend,
+                "class_name": class_name,
+                "instance_idx": i,
+            }
+            with open(meta_path, "w") as fh:
+                json.dump(meta, fh, indent=2)
+
+        del clf
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Average predictions
+    splits = {
+        "train": (X_train, y_train, pt_train),
+        "val": (X_val, y_val, pt_val),
+        "test": (X_test, y_test, pt_test),
+    }
+    averaged_predictions: Dict[str, np.ndarray] = {}
+
+    for split_name in splits:
+        instance_files = sorted(instance_dir.glob(f"instance_*_{split_name}.npy"))
+        if not instance_files:
+            raise RuntimeError(
+                f"No instance predictions found for {class_name} / {split_name}. "
+                f"All instances may have been skipped due to errors."
+            )
+        stacked = np.stack([np.load(str(f)) for f in instance_files], axis=0)
+        avg_probs = stacked.mean(axis=0).astype(np.float32)
+        np.save(str(instance_dir / f"averaged_{split_name}.npy"), avg_probs)
+        averaged_predictions[split_name] = avg_probs
+
+    # Build predictions dict and compute metrics
+    predictions: Dict[str, dict] = {}
+    metrics: Dict[str, dict] = {}
+
+    for split_name, (X_split, y_split, pt_split) in splits.items():
+        if y_split.ndim == 1:
+            y_c = y_split
+            pt_c = pt_split
+        else:
+            y_c = y_split[:, class_idx]
+            pt_c = pt_split[:, class_idx]
+
+        mask = pt_c > 0.5
+        probs = averaged_predictions[split_name]
+
+        predictions[split_name] = {
+            "probs": probs,
+            "preds": (probs >= threshold).astype(np.int8),
+            "labels": y_c.astype(np.int8),
+            "in_bounds": mask,
         }
 
-    return aggregate
-
-
-def save_predictions(
-    all_predictions: Dict[str, Dict[str, dict]],
-    target_names: List[str],
-    ids_per_split: Dict[str, np.ndarray],
-    output_path: Path,
-) -> None:
-    split_order = ("train", "val", "test")
-    rows = []
-    for split_name in split_order:
-        sids = ids_per_split[split_name]
-        for sid in sids:
-            rows.append({"spectrum_id": int(sid), "split": split_name})
-
-    df = pl.DataFrame(rows)
-
-    for class_name in target_names:
-        safe_name = _get_safe_cname(class_name)
-        probs_col = []
-        preds_col = []
-        labels_col = []
-        in_bounds_col = []
-
-        for split_name in split_order:
-            if class_name in all_predictions and split_name in all_predictions[class_name]:
-                preds = all_predictions[class_name][split_name]
-                probs_col.extend(preds["probs"].tolist())
-                preds_col.extend(preds["preds"].tolist())
-                labels_col.extend(preds["labels"].tolist())
-                in_bounds_col.extend(preds["in_bounds"].tolist())
+        if split_name in eval_splits:
+            if mask.sum() > 0:
+                m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
+                if m is not None:
+                    metrics[split_name] = m
             else:
-                n = len(ids_per_split[split_name])
-                probs_col.extend([0.0] * n)
-                preds_col.extend([0] * n)
-                labels_col.extend([0] * n)
-                in_bounds_col.extend([False] * n)
+                logger.info(
+                    f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
+                )
 
-        df = df.with_columns(
-            pl.Series(f"prob_{safe_name}", probs_col, dtype=pl.Float32),
-            pl.Series(f"pred_{safe_name}", preds_col, dtype=pl.Int8),
-            pl.Series(f"label_{safe_name}", labels_col, dtype=pl.Int8),
-            pl.Series(f"in_bounds_{safe_name}", in_bounds_col, dtype=pl.Boolean),
-        )
+    # Report context size of the first instance as representative
+    first_chunk_neg = len(chunks[0]) if chunks else 0
+    if n_pos >= max_context_size:
+        ctx_size = max_context_size
+        ctx_neg = 0
+    else:
+        ctx_size = n_pos + min(first_chunk_neg, max_context_size - n_pos)
+        ctx_neg = min(first_chunk_neg, max_context_size - n_pos)
 
-    df.write_parquet(output_path)
+    result = {
+        **metrics,
+        "context_size": ctx_size,
+        "context_pos": n_pos,
+        "context_neg": ctx_neg,
+        "n_instances": n_chunks,
+        "insufficient_data": False,
+    }
+    return result, predictions
 
 
 def main():
@@ -653,66 +406,134 @@ def main():
         description="TabPFN/TabICL classification using frozen spectral encoder."
     )
     parser.add_argument(
-        "--checkpoint-path", type=Path, required=True,
-        help="Path to Stage 3 finetune checkpoint directory"
+        "--checkpoint-path",
+        type=Path,
+        required=True,
+        help="Path to Stage 3 finetune or Stage 1 pretrain checkpoint directory",
     )
     parser.add_argument(
-        "--lmdb-dir", type=Path, required=True,
-        help="Path to LMDB directory with graph DBs + split parquets"
+        "--data-config",
+        type=Path,
+        required=True,
+        help="Path to the YAML data config used during training",
     )
     parser.add_argument(
-        "--output-dir", type=Path, required=True,
-        help="Directory to save results"
+        "--targets-dir",
+        type=Path,
+        default=None,
+        help="Optional explicit path to targets_* directory (overrides auto-detection)",
     )
     parser.add_argument(
-        "--target-classes", nargs="+", default=None,
-        help="Space-separated class names (default: all from checkpoint config)"
+        "--output-dir", type=Path, required=True, help="Directory to save results"
     )
     parser.add_argument(
-        "--backend", choices=["tabpfn", "tabicl"], default="tabpfn",
-        help="Which in-context model to use"
+        "--target-classes",
+        nargs="+",
+        default=None,
+        help="Space-separated class names (default: all classes found in annotation data)",
     )
     parser.add_argument(
-        "--max-context-size", type=int, default=20000,
-        help="Max samples in TabPFN/TabICL context per class"
+        "--backend",
+        choices=["tabpfn", "tabicl"],
+        default="tabicl",
+        help="Which in-context model to use",
     )
     parser.add_argument(
-        "--balance-ratio", type=float, default=1.0,
-        help="Ratio of negatives to positives in context"
+        "--embedding-source",
+        choices=["encoder", "head"],
+        default="head",
+        help=(
+            "What vector to feed to TabPFN/TabICL. "
+            "'encoder' = GNN pooled output (before any head). "
+            "'head' = final head output: classifier logits for finetuned checkpoints, "
+            "fingerprint logits for pretrained encoder checkpoints."
+        ),
     )
     parser.add_argument(
-        "--positive-threshold", type=float, default=0.5,
-        help="Threshold for binary prediction"
+        "--max-context-size",
+        type=int,
+        default=20000,
+        help="Max samples in TabPFN/TabICL context per class",
     )
     parser.add_argument(
-        "--device", choices=["cuda", "cpu"], default="cuda",
-        help="Device for encoder inference"
+        "--balance-ratio",
+        type=float,
+        default=1.0,
+        help="Ratio of negatives to positives in context",
     )
     parser.add_argument(
-        "--batch-size", type=int, default=256,
-        help="Batch size for embedding extraction"
+        "--positive-threshold",
+        type=float,
+        default=0.5,
+        help="Threshold for binary prediction",
     )
     parser.add_argument(
-        "--seed", type=int, default=42,
-        help="Random seed for context sampling"
+        "--device",
+        choices=["cuda", "cpu"],
+        default="cuda",
+        help="Device for encoder inference",
     )
     parser.add_argument(
-        "--no-save-classifiers", action="store_true",
-        help="Skip saving fitted classifiers to disk"
+        "--batch-size",
+        type=int,
+        default=256,
+        help="Batch size for embedding extraction",
     )
     parser.add_argument(
-        "--force", action="store_true",
-        help="Overwrite output directory if it exists"
+        "--predict-batch-size",
+        type=int,
+        default=4096,
+        help="Batch size for TabPFN/TabICL predict_proba to avoid OOM",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Random seed for context sampling"
+    )
+    parser.add_argument(
+        "--eval-splits",
+        nargs="+",
+        choices=["train", "val", "test"],
+        default=["val", "test"],
+        help="Splits on which to compute per-class and aggregate metrics",
+    )
+    parser.add_argument(
+        "--no-save-classifiers",
+        action="store_true",
+        help="Skip saving fitted classifiers to disk",
+    )
+    parser.add_argument(
+        "--negatives-per-instance",
+        type=int,
+        default=50000,
+        help="Max negatives per ensemble instance.",
+    )
+    parser.add_argument(
+        "--neg-ensemble-seed",
+        type=int,
+        default=42,
+        help="Base RNG seed for negative ensemble shuffling. Each chunk uses seed + chunk_idx.",
+    )
+    parser.add_argument(
+        "--ensemble-predictions-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to persist intermediate instance predictions. Defaults to output_dir / 'ensemble_instances'.",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="Overwrite output directory if it exists"
     )
     args = parser.parse_args()
 
     if args.balance_ratio <= 0:
-        raise ValueError(
-            f"balance_ratio must be > 0, got {args.balance_ratio}."
-        )
+        raise ValueError(f"balance_ratio must be > 0, got {args.balance_ratio}.")
     if args.max_context_size < 2:
+        raise ValueError(f"max_context_size must be >= 2, got {args.max_context_size}.")
+    if args.predict_batch_size < 1:
         raise ValueError(
-            f"max_context_size must be >= 2, got {args.max_context_size}."
+            f"predict_batch_size must be >= 1, got {args.predict_batch_size}."
+        )
+    if args.negatives_per_instance < 1:
+        raise ValueError(
+            f"negatives_per_instance must be >= 1, got {args.negatives_per_instance}."
         )
 
     logging.basicConfig(
@@ -732,39 +553,158 @@ def main():
     if not args.no_save_classifiers:
         classifiers_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Loading encoder from checkpoint...")
-    encoder, target_names, bounds = load_encoder(
-        args.checkpoint_path, args.device
+    if args.ensemble_predictions_dir is None:
+        ensemble_predictions_dir = args.output_dir / "ensemble_instances"
+    else:
+        ensemble_predictions_dir = args.ensemble_predictions_dir
+    ensemble_predictions_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(
+        f"Ensemble mode: negatives_per_instance={args.negatives_per_instance}, "
+        f"ensemble_predictions_dir={ensemble_predictions_dir}"
     )
 
-    if args.target_classes is not None:
-        for tc in args.target_classes:
-            if tc not in target_names:
-                raise ValueError(
-                    f"Target class '{tc}' not found in checkpoint config. "
-                    f"Available classes: {target_names}"
-                )
-        target_names = args.target_classes
+    # ------------------------------------------------------------------
+    # Load data config and resolve directories
+    # ------------------------------------------------------------------
+    with open(args.data_config, "r") as fh:
+        raw_config = yaml.safe_load(fh)
 
-    logger.info(f"Target classes: {target_names}")
+    # Handle both flat YAML and nested YAML under "data_config"
+    if raw_config is None:
+        raise ValueError(f"data_config '{args.data_config}' is empty.")
 
-    lmdb_graph_dir, annotation_dir = _resolve_lmdb_dir(args.lmdb_dir)
+    data_config_dict = raw_config.get("data_config", raw_config)
+
+    lmdb_dir_str = data_config_dict.get("lmdb_dir")
+    if lmdb_dir_str:
+        lmdb_dir = Path(lmdb_dir_str)
+    else:
+        lmdb_dir = Path("data/lmdb_splits")
+        logger.info(
+            f"data_config does not contain 'lmdb_dir'; falling back to default: {lmdb_dir}"
+        )
+
+    if not lmdb_dir.exists():
+        raise FileNotFoundError(
+            f"lmdb_dir does not exist: {lmdb_dir}. "
+            f"Please ensure the data preparation step has been run."
+        )
+
+    lmdb_graph_dir = _resolve_graphs_dir(lmdb_dir)
+
+    # ------------------------------------------------------------------
+    # Determine annotations
+    # ------------------------------------------------------------------
+    ckpt_configs = load_configs_from_checkpoint(args.checkpoint_path)
+    training_kwargs = ckpt_configs.get("training_config", {})
+    train_annotation = training_kwargs.get("train_annotation")
+
+    if train_annotation is None:
+        annotations_to_generate = data_config_dict.get("annotations_to_generate", ["all_classes"])
+        train_annotation = annotations_to_generate[0] if annotations_to_generate else "all_classes"
+        logger.info(
+            f"train_annotation not found in checkpoint config; falling back to "
+            f"data_config.annotations_to_generate[0]='{train_annotation}'"
+        )
+
+    # The encoder was trained on train_annotation (embedding/fingerprint).
+    # TabPFN classification always uses class labels, so target is fixed.
+    target_annotation = "all_classes"
+    expected_ann_col = annotation_column_name(target_annotation)
+
+    logger.info(f"Encoder trained on: {train_annotation}")
+    logger.info(f"Classification target annotation: {target_annotation}")
+
+    # ------------------------------------------------------------------
+    # Resolve annotation directory
+    # ------------------------------------------------------------------
+    annotation_dir = _resolve_targets_dir(
+        lmdb_graph_dir,
+        expected_ann_col,
+        data_config=ckpt_configs["data_config"],
+        target_annotation=target_annotation,
+        targets_dir_override=args.targets_dir,
+    )
     logger.info(f"Using LMDB graphs: {lmdb_graph_dir}")
     logger.info(f"Using annotations: {annotation_dir}")
 
+    # ------------------------------------------------------------------
+    # Load model
+    # ------------------------------------------------------------------
+    logger.info("Loading model from checkpoint...")
+    model, model_type, checkpoint_target_names, bounds, extract_fn, embed_dim = (
+        load_model(args.checkpoint_path, args.device, args.embedding_source)
+    )
+    logger.info(
+        f"Loaded {model_type} checkpoint. Embedding source='{args.embedding_source}', "
+        f"embedding_dim={embed_dim}."
+    )
+
+    # ------------------------------------------------------------------
+    # Resolve target classes
+    # ------------------------------------------------------------------
+    if args.target_classes is not None:
+        target_names = args.target_classes
+        # Validate against the annotation type
+        if expected_ann_col == "mol_annotation_all_classes":
+            invalid = [c for c in target_names if c not in FLAT_CLASSES]
+            if invalid:
+                raise ValueError(
+                    f"Invalid target classes not found in FLAT_CLASSES: {invalid}. "
+                    f"Available classes: {FLAT_CLASSES}"
+                )
+        elif expected_ann_col.startswith("mol_annotation_class_"):
+            available_class = expected_ann_col.replace("mol_annotation_class_", "")
+            invalid = [c for c in target_names if c != available_class]
+            if invalid:
+                raise ValueError(
+                    f"Invalid target classes for annotation '{target_annotation}': {invalid}. "
+                    f"Available class: {available_class}"
+                )
+        else:
+            raise ValueError(
+                f"Target class evaluation is not supported for annotation type "
+                f"'{target_annotation}'. Expected 'all_classes' or 'class_*', but got "
+                f"an unexpected annotation column '{expected_ann_col}'."
+            )
+    else:
+        if expected_ann_col == "mol_annotation_all_classes":
+            target_names = FLAT_CLASSES
+        elif expected_ann_col.startswith("mol_annotation_class_"):
+            target_names = [expected_ann_col.replace("mol_annotation_class_", "")]
+        else:
+            raise ValueError(
+                f"Cannot infer target classes for annotation type '{target_annotation}'. "
+                f"Got unexpected annotation column '{expected_ann_col}'. "
+                f"Expected 'all_classes' or 'class_*'."
+            )
+
+    if checkpoint_target_names is not None and checkpoint_target_names != target_names:
+        logger.warning(
+            f"Checkpoint target_names ({len(checkpoint_target_names)}) differ from "
+            f"annotation-derived target_names ({len(target_names)}). "
+            f"Using annotation-derived names for evaluation."
+        )
+
+    logger.info(f"Target classes ({len(target_names)}): {target_names}")
+
+    # ------------------------------------------------------------------
+    # Extract embeddings
+    # ------------------------------------------------------------------
     logger.info("Extracting embeddings...")
     embeddings = {}
     ids_per_split = {}
     for split in ("train", "val", "test"):
         logger.info(f"  Processing {split}...")
         X, y, pt, ids = extract_embeddings(
-            encoder,
+            extract_fn,
             lmdb_graph_dir,
             annotation_dir,
             split,
             target_names,
             args.batch_size,
             args.device,
+            annotation_type=target_annotation,
         )
         embeddings[split] = (X, y, pt)
         ids_per_split[split] = ids
@@ -780,9 +720,11 @@ def main():
     all_predictions: Dict[str, Dict[str, dict]] = {}
 
     for class_idx, class_name in enumerate(target_names):
-        logger.info(f"Processing class {class_idx + 1}/{len(target_names)}: {class_name}")
+        logger.info(
+            f"Processing class {class_idx + 1}/{len(target_names)}: {class_name}"
+        )
         try:
-            metrics, predictions = fit_and_evaluate(
+            metrics, predictions = fit_and_evaluate_ensemble(
                 backend=args.backend,
                 X_train=X_train,
                 y_train=y_train,
@@ -798,15 +740,24 @@ def main():
                 threshold=args.positive_threshold,
                 save_dir=classifiers_dir if not args.no_save_classifiers else None,
                 max_context_size=args.max_context_size,
+                negatives_per_instance=args.negatives_per_instance,
                 balance_ratio=args.balance_ratio,
-                seed=args.seed,
+                seed=args.neg_ensemble_seed,
                 device=args.device,
+                eval_splits=args.eval_splits,
+                predict_batch_size=args.predict_batch_size,
+                ensemble_predictions_dir=ensemble_predictions_dir,
             )
             per_class_metrics[class_name] = metrics
             all_predictions[class_name] = predictions
-            logger.info(
-                f"[{class_name}] Done. Context: {metrics['context_size']} "
+            ctx_info = (
+                f"Context: {metrics['context_size']} "
                 f"({metrics['context_pos']} pos, {metrics['context_neg']} neg)"
+            )
+            if metrics.get("n_instances") is not None:
+                ctx_info += f" | Instances: {metrics['n_instances']}"
+            logger.info(
+                f"[{class_name}] Done. {ctx_info}"
             )
         except (ValueError, RuntimeError) as exc:
             logger.warning(f"[{class_name}] Skipped: {exc}")
@@ -833,7 +784,9 @@ def main():
                 }
 
     logger.info("Computing aggregate metrics...")
-    aggregate_metrics = compute_aggregate_metrics(per_class_metrics, all_predictions)
+    aggregate_metrics = compute_aggregate_metrics(
+        per_class_metrics, all_predictions, eval_splits=args.eval_splits
+    )
 
     # Save outputs
     logger.info("Saving results...")

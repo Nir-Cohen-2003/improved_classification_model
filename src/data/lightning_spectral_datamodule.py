@@ -190,16 +190,34 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     print(
                         f"[SpectralLightningDataModule] Reusing existing target directory: {self.lmdb_dir}"
                     )
-                    return
+                    break
+            else:
+                self.lmdb_dir = None
+        else:
+            self.lmdb_dir = None
 
-        new_dir = (
-            self.graph_dir / f"targets_{target_fingerprint}_{uuid.uuid4().hex[:8]}"
-        )
-        new_dir.mkdir(parents=True, exist_ok=True)
-        self.lmdb_dir = new_dir
-        print(
-            f"[SpectralLightningDataModule] Created new target directory: {self.lmdb_dir}"
-        )
+        if self.lmdb_dir is None:
+            new_dir = (
+                self.graph_dir / f"targets_{target_fingerprint}_{uuid.uuid4().hex[:8]}"
+            )
+            new_dir.mkdir(parents=True, exist_ok=True)
+            self.lmdb_dir = new_dir
+            print(
+                f"[SpectralLightningDataModule] Created new target directory: {self.lmdb_dir}"
+            )
+
+        # Write metadata for downstream inference scripts
+        meta_path = self.lmdb_dir / "targets_meta.json"
+        if not meta_path.exists():
+            import datetime
+            meta = {
+                "train_annotation": self.train_annotation,
+                "target_classes": self.target_classes,
+                "data_config_hash": target_fingerprint,
+                "created_at": datetime.datetime.now().isoformat(),
+            }
+            with open(meta_path, "w") as fh:
+                json.dump(meta, fh, indent=2, default=str)
 
     def _normalize_data_config_for_cache(self, config_dict: dict) -> dict:
         """
