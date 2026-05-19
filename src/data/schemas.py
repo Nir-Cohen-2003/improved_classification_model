@@ -71,7 +71,7 @@ def get_annotation_column_schema(annotation_type: str, n_classes: int = len(FLAT
     Get the schema for the annotation column based on annotation type.
     
     Args:
-        annotation_type: One of "fingerprint", "all_classes", "class_<name>", or "embedding_*"
+        annotation_type: One of "fingerprint", "all_classes", "class_<name>", or a known embedding model name
         n_classes: Number of classes for "all_classes" mode (default len(FLAT_CLASSES))
         n_bits: Number of bits for "fingerprint" mode (default 2048)
         embedding_dim: Dimension for embedding annotation types (default 0, auto-resolved if possible)
@@ -88,16 +88,20 @@ def get_annotation_column_schema(annotation_type: str, n_classes: int = len(FLAT
     elif annotation_type == "class":
         # Legacy class mode (defaults to single class)
         return {"mol_annotation_class": pl.Array(pl.Float32, shape=(2,))}
-    elif annotation_type.startswith("embedding_"):
-        model_name = annotation_type[len("embedding_"):]
-        dim = EMBEDDING_DIMS.get(model_name, embedding_dim)
-        if dim == 0:
-            raise ValueError(
-                f"Cannot determine embedding dimension for annotation_type='{annotation_type}'. "
-                f"Unknown model '{model_name}'. Known models: {list(EMBEDDING_DIMS.keys())}"
-            )
-        return {f"mol_annotation_embedding_{model_name}": pl.Array(pl.Float32, shape=(dim,))}
+    elif annotation_type in EMBEDDING_DIMS:
+        dim = EMBEDDING_DIMS[annotation_type]
+        return {f"mol_annotation_embedding_{annotation_type}": pl.Array(pl.Float32, shape=(dim,))}
     else:
+        # Fallback: try to extract model name from legacy "embedding_" prefix for backward compatibility
+        if annotation_type.startswith("embedding_"):
+            model_name = annotation_type[len("embedding_"):]
+            dim = EMBEDDING_DIMS.get(model_name, embedding_dim)
+            if dim == 0:
+                raise ValueError(
+                    f"Cannot determine embedding dimension for annotation_type='{annotation_type}'. "
+                    f"Unknown model '{model_name}'. Known models: {list(EMBEDDING_DIMS.keys())}"
+                )
+            return {f"mol_annotation_embedding_{model_name}": pl.Array(pl.Float32, shape=(dim,))}
         raise ValueError(f"Unknown annotation_type: {annotation_type}")
 
 

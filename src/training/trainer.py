@@ -43,7 +43,7 @@ from ..data.head_pretrain_data import (
     load_smiles_and_labels_from_file,
 )
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
-from ..data.mol_annotation import CLASS_TO_TOPLEVEL, FLAT_CLASSES
+from ..data.mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
 from ..model.head_pretrain_mlp import HeadPretrainMLP
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..model.stage1_model import SpectralFingerprintRegressor
@@ -1826,14 +1826,8 @@ def train_from_configs(
 
         # Resolve target dimension based on annotation type
         train_annotation = training_cfg.train_annotation
-        if train_annotation.startswith("embedding_"):
-            from ..data.mol_annotation import EMBEDDING_DIMS
-            model_name = train_annotation[len("embedding_"):]
-            if model_name not in EMBEDDING_DIMS:
-                raise ValueError(
-                    f"Unknown embedding model '{model_name}' in train_annotation. "
-                    f"Supported: {list(EMBEDDING_DIMS.keys())}"
-                )
+        if train_annotation in EMBEDDING_DIMS:
+            model_name = train_annotation
             target_dim = EMBEDDING_DIMS[model_name]
             print(f"[train_from_configs] Embedding target: {model_name}, dim={target_dim}")
         elif train_annotation == "fingerprint":

@@ -205,13 +205,8 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
                 target_names = FLAT_CLASSES
 
         # Resolve target_dim the same way training does
-        if train_ann and train_ann.startswith("embedding_"):
-            model_name = train_ann[len("embedding_"):]
-            if model_name not in EMBEDDING_DIMS:
-                raise ValueError(
-                    f"Unknown embedding model '{model_name}' in checkpoint train_annotation. "
-                    f"Supported: {list(EMBEDDING_DIMS.keys())}"
-                )
+        if train_ann and train_ann in EMBEDDING_DIMS:
+            model_name = train_ann
             target_dim = EMBEDDING_DIMS[model_name]
         elif train_ann == "fingerprint":
             fp_params = data_cfg.fingerprint_params
@@ -1638,7 +1633,7 @@ def load_ground_truth_vectors(
         annotation_dir: Directory containing ``{split}.parquet`` files.
         split: Data split name (e.g. ``train``).
         annotation_type: Annotation type (e.g. ``fingerprint``,
-            ``embedding_chemberta-v2``).
+            ``chemberta-v2``).
         spectrum_ids: Array of spectrum IDs in the desired order.
 
     Returns:

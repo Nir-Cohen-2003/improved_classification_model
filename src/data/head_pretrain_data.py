@@ -178,7 +178,8 @@ class HeadPretrainDataset(Dataset):
     # All supported embedding types from mol_embed_service
     MOL_EMBED_MODELS = [
         "chemberta-v1", "chemberta-v2", "chemberta-v3",
-        "cddd", "chemformer", "molformer"
+        "cddd", "chemformer", "molformer",
+        "chemeleon", "mist-1.8B", "mist-28M"
     ]
     
     def __init__(
@@ -188,7 +189,8 @@ class HeadPretrainDataset(Dataset):
         embedding_type: Literal[
             "fingerprint",
             "chemberta-v1", "chemberta-v2", "chemberta-v3",
-            "cddd", "chemformer", "molformer"
+            "cddd", "chemformer", "molformer",
+            "chemeleon", "mist-1.8B", "mist-28M"
         ],
         embedding_cache_dir: Optional[str] = None,
         fingerprint_params: Optional[FingerprintParams] = None,

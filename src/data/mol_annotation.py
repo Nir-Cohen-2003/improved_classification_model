@@ -24,6 +24,9 @@ EMBEDDING_DIMS = {
     "cddd": 512,
     "chemformer": 384,
     "molformer": 768,
+    "chemeleon": 2048,
+    "mist-1.8B": 2304,
+    "mist-28M": 512,
 }
 
 # All valid embedding model names
@@ -122,7 +125,7 @@ def annotation_column_name(annotation_type: str) -> str:
 
     Args:
         annotation_type: One of "fingerprint", "all_classes", "class_<name>",
-            or "embedding_<model_name>"
+            or a known embedding model name (e.g., "chemberta-v3", "chemeleon")
 
     Returns:
         The column name to use in annotation parquet files
@@ -134,9 +137,8 @@ def annotation_column_name(annotation_type: str) -> str:
     elif annotation_type.startswith("class_"):
         class_name = annotation_type[6:]  # Remove "class_" prefix
         return f"mol_annotation_class_{class_name}"
-    elif annotation_type.startswith("embedding_"):
-        model_name = annotation_type[len("embedding_") :]
-        return f"mol_annotation_embedding_{model_name}"
+    elif annotation_type in EMBEDDING_DIMS:
+        return f"mol_annotation_embedding_{annotation_type}"
     else:
         raise ValueError(f"Unknown annotation_type: {annotation_type}")
 

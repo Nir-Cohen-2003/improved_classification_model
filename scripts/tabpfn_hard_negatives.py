@@ -169,7 +169,7 @@ def main():
         default=None,
         help=(
             "Explicit annotation type for ground-truth vectors in 'ground_truth' mode. "
-            "Examples: 'fingerprint', 'embedding_chemberta-v2'. If omitted, inferred from "
+            "Examples: 'fingerprint', 'chemberta-v2'. If omitted, inferred from "
             "checkpoint config or auto-detected from the annotation parquet."
         ),
     )

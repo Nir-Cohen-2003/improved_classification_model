@@ -1733,13 +1733,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"[SpectralLightningDataModule] add_annotation: Applied 'fingerprint' annotation (size={n_bits}) to column '{ann_col}'"
             )
 
-        elif annotation_type.startswith("embedding_"):
-            model_name = annotation_type[len("embedding_") :]
-            if model_name not in EMBEDDING_DIMS:
-                raise ValueError(
-                    f"Unknown embedding model '{model_name}' in train_annotation. "
-                    f"Supported: {list(EMBEDDING_DIMS.keys())}"
-                )
+        elif annotation_type in EMBEDDING_DIMS:
+            model_name = annotation_type
             dim = EMBEDDING_DIMS[model_name]
             df = df.with_columns(
                 get_embedding_polars(

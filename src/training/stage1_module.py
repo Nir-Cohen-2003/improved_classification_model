@@ -12,6 +12,7 @@ from ..configs import (
     PretrainEncoderConfig,
     PretrainEncoderTrainingConfig,
 )
+from ..data.mol_annotation import EMBEDDING_DIMS
 from .losses import AsymmetricLoss
 
 logger = logging.getLogger(__name__)
@@ -262,9 +263,7 @@ class Stage1LitModule(L.LightningModule):
         self.test_focus_class = None
 
         # Determine if target is an embedding (continuous vector) or fingerprint (bit vector)
-        self.is_embedding_target = training_config.train_annotation.startswith(
-            "embedding_"
-        )
+        self.is_embedding_target = training_config.train_annotation in EMBEDDING_DIMS
 
         # Determine if SSL should be used
         self.use_ssl = training_config.use_ssl and training_config.ssl_weight > 0

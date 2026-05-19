@@ -172,12 +172,15 @@ class EncoderPretrainDataConfig:
             "fingerprint",
             "class",
             "all_classes",
-            "embedding_chemberta-v1",
-            "embedding_chemberta-v2",
-            "embedding_chemberta-v3",
-            "embedding_cddd",
-            "embedding_chemformer",
-            "embedding_molformer",
+            "chemberta-v1",
+            "chemberta-v2",
+            "chemberta-v3",
+            "cddd",
+            "chemformer",
+            "molformer",
+            "chemeleon",
+            "mist-1.8B",
+            "mist-28M",
         ]
     ] = field(default_factory=lambda: ["fingerprint"])
 
@@ -267,12 +270,15 @@ class PretrainEncoderTrainingConfig:
         "fingerprint",
         "class",
         "all_classes",
-        "embedding_chemberta-v1",
-        "embedding_chemberta-v2",
-        "embedding_chemberta-v3",
-        "embedding_cddd",
-        "embedding_chemformer",
-        "embedding_molformer",
+        "chemberta-v1",
+        "chemberta-v2",
+        "chemberta-v3",
+        "cddd",
+        "chemformer",
+        "molformer",
+        "chemeleon",
+        "mist-1.8B",
+        "mist-28M",
     ] = "fingerprint"
 
     # SSL parameters
@@ -319,8 +325,9 @@ class PretrainEncoderTrainingConfig:
     def __post_init__(self):
         valid_annotations = [
             "fingerprint", "class", "all_classes",
-            "embedding_chemberta-v1", "embedding_chemberta-v2", "embedding_chemberta-v3",
-            "embedding_cddd", "embedding_chemformer", "embedding_molformer",
+            "chemberta-v1", "chemberta-v2", "chemberta-v3",
+            "cddd", "chemformer", "molformer",
+            "chemeleon", "mist-1.8B", "mist-28M",
         ]
         if self.train_annotation not in valid_annotations:
             raise ValueError(
@@ -392,6 +399,9 @@ class PretrainHeadConfig:
         "cddd",
         "chemformer",
         "molformer",
+        "chemeleon",
+        "mist-1.8B",
+        "mist-28M",
     ] = "fingerprint"
 
     # Embedding dimensions (based on mol_embed_service specifications)
@@ -402,6 +412,9 @@ class PretrainHeadConfig:
     cddd_dim: int = 512  # Continuous descriptors
     chemformer_dim: int = 384  # ChemBERTa-v3 based
     molformer_dim: int = 768  # MoLFormer-XL
+    chemeleon_dim: int = 2048  # ChemProp MPNN
+    mist_1_8B_dim: int = 2304  # MIST 1.8B
+    mist_28M_dim: int = 512  # MIST 28M
 
     # Head architecture
     head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
@@ -422,6 +435,9 @@ class PretrainHeadConfig:
             "cddd": self.cddd_dim,
             "chemformer": self.chemformer_dim,
             "molformer": self.molformer_dim,
+            "chemeleon": self.chemeleon_dim,
+            "mist-1.8B": self.mist_1_8B_dim,
+            "mist-28M": self.mist_28M_dim,
         }
         dim = dims.get(self.embedding_type)
         if dim is None:
