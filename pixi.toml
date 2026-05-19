@@ -147,6 +147,35 @@ args = [
 
 
 # =============================================================================
+# TabPFN / TabICL Hard Negative Mining (predicted or ground-truth modes)
+# =============================================================================
+[tasks.tabpfn-hard-negatives]
+cmd = "PYTHONPATH=. python scripts/tabpfn_hard_negatives.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --hard-negative-mode {{ hard_negative_mode }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_9" },
+  { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
+  { "arg" = "output_dir",     "default" = "tabpfn_hard_neg_results" },
+  { "arg" = "hard_negative_mode", "default" = "predicted" },
+  { "arg" = "negatives_per_instance", "default" = "50000" },
+  { "arg" = "backend",        "default" = "tabicl" },
+]
+
+
+# =============================================================================
+# Run all 3 hard-negative modes: baseline, predicted, ground_truth
+# =============================================================================
+[tasks.run-hard-negative-modes]
+cmd = "PYTHONPATH=. python scripts/run_tabpfn_hard_negative_modes.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_9" },
+  { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
+  { "arg" = "output_dir",     "default" = "tabpfn_hard_neg_modes" },
+  { "arg" = "negatives_per_instance", "default" = "50000" },
+  { "arg" = "backend",        "default" = "tabicl" },
+]
+
+
+# =============================================================================
 # Fingerprint Ablation Analysis: Run analysis on a specific case
 # =============================================================================
 [tasks.tabpfn-fp-ablation-analyze]
