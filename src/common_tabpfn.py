@@ -994,8 +994,16 @@ def fit_and_evaluate_ensemble(
     eval_splits: List[str],
     predict_batch_size: int,
     ensemble_predictions_dir: Path,
+    X_train_predict: Optional[np.ndarray] = None,
 ) -> Tuple[dict, dict]:
     """Fit an ensemble of classifiers on chunks of negatives and average predictions.
+
+    Args:
+        X_train: Features used to build the training context (e.g. stacked samples).
+        X_train_predict: Optional separate features for predicting on the train split.
+            If None, defaults to X_train. Useful when training context differs from
+            inference features (e.g. training on both true and predicted fingerprints
+            but inferring only on predicted fingerprints).
 
     NOTE: ``save_dir`` and ``balance_ratio`` are kept for API compatibility but are
     unused in ensemble mode (classifiers are not persisted and balancing is replaced
@@ -1108,8 +1116,9 @@ def fit_and_evaluate_ensemble(
             continue
 
         # Predict on splits
+        X_train_infer = X_train if X_train_predict is None else X_train_predict
         splits = {
-            "train": (X_train, y_train, pt_train),
+            "train": (X_train_infer, y_train, pt_train),
             "val": (X_val, y_val, pt_val),
             "test": (X_test, y_test, pt_test),
         }
@@ -1162,8 +1171,9 @@ def fit_and_evaluate_ensemble(
             torch.cuda.empty_cache()
 
     # Average predictions
+    X_train_infer = X_train if X_train_predict is None else X_train_predict
     splits = {
-        "train": (X_train, y_train, pt_train),
+        "train": (X_train_infer, y_train, pt_train),
         "val": (X_val, y_val, pt_val),
         "test": (X_test, y_test, pt_test),
     }

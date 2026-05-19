@@ -204,12 +204,20 @@ def build_case_features(
     case: int,
     pred_fp: Dict[str, np.ndarray],
     true_fp: Dict[str, np.ndarray],
-) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    y_train: np.ndarray,
+    pt_train: np.ndarray,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], np.ndarray, np.ndarray]:
     """Build train and inference feature matrices for a given case.
 
+    For case 3 (both_FP -> pred_FP), the training set is vertically stacked
+    (true_FP_train + pred_FP_train) so the classifier sees more diverse samples,
+    while inference is performed on pred_FP only.
+
     Returns:
-        (X_train_dict, X_infer_dict) where each dict maps split -> features.
-        X_infer_dict contains the features used for val/test inference.
+        (X_train_dict, X_infer_dict, y_train_out, pt_train_out) where each dict
+        maps split -> features. X_infer_dict is used for all inference splits.
+        y_train_out and pt_train_out are duplicated for case 3 to match the
+        stacked training samples.
     """
     splits = ("train", "val", "test")
 
@@ -217,28 +225,39 @@ def build_case_features(
         # pred_FP -> pred_FP
         X_train = {s: pred_fp[s] for s in splits}
         X_infer = {s: pred_fp[s] for s in splits}
+        y_out = y_train
+        pt_out = pt_train
     elif case == 2:
         # true_FP -> pred_FP
         X_train = {s: true_fp[s] for s in splits}
         X_infer = {s: pred_fp[s] for s in splits}
+        y_out = y_train
+        pt_out = pt_train
     elif case == 3:
-        # both_FP -> pred_FP (concatenated)
-        concat_dim = true_fp["train"].shape[1] + pred_fp["train"].shape[1]
-        if concat_dim > 200:
-            logger.warning(
-                f"Case 3 concatenated feature dimension is {concat_dim}, which exceeds "
-                f"TabPFN-3 recommended limit of 200. Results may degrade."
-            )
-        X_train = {s: np.concatenate([true_fp[s], pred_fp[s]], axis=1).astype(np.float32) for s in splits}
-        X_infer = {s: np.concatenate([true_fp[s], pred_fp[s]], axis=1).astype(np.float32) for s in splits}
+        # both_FP -> pred_FP: stack training samples, infer on pred_FP only
+        X_train = {"train": np.vstack([true_fp["train"], pred_fp["train"]]).astype(np.float32)}
+        # For val/test, we don't need X_train entries since inference uses X_infer
+        X_train["val"] = pred_fp["val"]
+        X_train["test"] = pred_fp["test"]
+        X_infer = {s: pred_fp[s] for s in splits}
+
+        # Duplicate labels and possible_targets to match stacked training samples
+        if y_train.ndim == 1:
+            y_out = np.tile(y_train, 2)
+            pt_out = np.tile(pt_train, 2)
+        else:
+            y_out = np.vstack([y_train, y_train])
+            pt_out = np.vstack([pt_train, pt_train])
     elif case == 4:
         # true_FP -> true_FP
         X_train = {s: true_fp[s] for s in splits}
         X_infer = {s: true_fp[s] for s in splits}
+        y_out = y_train
+        pt_out = pt_train
     else:
         raise ValueError(f"Invalid case number: {case}. Expected 1-4.")
 
-    return X_train, X_infer
+    return X_train, X_infer, y_out, pt_out
 
 
 def run_case(
@@ -257,8 +276,14 @@ def run_case(
     args: argparse.Namespace,
     case_output_dir: Path,
     ids_per_split: Dict[str, np.ndarray],
+    X_train_predict: Optional[np.ndarray] = None,
 ) -> Dict[str, dict]:
     """Run a single ablation case and save results.
+
+    Args:
+        X_train: Features used to build the training context.
+        X_train_predict: Optional separate features for predicting on the train split.
+            If provided, inference on the train split uses these features instead of X_train.
 
     Returns per_class_metrics for this case.
     """
@@ -307,6 +332,7 @@ def run_case(
                 eval_splits=args.eval_splits,
                 predict_batch_size=args.predict_batch_size,
                 ensemble_predictions_dir=ensemble_predictions_dir,
+                X_train_predict=X_train_predict,
             )
             per_class_metrics[class_name] = metrics
             all_predictions[class_name] = predictions
@@ -835,16 +861,19 @@ def main():
         case_output_dir = args.output_dir / case_name
         logger.info(f"\n{'='*60}\nRunning {case_name}\n{'='*60}")
 
-        X_train_case, X_infer_case = build_case_features(
-            case_num, pred_fp, true_fp
+        X_train_case, X_infer_case, y_train_case, pt_train_case = build_case_features(
+            case_num, pred_fp, true_fp, y_train, pt_train
         )
+
+        # For case 3, inference on train split should use pred_FP only
+        X_train_predict = pred_fp["train"] if case_num == 3 else None
 
         per_class_metrics = run_case(
             case=case_num,
             case_name=case_name,
             X_train=X_train_case["train"],
-            y_train=y_train,
-            pt_train=pt_train,
+            y_train=y_train_case,
+            pt_train=pt_train_case,
             X_val=X_infer_case["val"],
             y_val=y_val,
             pt_val=pt_val,
@@ -855,6 +884,7 @@ def main():
             args=args,
             case_output_dir=case_output_dir,
             ids_per_split=ids_per_split,
+            X_train_predict=X_train_predict,
         )
         all_case_metrics[case_num] = per_class_metrics
 
