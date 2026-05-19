@@ -623,6 +623,46 @@ def _compute_split_metrics(
     }
 
 
+def _compute_metrics_at_threshold(
+    y_true: np.ndarray, y_prob: np.ndarray, threshold: float, beta: float = 1.0
+) -> Optional[dict]:
+    """Compute precision, recall, fbeta, specificity, FPR, and AUROC at a given threshold."""
+    if len(y_true) == 0:
+        return None
+
+    y_pred = (y_prob >= threshold).astype(np.int64)
+    n_pos = int((y_true == 1).sum())
+    n_neg = int((y_true == 0).sum())
+
+    if n_pos == 0 and n_neg == 0:
+        return None
+
+    precision = float(precision_score(y_true, y_pred, zero_division=0))
+    recall = float(recall_score(y_true, y_pred, zero_division=0))
+    fbeta_val = float(fbeta_score(y_true, y_pred, beta=beta, zero_division=0))
+    specificity = _specificity_score(y_true, y_pred)
+    fpr = 1.0 - specificity
+
+    try:
+        auroc = float(roc_auc_score(y_true, y_prob))
+    except ValueError:
+        auroc = None
+
+    return {
+        "precision": precision,
+        "recall": recall,
+        "fbeta": fbeta_val,
+        "auroc": auroc,
+        "specificity": specificity,
+        "fpr": fpr,
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "n_in_bounds": len(y_true),
+        "threshold": threshold,
+        "beta": beta,
+    }
+
+
 def _predict_proba_batched(clf, X: np.ndarray, batch_size: int) -> np.ndarray:
     if len(X) == 0:
         return np.array([], dtype=np.float32)
@@ -824,3 +864,559 @@ def save_predictions(
         )
 
     df.write_parquet(output_path)
+
+
+def fit_and_evaluate(
+    backend: str,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    pt_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    pt_val: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    pt_test: np.ndarray,
+    class_idx: int,
+    class_name: str,
+    threshold: float,
+    save_dir: Optional[Path],
+    max_context_size: int,
+    balance_ratio: float,
+    seed: int,
+    device: str,
+    eval_splits: List[str],
+    predict_batch_size: int,
+) -> Tuple[dict, dict]:
+    try:
+        X_ctx, y_ctx, ctx_pos, ctx_neg = build_balanced_context(
+            X_train, y_train, pt_train, class_idx, max_context_size, balance_ratio, seed
+        )
+    except ValueError as exc:
+        raise ValueError(f"Class '{class_name}': {exc}") from exc
+
+    if backend == "tabpfn":
+        from tabpfn import TabPFNClassifier
+
+        clf = TabPFNClassifier(device=device)
+        ext = "tabpfn_fit"
+    elif backend == "tabicl":
+        from tabicl import TabICLClassifier
+
+        clf = TabICLClassifier(kv_cache=True, device=device)
+        ext = "pkl"
+    else:
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+
+    logger.info(
+        f"[{class_name}] Fitting {backend} on context size {len(X_ctx)} "
+        f"({ctx_pos} pos, {ctx_neg} neg)"
+    )
+    clf.fit(X_ctx, y_ctx)
+
+    splits = {
+        "train": (X_train, y_train, pt_train),
+        "val": (X_val, y_val, pt_val),
+        "test": (X_test, y_test, pt_test),
+    }
+    predictions: Dict[str, dict] = {}
+    metrics: Dict[str, dict] = {}
+
+    for split_name, (X_split, y_split, pt_split) in splits.items():
+        if y_split.ndim == 1:
+            y_c = y_split
+            pt_c = pt_split
+        else:
+            y_c = y_split[:, class_idx]
+            pt_c = pt_split[:, class_idx]
+
+        mask = pt_c > 0.5
+        probs = np.zeros(len(y_c), dtype=np.float32)
+
+        if mask.sum() > 0:
+            probs_masked = _predict_proba_batched(
+                clf, X_split[mask], predict_batch_size
+            )
+            probs[mask] = probs_masked
+
+        predictions[split_name] = {
+            "probs": probs,
+            "preds": (probs >= threshold).astype(np.int8),
+            "labels": y_c.astype(np.int8),
+            "in_bounds": mask,
+        }
+
+        if split_name in eval_splits:
+            if mask.sum() > 0:
+                m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
+                if m is not None:
+                    metrics[split_name] = m
+            else:
+                logger.info(
+                    f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
+                )
+
+    if save_dir is not None:
+        safe_name = _get_safe_cname(class_name)
+        clf_path = save_dir / f"class_{safe_name}.{ext}"
+        save_classifier(clf, clf_path, backend)
+
+    result = {
+        **metrics,
+        "context_size": len(X_ctx),
+        "context_pos": ctx_pos,
+        "context_neg": ctx_neg,
+        "insufficient_data": False,
+    }
+    return result, predictions
+
+
+def fit_and_evaluate_ensemble(
+    backend: str,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    pt_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    pt_val: np.ndarray,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    pt_test: np.ndarray,
+    class_idx: int,
+    class_name: str,
+    threshold: float,
+    save_dir: Optional[Path],
+    max_context_size: int,
+    negatives_per_instance: int,
+    balance_ratio: float,
+    seed: int,
+    device: str,
+    eval_splits: List[str],
+    predict_batch_size: int,
+    ensemble_predictions_dir: Path,
+) -> Tuple[dict, dict]:
+    """Fit an ensemble of classifiers on chunks of negatives and average predictions.
+
+    NOTE: ``save_dir`` and ``balance_ratio`` are kept for API compatibility but are
+    unused in ensemble mode (classifiers are not persisted and balancing is replaced
+    by chunking).
+    """
+    # Extract positives and negatives from train split
+    if y_train.ndim == 1:
+        y_c = y_train
+    else:
+        y_c = y_train[:, class_idx]
+
+    if pt_train.ndim == 1:
+        pt_c = pt_train
+    else:
+        pt_c = pt_train[:, class_idx]
+
+    mask = pt_c > 0.5
+    X_cand = X_train[mask]
+    y_cand = y_c[mask]
+
+    if len(y_cand) == 0:
+        raise ValueError(
+            f"Class index {class_idx} has 0 candidate samples within bounds. "
+            f"Cannot build context."
+        )
+
+    positives = X_cand[y_cand == 1]
+    negatives = X_cand[y_cand == 0]
+
+    if len(positives) == 0:
+        raise ValueError(
+            f"Class index {class_idx} has 0 positive samples within bounds in training split. "
+            f"Cannot build context."
+        )
+
+    n_pos = len(positives)
+    n_neg_total = len(negatives)
+
+    # Determine chunk count
+    if n_neg_total == 0:
+        logger.warning(
+            f"[{class_name}] No negatives found. Falling back to single instance with only positives."
+        )
+        n_chunks = 1
+        chunks = [np.zeros((0, X_train.shape[1]), dtype=X_train.dtype)]
+    else:
+        n_per_chunk = negatives_per_instance
+        n_chunks = math.ceil(n_neg_total / n_per_chunk)
+        chunks = []
+        for i in range(n_chunks):
+            start = i * n_per_chunk
+            end = min(start + n_per_chunk, n_neg_total)
+            chunks.append(negatives[start:end])
+
+    instance_dir = ensemble_predictions_dir / _get_safe_cname(class_name)
+    instance_dir.mkdir(parents=True, exist_ok=True)
+
+    # Loop chunks
+    for i, chunk_neg in enumerate(chunks):
+        rng = np.random.RandomState(seed + i)
+
+        # Truncate negatives if total context would exceed max_context_size
+        if n_pos >= max_context_size:
+            logger.warning(
+                f"[{class_name}] Positives ({n_pos}) exceed max_context_size ({max_context_size}). "
+                f"Truncating positives for instance {i}."
+            )
+            pos_trunc = positives[:max_context_size]
+            X_ctx = pos_trunc
+            y_ctx = np.ones(len(pos_trunc), dtype=np.int64)
+        else:
+            max_neg = max_context_size - n_pos
+            if len(chunk_neg) > max_neg:
+                chunk_neg = chunk_neg[:max_neg]
+            X_ctx = np.concatenate([positives, chunk_neg], axis=0)
+            y_ctx = np.concatenate([
+                np.ones(n_pos, dtype=np.int64),
+                np.zeros(len(chunk_neg), dtype=np.int64)
+            ])
+
+        # Shuffle context so positives are not all at the top
+        if len(X_ctx) > 1:
+            shuffle_idx = rng.permutation(len(X_ctx))
+            X_ctx = X_ctx[shuffle_idx]
+            y_ctx = y_ctx[shuffle_idx]
+
+        logger.info(
+            f"[{class_name}] Fitting instance {i+1}/{n_chunks} on context size {len(X_ctx)} "
+            f"({n_pos} pos, {len(chunk_neg)} neg)"
+        )
+
+        if backend == "tabpfn":
+            from tabpfn import TabPFNClassifier
+            clf = TabPFNClassifier(device=device)
+        elif backend == "tabicl":
+            from tabicl import TabICLClassifier
+            clf = TabICLClassifier(kv_cache=True, device=device)
+        else:
+            raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+
+        try:
+            clf.fit(X_ctx, y_ctx)
+        except RuntimeError as exc:
+            logger.error(
+                f"[{class_name}] RuntimeError during fit of instance {i}: {exc}. Skipping chunk."
+            )
+            del clf
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            continue
+
+        # Predict on splits
+        splits = {
+            "train": (X_train, y_train, pt_train),
+            "val": (X_val, y_val, pt_val),
+            "test": (X_test, y_test, pt_test),
+        }
+
+        instance_probs: Dict[str, np.ndarray] = {}
+        try:
+            for split_name, (X_split, y_split, pt_split) in splits.items():
+                if y_split.ndim == 1:
+                    pt_c_split = pt_split
+                else:
+                    pt_c_split = pt_split[:, class_idx]
+
+                mask = pt_c_split > 0.5
+                probs = np.zeros(len(y_split), dtype=np.float32)
+
+                if mask.sum() > 0:
+                    probs_masked = _predict_proba_with_fallback(
+                        clf, X_split[mask], predict_batch_size, class_name, i, split_name
+                    )
+                    probs[mask] = probs_masked
+                instance_probs[split_name] = probs
+        except RuntimeError as exc:
+            logger.error(
+                f"[{class_name}] RuntimeError during predict of instance {i}: {exc}. Skipping chunk."
+            )
+            del clf
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            continue
+
+        for split_name, probs in instance_probs.items():
+            np.save(str(instance_dir / f"instance_{i:04d}_{split_name}.npy"), probs)
+
+        if save_dir is not None:
+            safe_name = _get_safe_cname(class_name)
+            ext = "tabpfn_fit" if backend == "tabpfn" else "pkl"
+            clf_path = save_dir / f"class_{safe_name}_instance_{i:04d}.{ext}"
+            save_classifier(clf, clf_path, backend)
+            meta_path = clf_path.with_suffix(".json")
+            meta = {
+                "backend": backend,
+                "class_name": class_name,
+                "instance_idx": i,
+            }
+            with open(meta_path, "w") as fh:
+                json.dump(meta, fh, indent=2)
+
+        del clf
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Average predictions
+    splits = {
+        "train": (X_train, y_train, pt_train),
+        "val": (X_val, y_val, pt_val),
+        "test": (X_test, y_test, pt_test),
+    }
+    averaged_predictions: Dict[str, np.ndarray] = {}
+
+    for split_name in splits:
+        instance_files = sorted(instance_dir.glob(f"instance_*_{split_name}.npy"))
+        if not instance_files:
+            raise RuntimeError(
+                f"No instance predictions found for {class_name} / {split_name}. "
+                f"All instances may have been skipped due to errors."
+            )
+        stacked = np.stack([np.load(str(f)) for f in instance_files], axis=0)
+        avg_probs = stacked.mean(axis=0).astype(np.float32)
+        np.save(str(instance_dir / f"averaged_{split_name}.npy"), avg_probs)
+        averaged_predictions[split_name] = avg_probs
+
+    # Build predictions dict and compute metrics
+    predictions: Dict[str, dict] = {}
+    metrics: Dict[str, dict] = {}
+
+    for split_name, (X_split, y_split, pt_split) in splits.items():
+        if y_split.ndim == 1:
+            y_c = y_split
+            pt_c = pt_split
+        else:
+            y_c = y_split[:, class_idx]
+            pt_c = pt_split[:, class_idx]
+
+        mask = pt_c > 0.5
+        probs = averaged_predictions[split_name]
+
+        predictions[split_name] = {
+            "probs": probs,
+            "preds": (probs >= threshold).astype(np.int8),
+            "labels": y_c.astype(np.int8),
+            "in_bounds": mask,
+        }
+
+        if split_name in eval_splits:
+            if mask.sum() > 0:
+                m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
+                if m is not None:
+                    metrics[split_name] = m
+            else:
+                logger.info(
+                    f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
+                )
+
+    # Report context size of the first instance as representative
+    first_chunk_neg = len(chunks[0]) if chunks else 0
+    if n_pos >= max_context_size:
+        ctx_size = max_context_size
+        ctx_neg = 0
+    else:
+        ctx_size = n_pos + min(first_chunk_neg, max_context_size - n_pos)
+        ctx_neg = min(first_chunk_neg, max_context_size - n_pos)
+
+    result = {
+        **metrics,
+        "context_size": ctx_size,
+        "context_pos": n_pos,
+        "context_neg": ctx_neg,
+        "n_instances": n_chunks,
+        "insufficient_data": False,
+    }
+    return result, predictions
+
+
+def fit_tab_classifiers(
+    checkpoint_path: Path,
+    data_config_path: Path,
+    fitted_classifiers_dir: Path,
+    target_classes: Optional[List[str]],
+    backend: str,
+    device: str,
+    batch_size: int,
+    predict_batch_size: int,
+    max_context_size: int,
+    balance_ratio: float,
+    negatives_per_instance: int,
+    neg_ensemble_seed: int,
+    embedding_source: str,
+    targets_dir_override: Optional[Path] = None,
+    ensemble_predictions_dir: Optional[Path] = None,
+) -> List[str]:
+    """Fit TabPFN/TabICL classifiers for target classes using a pretrained encoder.
+
+    Loads the model from ``checkpoint_path``, extracts embeddings from the
+    train/val/test LMDB splits described by ``data_config_path``, and fits
+    (optionally ensemble) classifiers for each class.  Classifiers are saved
+    to ``fitted_classifiers_dir``.
+
+    Returns the list of class names that were fitted.
+    """
+    import yaml
+
+    with open(data_config_path, "r") as fh:
+        raw_config = yaml.safe_load(fh)
+
+    if raw_config is None:
+        raise ValueError(f"data_config '{data_config_path}' is empty.")
+
+    data_config_dict = raw_config.get("data_config", raw_config)
+
+    lmdb_dir_str = data_config_dict.get("lmdb_dir")
+    if lmdb_dir_str:
+        lmdb_dir = Path(lmdb_dir_str)
+    else:
+        lmdb_dir = Path("data/lmdb_splits")
+        logger.info(
+            f"data_config does not contain 'lmdb_dir'; falling back to default: {lmdb_dir}"
+        )
+
+    if not lmdb_dir.exists():
+        raise FileNotFoundError(
+            f"lmdb_dir does not exist: {lmdb_dir}. "
+            f"Please ensure the data preparation step has been run."
+        )
+
+    lmdb_graph_dir = _resolve_graphs_dir(lmdb_dir)
+
+    ckpt_configs = load_configs_from_checkpoint(checkpoint_path)
+    training_kwargs = ckpt_configs.get("training_config", {})
+    train_annotation = training_kwargs.get("train_annotation")
+
+    if train_annotation is None:
+        annotations_to_generate = data_config_dict.get("annotations_to_generate", ["all_classes"])
+        train_annotation = annotations_to_generate[0] if annotations_to_generate else "all_classes"
+        logger.info(
+            f"train_annotation not found in checkpoint config; falling back to "
+            f"data_config.annotations_to_generate[0]='{train_annotation}'"
+        )
+
+    target_annotation = "all_classes"
+    expected_ann_col = annotation_column_name(target_annotation)
+
+    annotation_dir = _resolve_targets_dir(
+        lmdb_graph_dir,
+        expected_ann_col,
+        data_config=ckpt_configs["data_config"],
+        target_annotation=target_annotation,
+        targets_dir_override=targets_dir_override,
+    )
+    logger.info(f"Using LMDB graphs: {lmdb_graph_dir}")
+    logger.info(f"Using annotations: {annotation_dir}")
+
+    logger.info("Loading model from checkpoint...")
+    model, model_type, checkpoint_target_names, bounds, extract_fn, embed_dim = load_model(
+        checkpoint_path, device, embedding_source
+    )
+    logger.info(
+        f"Loaded {model_type} checkpoint. Embedding source='{embedding_source}', "
+        f"embedding_dim={embed_dim}."
+    )
+
+    if target_classes is not None:
+        target_names = target_classes
+        if expected_ann_col == "mol_annotation_all_classes":
+            invalid = [c for c in target_names if c not in FLAT_CLASSES]
+            if invalid:
+                raise ValueError(
+                    f"Invalid target classes not found in FLAT_CLASSES: {invalid}. "
+                    f"Available classes: {FLAT_CLASSES}"
+                )
+    else:
+        if expected_ann_col == "mol_annotation_all_classes":
+            target_names = FLAT_CLASSES
+        elif expected_ann_col.startswith("mol_annotation_class_"):
+            target_names = [expected_ann_col.replace("mol_annotation_class_", "")]
+        else:
+            raise ValueError(
+                f"Cannot infer target classes for annotation type '{target_annotation}'. "
+                f"Got unexpected annotation column '{expected_ann_col}'. "
+                f"Expected 'all_classes' or 'class_*'."
+            )
+
+    if checkpoint_target_names is not None and checkpoint_target_names != target_names:
+        logger.warning(
+            f"Checkpoint target_names ({len(checkpoint_target_names)}) differ from "
+            f"annotation-derived target_names ({len(target_names)}). "
+            f"Using annotation-derived names for fitting."
+        )
+
+    logger.info(f"Target classes ({len(target_names)}): {target_names}")
+
+    logger.info("Extracting embeddings...")
+    embeddings = {}
+    for split in ("train", "val", "test"):
+        logger.info(f"  Processing {split}...")
+        X, y, pt, ids = extract_embeddings(
+            extract_fn,
+            lmdb_graph_dir,
+            annotation_dir,
+            split,
+            target_names,
+            batch_size,
+            device,
+            annotation_type=target_annotation,
+        )
+        embeddings[split] = (X, y, pt)
+        logger.info(f"  {split}: X={X.shape}, y={y.shape}, pt={pt.shape}, ids={ids.shape}")
+
+    X_train, y_train, pt_train = embeddings["train"]
+    X_val, y_val, pt_val = embeddings["val"]
+    X_test, y_test, pt_test = embeddings["test"]
+
+    fitted_classifiers_dir.mkdir(parents=True, exist_ok=True)
+    if ensemble_predictions_dir is None:
+        ensemble_predictions_dir = fitted_classifiers_dir.parent / "ensemble_instances"
+    ensemble_predictions_dir.mkdir(parents=True, exist_ok=True)
+
+    fitted_classes: List[str] = []
+
+    for class_idx, class_name in enumerate(target_names):
+        logger.info(
+            f"Processing class {class_idx + 1}/{len(target_names)}: {class_name}"
+        )
+        try:
+            metrics, predictions = fit_and_evaluate_ensemble(
+                backend=backend,
+                X_train=X_train,
+                y_train=y_train,
+                pt_train=pt_train,
+                X_val=X_val,
+                y_val=y_val,
+                pt_val=pt_val,
+                X_test=X_test,
+                y_test=y_test,
+                pt_test=pt_test,
+                class_idx=class_idx,
+                class_name=class_name,
+                threshold=0.5,
+                save_dir=fitted_classifiers_dir,
+                max_context_size=max_context_size,
+                negatives_per_instance=negatives_per_instance,
+                balance_ratio=balance_ratio,
+                seed=neg_ensemble_seed,
+                device=device,
+                eval_splits=["val", "test"],
+                predict_batch_size=predict_batch_size,
+                ensemble_predictions_dir=ensemble_predictions_dir,
+            )
+            fitted_classes.append(class_name)
+            ctx_info = (
+                f"Context: {metrics['context_size']} "
+                f"({metrics['context_pos']} pos, {metrics['context_neg']} neg)"
+            )
+            if metrics.get("n_instances") is not None:
+                ctx_info += f" | Instances: {metrics['n_instances']}"
+            logger.info(f"[{class_name}] Done. {ctx_info}")
+        except (ValueError, RuntimeError) as exc:
+            logger.warning(f"[{class_name}] Skipped: {exc}")
+
+    logger.info(f"Fitted classifiers for {len(fitted_classes)}/{len(target_names)} classes.")
+    return fitted_classes

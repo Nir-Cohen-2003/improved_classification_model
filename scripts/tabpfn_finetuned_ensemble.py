@@ -8,6 +8,8 @@ to the classes the finetuned model was trained on.
 import argparse
 import json
 import logging
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import yaml
 from sklearn.metrics import f1_score
 
 from src.common_tabpfn import (
+    _compute_metrics_at_threshold,
     _compute_split_metrics,
     _get_safe_cname,
     _resolve_graphs_dir,
@@ -42,6 +45,12 @@ def main():
         type=Path,
         required=True,
         help="Directory with finetuned best_model.ckpt and configs_used.json",
+    )
+    parser.add_argument(
+        "--tabpfn-checkpoint",
+        type=Path,
+        required=True,
+        help="Directory with the pretrained encoder checkpoint used to generate embeddings for the TabICL run (e.g. logs/gnn_pretrain/version_9)",
     )
     parser.add_argument(
         "--tabpfn-results-dir",
@@ -74,10 +83,16 @@ def main():
         help="Batch size for GNN embedding extraction",
     )
     parser.add_argument(
-        "--threshold",
-        type=float,
-        default=0.5,
-        help="Threshold for computing F1 on validation",
+        "--backend",
+        choices=["tabpfn", "tabicl"],
+        default="tabicl",
+        help="Which in-context model to use when generating missing TabICL predictions",
+    )
+    parser.add_argument(
+        "--negatives-per-instance",
+        type=int,
+        default=50000,
+        help="Max negatives per ensemble instance when generating missing predictions",
     )
     parser.add_argument(
         "--force",
@@ -102,8 +117,8 @@ def main():
     # 1. Load configs and resolve target names
     # ------------------------------------------------------------------
     logger.info("Loading configs from finetuned checkpoint...")
-    configs = load_configs_from_checkpoint(args.finetuned_checkpoint)
-    target_names = configs["training_config"].get("target_classes")
+    ft_configs = load_configs_from_checkpoint(args.finetuned_checkpoint)
+    target_names = ft_configs["training_config"].get("target_classes")
     if target_names is None:
         target_names = FLAT_CLASSES
         logger.info(
@@ -113,8 +128,74 @@ def main():
     else:
         logger.info(f"Target classes from checkpoint: {len(target_names)} classes.")
 
+    logger.info("Loading configs from TabICL checkpoint for cross-validation...")
+    tab_configs = load_configs_from_checkpoint(args.tabpfn_checkpoint)
+
+    # Cross-check compatibility between the two checkpoints
+    # Note: bounds are allowed to differ; we always use the finetuned model's bounds.
+    _mismatch_items: list[str] = []
+    if ft_configs.get("norm_vec") != tab_configs.get("norm_vec"):
+        _mismatch_items.append("norm_vec")
+    if ft_configs.get("max_dbe") != tab_configs.get("max_dbe"):
+        _mismatch_items.append("max_dbe")
+    ft_data_cfg = ft_configs.get("data_config", {})
+    tab_data_cfg = tab_configs.get("data_config", {})
+    if ft_data_cfg.get("formula_length") != tab_data_cfg.get("formula_length"):
+        _mismatch_items.append("formula_length")
+    if ft_data_cfg.get("graph_type") != tab_data_cfg.get("graph_type"):
+        _mismatch_items.append("graph_type")
+
+    if _mismatch_items:
+        raise ValueError(
+            f"Checkpoint mismatch between finetuned checkpoint ({args.finetuned_checkpoint}) "
+            f"and TabICL checkpoint ({args.tabpfn_checkpoint}). "
+            f"Differing fields: {_mismatch_items}. "
+            f"Both checkpoints must share the same data preprocessing configuration "
+            f"for the ensemble to be valid."
+        )
+    logger.info("Checkpoint compatibility verified (bounds taken from finetuned checkpoint).")
+
     # ------------------------------------------------------------------
-    # 2. Load finetuned model
+    # 2. Generate TabICL predictions first (before loading finetuned model)
+    #    so the subprocess gets the full GPU and exits before we load
+    #    the second model, avoiding OOM.
+    # ------------------------------------------------------------------
+    tabpfn_parquet_path = args.tabpfn_results_dir / "predictions.parquet"
+    if not tabpfn_parquet_path.exists():
+        logger.warning(
+            f"TabICL predictions not found: {tabpfn_parquet_path}. "
+            f"Generating them now via tabpfn_classify.py..."
+        )
+        project_root = Path(__file__).resolve().parent.parent
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(project_root)
+        cmd = [
+            sys.executable,
+            str(project_root / "scripts" / "tabpfn_classify.py"),
+            "--checkpoint-path",
+            str(args.tabpfn_checkpoint),
+            "--data-config",
+            str(args.data_config),
+            "--output-dir",
+            str(args.tabpfn_results_dir),
+            "--negatives-per-instance",
+            str(args.negatives_per_instance),
+            "--backend",
+            args.backend,
+            "--force",
+        ]
+        logger.info(f"Running: {' '.join(cmd)}")
+        subprocess.run(cmd, check=True, env=env)
+        if not tabpfn_parquet_path.exists():
+            raise FileNotFoundError(
+                f"TabICL predictions still missing after running tabpfn_classify.py: "
+                f"{tabpfn_parquet_path}"
+            )
+    else:
+        logger.info(f"Using existing TabICL predictions: {tabpfn_parquet_path}")
+
+    # ------------------------------------------------------------------
+    # 3. Load finetuned model
     # ------------------------------------------------------------------
     logger.info("Loading finetuned model...")
     model, model_type, _, bounds, extract_fn, embed_dim = load_model(
@@ -125,7 +206,7 @@ def main():
     )
 
     # ------------------------------------------------------------------
-    # 3. Resolve LMDB directories (same logic as tabpfn_classify.py)
+    # 4. Resolve LMDB directories (same logic as tabpfn_classify.py)
     # ------------------------------------------------------------------
     with open(args.data_config, "r") as fh:
         raw_config = yaml.safe_load(fh)
@@ -159,7 +240,7 @@ def main():
     annotation_dir = _resolve_targets_dir(
         lmdb_graph_dir,
         expected_ann_col,
-        data_config=configs["data_config"],
+        data_config=ft_configs["data_config"],
         target_annotation=target_annotation,
         targets_dir_override=None,
     )
@@ -167,7 +248,7 @@ def main():
     logger.info(f"Using annotations: {annotation_dir}")
 
     # ------------------------------------------------------------------
-    # 4. Extract val and test logits (and train for ids alignment)
+    # 5. Extract val and test logits (and train for ids alignment)
     # ------------------------------------------------------------------
     logger.info("Extracting embeddings...")
     ft_data: dict[str, dict] = {}
@@ -200,14 +281,8 @@ def main():
         ft_data[split]["probs"] = scipy.special.expit(ft_data[split]["logits"])
 
     # ------------------------------------------------------------------
-    # 5. Load TabICL predictions
+    # 6. Load TabICL predictions
     # ------------------------------------------------------------------
-    tabpfn_parquet_path = args.tabpfn_results_dir / "predictions.parquet"
-    if not tabpfn_parquet_path.exists():
-        raise FileNotFoundError(
-            f"TabICL predictions not found: {tabpfn_parquet_path}. "
-            f"Please run tabpfn_classify.py first."
-        )
     tab_df = pl.read_parquet(tabpfn_parquet_path)
     logger.info(f"Loaded TabICL predictions: {tab_df.shape}")
 
@@ -216,7 +291,8 @@ def main():
     # ------------------------------------------------------------------
     per_class_metrics: dict[str, dict] = {}
     all_predictions: dict[str, dict[str, dict]] = {}
-    eval_splits = ["val", "test"]
+    all_splits = ["train", "val", "test"]
+    metric_splits = ["val", "test"]
 
     for class_idx, class_name in enumerate(target_names):
         safe_name = _get_safe_cname(class_name)
@@ -226,7 +302,7 @@ def main():
 
         # --- Build finetuned DataFrames for val and test ---
         ft_dfs: dict[str, pl.DataFrame] = {}
-        for split in eval_splits:
+        for split in all_splits:
             y_arr = ft_data[split]["y"]
             pt_arr = ft_data[split]["pt"]
             labels = (
@@ -252,7 +328,7 @@ def main():
         tab_col_in_bounds = f"in_bounds_{safe_name}"
 
         tab_dfs: dict[str, pl.DataFrame] = {}
-        for split in eval_splits:
+        for split in all_splits:
             split_df = tab_df.filter(pl.col("split") == split)
             # Select only the columns we need; rename for easier handling
             select_cols = ["spectrum_id"]
@@ -268,10 +344,14 @@ def main():
                 rename_map[tab_col_in_bounds] = "in_bounds_tab"
 
             tab_dfs[split] = split_df.select(select_cols).rename(rename_map)
+            if "prob_tab" not in tab_dfs[split].columns:
+                tab_dfs[split] = tab_dfs[split].with_columns(
+                    pl.lit(0.0).alias("prob_tab")
+                )
 
         # --- Join finetuned and TabICL on spectrum_id ---
         joined: dict[str, pl.DataFrame] = {}
-        for split in eval_splits:
+        for split in all_splits:
             joined[split] = ft_dfs[split].join(
                 tab_dfs[split], on="spectrum_id", how="left"
             )
@@ -311,14 +391,14 @@ def main():
                 f1_ft = float(
                     f1_score(
                         y_true_val,
-                        (prob_ft_val >= args.threshold).astype(np.int64),
+                        (prob_ft_val >= 0.5).astype(np.int64),
                         zero_division=0,
                     )
                 )
                 f1_tab = float(
                     f1_score(
                         y_true_val,
-                        (prob_tab_val_masked >= args.threshold).astype(np.int64),
+                        (prob_tab_val_masked >= 0.5).astype(np.int64),
                         zero_division=0,
                     )
                 )
@@ -333,14 +413,14 @@ def main():
                     f"TabICL: {f1_tab:.4f} | weights: ft={w_ft:.4f}, tab={w_tab:.4f}"
                 )
 
-        # --- Compute ensemble predictions for val and test ---
-        for split in eval_splits:
+        # --- Compute ensemble predictions for all splits ---
+        for split in all_splits:
             split_df = joined[split]
             prob_ft = split_df["prob_ft"].to_numpy()
             prob_tab = split_df["prob_tab"].fill_null(0.0).to_numpy()
 
             ensemble_prob = (w_ft * prob_ft + w_tab * prob_tab) / (w_ft + w_tab)
-            ensemble_pred = (ensemble_prob >= args.threshold).astype(np.int8)
+            ensemble_pred = (ensemble_prob >= 0.5).astype(np.int8)
 
             labels = split_df["label"].to_numpy().astype(np.int8)
             in_bounds = split_df["in_bounds"].to_numpy()
@@ -356,36 +436,10 @@ def main():
                 "in_bounds": in_bounds,
             }
 
-            # Compute per-class metrics
-            if in_bounds.sum() > 0:
-                m = _compute_split_metrics(
-                    labels[in_bounds], ensemble_prob[in_bounds], args.threshold
-                )
-                if m is not None:
-                    if class_name not in per_class_metrics:
-                        per_class_metrics[class_name] = {}
-                    per_class_metrics[class_name][split] = m
-            else:
-                logger.info(
-                    f"[{class_name}] {split}: 0 in-bounds samples, skipping metrics."
-                )
-
     # ------------------------------------------------------------------
-    # 7. Compute aggregate metrics
+    # 6. Save raw predictions
     # ------------------------------------------------------------------
-    logger.info("Computing aggregate metrics...")
-    aggregate_metrics = compute_aggregate_metrics(
-        per_class_metrics, all_predictions, eval_splits=eval_splits
-    )
-
-    # ------------------------------------------------------------------
-    # 8. Save outputs
-    # ------------------------------------------------------------------
-    logger.info("Saving results...")
-
-    # Pass empty train arrays since we only ensemble val/test
-    ids_per_split["train"] = np.array([], dtype=np.int64)
-
+    logger.info("Saving raw ensemble predictions...")
     save_predictions(
         all_predictions,
         target_names,
@@ -393,11 +447,106 @@ def main():
         args.output_dir / "ensemble_predictions.parquet",
     )
 
+    # ------------------------------------------------------------------
+    # 7. Threshold grid search on validation + optimal test evaluation
+    # ------------------------------------------------------------------
+    logger.info("Running threshold grid search on validation set...")
+    thresholds = np.arange(0.1, 1.0, 0.1)
+    betas = [1, 2, 3, 4]
+
+    threshold_search_results: dict[str, dict] = {}
+    optimal_thresholds: dict[str, dict[int, float]] = {}
+
+    for class_name in target_names:
+        val_preds = all_predictions[class_name]["val"]
+        mask = val_preds["in_bounds"]
+        y_true = val_preds["labels"][mask]
+        y_prob = val_preds["probs"][mask]
+
+        class_search: dict[str, dict] = {}
+        class_best: dict[int, float] = {}
+
+        for beta in betas:
+            best_fbeta = -1.0
+            best_thresh = 0.5
+            beta_results: dict[str, dict | None] = {}
+
+            for thresh in thresholds:
+                m = _compute_metrics_at_threshold(
+                    y_true, y_prob, float(thresh), beta
+                )
+                beta_results[f"{thresh:.1f}"] = m
+                if m is not None and m["fbeta"] > best_fbeta:
+                    best_fbeta = m["fbeta"]
+                    best_thresh = float(thresh)
+
+            class_search[f"beta{beta}"] = beta_results
+            class_best[beta] = best_thresh
+            logger.info(
+                f"[{class_name}] beta={beta}: best threshold={best_thresh:.1f}, "
+                f"best val fbeta={best_fbeta:.4f}"
+            )
+
+        threshold_search_results[class_name] = class_search
+        optimal_thresholds[class_name] = class_best
+
+    # Compute test metrics with per-class per-beta optimal thresholds
+    logger.info("Computing test metrics with optimal thresholds...")
+    per_class_optimal_test_metrics: dict[str, dict] = {}
+
+    for class_name in target_names:
+        test_preds = all_predictions[class_name]["test"]
+        mask = test_preds["in_bounds"]
+        y_true = test_preds["labels"][mask]
+        y_prob = test_preds["probs"][mask]
+
+        class_metrics: dict[str, dict | None] = {}
+        for beta in betas:
+            thresh = optimal_thresholds[class_name][beta]
+            m = _compute_metrics_at_threshold(y_true, y_prob, thresh, beta)
+            class_metrics[f"beta{beta}"] = m
+
+        per_class_optimal_test_metrics[class_name] = class_metrics
+
+    # Also compute default-threshold metrics for val/test (backward compatibility)
+    per_class_metrics: dict[str, dict] = {}
+    for class_name in target_names:
+        for split in metric_splits:
+            preds = all_predictions[class_name][split]
+            mask = preds["in_bounds"]
+            if mask.sum() > 0:
+                m = _compute_split_metrics(
+                    preds["labels"][mask], preds["probs"][mask], 0.5
+                )
+                if m is not None:
+                    if class_name not in per_class_metrics:
+                        per_class_metrics[class_name] = {}
+                    per_class_metrics[class_name][split] = m
+
+    # ------------------------------------------------------------------
+    # 8. Compute aggregate metrics
+    # ------------------------------------------------------------------
+    logger.info("Computing aggregate metrics...")
+    aggregate_metrics = compute_aggregate_metrics(
+        per_class_metrics, all_predictions, eval_splits=metric_splits
+    )
+
+    # ------------------------------------------------------------------
+    # 9. Save all metrics
+    # ------------------------------------------------------------------
+    logger.info("Saving metrics...")
+
     with open(args.output_dir / "per_class_metrics.json", "w") as fh:
         json.dump(per_class_metrics, fh, indent=2, default=str)
 
     with open(args.output_dir / "aggregate_metrics.json", "w") as fh:
         json.dump(aggregate_metrics, fh, indent=2, default=str)
+
+    with open(args.output_dir / "threshold_search_val.json", "w") as fh:
+        json.dump(threshold_search_results, fh, indent=2, default=str)
+
+    with open(args.output_dir / "optimal_test_metrics.json", "w") as fh:
+        json.dump(per_class_optimal_test_metrics, fh, indent=2, default=str)
 
     logger.info(f"Results saved to {args.output_dir}")
 

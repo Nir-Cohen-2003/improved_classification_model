@@ -25,3 +25,6 @@ tuning_results.json
 configs/temp/
 .slim/deepwork/
 tabpfn_results/
+**.npy
+**.pkl
+tabpfn_results_ensemble/fitted_classifiers/**.json
