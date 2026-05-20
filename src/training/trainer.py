@@ -1743,7 +1743,87 @@ def _train_non_mlp_classifier(
             device=device,
         )
 
-        # Fit on in-bounds training samples
+        # ------------------------------------------------------------------
+        # Branch: ensemble backends (TabPFN / TabICL) vs single-fit backends
+        # ------------------------------------------------------------------
+        from ..model.classifier_backends import EnsembleClassifierBackend
+
+        if isinstance(backend, EnsembleClassifierBackend):
+            # Ensemble mode: chunk negatives, fit multiple instances, average
+            ensemble_preds_dir = ckpt_dir / "ensemble_instances"
+            ensemble_preds_dir.mkdir(parents=True, exist_ok=True)
+
+            try:
+                predictions, metrics = backend.fit_and_predict_ensemble(
+                    X_train=X_train,
+                    y_train=y_train_c,
+                    pt_train=pt_train_c,
+                    X_val=X_val,
+                    y_val=y_val_c,
+                    pt_val=pt_val_c,
+                    X_test=X_test,
+                    y_test=y_test_c,
+                    pt_test=pt_test_c,
+                    class_idx=class_idx,
+                    class_name=class_name,
+                    threshold=threshold,
+                    max_context_size=classifier_cfg.max_context_size,
+                    negatives_per_instance=classifier_cfg.negatives_per_instance,
+                    seed=classifier_cfg.ensemble_seed,
+                    predict_batch_size=classifier_cfg.predict_batch_size,
+                    save_dir=fitted_dir,
+                    ensemble_predictions_dir=ensemble_preds_dir,
+                )
+            except (ValueError, RuntimeError) as exc:
+                logger.error(f"[{class_name}] Ensemble fit failed: {exc}")
+                per_class_metrics[class_name] = {
+                    "insufficient_data": True,
+                    "error": str(exc),
+                }
+                all_predictions[class_name] = {}
+                for split_name, (X_s, y_s, pt_s) in [
+                    ("train", (X_train, y_train_c, pt_train_c)),
+                    ("val", (X_val, y_val_c, pt_val_c)),
+                    ("test", (X_test, y_test_c, pt_test_c)),
+                ]:
+                    mask = pt_s > 0.5
+                    all_predictions[class_name][split_name] = {
+                        "probs": np.zeros(len(y_s), dtype=np.float32),
+                        "preds": np.zeros(len(y_s), dtype=np.int8),
+                        "labels": y_s.astype(np.int8),
+                        "in_bounds": mask,
+                    }
+                continue
+
+            # Save ensemble metadata (individual classifiers already saved by
+            # fit_and_evaluate_ensemble inside fitted_dir)
+            safe_name = class_name.replace("/", "_").replace(" ", "_").replace(":", "_")
+            meta_path = fitted_dir / f"class_{safe_name}_ensemble_meta.json"
+            ensemble_meta = {
+                "backend": ctype,
+                "class_name": class_name,
+                "class_idx": class_idx,
+                "max_context_size": classifier_cfg.max_context_size,
+                "negatives_per_instance": classifier_cfg.negatives_per_instance,
+                "seed": classifier_cfg.ensemble_seed,
+                "predict_batch_size": classifier_cfg.predict_batch_size,
+            }
+            with open(meta_path, "w") as fh:
+                json.dump(ensemble_meta, fh, indent=2)
+            fitted_paths[class_name] = meta_path
+            logger.info(f"[{class_name}] Saved ensemble metadata to {meta_path}")
+
+            per_class_metrics[class_name] = {
+                **metrics,
+                "insufficient_data": False,
+            }
+            all_predictions[class_name] = predictions
+            continue
+
+        # ------------------------------------------------------------------
+        # Single-fit backends (XGBoost, Random Forest, or TabPFN/TabICL in
+        # non-ensemble mode when called via fit() directly)
+        # ------------------------------------------------------------------
         try:
             backend.fit(X_train[train_mask], y_train_c[train_mask])
         except Exception as exc:

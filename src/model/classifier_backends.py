@@ -19,7 +19,7 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, Optional, Type, TypeVar
+from typing import Any, Dict, Optional, Tuple, Type, TypeVar
 
 import numpy as np
 import torch
@@ -325,12 +325,61 @@ class RandomForestClassifierBackend(ClassifierBackend):
         return {"backend": "random_forest", "params": self.params}
 
 
-class TabPFNClassifierBackend(ClassifierBackend):
-    """TabPFN in-context classifier backend.
+class EnsembleClassifierBackend(ClassifierBackend, ABC):
+    """Abstract base for classifiers that use negative-chunk ensemble fitting.
 
-    Wraps the external ``tabpfn.TabPFNClassifier`` and reuses the
-    existing ``save_classifier`` / ``load_classifier`` helpers from
-    ``src.common_tabpfn`` for persistence.
+    TabPFN and TabICL have strict context-size limits.  Rather than fitting
+    once on all training data, they split in-bounds negatives into chunks,
+    fit one instance per chunk (all positives + chunk of negatives), predict
+    on every split with every instance, and average the probabilities.
+
+    Subclasses must implement ``fit_and_predict_ensemble``.  The standard
+    ``fit()`` / ``predict_proba()`` API remains available for single-context
+    (non-ensemble) use-cases.
+    """
+
+    @abstractmethod
+    def fit_and_predict_ensemble(
+        self,
+        X_train: np.ndarray,
+        y_train: np.ndarray,
+        pt_train: np.ndarray,
+        X_val: np.ndarray,
+        y_val: np.ndarray,
+        pt_val: np.ndarray,
+        X_test: np.ndarray,
+        y_test: np.ndarray,
+        pt_test: np.ndarray,
+        class_idx: int,
+        class_name: str,
+        threshold: float,
+        max_context_size: int,
+        negatives_per_instance: int,
+        seed: int,
+        predict_batch_size: int,
+        save_dir: Optional[Path] = None,
+        ensemble_predictions_dir: Optional[Path] = None,
+        **kwargs: Any,
+    ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+        """Fit an ensemble of classifiers and return averaged predictions + metrics.
+
+        Returns:
+            Tuple of (predictions, metrics) where:
+            - ``predictions`` is a dict with keys ``train``, ``val``, ``test``.
+              Each value is a dict with keys ``probs``, ``preds``, ``labels``,
+              ``in_bounds``.
+            - ``metrics`` is a dict with keys ``train``, ``val``, ``test``
+              (when evaluated) plus ensemble metadata like ``context_size``,
+              ``n_instances``.
+        """
+        ...
+
+
+class TabPFNClassifierBackend(EnsembleClassifierBackend):
+    """TabPFN in-context classifier backend with ensemble support.
+
+    Supports both single-context mode (via ``fit()`` / ``predict_proba()``)
+    and negative-chunk ensemble mode (via ``fit_and_predict_ensemble()``).
     """
 
     def __init__(self, device: str = "cuda", **tabpfn_kwargs: Any):
@@ -360,6 +409,62 @@ class TabPFNClassifierBackend(ClassifierBackend):
         if proba.ndim == 2 and proba.shape[1] >= 2:
             return proba[:, 1].astype(np.float32)
         return proba.astype(np.float32)
+
+    def fit_and_predict_ensemble(
+        self,
+        X_train: np.ndarray,
+        y_train: np.ndarray,
+        pt_train: np.ndarray,
+        X_val: np.ndarray,
+        y_val: np.ndarray,
+        pt_val: np.ndarray,
+        X_test: np.ndarray,
+        y_test: np.ndarray,
+        pt_test: np.ndarray,
+        class_idx: int,
+        class_name: str,
+        threshold: float,
+        max_context_size: int,
+        negatives_per_instance: int,
+        seed: int,
+        predict_batch_size: int,
+        save_dir: Optional[Path] = None,
+        ensemble_predictions_dir: Optional[Path] = None,
+        **kwargs: Any,
+    ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+        from src.common_tabpfn import fit_and_evaluate_ensemble
+
+        if ensemble_predictions_dir is None:
+            raise ValueError(
+                "TabPFN ensemble mode requires ensemble_predictions_dir. "
+                "Please provide a directory to persist intermediate predictions."
+            )
+
+        result, predictions = fit_and_evaluate_ensemble(
+            backend="tabpfn",
+            X_train=X_train,
+            y_train=y_train,
+            pt_train=pt_train,
+            X_val=X_val,
+            y_val=y_val,
+            pt_val=pt_val,
+            X_test=X_test,
+            y_test=y_test,
+            pt_test=pt_test,
+            class_idx=class_idx,
+            class_name=class_name,
+            threshold=threshold,
+            save_dir=save_dir,
+            max_context_size=max_context_size,
+            negatives_per_instance=negatives_per_instance,
+            balance_ratio=1.0,  # unused in ensemble mode, kept for API compat
+            seed=seed,
+            device=self.device,
+            eval_splits=["train", "val", "test"],
+            predict_batch_size=predict_batch_size,
+            ensemble_predictions_dir=ensemble_predictions_dir,
+        )
+        return predictions, result
 
     def save(self, path: Path) -> None:
         if self.model is None:
@@ -396,12 +501,11 @@ class TabPFNClassifierBackend(ClassifierBackend):
         }
 
 
-class TabICLClassifierBackend(ClassifierBackend):
-    """TabICL in-context classifier backend.
+class TabICLClassifierBackend(EnsembleClassifierBackend):
+    """TabICL in-context classifier backend with ensemble support.
 
-    Wraps the external ``tabicl.TabICLClassifier`` and reuses the
-    existing ``save_classifier`` / ``load_classifier`` helpers from
-    ``src.common_tabpfn`` for persistence.
+    Supports both single-context mode (via ``fit()`` / ``predict_proba()``)
+    and negative-chunk ensemble mode (via ``fit_and_predict_ensemble()``).
     """
 
     def __init__(self, device: str = "cuda", **tabicl_kwargs: Any):
@@ -431,6 +535,62 @@ class TabICLClassifierBackend(ClassifierBackend):
         if proba.ndim == 2 and proba.shape[1] >= 2:
             return proba[:, 1].astype(np.float32)
         return proba.astype(np.float32)
+
+    def fit_and_predict_ensemble(
+        self,
+        X_train: np.ndarray,
+        y_train: np.ndarray,
+        pt_train: np.ndarray,
+        X_val: np.ndarray,
+        y_val: np.ndarray,
+        pt_val: np.ndarray,
+        X_test: np.ndarray,
+        y_test: np.ndarray,
+        pt_test: np.ndarray,
+        class_idx: int,
+        class_name: str,
+        threshold: float,
+        max_context_size: int,
+        negatives_per_instance: int,
+        seed: int,
+        predict_batch_size: int,
+        save_dir: Optional[Path] = None,
+        ensemble_predictions_dir: Optional[Path] = None,
+        **kwargs: Any,
+    ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+        from src.common_tabpfn import fit_and_evaluate_ensemble
+
+        if ensemble_predictions_dir is None:
+            raise ValueError(
+                "TabICL ensemble mode requires ensemble_predictions_dir. "
+                "Please provide a directory to persist intermediate predictions."
+            )
+
+        result, predictions = fit_and_evaluate_ensemble(
+            backend="tabicl",
+            X_train=X_train,
+            y_train=y_train,
+            pt_train=pt_train,
+            X_val=X_val,
+            y_val=y_val,
+            pt_val=pt_val,
+            X_test=X_test,
+            y_test=y_test,
+            pt_test=pt_test,
+            class_idx=class_idx,
+            class_name=class_name,
+            threshold=threshold,
+            save_dir=save_dir,
+            max_context_size=max_context_size,
+            negatives_per_instance=negatives_per_instance,
+            balance_ratio=1.0,  # unused in ensemble mode, kept for API compat
+            seed=seed,
+            device=self.device,
+            eval_splits=["train", "val", "test"],
+            predict_batch_size=predict_batch_size,
+            ensemble_predictions_dir=ensemble_predictions_dir,
+        )
+        return predictions, result
 
     def save(self, path: Path) -> None:
         if self.model is None:

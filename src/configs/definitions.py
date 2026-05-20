@@ -184,6 +184,21 @@ class ClassifierConfig:
     # "head"    = pretraining head output (predicted fingerprint / embedding)
     embedding_source: Literal["encoder", "head"] = "encoder"
 
+    # ------------------------------------------------------------------
+    # Ensemble parameters (used by tabpfn / tabicl backends)
+    # ------------------------------------------------------------------
+    # Total context-size limit per ensemble instance (positives + negatives).
+    # Must be larger than ``negatives_per_instance`` so that all positives
+    # plus one chunk of negatives fit without truncation.
+    max_context_size: int = 20000
+    # Number of negatives per ensemble chunk.  The total number of instances
+    # is ``ceil(n_negatives / negatives_per_instance)``.
+    negatives_per_instance: int = 10000
+    # Batch size for ``predict_proba`` to avoid GPU OOM.
+    predict_batch_size: int = 4096
+    # Base RNG seed for ensemble shuffling.  Each chunk uses ``seed + chunk_idx``.
+    ensemble_seed: int = 42
+
 
 # =============================================================================
 # Stage 1: Pretrain Encoder Configs
