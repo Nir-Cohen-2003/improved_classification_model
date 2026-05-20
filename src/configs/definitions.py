@@ -149,6 +149,42 @@ class MLPHeadConfig:
     dropout: float = 0.1
 
 
+@dataclass
+class ClassifierConfig:
+    """Classifier backend configuration.
+
+    Selects which classifier backend to use and provides backend-specific
+    hyperparameters.  The ``embedding_source`` field controls whether the
+    classifier receives encoder embeddings (``"encoder"``) or the output
+    of the pretraining head (``"head"``), e.g. predicted fingerprints or
+    predicted ChemBERTa embeddings.
+    """
+
+    classifier_type: Literal[
+        "mlp", "xgboost", "random_forest", "tabpfn", "tabicl"
+    ] = "mlp"
+
+    # MLP-specific architecture
+    mlp_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+
+    # XGBoost-specific parameters (forwarded to xgboost.XGBClassifier)
+    xgboost_params: Dict[str, Any] = field(default_factory=dict)
+
+    # Random Forest-specific parameters (forwarded to xgboost.XGBRFClassifier)
+    random_forest_params: Dict[str, Any] = field(default_factory=dict)
+
+    # TabPFN-specific parameters (forwarded to tabpfn.TabPFNClassifier)
+    tabpfn_params: Dict[str, Any] = field(default_factory=dict)
+
+    # TabICL-specific parameters (forwarded to tabicl.TabICLClassifier)
+    tabicl_params: Dict[str, Any] = field(default_factory=dict)
+
+    # What vector to feed the classifier:
+    # "encoder" = pooled GNN encoder output
+    # "head"    = pretraining head output (predicted fingerprint / embedding)
+    embedding_source: Literal["encoder", "head"] = "encoder"
+
+
 # =============================================================================
 # Stage 1: Pretrain Encoder Configs
 # =============================================================================
@@ -582,8 +618,13 @@ class FinetuneModelConfig:
         default_factory=GNNArchitectureConfig
     )
 
-    # Classification head
+    # Classification head (legacy field – kept for backward compatibility.
+    # When ``classifier`` is default-initialised and ``classifier_type == "mlp"``,
+    # the pipeline falls back to ``head`` so existing configs continue to work.)
     head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+
+    # NEW: classifier backend configuration (replaces ``head`` for new configs)
+    classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
 
     # Checkpoint loading
     encoder_checkpoint_dir: Optional[str] = None
@@ -797,6 +838,7 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
         # Sub-configs
         GNNArchitectureConfig: "architecture",
         MLPHeadConfig: "head",
+        ClassifierConfig: "classifier",
     }
 
     if cls in key_map and key_map[cls] in data:
@@ -831,6 +873,7 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
                 "tuning_config",
                 "architecture",
                 "head",
+                "classifier",
                 "projection_head",
                 "fingerprint_head",
                 "encoder_architecture",

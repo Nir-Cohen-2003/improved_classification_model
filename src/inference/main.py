@@ -14,7 +14,7 @@ from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader as PyGDataLoader
 
 from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig
-from ..configs.definitions import GNNArchitectureConfig, MLPHeadConfig
+from ..configs.definitions import ClassifierConfig, GNNArchitectureConfig, MLPHeadConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.graph_building.graph_builder import get_graphs
 from ..data.mol_annotation import FLAT_CLASSES
@@ -75,6 +75,10 @@ def _load_configs(ckpt_dir: Path):
     if "head" in model_kwargs and isinstance(model_kwargs["head"], dict):
         model_kwargs["head"] = MLPHeadConfig(
             **_filter_kwargs(MLPHeadConfig, model_kwargs["head"])
+        )
+    if "classifier" in model_kwargs and isinstance(model_kwargs["classifier"], dict):
+        model_kwargs["classifier"] = ClassifierConfig(
+            **_filter_kwargs(ClassifierConfig, model_kwargs["classifier"])
         )
 
     model_cfg = FinetuneModelConfig(**_filter_kwargs(FinetuneModelConfig, model_kwargs))

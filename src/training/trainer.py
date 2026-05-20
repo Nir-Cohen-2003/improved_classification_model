@@ -14,8 +14,9 @@ except Exception as e:
     logger.warning(f"Failed to set float32 matmul precision: {e}")
 import csv
 import json
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import lightning as ptl
 import numpy as np
@@ -44,7 +45,13 @@ from ..data.head_pretrain_data import (
 )
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..data.mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
+from ..model.classifier_backends import (
+    BACKEND_REGISTRY,
+    ClassifierBackend,
+    create_classifier_backend,
+)
 from ..model.head_pretrain_mlp import HeadPretrainMLP
+from ..model.mlp_heads import create_mlp_head
 from ..model.simple_gnn import SimpleGNNClassifier
 from ..model.stage1_model import SpectralFingerprintRegressor
 from .head_pretrain_module import HeadPretrainLitModule
@@ -1392,6 +1399,600 @@ def _compute_class_weights_from_labels(
         return torch.tensor(weights, dtype=torch.float32)
 
 
+def _load_pretraining_head_from_checkpoint(
+    checkpoint_path: str,
+    norm_vec: torch.Tensor,
+    max_dbe: torch.Tensor,
+    node_feature_dim: Optional[int],
+    edge_feature_dim: Optional[int],
+    device: str = "cpu",
+) -> nn.Module:
+    """Load a pretraining head (fingerprint_head) from a Stage 1 checkpoint.
+
+    The checkpoint can be either a Stage 1 ``SpectralFingerprintRegressor``
+    or a Stage 3 ``SimpleGNNClassifier``.  In the latter case the function
+    returns ``None`` because there is no pretraining head to extract.
+
+    Args:
+        checkpoint_path: Path to a ``best_model.ckpt`` or ``head_checkpoint.pt``.
+        norm_vec: Normalisation vector for formula elements.
+        max_dbe: Maximum DBE value.
+        node_feature_dim: Node feature dimension override.
+        edge_feature_dim: Edge feature dimension override.
+        device: Device to load the head onto.
+
+    Returns:
+        The ``fingerprint_head`` module, or ``None`` if the checkpoint does
+        not contain one.
+    """
+    from ..configs.definitions import (
+        GNNArchitectureConfig,
+        MLPHeadConfig,
+        PretrainEncoderConfig,
+    )
+
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    state_dict = ckpt.get("state_dict")
+    if state_dict is None:
+        raise ValueError(
+            f"Checkpoint {checkpoint_path} does not contain 'state_dict'. "
+            f"Keys found: {list(ckpt.keys())}"
+        )
+
+    # Strip Lightning "model." prefix if present
+    is_lightning = any(k.startswith("model.") for k in state_dict.keys())
+    if is_lightning:
+        state_dict = {
+            k.replace("model.", "", 1): v
+            for k, v in state_dict.items()
+            if k.startswith("model.")
+        }
+
+    # Determine checkpoint type by keys
+    has_fingerprint_head = any(k.startswith("fingerprint_head.") for k in state_dict.keys())
+    has_encoder = any(k.startswith("encoder.") for k in state_dict.keys())
+
+    if not has_fingerprint_head:
+        logger.warning(
+            f"[_load_pretraining_head] No 'fingerprint_head' keys found in {checkpoint_path}. "
+            f"Pretraining head will be None."
+        )
+        # Return a dummy identity module so the architecture stays valid
+        return nn.Identity()
+
+    # We need to reconstruct the fingerprint_head.  Its architecture is
+    # defined by the PretrainEncoderConfig that produced the checkpoint.
+    # Try to load the config from the same directory.
+    ckpt_dir = Path(checkpoint_path).parent
+    enc_cfg = None
+    for cfg_name in ("configs_used.json", "config.json", "encoder_config.yaml"):
+        cfg_path = ckpt_dir / cfg_name
+        if cfg_path.exists():
+            try:
+                if cfg_path.suffix == ".json":
+                    with open(cfg_path, "r") as fh:
+                        payload = json.load(fh)
+                    model_kwargs = payload.get("model_config", payload)
+                else:
+                    from ..configs.definitions import load_yaml_to_dataclass
+
+                    enc_cfg = load_yaml_to_dataclass(cfg_path, PretrainEncoderConfig)
+                    break
+
+                if "architecture" in model_kwargs and isinstance(
+                    model_kwargs["architecture"], dict
+                ):
+                    model_kwargs["architecture"] = GNNArchitectureConfig(
+                        **{
+                            k: v
+                            for k, v in model_kwargs["architecture"].items()
+                            if k in {f.name for f in dataclass_fields(GNNArchitectureConfig)}
+                        }
+                    )
+                if "fingerprint_head" in model_kwargs and isinstance(
+                    model_kwargs["fingerprint_head"], dict
+                ):
+                    model_kwargs["fingerprint_head"] = MLPHeadConfig(
+                        **{
+                            k: v
+                            for k, v in model_kwargs["fingerprint_head"].items()
+                            if k in {f.name for f in dataclass_fields(MLPHeadConfig)}
+                        }
+                    )
+                enc_cfg = PretrainEncoderConfig(
+                    **{
+                        k: v
+                        for k, v in model_kwargs.items()
+                        if k in {f.name for f in dataclass_fields(PretrainEncoderConfig)}
+                    }
+                )
+                break
+            except Exception as exc:
+                logger.warning(
+                    f"[_load_pretraining_head] Failed to parse {cfg_path}: {exc}. Trying next."
+                )
+                continue
+
+    if enc_cfg is None:
+        raise FileNotFoundError(
+            f"Could not load PretrainEncoderConfig from {ckpt_dir} to reconstruct "
+            f"the pretraining head. Expected one of: configs_used.json, config.json, encoder_config.yaml"
+        )
+
+    # Build a temporary SpectralFingerprintRegressor to extract the head
+    regressor = SpectralFingerprintRegressor(
+        config=enc_cfg,
+        norm_vec_formula_elements=norm_vec,
+        max_dbe_val=max_dbe,
+        target_dim=enc_cfg.fingerprint_dim,
+        projection_dim=enc_cfg.projection_dim,
+        use_projection_head=False,
+        node_feature_dim=node_feature_dim,
+        edge_feature_dim=edge_feature_dim,
+    )
+
+    # Load only fingerprint_head weights
+    head_dict = {
+        k.replace("fingerprint_head.", "", 1): v
+        for k, v in state_dict.items()
+        if k.startswith("fingerprint_head.")
+    }
+    missing, unexpected = regressor.fingerprint_head.load_state_dict(
+        head_dict, strict=False
+    )
+    if missing:
+        logger.warning(
+            f"[_load_pretraining_head] Missing keys when loading fingerprint_head: {missing}"
+        )
+    if unexpected:
+        logger.warning(
+            f"[_load_pretraining_head] Unexpected keys when loading fingerprint_head: {unexpected}"
+        )
+
+    regressor.fingerprint_head.to(device)
+    regressor.fingerprint_head.eval()
+    for param in regressor.fingerprint_head.parameters():
+        param.requires_grad = False
+
+    # Tag the module with its output dimension so SimpleGNNClassifier can read it
+    regressor.fingerprint_head.output_dim = enc_cfg.fingerprint_dim
+    return regressor.fingerprint_head
+
+
+def _extract_embeddings_for_classifier(
+    model: SimpleGNNClassifier,
+    datamodule: SpectralLightningDataModule,
+    device: str,
+) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Extract embeddings and labels from all splits for non-MLP classifiers.
+
+    Returns a dict with keys ``train``, ``val``, ``test``.  Each value is a
+    tuple ``(X, y, pt, ids)`` where:
+    - ``X``  : embedding matrix  (n_samples, embed_dim)
+    - ``y``  : labels            (n_samples, n_classes) or (n_samples,)
+    - ``pt`` : possible_targets  (n_samples, n_classes) or (n_samples,)
+    - ``ids``: spectrum_ids      (n_samples,)
+    """
+    from torch_geometric.loader import DataLoader as PyGDataLoader
+
+    model.eval()
+    model.to(device)
+    for param in model.parameters():
+        param.requires_grad = False
+
+    results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    for split_name, split_dataset in [
+        ("train", datamodule.train_dataset),
+        ("val", datamodule.val_dataset),
+        ("test", datamodule.test_dataset),
+    ]:
+        if split_dataset is None or len(split_dataset) == 0:
+            logger.warning(
+                f"[_extract_embeddings] {split_name} dataset is empty or None, skipping."
+            )
+            continue
+
+        loader = PyGDataLoader(
+            split_dataset, batch_size=datamodule.batch_size, shuffle=False, num_workers=0
+        )
+
+        all_X, all_y, all_pt, all_ids = [], [], [], []
+        with torch.no_grad():
+            for batch in loader:
+                batch = batch.to(device)
+                emb = model.get_embedding(batch)
+                all_X.append(emb.cpu().numpy())
+
+                y = batch.y.cpu().numpy()
+                if y.ndim == 2 and y.shape[1] == 1:
+                    y = y.squeeze(1)
+                all_y.append(y)
+
+                pt = batch.possible_targets.cpu().numpy()
+                if pt.ndim == 2 and pt.shape[1] == 1:
+                    pt = pt.squeeze(1)
+                all_pt.append(pt)
+
+                all_ids.append(batch.spectrum_id.cpu().numpy())
+
+        X = np.concatenate(all_X).astype(np.float32)
+        y = np.concatenate(all_y).astype(np.float32)
+        pt = np.concatenate(all_pt).astype(np.float32)
+        ids = np.concatenate(all_ids).astype(np.int64)
+        results[split_name] = (X, y, pt, ids)
+        logger.info(
+            f"[_extract_embeddings] {split_name}: X={X.shape}, y={y.shape}, "
+            f"pt={pt.shape}, ids={ids.shape}"
+        )
+
+    return results
+
+
+def _train_non_mlp_classifier(
+    model: SimpleGNNClassifier,
+    datamodule: SpectralLightningDataModule,
+    training_cfg: FinetuneTrainingConfig,
+    target_names: List[str],
+    ckpt_dir: Path,
+    device: str = "cuda",
+) -> Dict[str, Any]:
+    """Train non-MLP classifier backends on frozen encoder embeddings.
+
+    This implements the full fit/eval/save loop for tree-based and
+    in-context classifiers (XGBoost, Random Forest, TabPFN, TabICL).
+
+    Returns:
+        Dict with keys ``per_class_metrics``, ``all_predictions``,
+        ``aggregate_metrics``, ``fitted_paths``.
+    """
+    from sklearn.metrics import (
+        f1_score,
+        fbeta_score,
+        precision_score,
+        recall_score,
+        roc_auc_score,
+    )
+
+    classifier_cfg = model.config.classifier
+    ctype = classifier_cfg.classifier_type
+
+    logger.info(
+        f"[_train_non_mlp_classifier] Starting {ctype} classifier training on frozen embeddings."
+    )
+
+    # ------------------------------------------------------------------
+    # 1. Extract embeddings
+    # ------------------------------------------------------------------
+    embeddings = _extract_embeddings_for_classifier(
+        model, datamodule, device=device
+    )
+    X_train, y_train, pt_train, ids_train = embeddings["train"]
+    X_val, y_val, pt_val, ids_val = embeddings["val"]
+    X_test, y_test, pt_test, ids_test = embeddings["test"]
+
+    # ------------------------------------------------------------------
+    # 2. Fit one backend per class
+    # ------------------------------------------------------------------
+    per_class_metrics: Dict[str, dict] = {}
+    all_predictions: Dict[str, Dict[str, dict]] = {}
+    fitted_paths: Dict[str, Path] = {}
+
+    fitted_dir = ckpt_dir / "fitted_classifiers"
+    fitted_dir.mkdir(parents=True, exist_ok=True)
+
+    threshold = float(training_cfg.positive_threshold)
+    beta = float(training_cfg.fbeta_beta)
+
+    for class_idx, class_name in enumerate(target_names):
+        logger.info(
+            f"[_train_non_mlp_classifier] Fitting {ctype} for class {class_idx + 1}/{len(target_names)}: {class_name}"
+        )
+
+        # Slice labels for this class
+        if y_train.ndim == 1:
+            y_train_c = y_train
+            y_val_c = y_val
+            y_test_c = y_test
+            pt_train_c = pt_train
+            pt_val_c = pt_val
+            pt_test_c = pt_test
+        else:
+            y_train_c = y_train[:, class_idx]
+            y_val_c = y_val[:, class_idx]
+            y_test_c = y_test[:, class_idx]
+            pt_train_c = pt_train[:, class_idx]
+            pt_val_c = pt_val[:, class_idx]
+            pt_test_c = pt_test[:, class_idx]
+
+        # Build context mask (in-bounds samples)
+        train_mask = pt_train_c > 0.5
+        if train_mask.sum() == 0:
+            logger.warning(
+                f"[{class_name}] No in-bounds training samples. Skipping."
+            )
+            per_class_metrics[class_name] = {
+                "insufficient_data": True,
+                "error": "No in-bounds training samples.",
+            }
+            all_predictions[class_name] = {}
+            for split_name, (X_s, y_s, pt_s) in [
+                ("train", (X_train, y_train_c, pt_train_c)),
+                ("val", (X_val, y_val_c, pt_val_c)),
+                ("test", (X_test, y_test_c, pt_test_c)),
+            ]:
+                mask = pt_s > 0.5
+                all_predictions[class_name][split_name] = {
+                    "probs": np.zeros(len(y_s), dtype=np.float32),
+                    "preds": np.zeros(len(y_s), dtype=np.int8),
+                    "labels": y_s.astype(np.int8),
+                    "in_bounds": mask,
+                }
+            continue
+
+        # Instantiate backend
+        backend = create_classifier_backend(
+            classifier_type=ctype,
+            input_dim=model.classifier_input_dim,
+            num_classes=2,  # binary per class
+            mlp_head_config=classifier_cfg.mlp_head,
+            xgboost_params=classifier_cfg.xgboost_params,
+            random_forest_params=classifier_cfg.random_forest_params,
+            tabpfn_params=classifier_cfg.tabpfn_params,
+            tabicl_params=classifier_cfg.tabicl_params,
+            device=device,
+        )
+
+        # Fit on in-bounds training samples
+        try:
+            backend.fit(X_train[train_mask], y_train_c[train_mask])
+        except Exception as exc:
+            logger.error(f"[{class_name}] Fit failed: {exc}")
+            per_class_metrics[class_name] = {
+                "insufficient_data": True,
+                "error": str(exc),
+            }
+            all_predictions[class_name] = {}
+            for split_name, (X_s, y_s, pt_s) in [
+                ("train", (X_train, y_train_c, pt_train_c)),
+                ("val", (X_val, y_val_c, pt_val_c)),
+                ("test", (X_test, y_test_c, pt_test_c)),
+            ]:
+                mask = pt_s > 0.5
+                all_predictions[class_name][split_name] = {
+                    "probs": np.zeros(len(y_s), dtype=np.float32),
+                    "preds": np.zeros(len(y_s), dtype=np.int8),
+                    "labels": y_s.astype(np.int8),
+                    "in_bounds": mask,
+                }
+            continue
+
+        # Predict on all splits
+        predictions: Dict[str, dict] = {}
+        metrics: Dict[str, dict] = {}
+
+        for split_name, (X_s, y_s, pt_s) in [
+            ("train", (X_train, y_train_c, pt_train_c)),
+            ("val", (X_val, y_val_c, pt_val_c)),
+            ("test", (X_test, y_test_c, pt_test_c)),
+        ]:
+            mask = pt_s > 0.5
+            probs = np.zeros(len(y_s), dtype=np.float32)
+
+            if mask.sum() > 0:
+                probs_masked = backend.predict_proba(X_s[mask])
+                probs[mask] = probs_masked
+
+            preds = (probs >= threshold).astype(np.int8)
+            predictions[split_name] = {
+                "probs": probs,
+                "preds": preds,
+                "labels": y_s.astype(np.int8),
+                "in_bounds": mask,
+            }
+
+            if mask.sum() > 0:
+                y_true_m = y_s[mask].astype(np.int64)
+                y_pred_m = preds[mask].astype(np.int64)
+                y_prob_m = probs[mask]
+
+                precision = float(precision_score(y_true_m, y_pred_m, zero_division=0))
+                recall = float(recall_score(y_true_m, y_pred_m, zero_division=0))
+                f1 = float(f1_score(y_true_m, y_pred_m, zero_division=0))
+                fbeta_val = float(fbeta_score(y_true_m, y_pred_m, beta=beta, zero_division=0))
+
+                try:
+                    auroc = float(roc_auc_score(y_true_m, y_prob_m))
+                except ValueError:
+                    auroc = None
+
+                metrics[split_name] = {
+                    "precision": precision,
+                    "recall": recall,
+                    "f1": f1,
+                    "fbeta": fbeta_val,
+                    "auroc": auroc,
+                    "n_pos": int((y_true_m == 1).sum()),
+                    "n_neg": int((y_true_m == 0).sum()),
+                    "threshold": threshold,
+                    "beta": beta,
+                }
+            else:
+                logger.info(
+                    f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
+                )
+
+        # Save backend
+        safe_name = class_name.replace("/", "_").replace(" ", "_").replace(":", "_")
+        if ctype == "tabpfn":
+            ext = "tabpfn_fit"
+        elif ctype == "tabicl":
+            ext = "pkl"
+        else:
+            # xgboost / random_forest: use .ubj to avoid collision with .json meta file
+            ext = "ubj"
+        clf_path = fitted_dir / f"class_{safe_name}.{ext}"
+        backend.save(clf_path)
+        fitted_paths[class_name] = clf_path
+        logger.info(f"[{class_name}] Saved fitted {ctype} to {clf_path}")
+
+        per_class_metrics[class_name] = {
+            **metrics,
+            "insufficient_data": False,
+        }
+        all_predictions[class_name] = predictions
+
+    # ------------------------------------------------------------------
+    # 3. Aggregate metrics
+    # ------------------------------------------------------------------
+    aggregate: Dict[str, dict] = {}
+    for split in ("train", "val", "test"):
+        valid_classes = [
+            cname
+            for cname, m in per_class_metrics.items()
+            if not m.get("insufficient_data") and split in m
+        ]
+        n_skipped = sum(
+            1 for m in per_class_metrics.values() if m.get("insufficient_data")
+        )
+
+        if not valid_classes:
+            aggregate[split] = {
+                "micro": None,
+                "macro": None,
+                "n_classes_evaluated": 0,
+                "n_classes_skipped": n_skipped,
+            }
+            continue
+
+        macro = {}
+        for key in ("precision", "recall", "f1", "fbeta", "auroc"):
+            vals = [
+                per_class_metrics[c][split][key]
+                for c in valid_classes
+                if per_class_metrics[c][split].get(key) is not None
+            ]
+            macro[key] = float(np.mean(vals)) if vals else None
+
+        all_y_true = []
+        all_y_prob = []
+        all_y_pred = []
+        for cname in valid_classes:
+            split_preds = all_predictions[cname][split]
+            mask = split_preds["in_bounds"]
+            all_y_true.extend(split_preds["labels"][mask].tolist())
+            all_y_prob.extend(split_preds["probs"][mask].tolist())
+            all_y_pred.extend(split_preds["preds"][mask].tolist())
+
+        y_true_arr = np.array(all_y_true, dtype=np.int64)
+        y_prob_arr = np.array(all_y_prob, dtype=np.float32)
+        y_pred_arr = np.array(all_y_pred, dtype=np.int64)
+
+        micro = {
+            "precision": float(precision_score(y_true_arr, y_pred_arr, zero_division=0)),
+            "recall": float(recall_score(y_true_arr, y_pred_arr, zero_division=0)),
+            "f1": float(f1_score(y_true_arr, y_pred_arr, zero_division=0)),
+            "fbeta": float(fbeta_score(y_true_arr, y_pred_arr, beta=beta, zero_division=0)),
+            "auroc": None,
+        }
+        try:
+            micro["auroc"] = float(roc_auc_score(y_true_arr, y_prob_arr))
+        except ValueError:
+            pass
+
+        aggregate[split] = {
+            "micro": micro,
+            "macro": macro,
+            "n_classes_evaluated": len(valid_classes),
+            "n_classes_skipped": n_skipped,
+        }
+
+    # Save predictions parquet
+    ids_per_split = {
+        "train": ids_train,
+        "val": ids_val,
+        "test": ids_test,
+    }
+    _save_non_mlp_predictions(
+        all_predictions, target_names, ids_per_split, ckpt_dir / "predictions.parquet"
+    )
+
+    # Save metrics JSONs
+    with open(ckpt_dir / "per_class_metrics.json", "w") as fh:
+        json.dump(per_class_metrics, fh, indent=2, default=str)
+    with open(ckpt_dir / "aggregate_metrics.json", "w") as fh:
+        json.dump(aggregate, fh, indent=2, default=str)
+
+    # Save classifier meta
+    classifier_meta = {
+        "backend": ctype,
+        "embedding_source": classifier_cfg.embedding_source,
+        "classifier_input_dim": model.classifier_input_dim,
+        "target_names": target_names,
+        "fitted_paths": {k: str(v) for k, v in fitted_paths.items()},
+    }
+    with open(ckpt_dir / "classifier_meta.json", "w") as fh:
+        json.dump(classifier_meta, fh, indent=2)
+
+    return {
+        "per_class_metrics": per_class_metrics,
+        "all_predictions": all_predictions,
+        "aggregate_metrics": aggregate,
+        "fitted_paths": fitted_paths,
+    }
+
+
+def _save_non_mlp_predictions(
+    all_predictions: Dict[str, Dict[str, dict]],
+    target_names: List[str],
+    ids_per_split: Dict[str, np.ndarray],
+    output_path: Path,
+) -> None:
+    """Save per-class predictions to a Parquet file (same schema as common_tabpfn)."""
+    split_order = ("train", "val", "test")
+    rows = []
+    for split_name in split_order:
+        sids = ids_per_split[split_name]
+        for sid in sids:
+            rows.append({"spectrum_id": int(sid), "split": split_name})
+
+    df = pl.DataFrame(rows)
+
+    for class_name in target_names:
+        safe_name = class_name.replace("/", "_").replace(" ", "_").replace(":", "_")
+        probs_col = []
+        preds_col = []
+        labels_col = []
+        in_bounds_col = []
+
+        for split_name in split_order:
+            if (
+                class_name in all_predictions
+                and split_name in all_predictions[class_name]
+            ):
+                preds = all_predictions[class_name][split_name]
+                probs_col.extend(preds["probs"].tolist())
+                preds_col.extend(preds["preds"].tolist())
+                labels_col.extend(preds["labels"].tolist())
+                in_bounds_col.extend(preds["in_bounds"].tolist())
+            else:
+                n = len(ids_per_split[split_name])
+                probs_col.extend([0.0] * n)
+                preds_col.extend([0] * n)
+                labels_col.extend([0] * n)
+                in_bounds_col.extend([False] * n)
+
+        df = df.with_columns(
+            pl.Series(f"prob_{safe_name}", probs_col, dtype=pl.Float32),
+            pl.Series(f"pred_{safe_name}", preds_col, dtype=pl.Int8),
+            pl.Series(f"label_{safe_name}", labels_col, dtype=pl.Int8),
+            pl.Series(f"in_bounds_{safe_name}", in_bounds_col, dtype=pl.Boolean),
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    df.write_parquet(output_path)
+
+
 def _train_head_pretrain(
     data_cfg: HeadPretrainDataConfig,
     model_cfg: PretrainHeadConfig,
@@ -1941,6 +2542,29 @@ def train_from_configs(
             f"[train_from_configs] Using class weights computed from datamodule metadata (train split). Classes: {class_names}"
         )
 
+        # ------------------------------------------------------------------
+        # Optionally load pretraining head for "head" embedding source
+        # ------------------------------------------------------------------
+        pretraining_head: Optional[nn.Module] = None
+        if model_cfg.classifier.embedding_source == "head":
+            if not training_cfg.checkpoint_path:
+                raise ValueError(
+                    f"classifier.embedding_source='head' requires a checkpoint_path to load the pretraining head, "
+                    f"but checkpoint_path is None. Please provide a Stage 1 pretrain checkpoint."
+                )
+            pretraining_head = _load_pretraining_head_from_checkpoint(
+                checkpoint_path=training_cfg.checkpoint_path,
+                norm_vec=norm_vec,
+                max_dbe=max_dbe,
+                node_feature_dim=node_feature_dim,
+                edge_feature_dim=edge_feature_dim,
+                device="cuda" if torch.cuda.is_available() else "cpu",
+            )
+            print(
+                f"[train_from_configs] Loaded pretraining head from {training_cfg.checkpoint_path} "
+                f"for embedding_source='head'."
+            )
+
         model = SimpleGNNClassifier(
             model_cfg,
             norm_vec_formula_elements=norm_vec,
@@ -1948,6 +2572,7 @@ def train_from_configs(
             num_classes=num_classes,
             node_feature_dim=node_feature_dim,
             edge_feature_dim=edge_feature_dim,
+            pretraining_head=pretraining_head,
         )
 
         # Load weights if requested (for Stage 2 finetuning)
@@ -1981,6 +2606,70 @@ def train_from_configs(
                     f"Stage 2 supports: {valid_stage2_modes}."
                 )
 
+        # ------------------------------------------------------------------
+        # Branch: non-MLP backends (XGBoost, RF, TabPFN, TabICL)
+        # ------------------------------------------------------------------
+        if model_cfg.classifier.classifier_type != "mlp":
+            # Non-MLP classifiers always require a frozen encoder
+            print(
+                f"[train_from_configs] Non-MLP backend '{model_cfg.classifier.classifier_type}' detected. "
+                f"Freezing encoder and training classifier on extracted embeddings."
+            )
+            for param in model.encoder.parameters():
+                param.requires_grad = False
+            if model.pretraining_head is not None:
+                for param in model.pretraining_head.parameters():
+                    param.requires_grad = False
+
+            # Derive checkpoint directory early (same logic as below)
+            import os
+
+            save_dir = os.environ.get("CUSTOM_LOG_DIR", "logs")
+            log_name = os.environ.get("CUSTOM_LOG_NAME", f"gnn_{stage}")
+            log_version = os.environ.get("CUSTOM_LOG_VERSION", None)
+            logger_csv = CSVLogger(save_dir=save_dir, name=log_name, version=log_version)
+            ckpt_dir = Path(logger_csv.log_dir)
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+            # Save metadata
+            target_bounds_path = ckpt_dir / "bounds_meta.json"
+            if not target_bounds_path.exists():
+                with open(target_bounds_path, "w") as fh:
+                    json.dump(dm.bounds, fh, indent=2)
+
+            target_featurizer_meta_path = ckpt_dir / "featurizer_meta.json"
+            if not target_featurizer_meta_path.exists():
+                with open(target_featurizer_meta_path, "w") as fh:
+                    json.dump(dm.featurizer_meta, fh, indent=2)
+
+            configs_path = ckpt_dir / "configs_used.json"
+            cfg_payload = {
+                "data_config": _dataclass_to_dict(data_cfg),
+                "model_config": _dataclass_to_dict(model_cfg),
+                "training_config": _dataclass_to_dict(training_cfg),
+            }
+            if not configs_path.exists():
+                with open(configs_path, "w") as fh:
+                    json.dump(cfg_payload, fh, indent=2)
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            _train_non_mlp_classifier(
+                model=model,
+                datamodule=dm,
+                training_cfg=training_cfg,
+                target_names=class_names,
+                ckpt_dir=ckpt_dir,
+                device=device,
+            )
+
+            print(
+                f"[train_from_configs] Non-MLP classifier training complete. Results saved to {ckpt_dir}"
+            )
+            return None, None, dm
+
+        # ------------------------------------------------------------------
+        # MLP backend (default, backward-compatible)
+        # ------------------------------------------------------------------
         # Validate and apply encoder freezing
         if training_cfg.freeze_encoder:
             allowed_modes = [
@@ -1998,6 +2687,10 @@ def train_from_configs(
             print("[train_from_configs] Freezing encoder parameters.")
             for param in model.encoder.parameters():
                 param.requires_grad = False
+            if model.pretraining_head is not None:
+                print("[train_from_configs] Freezing pretraining head parameters.")
+                for param in model.pretraining_head.parameters():
+                    param.requires_grad = False
 
         if target_indices is not None:
             lit = GNNLitModule(

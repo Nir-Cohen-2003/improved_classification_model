@@ -89,6 +89,31 @@ cmd = "python -m src.training.hyperparam_tune  --data-config configs/finetune/da
 cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --tuning-config configs/finetune/tuning.yaml --checkpoint-path PATH/TO/PRETRAIN_ENCODER/best_model.ckpt --load-mode encoder_only"
 
 
+# =============================================================================
+# Stage 3b: Finetune with Non-MLP Classifiers (XGBoost, RF, TabPFN, TabICL)
+# =============================================================================
+[tasks.finetune-xgboost]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_xgboost.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+
+
+[tasks.finetune-random-forest]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_random_forest.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+
+
+[tasks.finetune-tabpfn]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabpfn.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+
+
+[tasks.finetune-tabicl]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+
+
+# =============================================================================
+# Stage 3c: Finetune MLP on Pretraining Head Output (predicted fingerprints/embeddings)
+# =============================================================================
+[tasks.finetune-mlp-on-head]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_on_head.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
 [tasks.infer]
@@ -201,7 +226,7 @@ python-calamine = "*"
 openpyxl = "*"
 xlsx2csv = "*"
 xlsxwriter = "*"
-
+py-xgboost ="*"
 
 optuna = "*"
 lightning = "*"

@@ -1,0 +1,43 @@
+# Stage 3: Finetuning - Model Configuration for TabICL Classifier
+# This config uses TabICL in-context learning on frozen encoder embeddings.
+
+model_config:
+  # Encoder architecture (should match pretrained encoder)
+  encoder_architecture:
+    conv_type: GTConv
+    node_featurizer_type: learned
+    edge_featurizer_type: none
+    hidden_dim: 16
+    depth: 2
+    pooling: GTPool
+    dropout: 0.1
+
+    gnn_heads: 16
+    gnn_concat_heads: false
+    gnn_ffn_expansion: 2
+
+    transformer_gate: true
+    transformer_qkv_bias: false
+    gt_aggregators:
+      - sum
+    gt_pooling_aggregators:
+      - sum
+
+    rgt_iterations: 2
+
+    pooling_transformer_heads: 8
+    pooling_transformer_dim_feedforward: 8
+    pooling_gt_ffn_expansion: 2
+    pooling_gt_concat_heads: true
+
+  # NEW: classifier backend configuration
+  classifier:
+    classifier_type: tabicl
+    embedding_source: encoder
+    tabicl_params: {}
+
+  # Legacy head field (ignored when classifier_type != "mlp")
+  head:
+    num_layers: 2
+    use_layer_norm: true
+    dropout: 0.1
