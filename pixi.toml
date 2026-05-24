@@ -214,6 +214,12 @@ args = [
 
 
 
+# =============================================================================
+# Analyze Information Score Correlation
+# =============================================================================
+[tasks.analyze-info-score-correlation]
+cmd = "PYTHONPATH=. python scripts/analyze_info_score_correlation.py"
+
 [dependencies]
 python = "3.12.*"
 pip = "*"
