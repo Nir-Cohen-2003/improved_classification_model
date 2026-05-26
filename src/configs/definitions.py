@@ -160,9 +160,9 @@ class ClassifierConfig:
     predicted ChemBERTa embeddings.
     """
 
-    classifier_type: Literal[
-        "mlp", "xgboost", "random_forest", "tabpfn", "tabicl"
-    ] = "mlp"
+    classifier_type: Literal["mlp", "xgboost", "random_forest", "tabpfn", "tabicl"] = (
+        "mlp"
+    )
 
     # MLP-specific architecture
     mlp_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
@@ -344,7 +344,7 @@ class PretrainEncoderTrainingConfig:
     fingerprint_loss_type: Literal["bce", "tanimoto", "cosine", "asl"] = "cosine"
 
     # Embedding loss parameters (used for embedding targets only)
-    embedding_loss_type: Literal["mse", "cosine"] = "mse"
+    embedding_loss_type: Literal["mse", "cosine", "mse_cosine"] = "mse"
 
     # ASL parameters (used when fingerprint_loss_type == "asl")
     asl_gamma_neg: float = 4.0
@@ -356,7 +356,7 @@ class PretrainEncoderTrainingConfig:
     # When > 0, predicted probabilities below this threshold are treated as 0
     # in BCE, Cosine, Tanimoto, and ASL losses. Only valid when
     # train_annotation == "fingerprint".
-    prediction_clip: float = 0.05
+    prediction_clip: float = 0.0
 
     # Threshold for rounding predicted fingerprint bits when computing
     # Tanimoto similarity during validation / test logging.
@@ -375,10 +375,18 @@ class PretrainEncoderTrainingConfig:
 
     def __post_init__(self):
         valid_annotations = [
-            "fingerprint", "class", "all_classes",
-            "chemberta-v1", "chemberta-v2", "chemberta-v3",
-            "cddd", "chemformer", "molformer",
-            "chemeleon", "mist-1.8B", "mist-28M",
+            "fingerprint",
+            "class",
+            "all_classes",
+            "chemberta-v1",
+            "chemberta-v2",
+            "chemberta-v3",
+            "cddd",
+            "chemformer",
+            "molformer",
+            "chemeleon",
+            "mist-1.8B",
+            "mist-28M",
         ]
         if self.train_annotation not in valid_annotations:
             raise ValueError(

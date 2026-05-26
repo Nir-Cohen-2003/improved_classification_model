@@ -6,8 +6,6 @@ from typing import List, cast
 
 import numpy as np
 import polars as pl
-import torch
-from torch_geometric.data import Data
 
 from ...configs import EncoderPretrainDataConfig, HeadPretrainDataConfig, FinetuneDataConfig
 from typing import Union
@@ -44,8 +42,8 @@ def _build_graph_arrays_chunk(
     It receives only pickle-safe inputs (numpy arrays, Python lists, scalars)
     and returns a list of tuples of numpy arrays and scalars (pickle-safe).
 
-    Graph construction into torch_geometric.data.Data is done in the parent
-    process to avoid the expensive pickle overhead of returning Data objects
+    Graph construction returns plain numpy arrays and scalars (pickle-safe)
+    to avoid the expensive pickle overhead of returning PyG Data objects
     through ProcessPoolExecutor IPC.
     
     Note: Annotations (.y) are handled externally via AnnotatedLMDBGraphDataset.
@@ -287,9 +285,14 @@ def get_graphs(
     data: pl.DataFrame | pl.LazyFrame,
     data_config: DataConfigType,
     inference: bool = False,
-) -> List[Data]:
+) -> List[dict]:
     """
     Create graphs for training or inference.
+
+    Returns a list of plain dicts with numpy arrays (not PyG Data objects).
+    This avoids the overhead of creating torch tensors just to serialize them
+    back to numpy for LMDB storage. Callers that need PyG Data objects
+    (e.g. inference) should convert via graph_dataloader._numpy_dict_to_data().
 
     For large batches, graph array construction is parallelized across
     multiple processes using chunk-based ProcessPoolExecutor dispatch.
@@ -552,48 +555,41 @@ def get_graphs(
     if not inference:
         all_mol_labels = cast(np.ndarray, all_mol_labels)
 
-    graphs: List[Data] = []
+    graphs: List[dict] = []
     for i in range(num_spectra):
         # Get slice boundaries using per-spectrum global offsets
         n_start, n_end = int(global_node_offsets[i]), int(global_node_offsets[i + 1])
         e_start, e_end = int(global_edge_offsets[i]), int(global_edge_offsets[i + 1])
-        
+
         # Slice arrays for this spectrum
-        x = torch.from_numpy(all_nodes[n_start:n_end])
-        edge_index = torch.from_numpy(all_edge_index[:, e_start:e_end] - n_start)
-        
-        if edge_index.numel() > 0 and edge_index.max().item() >= x.shape[0]:
+        x = all_nodes[n_start:n_end]
+        edge_index_local = (all_edge_index[:, e_start:e_end] - n_start).copy()
+        num_nodes = x.shape[0]
+
+        if edge_index_local.size > 0 and edge_index_local.max() >= num_nodes:
             raise ValueError(
-                f"Graph {i} (spectrum_id={all_spectrum_ids[i]}): edge_index max={edge_index.max().item()} "
-                f"but num_nodes={x.shape[0]}. This indicates an offset mismatch in graph construction."
+                f"Graph {i} (spectrum_id={all_spectrum_ids[i]}): edge_index max={edge_index_local.max()} "
+                f"but num_nodes={num_nodes}. This indicates an offset mismatch in graph construction."
             )
 
         if all_edge_attr is not None:
-            edge_attr = torch.from_numpy(all_edge_attr[e_start:e_end])
+            edge_attr = all_edge_attr[e_start:e_end]
         else:
-            edge_attr = torch.empty((edge_index.shape[1], 0), dtype=torch.float32)
-        
-        if inference:
-            g = Data(
-                x=x,
-                edge_index=edge_index,
-                edge_attr=edge_attr,
-                energy=torch.tensor(all_energies[i], dtype=x.dtype),
-                mass=torch.tensor(all_masses[i], dtype=x.dtype),
-                spectrum_id=torch.tensor(all_spectrum_ids[i], dtype=torch.int64),
-            )
-        else:
-            # Note: .y (annotations) are injected by AnnotatedLMDBGraphDataset at load time
-            g = Data(
-                x=x,
-                edge_index=edge_index,
-                edge_attr=edge_attr,
-                energy=torch.tensor(all_energies[i], dtype=x.dtype),
-                spectrum_id=torch.tensor(all_spectrum_ids[i], dtype=torch.int64),
-                mol_label=torch.tensor(all_mol_labels[i], dtype=torch.int64),
-                mass=torch.tensor(all_masses[i], dtype=x.dtype),
-            )
-            # .possible_targets are also injected by AnnotatedLMDBGraphDataset if needed
+            edge_attr = None
+
+        # Build numpy dict in the same format as LMDBGraphDataset expects.
+        # This avoids creating PyG Data objects just to tear them down for serialization.
+        g = {
+            "x": x,
+            "ei": edge_index_local,
+            "ea": edge_attr,
+            "e": float(all_energies[i]),
+            "sid": int(all_spectrum_ids[i]),
+            "m": float(all_masses[i]),
+        }
+        if not inference:
+            g["ml"] = int(all_mol_labels[i])
+
         graphs.append(g)
 
     end_graph_gen = time()

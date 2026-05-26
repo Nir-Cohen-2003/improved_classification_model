@@ -50,6 +50,19 @@ class EmbeddingCosineLoss(nn.Module):
         return (1.0 - cos_sim).mean()
 
 
+class EmbeddingMSECosineLoss(nn.Module):
+    """Combined MSE + Cosine loss for continuous embedding targets (no sigmoid)."""
+
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, pred: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        mse = F.mse_loss(pred, targets.float(), reduction="mean")
+        cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
+        cosine = (1.0 - cos_sim).mean()
+        return mse + cosine
+
+
 class TanimotoLoss(nn.Module):
     def __init__(self, prediction_clip: float = 0.0):
         super().__init__()
@@ -238,8 +251,9 @@ class NTXentLoss(nn.Module):
 class Stage1LitModule(L.LightningModule):
     ssl_criterion: Optional[Union[BarlowTwinsLoss, NTXentLoss]]
     fp_criterion: Union[
-        TanimotoLoss, CosineLoss, EmbeddingCosineLoss, nn.BCEWithLogitsLoss,
-        ClippedBCEWithLogitsLoss, nn.MSELoss, AsymmetricLoss
+        TanimotoLoss, CosineLoss, EmbeddingCosineLoss, EmbeddingMSECosineLoss,
+        nn.BCEWithLogitsLoss, ClippedBCEWithLogitsLoss, nn.MSELoss,
+        AsymmetricLoss
     ]
     augmenter: Optional[SpectralAugmenter]
 
@@ -325,10 +339,15 @@ class Stage1LitModule(L.LightningModule):
                 print(
                     f"[Stage1LitModule] Using MSELoss for target '{training_config.train_annotation}'"
                 )
+            elif embedding_loss_type == "mse_cosine":
+                self.fp_criterion = EmbeddingMSECosineLoss()
+                print(
+                    f"[Stage1LitModule] Using EmbeddingMSECosineLoss for target '{training_config.train_annotation}'"
+                )
             else:
                 raise ValueError(
                     f"Invalid embedding_loss_type '{embedding_loss_type}' for embedding target. "
-                    f"Must be one of: 'mse', 'cosine'."
+                    f"Must be one of: 'mse', 'cosine', 'mse_cosine'."
                 )
         else:
             # Fingerprint / class targets: existing loss selection

@@ -14,7 +14,7 @@ training_config:
 
   # Which annotation to train on (must be in annotations_to_generate)
   train_annotation: chemeleon
-  embedding_loss_type: cosine # Options: mse, cosine
+  embedding_loss_type: mse # Options: mse, cosine
 
   # Fingerprint loss parameters
   fingerprint_loss_type: cosine # Options: bce, tanimoto, cosine, asl

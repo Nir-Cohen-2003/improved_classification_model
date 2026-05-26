@@ -60,8 +60,38 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
     return raw
 
 
-def _serialize_graph_to_bytes(graph: Data) -> bytes:
-    return pickle.dumps(_graph_to_numpy_dict(graph))
+def _numpy_dict_to_data(raw: dict) -> Data:
+    """Convert a numpy dict (as stored in LMDB) back to a PyG Data object."""
+    x = torch.from_numpy(raw["x"])
+    edge_index = EdgeIndex(torch.from_numpy(raw["ei"]))
+    edge_attr_np = raw.get("ea")
+    if edge_attr_np is not None:
+        edge_attr = torch.from_numpy(edge_attr_np)
+    else:
+        edge_attr = torch.empty((edge_index.shape[1], 0), dtype=torch.float32)
+
+    g = Data(
+        x=x,
+        edge_index=edge_index,
+        edge_attr=edge_attr,
+        energy=torch.tensor(raw["e"], dtype=x.dtype),
+        mass=torch.tensor(raw["m"], dtype=x.dtype),
+        spectrum_id=torch.tensor(raw["sid"], dtype=torch.int64),
+    )
+
+    if "y" in raw:
+        g.y = torch.from_numpy(raw["y"])
+    if "ml" in raw:
+        g.mol_label = torch.tensor(raw["ml"], dtype=torch.int64)
+    if "pt" in raw:
+        g.possible_targets = torch.from_numpy(raw["pt"])
+
+    return g
+
+
+def _numpy_dicts_to_data_list(dicts: list[dict]) -> list[Data]:
+    """Convert a list of numpy dicts to a list of PyG Data objects."""
+    return [_numpy_dict_to_data(d) for d in dicts]
 
 
 class LMDBGraphDataset(Dataset):
@@ -126,30 +156,9 @@ class LMDBGraphDataset(Dataset):
                     f"Index {idx} out of range for LMDB dataset of length {self.length}"
                 )
             raw = pickle.loads(graph_bytes)
-            x = torch.from_numpy(raw["x"])
-            edge_index = EdgeIndex(torch.from_numpy(raw["ei"]))
-            edge_attr_np = raw.get("ea")
-            if edge_attr_np is not None:
-                edge_attr = torch.from_numpy(edge_attr_np)
-            else:
-                edge_attr = torch.empty((edge_index.shape[1], 0), dtype=torch.float32)
-
-            g = Data(
-                x=x,
-                edge_index=edge_index,
-                edge_attr=edge_attr,
-                energy=torch.tensor(raw["e"], dtype=x.dtype),
-                mass=torch.tensor(raw["m"], dtype=x.dtype),
-                spectrum_id=torch.tensor(raw["sid"], dtype=torch.int64),
-            )
-
-            if "y" in raw:
-                g.y = torch.from_numpy(raw["y"])
-            if "ml" in raw:
-                g.mol_label = torch.tensor(raw["ml"], dtype=torch.int64)
-            if "pt" in raw:
-                g.possible_targets = torch.from_numpy(raw["pt"])
-            elif self.pt_array is not None:
+            g = _numpy_dict_to_data(raw)
+            # possible_targets may come from an external mmap'd array rather than LMDB
+            if "pt" not in raw and self.pt_array is not None:
                 g.possible_targets = torch.from_numpy(self.pt_array[idx])
 
             return g
@@ -189,14 +198,20 @@ class LMDBGraphDataset(Dataset):
         """
         num_graphs = len(graphs)
 
+        # Graphs are expected to be plain dicts with numpy arrays (as returned by
+        # get_graphs()). If Data objects are passed, convert them first.
+        numpy_dicts = [
+            g if isinstance(g, dict) else _graph_to_numpy_dict(g) for g in graphs
+        ]
+
         # Parallel pickle serialization for large batches
         SERIALIZE_PARALLEL_THRESHOLD = 500
         if num_graphs > SERIALIZE_PARALLEL_THRESHOLD:
             max_workers = min(os.cpu_count() or 4, 8)
             with ProcessPoolExecutor(max_workers=max_workers) as executor:
-                serialized = list(executor.map(_serialize_graph_to_bytes, graphs))
+                serialized = list(executor.map(pickle.dumps, numpy_dicts))
         else:
-            serialized = [_serialize_graph_to_bytes(g) for g in graphs]
+            serialized = [pickle.dumps(d) for d in numpy_dicts]
 
         # Sequential LMDB write (single write transaction — fast byte copies)
         env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, lock=True)
@@ -331,18 +346,23 @@ class AnnotatedLMDBGraphDataset(Dataset):
 
 
 if __name__ == "__main__":
-    # Example usage
-
-    # Create some dummy PyG graphs
+    # Example usage: build numpy dicts directly (as get_graphs() now does)
+    import numpy as np
     import torch
     from torch_geometric.loader import DataLoader
 
     graphs = []
     for i in range(10):
-        x = torch.randn((5, 3))  # 5 nodes, 3 features
-        edge_index = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.long)
-        edge_attr = torch.randn((4, 2))  # 4 edges, 2 features
-        graphs.append(Data(x=x, edge_index=edge_index, edge_attr=edge_attr, id_val=i))
+        graphs.append(
+            {
+                "x": np.random.randn(5, 3).astype(np.float32),
+                "ei": np.array([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=np.int64),
+                "ea": np.random.randn(4, 2).astype(np.float32),
+                "e": 25.0,
+                "sid": i,
+                "m": 100.0 + i,
+            }
+        )
 
     lmdb_path = "example_graphs.lmdb"
 

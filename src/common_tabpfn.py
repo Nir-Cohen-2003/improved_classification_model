@@ -281,57 +281,35 @@ def _resolve_targets_dir(
         except Exception:
             pass
 
-    # Standard nested layout: look for targets_* subdirectories
+    # New nested layout: graphs_<hash>/<split>/<target>/train.parquet
+    # Search recursively for target directories containing train.parquet
     candidates = [
         p
-        for p in graphs_dir.iterdir()
-        if p.is_dir()
-        and p.name.startswith("targets_")
-        and (p / "train.parquet").exists()
+        for p in graphs_dir.rglob("train.parquet")
+        if p.parent != graphs_dir  # exclude flat layout
     ]
 
     matches = []
     for cand in candidates:
+        target_dir = cand.parent
         try:
-            schema = pl.scan_parquet(str(cand / "train.parquet")).collect_schema()
+            schema = pl.scan_parquet(str(cand)).collect_schema()
             if expected_ann_col in schema:
-                matches.append(cand)
+                matches.append(target_dir)
         except Exception:
             continue
 
     if len(matches) == 0:
         raise FileNotFoundError(
-            f"No targets_* directory under {graphs_dir} contains train.parquet "
+            f"No target directory under {graphs_dir} contains train.parquet "
             f"with expected annotation column '{expected_ann_col}'. "
-            f"Candidate directories: {[c.name for c in candidates] or 'none'}. "
             f"Please ensure data was prepared with annotation '{expected_ann_col}'."
         )
 
     if len(matches) == 1:
         return matches[0]
 
-    # Disambiguation strategy 1: metadata match via targets_meta.json
-    meta_matches = []
-    for cand in matches:
-        meta_path = cand / "targets_meta.json"
-        if meta_path.exists():
-            try:
-                with open(meta_path, "r") as fh:
-                    meta = json.load(fh)
-                if meta.get("train_annotation") == target_annotation:
-                    meta_matches.append(cand)
-            except Exception:
-                continue
-
-    if len(meta_matches) == 1:
-        logger.info(
-            f"Selected targets directory via metadata match: {meta_matches[0].name}"
-        )
-        return meta_matches[0]
-    elif len(meta_matches) > 1:
-        matches = meta_matches
-
-    # Disambiguation strategy 2: annotation completeness score
+    # Disambiguation strategy 1: annotation completeness score
     expected_ann_cols = {
         f"mol_annotation_{ann}"
         for ann in data_config.get("annotations_to_generate", [])
@@ -356,12 +334,54 @@ def _resolve_targets_dir(
             return best[0]
         matches = best
 
-    # Disambiguation strategy 3: recency fallback
+    # Disambiguation strategy 2: recency fallback
     most_recent = max(matches, key=lambda p: p.stat().st_mtime)
     logger.warning(
-        f"Multiple targets_* directories contain annotation '{expected_ann_col}'. "
+        f"Multiple target directories contain annotation '{expected_ann_col}'. "
         f"Choosing the most recent: {most_recent.name}. "
         f"To override, pass --targets-dir {most_recent}."
+    )
+    return most_recent
+
+
+def _resolve_split_dir(graphs_dir: Path, data_config: Dict[str, Any]) -> Path:
+    """Resolve the split directory inside the graphs directory.
+
+    The split directory contains train.lmdb, val.lmdb, test.lmdb.
+    It is a direct subdirectory of graphs_dir.
+    """
+    if not graphs_dir.exists():
+        raise FileNotFoundError(f"graphs_dir not found: {graphs_dir}")
+
+    # Search for directories inside graphs_dir that contain train.lmdb
+    candidates = [
+        p
+        for p in graphs_dir.iterdir()
+        if p.is_dir() and (p / "train.lmdb").exists()
+    ]
+
+    if not candidates:
+        raise FileNotFoundError(
+            f"No split directory found under {graphs_dir}. "
+            f"Expected a subdirectory containing train.lmdb. "
+            f"Please run the data preparation pipeline first."
+        )
+
+    if len(candidates) == 1:
+        logger.info(f"Resolved split directory: {candidates[0]}")
+        return candidates[0]
+
+    # Disambiguate by splitting method if possible
+    splitting_method = data_config.get("splitting_method", "multilabel_stratified")
+    matching = [c for c in candidates if c.name.startswith(splitting_method)]
+    if len(matching) == 1:
+        logger.info(f"Resolved split directory via method match: {matching[0]}")
+        return matching[0]
+
+    most_recent = max(candidates, key=lambda p: p.stat().st_mtime)
+    logger.warning(
+        f"Multiple split directories found under {graphs_dir}. "
+        f"Choosing the most recent: {most_recent.name}."
     )
     return most_recent
 
@@ -399,7 +419,7 @@ def _resolve_graphs_dir(lmdb_dir: Path) -> Path:
 
 def extract_embeddings(
     extract_fn: Callable,
-    lmdb_graph_dir: Path,
+    split_dir: Path,
     annotation_dir: Path,
     split: str,
     target_names: List[str],
@@ -407,12 +427,12 @@ def extract_embeddings(
     device: str,
     annotation_type: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    lmdb_path = lmdb_graph_dir / f"{split}.lmdb"
+    lmdb_path = split_dir / f"{split}.lmdb"
     parquet_path = annotation_dir / f"{split}.parquet"
 
     if not lmdb_path.exists():
         raise FileNotFoundError(
-            f"LMDB split not found: {lmdb_path}. Expected {split}.lmdb in {lmdb_graph_dir}."
+            f"LMDB split not found: {lmdb_path}. Expected {split}.lmdb in {split_dir}."
         )
     if not parquet_path.exists():
         raise FileNotFoundError(
@@ -1806,13 +1826,17 @@ def fit_tab_classifiers(
 
     logger.info(f"Target classes ({len(target_names)}): {target_names}")
 
+    # Resolve split directory (contains LMDBs)
+    split_dir = _resolve_split_dir(lmdb_graph_dir, ckpt_configs["data_config"])
+    logger.info(f"Using split directory: {split_dir}")
+
     logger.info("Extracting embeddings...")
     embeddings = {}
     for split in ("train", "val", "test"):
         logger.info(f"  Processing {split}...")
         X, y, pt, ids = extract_embeddings(
             extract_fn,
-            lmdb_graph_dir,
+            split_dir,
             annotation_dir,
             split,
             target_names,

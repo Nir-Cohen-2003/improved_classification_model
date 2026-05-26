@@ -17,6 +17,7 @@ from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingC
 from ..configs.definitions import ClassifierConfig, GNNArchitectureConfig, MLPHeadConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.graph_building.graph_builder import get_graphs
+from ..data.graph_dataloader import _numpy_dicts_to_data_list
 from ..data.mol_annotation import FLAT_CLASSES
 from ..model.simple_gnn import SimpleGNNClassifier
 from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
@@ -417,10 +418,11 @@ def run_inference(
     chromatogram_all, chromatogram_filtered, chromatogram = _prepare_chromatogram(
         chromatogram_path, bounds
     )
-    graphs = get_graphs(chromatogram, data_cfg, inference=True)
+    graph_dicts = get_graphs(chromatogram, data_cfg, inference=True)
+    graphs = _numpy_dicts_to_data_list(graph_dicts)
 
     all_results = []
-    
+
     for ckpt_dir in checkpoint_dirs:
         print(f"\n--- Inferring global model from: {ckpt_dir} ---")
         _, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
@@ -561,7 +563,8 @@ if __name__ == "__main__":
         chromatogram_all, chromatogram_filtered, chromatogram = _prepare_chromatogram(
             args.input, bounds
         )
-        graphs = get_graphs(chromatogram, data_cfg, inference=True)
+        graph_dicts = get_graphs(chromatogram, data_cfg, inference=True)
+        graphs = _numpy_dicts_to_data_list(graph_dicts)
 
         class_results_list = []
         heuristic_list = []

@@ -14,6 +14,7 @@ cuda = "12.8"
 test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet",  }
 check = { cmd = "pyrefly check ./src",  }
 test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py",  }
+test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py",  }
 # file = "python "
 data = { cmd = "python -m src.data.main",  }
 train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json",  }
@@ -218,7 +219,31 @@ args = [
 # Analyze Information Score Correlation
 # =============================================================================
 [tasks.analyze-info-score-correlation]
-cmd = "PYTHONPATH=. python scripts/analyze_info_score_correlation.py"
+cmd = "PYTHONPATH=. python scripts/analyze_info_score_correlation.py --checkpoint-dir {{ checkpoint_dir }} --data-config {{ data_config }} --library-path {{ library_path }} --out-dir {{ out_dir }} --batch-size {{ batch_size }}"
+args = [
+  { "arg" = "checkpoint_dir", "default" = "logs/gnn_pretrain/version_0" },
+  { "arg" = "data_config",    "default" = "configs/pretrain_encoder/data.yaml" },
+  { "arg" = "library_path",   "default" = "data/processed_data/combined_library.parquet" },
+  { "arg" = "out_dir",        "default" = "analysis_results" },
+  { "arg" = "batch_size",     "default" = "32" },
+]
+
+
+# =============================================================================
+# Plot Information Score Correlations
+# =============================================================================
+[tasks.plot-info-score-correlations]
+cmd = "PYTHONPATH=. python scripts/plot_info_score_correlations.py --results-parquet {{ results_parquet }} --out-dir {{ out_dir }} --corr-type {{ corr_type }} --plot-kind {{ plot_kind }} --min-spectra {{ min_spectra }} --loss-bin-size {{ loss_bin_size }} --loss-xlim {{ loss_xlim }} --targets-parquet {{ targets_parquet }}"
+args = [
+  { "arg" = "results_parquet", "default" = "analysis_results/info_score_prediction_errors.parquet" },
+  { "arg" = "out_dir",         "default" = "analysis_results/plots" },
+  { "arg" = "corr_type",       "default" = "pearson" },
+  { "arg" = "plot_kind",       "default" = "histogram" },
+  { "arg" = "min_spectra",     "default" = "4" },
+  { "arg" = "loss_bin_size",   "default" = "0.001" },
+  { "arg" = "loss_xlim",       "default" = "-0.1 0.1" },
+  { "arg" = "targets_parquet", "default" = "analysis_results/molecule_targets.parquet" },
+]
 
 [dependencies]
 python = "3.12.*"
@@ -241,7 +266,7 @@ python-lmdb = "*"
 pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
 pytorch_geometric = ">=2.6.1"
-
+chemprop = ">=2.2.0,<3"
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"
 numba= "*"
@@ -249,8 +274,9 @@ pyyaml = ">=6.0"
 altair = ">=6.0.0,<7"
 marimo = ">=0.23.1,<0.24"
 matplotlib = "*"
-
+seaborn = "*"
 hrms_utils = "==0.9.0"
+umap-learn = "*"
 mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}
 tabpfn = ">=8.0.0,<9"
@@ -259,3 +285,4 @@ cddd-onnx = ">=0.1.0"
 onnxruntime-gpu = ">=1.24.3, <2"
 gmpy2 = "*"
 tabicl = {extras = ["finetune"]}
+smirk   = "*"
