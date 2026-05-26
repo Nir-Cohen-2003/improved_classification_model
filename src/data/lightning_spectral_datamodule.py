@@ -245,16 +245,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             lmdb_path = self.lmdb_paths[split]
             meta_path = self.lmdb_dir / f"{split}_meta.json"
 
-            # Skip val if it doesn't exist (allowed)
-            if split == "val" and not parquet_path.exists():
-                validation_result["valid"][f"{split}_parquet"] = (
-                    True  # Mark as valid since it's optional
-                )
-                validation_result["valid"][f"{split}_lmdb"] = True
-                validation_result["valid"][f"{split}_meta"] = True
-                validation_result["row_counts"][split] = 0
-                continue
-
             # Validate parquet
             if parquet_path.exists():
                 try:
@@ -444,17 +434,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             lmdb_valid = validation["valid"].get(f"{split}_lmdb", False)
             meta_valid = validation["valid"].get(f"{split}_meta", False)
 
-            # For val, it's optional - only regenerate if it exists and is invalid
-            if split == "val":
-                val_parquet_path = self.lmdb_dir / "val.parquet"
-                if val_parquet_path.exists() and not (
-                    parquet_valid and lmdb_valid and meta_valid
-                ):
-                    splits_to_regenerate.append(split)
-            else:
-                # train and test are required
-                if not (parquet_valid and lmdb_valid and meta_valid):
-                    splits_to_regenerate.append(split)
+            # train, val, and test are all required
+            if not (parquet_valid and lmdb_valid and meta_valid):
+                splits_to_regenerate.append(split)
 
         if not splits_to_regenerate:
             print(
@@ -1626,6 +1608,18 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(f"[SpectralLightningDataModule] teardown: START (stage={stage})")
         self._close_datasets()
         print(f"[SpectralLightningDataModule] teardown: END")
+
+    @property
+    def train_dataset(self):
+        return self.datasets.get("train")
+
+    @property
+    def val_dataset(self):
+        return self.datasets.get("val")
+
+    @property
+    def test_dataset(self):
+        return self.datasets.get("test")
 
     def train_dataloader(self, batch_size=None):
         t0 = perf_counter()
