@@ -614,14 +614,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             and featurizer_meta_path.exists()
         )
         splits_exist = train_base_path.exists() and test_base_path.exists()
-        split_lmdbs_exist = (
-            self.lmdb_paths["train"].exists()
-            and self.lmdb_paths["test"].exists()
-        )
 
-        if base_graphs_exist and splits_exist and split_lmdbs_exist:
+        if base_graphs_exist and splits_exist:
             print(
-                "[SpectralLightningDataModule] _prepare_base_graphs: Base graphs, splits, and split LMDBs already exist. Loading base dataset..."
+                "[SpectralLightningDataModule] _prepare_base_graphs: Base graphs and splits already exist. Loading base dataset..."
             )
             return pl.read_parquet(base_parquet_path)
 
@@ -1328,13 +1324,29 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Check if we can skip LMDB writing
         lmdb_exists = self.lmdb_paths[split_name].exists()
+        total = 0
+        valid_sids = []
         if lmdb_exists and not self.force_rebuild:
-            print(
-                f"[SpectralLightningDataModule] _split_graphs_to_lmdb: LMDB {path_str} already exists. Skipping rebuild."
-            )
-            total = num_rows
-            valid_sids = split_df["spectrum_id"].to_list()
-        else:
+            # Verify the existing LMDB has the expected number of entries.
+            # It may have been built from a different split_df (e.g. base split
+            # before annotation dropping, or a different target annotation).
+            existing_dataset = LMDBGraphDataset(path_str, readonly=True)
+            existing_count = len(existing_dataset)
+            if existing_count == num_rows:
+                print(
+                    f"[SpectralLightningDataModule] _split_graphs_to_lmdb: LMDB {path_str} already exists "
+                    f"with {existing_count} entries (matches expected {num_rows}). Skipping rebuild."
+                )
+                total = num_rows
+                valid_sids = split_df["spectrum_id"].to_list()
+            else:
+                print(
+                    f"[SpectralLightningDataModule] _split_graphs_to_lmdb: LMDB {path_str} exists but has "
+                    f"{existing_count} entries, expected {num_rows}. Rebuilding."
+                )
+                lmdb_exists = False  # force rebuild path below
+
+        if not lmdb_exists or self.force_rebuild:
             # If force_rebuild is True and the directory exists, LMDBGraphDataset.from_graphs
             # will actually fail if we don't delete the old lmdb first, because of LMDB restrictions
             if lmdb_exists:
