@@ -8,8 +8,6 @@ to the classes the finetuned model was trained on.
 import argparse
 import json
 import logging
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -57,7 +55,7 @@ def main():
         "--tabpfn-results-dir",
         type=Path,
         required=True,
-        help="Directory containing predictions.parquet from a prior tabpfn_classify.py run",
+        help="Directory containing predictions.parquet from a prior TabPFN/TabICL training run",
     )
     parser.add_argument(
         "--data-config",
@@ -157,43 +155,17 @@ def main():
     logger.info("Checkpoint compatibility verified (bounds taken from finetuned checkpoint).")
 
     # ------------------------------------------------------------------
-    # 2. Generate TabICL predictions first (before loading finetuned model)
-    #    so the subprocess gets the full GPU and exits before we load
-    #    the second model, avoiding OOM.
+    # 2. Verify pre-computed TabICL predictions exist
     # ------------------------------------------------------------------
     tabpfn_parquet_path = args.tabpfn_results_dir / "predictions.parquet"
     if not tabpfn_parquet_path.exists():
-        logger.warning(
+        raise FileNotFoundError(
             f"TabICL predictions not found: {tabpfn_parquet_path}. "
-            f"Generating them now via tabpfn_classify.py..."
+            f"Please run the main training pipeline with a TabPFN/TabICL classifier config first "
+            f"(e.g., model_tabpfn.yaml or model_tabicl.yaml) to generate predictions, "
+            f"then point --tabpfn-results-dir to the resulting log directory."
         )
-        project_root = Path(__file__).resolve().parent.parent
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(project_root)
-        cmd = [
-            sys.executable,
-            str(project_root / "scripts" / "tabpfn_classify.py"),
-            "--checkpoint-path",
-            str(args.tabpfn_checkpoint),
-            "--data-config",
-            str(args.data_config),
-            "--output-dir",
-            str(args.tabpfn_results_dir),
-            "--negatives-per-instance",
-            str(args.negatives_per_instance),
-            "--backend",
-            args.backend,
-            "--force",
-        ]
-        logger.info(f"Running: {' '.join(cmd)}")
-        subprocess.run(cmd, check=True, env=env)
-        if not tabpfn_parquet_path.exists():
-            raise FileNotFoundError(
-                f"TabICL predictions still missing after running tabpfn_classify.py: "
-                f"{tabpfn_parquet_path}"
-            )
-    else:
-        logger.info(f"Using existing TabICL predictions: {tabpfn_parquet_path}")
+    logger.info(f"Using existing TabICL predictions: {tabpfn_parquet_path}")
 
     # ------------------------------------------------------------------
     # 3. Load finetuned model
@@ -207,7 +179,7 @@ def main():
     )
 
     # ------------------------------------------------------------------
-    # 4. Resolve LMDB directories (same logic as tabpfn_classify.py)
+    # 4. Resolve LMDB directories
     # ------------------------------------------------------------------
     with open(args.data_config, "r") as fh:
         raw_config = yaml.safe_load(fh)

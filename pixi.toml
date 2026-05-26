@@ -122,20 +122,6 @@ cmd = "python -m src.inference.main --output inference_results"
 
 
 # =============================================================================
-# TabPFN / TabICL Classification with Frozen Encoder (always ensemble)
-# =============================================================================
-[tasks.tabpfn-classify]
-cmd = "PYTHONPATH=. python scripts/tabpfn_classify.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_9" },
-  { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
-  { "arg" = "output_dir",     "default" = "tabpfn_results" },
-  { "arg" = "negatives_per_instance", "default" = "50000" },
-  { "arg" = "backend",        "default" = "tabicl" },
-]
-
-
-# =============================================================================
 # Ensemble: Finetuned GNN + Pre-computed TabICL/TabPFN Predictions
 # =============================================================================
 [tasks.tabpfn-finetuned-ensemble]

@@ -1,10 +1,9 @@
 #!/usr/bin/env python
-"""Run TabPFN/TabICL classification across three hard-negative modes.
+"""Run TabPFN/TabICL classification across hard-negative modes.
 
 Modes:
-  1. **baseline** — Standard negative ensemble (no hard negative mining).
-  2. **predicted** — Hard negatives selected using predicted embeddings / fingerprints.
-  3. **ground_truth** — Hard negatives selected using ground-truth annotation vectors.
+  1. **predicted** — Hard negatives selected using predicted embeddings / fingerprints.
+  2. **ground_truth** — Hard negatives selected using ground-truth annotation vectors.
 
 Each mode is executed in a separate subprocess to avoid GPU memory contention.
 """
@@ -188,11 +187,6 @@ def main():
         "--force", action="store_true", help="Overwrite output directories"
     )
     parser.add_argument(
-        "--skip-baseline",
-        action="store_true",
-        help="Skip the baseline run (mode 1)",
-    )
-    parser.add_argument(
         "--skip-predicted",
         action="store_true",
         help="Skip the predicted hard-negative run (mode 2)",
@@ -216,13 +210,6 @@ def main():
     env["PYTHONPATH"] = str(project_root)
 
     runs = []
-    if not args.skip_baseline:
-        runs.append((
-            "baseline",
-            project_root / "scripts" / "tabpfn_classify.py",
-            args.output_dir / "baseline",
-            [],
-        ))
     if not args.skip_predicted:
         runs.append((
             "hard_neg_predicted",
