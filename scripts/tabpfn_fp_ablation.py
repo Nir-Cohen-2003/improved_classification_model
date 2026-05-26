@@ -32,6 +32,7 @@ from src.common_tabpfn import (
     load_model,
     save_predictions,
     _resolve_graphs_dir,
+    _resolve_split_dir,
     _resolve_targets_dir,
 )
 from src.data.mol_annotation import FLAT_CLASSES, annotation_column_name
@@ -76,29 +77,29 @@ def _resolve_fingerprint_targets_dir(
         except Exception:
             pass
 
-    # Standard nested layout
+    # New nested layout: graphs_<hash>/<split>/<target>/train.parquet
+    # Search recursively for target directories containing train.parquet
     candidates = [
         p
-        for p in graphs_dir.iterdir()
-        if p.is_dir()
-        and p.name.startswith("targets_")
-        and (p / "train.parquet").exists()
+        for p in graphs_dir.rglob("train.parquet")
+        if p.parent != graphs_dir  # exclude flat layout
     ]
 
     matches = []
     for cand in candidates:
+        target_dir = cand.parent
         try:
-            schema = pl.scan_parquet(str(cand / "train.parquet")).collect_schema()
+            schema = pl.scan_parquet(str(cand)).collect_schema()
             if expected_ann_col in schema:
-                matches.append(cand)
+                matches.append(target_dir)
         except Exception:
             continue
 
     if len(matches) == 0:
         raise FileNotFoundError(
-            f"No targets_* directory under {graphs_dir} contains train.parquet "
+            f"No target directory under {graphs_dir} contains train.parquet "
             f"with fingerprint annotation column '{expected_ann_col}'. "
-            f"Candidate directories: {[c.name for c in candidates] or 'none'}. "
+            f"Candidate directories: {[c.parent.name for c in candidates] or 'none'}. "
             f"Please ensure data was prepared with fingerprint annotation."
         )
 
@@ -678,6 +679,7 @@ def main():
         )
 
     lmdb_graph_dir = _resolve_graphs_dir(lmdb_dir)
+    split_dir = _resolve_split_dir(lmdb_graph_dir, data_config_dict)
 
     # ------------------------------------------------------------------
     # Determine annotations
@@ -711,6 +713,7 @@ def main():
         targets_dir_override=args.targets_dir,
     )
     logger.info(f"Using LMDB graphs: {lmdb_graph_dir}")
+    logger.info(f"Using split dir: {split_dir}")
     logger.info(f"Using class annotations: {annotation_dir}")
 
     fingerprint_dir = _resolve_fingerprint_targets_dir(
@@ -795,7 +798,7 @@ def main():
         logger.info(f"  Processing {split}...")
         X, y, pt, ids = extract_embeddings(
             extract_fn,
-            lmdb_graph_dir,
+            split_dir,
             annotation_dir,
             split,
             target_names,

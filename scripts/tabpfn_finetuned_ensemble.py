@@ -24,6 +24,7 @@ from src.common_tabpfn import (
     _compute_split_metrics,
     _get_safe_cname,
     _resolve_graphs_dir,
+    _resolve_split_dir,
     _resolve_targets_dir,
     compute_aggregate_metrics,
     extract_embeddings,
@@ -232,6 +233,7 @@ def main():
         )
 
     lmdb_graph_dir = _resolve_graphs_dir(lmdb_dir)
+    split_dir = _resolve_split_dir(lmdb_graph_dir, data_config_dict)
 
     # Determine annotation type (always all_classes for class-level evaluation)
     target_annotation = "all_classes"
@@ -245,6 +247,7 @@ def main():
         targets_dir_override=None,
     )
     logger.info(f"Using LMDB graphs: {lmdb_graph_dir}")
+    logger.info(f"Using split dir: {split_dir}")
     logger.info(f"Using annotations: {annotation_dir}")
 
     # ------------------------------------------------------------------
@@ -257,7 +260,7 @@ def main():
         logger.info(f"  Processing {split}...")
         X, y, pt, ids = extract_embeddings(
             extract_fn,
-            lmdb_graph_dir,
+            split_dir,
             annotation_dir,
             split,
             target_names,

@@ -19,6 +19,7 @@ from src.common_tabpfn import (
     load_model,
     save_predictions,
     _resolve_graphs_dir,
+    _resolve_split_dir,
     _resolve_targets_dir,
 )
 from src.data.mol_annotation import FLAT_CLASSES, annotation_column_name
@@ -216,6 +217,7 @@ def main():
         )
 
     lmdb_graph_dir = _resolve_graphs_dir(lmdb_dir)
+    split_dir = _resolve_split_dir(lmdb_graph_dir, data_config_dict)
 
     # ------------------------------------------------------------------
     # Determine annotations
@@ -251,6 +253,7 @@ def main():
         targets_dir_override=args.targets_dir,
     )
     logger.info(f"Using LMDB graphs: {lmdb_graph_dir}")
+    logger.info(f"Using split dir: {split_dir}")
     logger.info(f"Using annotations: {annotation_dir}")
 
     # ------------------------------------------------------------------
@@ -323,7 +326,7 @@ def main():
         logger.info(f"  Processing {split}...")
         X, y, pt, ids = extract_embeddings(
             extract_fn,
-            lmdb_graph_dir,
+            split_dir,
             annotation_dir,
             split,
             target_names,
