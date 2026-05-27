@@ -2,11 +2,11 @@
 
 1. Load a pretrained encoder (default: logs/gnn_pretrain/version_17).
 2. Predict target embeddings for all spectra in a dataset split.
-3. Average predictions across different spectra of the same molecule.
+3. Aggregate predictions across different spectra of the same molecule using multiple strategies.
 4. For each molecule, query PubChem for isomers within a ppm mass tolerance.
 5. Compute target-encoder embeddings for PubChem isomers (e.g. Chemelon).
 6. Add the real target embedding to the candidate pool.
-7. Score candidates by MSE distance and cosine similarity.
+7. Score candidates by MSE distance and cosine similarity for each aggregation strategy.
 8. Deduplicate tied scores (preserving the target if tied).
 9. Report top-k recall, average rank, average relative rank, and average retrieval set size.
 
@@ -21,11 +21,20 @@ import argparse
 import json
 import logging
 import math
+import queue
 import sys
 import tempfile
+import threading
 from dataclasses import fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from src.embedding_cache import (
+    get_cache_dir,
+    get_embedding_column_name,
+    load_embeddings_from_cache,
+    writer_worker,
+)
 
 import numpy as np
 import polars as pl
@@ -44,6 +53,8 @@ from src.data.mol_annotation import (
 from src.data.run_dir_manager import select_or_create_run_dir
 
 logger = logging.getLogger(__name__)
+
+AGGREGATION_STRATEGIES = ["mean", "median", "density", "robust", "cluster"]
 
 
 def _filter_kwargs(cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -167,6 +178,134 @@ def run_inference(
     return pred_arr, ids_arr
 
 
+def _geometric_median(
+    embeddings: np.ndarray, eps: float = 1e-5, max_iter: int = 100
+) -> np.ndarray:
+    """Compute geometric median via Weiszfeld's algorithm.
+
+    Args:
+        embeddings: Array of shape (n, d).
+        eps: Small constant to avoid division by zero.
+        max_iter: Maximum number of iterations.
+
+    Returns:
+        Array of shape (d,) representing the geometric median.
+    """
+    if embeddings.shape[0] == 0:
+        raise ValueError(
+            f"Cannot compute geometric median on empty array with shape {embeddings.shape}."
+        )
+    median = np.median(embeddings, axis=0)
+    for _ in range(max_iter):
+        distances = np.linalg.norm(embeddings - median, axis=1)
+        weights = 1.0 / (distances + eps)
+        new_median = np.sum(embeddings * weights[:, np.newaxis], axis=0) / np.sum(
+            weights
+        )
+        if np.linalg.norm(new_median - median) < eps:
+            break
+        median = new_median
+    return median
+
+
+def _density_weighted_mean(
+    embeddings: np.ndarray, gamma: Optional[float] = None
+) -> np.ndarray:
+    """Compute density-weighted mean of embeddings.
+
+    Args:
+        embeddings: Array of shape (n, d).
+        gamma: Bandwidth parameter for the Gaussian kernel. If None, computed from
+            the median pairwise squared distance.
+
+    Returns:
+        Array of shape (d,) representing the density-weighted mean.
+    """
+    n = embeddings.shape[0]
+    if n == 0:
+        raise ValueError(
+            f"Cannot compute density-weighted mean on empty array with shape {embeddings.shape}."
+        )
+    if n == 1:
+        return embeddings[0].copy()
+
+    # Pairwise squared Euclidean distances
+    diff = embeddings[:, np.newaxis, :] - embeddings[np.newaxis, :, :]
+    dists_sq = np.sum(diff**2, axis=2)
+
+    # Median pairwise distance (upper triangle only, excluding diagonal)
+    triu_idx = np.triu_indices(n, k=1)
+    pairwise_dists_sq = dists_sq[triu_idx]
+
+    if len(pairwise_dists_sq) == 0:
+        return embeddings.mean(axis=0)
+
+    median_pairwise_dist_sq = float(np.median(pairwise_dists_sq))
+    if median_pairwise_dist_sq == 0.0:
+        # All identical
+        return embeddings.mean(axis=0)
+
+    if gamma is None:
+        gamma = 1.0 / (2.0 * median_pairwise_dist_sq)
+
+    # Gaussian kernel
+    K = np.exp(-gamma * dists_sq)
+    rho = K.sum(axis=1)
+    weights = rho / rho.sum()
+    return np.sum(embeddings * weights[:, np.newaxis], axis=0)
+
+
+def _robust_center(
+    embeddings: np.ndarray, eps: float = 1e-6, max_iter: int = 5
+) -> np.ndarray:
+    """Compute robust center via iteratively reweighted mean.
+
+    Args:
+        embeddings: Array of shape (n, d).
+        eps: Small constant to avoid division by zero.
+        max_iter: Maximum number of iterations.
+
+    Returns:
+        Array of shape (d,) representing the robust center.
+    """
+    if embeddings.shape[0] == 0:
+        raise ValueError(
+            f"Cannot compute robust center on empty array with shape {embeddings.shape}."
+        )
+    center = embeddings.mean(axis=0)
+    for _ in range(max_iter):
+        distances = np.linalg.norm(embeddings - center, axis=1)
+        weights = 1.0 / (distances + eps)
+        center = np.sum(embeddings * weights[:, np.newaxis], axis=0) / np.sum(weights)
+    return center
+
+
+def _cluster_consensus(
+    embeddings: np.ndarray, keep_frac: float = 0.6
+) -> np.ndarray:
+    """Compute cluster consensus by keeping the most central fraction of embeddings.
+
+    Args:
+        embeddings: Array of shape (n, d).
+        keep_frac: Fraction of embeddings to keep based on centrality.
+
+    Returns:
+        Array of shape (d,) representing the mean of the kept embeddings.
+    """
+    n = embeddings.shape[0]
+    if n <= 2:
+        return embeddings.mean(axis=0)
+
+    # Pairwise distances
+    diff = embeddings[:, np.newaxis, :] - embeddings[np.newaxis, :, :]
+    dists = np.linalg.norm(diff, axis=2)
+
+    mean_dists = dists.mean(axis=1)
+    n_keep = max(1, min(n, int(np.ceil(n * keep_frac))))
+    keep_idx = np.argsort(mean_dists)[:n_keep]
+    return embeddings[keep_idx].mean(axis=0)
+
+
 def build_molecule_df(
     base_df: pl.DataFrame,
     annotation_df: pl.DataFrame,
@@ -175,7 +314,7 @@ def build_molecule_df(
     train_annotation: str,
     molecule_id_col: str,
 ) -> pl.DataFrame:
-    """Merge predictions with metadata and average per molecule."""
+    """Merge predictions with metadata and aggregate per molecule using multiple strategies."""
     # Build id -> prediction mapping
     id_to_pred = {int(sid): emb for sid, emb in zip(spectrum_ids, pred_embeddings)}
 
@@ -218,43 +357,54 @@ def build_molecule_df(
     )
 
     # ------------------------------------------------------------------
-    # Average per molecule using numpy (Polars cannot .mean() on Object arrays)
+    # Aggregate per molecule using numpy (Polars cannot .mean() on Object arrays)
     # ------------------------------------------------------------------
     mol_ids_arr = merged[molecule_id_col].to_numpy()
     unique_mol_ids, inverse = np.unique(mol_ids_arr, return_inverse=True)
 
-    pred_embeddings_stacked = np.stack(merged["pred_embedding"].to_list()).astype(np.float32)
+    pred_embeddings_stacked = np.stack(merged["pred_embedding"].to_list()).astype(
+        np.float32
+    )
     target_embeddings_stacked = np.stack(merged[ann_col].to_list()).astype(np.float32)
     exact_masses_arr = merged["exact_mass"].to_numpy()
     smiles_arr = merged["smiles"].to_numpy()
 
     n_mols = len(unique_mol_ids)
     embed_dim = pred_embeddings_stacked.shape[1]
-    avg_preds = np.zeros((n_mols, embed_dim), dtype=np.float32)
+
+    strategy_embeddings: Dict[str, np.ndarray] = {
+        strategy: np.zeros((n_mols, embed_dim), dtype=np.float32)
+        for strategy in AGGREGATION_STRATEGIES
+    }
 
     for i in range(n_mols):
         mask = inverse == i
-        avg_preds[i] = pred_embeddings_stacked[mask].mean(axis=0)
+        group = pred_embeddings_stacked[mask]
+        strategy_embeddings["mean"][i] = group.mean(axis=0)
+        strategy_embeddings["median"][i] = np.median(group, axis=0)
+        strategy_embeddings["density"][i] = _density_weighted_mean(group)
+        strategy_embeddings["robust"][i] = _robust_center(group)
+        strategy_embeddings["cluster"][i] = _cluster_consensus(group)
 
     # Take first occurrence for non-predicted columns
     first_idx = np.zeros(n_mols, dtype=np.int64)
     for i in range(n_mols):
         first_idx[i] = int(np.where(inverse == i)[0][0])
 
-    mol_df = pl.DataFrame(
-        {
-            molecule_id_col: unique_mol_ids,
-            "avg_pred_embedding": list(avg_preds),
-            "exact_mass": exact_masses_arr[first_idx],
-            "smiles": smiles_arr[first_idx],
-            "target_embedding": list(target_embeddings_stacked[first_idx]),
-        }
-    )
+    data: Dict[str, Any] = {
+        molecule_id_col: unique_mol_ids,
+        "exact_mass": exact_masses_arr[first_idx],
+        "smiles": smiles_arr[first_idx],
+        "target_embedding": list(target_embeddings_stacked[first_idx]),
+    }
+    for strategy in AGGREGATION_STRATEGIES:
+        data[f"embedding_{strategy}"] = list(strategy_embeddings[strategy])
+
+    mol_df = pl.DataFrame(data)
 
     # Filter out rows with missing essential data
     mol_df = mol_df.filter(
-        pl.col("smiles").is_not_null()
-        & pl.col("exact_mass").is_not_null()
+        pl.col("smiles").is_not_null() & pl.col("exact_mass").is_not_null()
     )
 
     return mol_df
@@ -448,13 +598,29 @@ def process_molecule_batch(
     ppm_tolerance: float,
     embedding_batch_size: int,
     device: str,
+    cached_embeddings: Dict[str, np.ndarray],
+    writer_queue: queue.Queue,
 ) -> List[dict]:
-    """Process a batch of molecules: query PubChem, embed, score, rank."""
+    """Process a batch of molecules: query PubChem, embed, score, rank for all strategies."""
     exact_masses = batch_df["exact_mass"].to_numpy()
     smiles_list = batch_df["smiles"].to_list()
-    avg_preds = np.stack(batch_df["avg_pred_embedding"].to_list()).astype(np.float32)
-    target_embeddings = np.stack(batch_df["target_embedding"].to_list()).astype(np.float32)
+    target_embeddings = np.stack(batch_df["target_embedding"].to_list()).astype(
+        np.float32
+    )
     mol_ids = batch_df[batch_df.columns[0]].to_list()  # first col is molecule_id_col
+
+    # Extract strategy embeddings
+    strategy_preds: Dict[str, np.ndarray] = {}
+    for strategy in AGGREGATION_STRATEGIES:
+        col_name = f"embedding_{strategy}"
+        if col_name not in batch_df.columns:
+            raise ValueError(
+                f"Expected column '{col_name}' not found in batch_df. "
+                f"Available columns: {batch_df.columns}"
+            )
+        strategy_preds[strategy] = np.stack(batch_df[col_name].to_list()).astype(
+            np.float32
+        )
 
     n_mols = len(mol_ids)
 
@@ -475,17 +641,22 @@ def process_molecule_batch(
     # 3. Compute embeddings for all unique PubChem SMILES in this batch
     unique_smiles = list(all_smiles_set)
     if unique_smiles:
-        unique_embeddings = compute_embeddings_for_smiles(
-            unique_smiles, train_annotation, embedding_batch_size, device
-        )
-        smiles_to_emb = {sm: emb for sm, emb in zip(unique_smiles, unique_embeddings)}
+        missing_smiles = [s for s in unique_smiles if s not in cached_embeddings]
+        if missing_smiles:
+            new_embeddings = compute_embeddings_for_smiles(
+                missing_smiles, train_annotation, embedding_batch_size, device
+            )
+            writer_queue.put((missing_smiles, new_embeddings))
+            for s, emb in zip(missing_smiles, new_embeddings):
+                cached_embeddings[s] = emb
+
+        smiles_to_emb = {s: cached_embeddings[s] for s in unique_smiles}
     else:
         smiles_to_emb = {}
 
-    # 4. Score each molecule
+    # 4. Score each molecule for each strategy
     results = []
     for i in range(n_mols):
-        q_pred = avg_preds[i]
         q_target = target_embeddings[i]
         q_smiles = smiles_list[i]
         q_mol_id = mol_ids[i]
@@ -493,11 +664,19 @@ def process_molecule_batch(
 
         cand_smiles = per_mol_smiles[i]
 
+        result: Dict[str, Any] = {
+            "mol_id": q_mol_id,
+            "exact_mass": float(q_mass),
+            "n_pubchem_isomers": len(cand_smiles),
+        }
+
         if not cand_smiles:
             # No PubChem isomers: candidate set is just the target
             dedup_size = 1
-            rank_mse = 1
-            rank_cos = 1
+            for strategy in AGGREGATION_STRATEGIES:
+                result[f"rank_mse_{strategy}"] = 1
+                result[f"rank_cosine_{strategy}"] = 1
+            result["retrieval_set_size"] = dedup_size
         else:
             cand_embs = np.stack([smiles_to_emb[s] for s in cand_smiles])
 
@@ -507,35 +686,42 @@ def process_molecule_batch(
             is_target = np.zeros(len(all_smiles_arr), dtype=bool)
             is_target[-1] = True
 
-            # MSE scores
-            mse_scores = np.mean((all_embs - q_pred.reshape(1, -1)) ** 2, axis=1)
-            rank_mse, dedup_size_mse = dedup_rank_and_size(mse_scores, is_target, ascending=True)
+            dedup_size = None
+            for strategy in AGGREGATION_STRATEGIES:
+                q_pred = strategy_preds[strategy][i]
 
-            # Cosine scores
-            pred_norm = np.linalg.norm(q_pred)
-            cand_norms = np.linalg.norm(all_embs, axis=1)
-            cos_scores = (all_embs @ q_pred) / (cand_norms * pred_norm + 1e-12)
-            rank_cos, dedup_size_cos = dedup_rank_and_size(cos_scores, is_target, ascending=False)
+                # MSE scores
+                mse_scores = np.mean((all_embs - q_pred.reshape(1, -1)) ** 2, axis=1)
+                rank_mse, dedup_size_mse = dedup_rank_and_size(
+                    mse_scores, is_target, ascending=True
+                )
 
-            # The dedup sizes should be identical (same candidates), but if float ties differ,
-            # we report the MSE-based size as the canonical retrieval set size.
-            dedup_size = dedup_size_mse
+                # Cosine scores
+                pred_norm = np.linalg.norm(q_pred)
+                cand_norms = np.linalg.norm(all_embs, axis=1)
+                cos_scores = (all_embs @ q_pred) / (cand_norms * pred_norm + 1e-12)
+                rank_cos, _ = dedup_rank_and_size(
+                    cos_scores, is_target, ascending=False
+                )
 
-        results.append(
-            {
-                "mol_id": q_mol_id,
-                "exact_mass": float(q_mass),
-                "n_pubchem_isomers": len(cand_smiles),
-                "retrieval_set_size": dedup_size,
-                "rank_mse": rank_mse,
-                "rank_cosine": rank_cos,
-            }
-        )
+                if dedup_size is None:
+                    dedup_size = dedup_size_mse
+
+                result[f"rank_mse_{strategy}"] = rank_mse
+                result[f"rank_cosine_{strategy}"] = rank_cos
+
+            result["retrieval_set_size"] = (
+                dedup_size if dedup_size is not None else 1
+            )
+
+        results.append(result)
 
     return results
 
 
-def print_metrics(metrics: dict, k_values: List[int], header: str = "Retrieval Metrics") -> None:
+def print_metrics(
+    metrics: dict, k_values: List[int], header: str = "Retrieval Metrics"
+) -> None:
     """Print formatted metrics to stdout."""
     print("\n" + "=" * 60)
     print(header)
@@ -544,19 +730,40 @@ def print_metrics(metrics: dict, k_values: List[int], header: str = "Retrieval M
     print(f"Avg retrieval set size     : {metrics['avg_retrieval_set_size']:.2f}")
     print(f"Median retrieval set size  : {metrics['median_retrieval_set_size']:.2f}")
     print()
-    print(f"{'Metric':<30} {'MSE':>12} {'Cosine':>12}")
-    print("-" * 60)
-    print(f"{'Avg rank':<30} {metrics['mse_avg_rank']:>12.2f} {metrics['cosine_avg_rank']:>12.2f}")
-    print(f"{'Median rank':<30} {metrics['mse_median_rank']:>12.2f} {metrics['cosine_median_rank']:>12.2f}")
-    print(f"{'Avg relative rank':<30} {metrics['mse_avg_relative_rank']:>12.4f} {metrics['cosine_avg_relative_rank']:>12.4f}")
-    print(f"{'Median relative rank':<30} {metrics['mse_median_relative_rank']:>12.4f} {metrics['cosine_median_relative_rank']:>12.4f}")
-    print()
-    for k in k_values:
+
+    for strategy in AGGREGATION_STRATEGIES:
+        print(f"Strategy: {strategy}")
+        print(f"{'Metric':<30} {'MSE':>12} {'Cosine':>12}")
+        print("-" * 60)
         print(
-            f"{'Top-' + str(k) + ' recall':<30} "
-            f"{metrics[f'mse_top_{k}_recall']:>12.4f} "
-            f"{metrics[f'cosine_top_{k}_recall']:>12.4f}"
+            f"{'Avg rank':<30} "
+            f"{metrics[f'mse_{strategy}_avg_rank']:>12.2f} "
+            f"{metrics[f'cosine_{strategy}_avg_rank']:>12.2f}"
         )
+        print(
+            f"{'Median rank':<30} "
+            f"{metrics[f'mse_{strategy}_median_rank']:>12.2f} "
+            f"{metrics[f'cosine_{strategy}_median_rank']:>12.2f}"
+        )
+        print(
+            f"{'Avg relative rank':<30} "
+            f"{metrics[f'mse_{strategy}_avg_relative_rank']:>12.4f} "
+            f"{metrics[f'cosine_{strategy}_avg_relative_rank']:>12.4f}"
+        )
+        print(
+            f"{'Median relative rank':<30} "
+            f"{metrics[f'mse_{strategy}_median_relative_rank']:>12.4f} "
+            f"{metrics[f'cosine_{strategy}_median_relative_rank']:>12.4f}"
+        )
+        print()
+        for k in k_values:
+            print(
+                f"{'Top-' + str(k) + ' recall':<30} "
+                f"{metrics[f'mse_{strategy}_top_{k}_recall']:>12.4f} "
+                f"{metrics[f'cosine_{strategy}_top_{k}_recall']:>12.4f}"
+            )
+        print()
+
     print("=" * 60)
 
 
@@ -564,42 +771,52 @@ def compute_aggregate_metrics(
     results: List[dict],
     k_values: List[int],
 ) -> dict:
-    """Compute aggregate retrieval metrics across all molecules."""
+    """Compute aggregate retrieval metrics across all molecules for all strategies."""
     n = len(results)
     metrics: Dict[str, Any] = {"n_molecules": n}
 
     # Initialize all expected keys so downstream formatting never crashes
     metrics["avg_retrieval_set_size"] = 0.0
     metrics["median_retrieval_set_size"] = 0.0
-    for metric_name in ("mse", "cosine"):
-        metrics[f"{metric_name}_avg_rank"] = 0.0
-        metrics[f"{metric_name}_median_rank"] = 0.0
-        metrics[f"{metric_name}_avg_relative_rank"] = 0.0
-        metrics[f"{metric_name}_median_relative_rank"] = 0.0
-        for k in k_values:
-            metrics[f"{metric_name}_top_{k}_recall"] = 0.0
+    for strategy in AGGREGATION_STRATEGIES:
+        for metric_name in ("mse", "cosine"):
+            metrics[f"{metric_name}_{strategy}_avg_rank"] = 0.0
+            metrics[f"{metric_name}_{strategy}_median_rank"] = 0.0
+            metrics[f"{metric_name}_{strategy}_avg_relative_rank"] = 0.0
+            metrics[f"{metric_name}_{strategy}_median_relative_rank"] = 0.0
+            for k in k_values:
+                metrics[f"{metric_name}_{strategy}_top_{k}_recall"] = 0.0
 
     if n == 0:
         return metrics
 
-    ranks_mse = np.array([r["rank_mse"] for r in results], dtype=np.int64)
-    ranks_cos = np.array([r["rank_cosine"] for r in results], dtype=np.int64)
-    retrieval_sizes = np.array([r["retrieval_set_size"] for r in results], dtype=np.int64)
+    retrieval_sizes = np.array(
+        [r["retrieval_set_size"] for r in results], dtype=np.int64
+    )
 
     metrics["avg_retrieval_set_size"] = float(np.mean(retrieval_sizes))
     metrics["median_retrieval_set_size"] = float(np.median(retrieval_sizes))
 
-    for metric_name, ranks in [("mse", ranks_mse), ("cosine", ranks_cos)]:
-        metrics[f"{metric_name}_avg_rank"] = float(np.mean(ranks))
-        metrics[f"{metric_name}_median_rank"] = float(np.median(ranks))
+    for strategy in AGGREGATION_STRATEGIES:
+        ranks_mse = np.array(
+            [r[f"rank_mse_{strategy}"] for r in results], dtype=np.int64
+        )
+        ranks_cos = np.array(
+            [r[f"rank_cosine_{strategy}"] for r in results], dtype=np.int64
+        )
 
-        rel_ranks = ranks / retrieval_sizes.astype(np.float64)
-        metrics[f"{metric_name}_avg_relative_rank"] = float(np.mean(rel_ranks))
-        metrics[f"{metric_name}_median_relative_rank"] = float(np.median(rel_ranks))
+        for metric_name, ranks in [("mse", ranks_mse), ("cosine", ranks_cos)]:
+            prefix = f"{metric_name}_{strategy}"
+            metrics[f"{prefix}_avg_rank"] = float(np.mean(ranks))
+            metrics[f"{prefix}_median_rank"] = float(np.median(ranks))
 
-        for k in k_values:
-            frac = float(np.mean(ranks <= k))
-            metrics[f"{metric_name}_top_{k}_recall"] = frac
+            rel_ranks = ranks / retrieval_sizes.astype(np.float64)
+            metrics[f"{prefix}_avg_relative_rank"] = float(np.mean(rel_ranks))
+            metrics[f"{prefix}_median_relative_rank"] = float(np.median(rel_ranks))
+
+            for k in k_values:
+                frac = float(np.mean(ranks <= k))
+                metrics[f"{prefix}_top_{k}_recall"] = frac
 
     return metrics
 
@@ -753,7 +970,7 @@ def main() -> None:
     logger.info(f"Predicted {len(pred_embeddings)} spectra.")
 
     # ------------------------------------------------------------------
-    # 4. Average predictions per molecule
+    # 4. Aggregate predictions per molecule
     # ------------------------------------------------------------------
     mol_df = build_molecule_df(
         base_df,
@@ -763,44 +980,67 @@ def main() -> None:
         train_annotation,
         args.molecule_id_col,
     )
-    logger.info(f"Averaged to {len(mol_df)} unique molecules.")
+    logger.info(f"Aggregated to {len(mol_df)} unique molecules.")
 
     if args.max_molecules is not None:
         mol_df = mol_df.head(args.max_molecules)
         logger.info(f"Limited to {args.max_molecules} molecules for debugging.")
 
     # ------------------------------------------------------------------
-    # 5. Process molecules in batches
+    # 5. Set up embedding cache for PubChem isomer embeddings
+    # ------------------------------------------------------------------
+    cache_col_name = get_embedding_column_name(train_annotation)
+    cache_dir = get_cache_dir(args.pubchem_path, train_annotation)
+    cached_embeddings = load_embeddings_from_cache(cache_dir, cache_col_name)
+    logger.info(f"Loaded {len(cached_embeddings)} cached embeddings from {cache_dir}")
+
+    writer_queue: queue.Queue = queue.Queue()
+    writer_thread = threading.Thread(
+        target=writer_worker,
+        args=(writer_queue, cache_dir, cache_col_name),
+        name="EmbeddingCacheWriter",
+    )
+    writer_thread.start()
+
+    # ------------------------------------------------------------------
+    # 6. Process molecules in batches
     # ------------------------------------------------------------------
     all_results: List[dict] = []
     n_mols = len(mol_df)
     n_batches = math.ceil(n_mols / args.molecule_batch_size)
 
-    for b in range(n_batches):
-        start = b * args.molecule_batch_size
-        end = min(start + args.molecule_batch_size, n_mols)
-        batch_df = mol_df.slice(start, end - start)
-        logger.info(
-            f"Processing batch {b + 1}/{n_batches} ({len(batch_df)} molecules) ..."
-        )
+    try:
+        for b in range(n_batches):
+            start = b * args.molecule_batch_size
+            end = min(start + args.molecule_batch_size, n_mols)
+            batch_df = mol_df.slice(start, end - start)
+            logger.info(
+                f"Processing batch {b + 1}/{n_batches} ({len(batch_df)} molecules) ..."
+            )
 
-        batch_results = process_molecule_batch(
-            batch_df,
-            args.pubchem_path,
-            train_annotation,
-            args.ppm_tolerance,
-            args.embedding_batch_size,
-            args.device,
-        )
-        all_results.extend(batch_results)
+            batch_results = process_molecule_batch(
+                batch_df,
+                args.pubchem_path,
+                train_annotation,
+                args.ppm_tolerance,
+                args.embedding_batch_size,
+                args.device,
+                cached_embeddings,
+                writer_queue,
+            )
+            all_results.extend(batch_results)
 
-        # Print rolling metrics after each batch
-        rolling_metrics = compute_aggregate_metrics(all_results, k_values)
-        print_metrics(
-            rolling_metrics,
-            k_values,
-            header=f"Rolling Metrics (after batch {b + 1}/{n_batches})",
-        )
+            # Print rolling metrics after each batch
+            rolling_metrics = compute_aggregate_metrics(all_results, k_values)
+            print_metrics(
+                rolling_metrics,
+                k_values,
+                header=f"Rolling Metrics (after batch {b + 1}/{n_batches})",
+            )
+    finally:
+        writer_queue.put(None)
+        writer_thread.join()
+        logger.info(f"Background writer finished. Cache updated in {cache_dir}")
 
     # ------------------------------------------------------------------
     # 6. Compute and report final metrics

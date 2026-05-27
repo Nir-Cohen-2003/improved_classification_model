@@ -7,16 +7,25 @@ samples pairs, and reports MSE and cosine similarity distributions for:
 """
 
 import argparse
+import queue
 import random
 import sys
+import threading
 from pathlib import Path
-from typing import List
+from typing import Dict, List
 
 import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
 from parallel_rdkit.mol import sanitize_smiles_parallel
+
+from src.embedding_cache import (
+    get_cache_dir,
+    get_embedding_column_name,
+    load_embeddings_from_cache,
+    writer_worker,
+)
 
 # ---------------------------------------------------------------------------
 # Embedding options
@@ -455,6 +464,9 @@ def main() -> None:
     if not parquet_path.exists():
         raise FileNotFoundError(f"Parquet file not found: {parquet_path}")
 
+    col_name = get_embedding_column_name(args.embedding)
+    cache_dir = get_cache_dir(parquet_path, args.embedding)
+
     # Lazy scan to get total row count without loading data
     lf = pl.scan_parquet(str(parquet_path))
     total = lf.select(pl.len()).collect().item()
@@ -464,60 +476,125 @@ def main() -> None:
         print("No molecules found. Exiting.")
         sys.exit(0)
 
+    # Load cached embeddings
+    cached_embeddings = load_embeddings_from_cache(cache_dir, col_name)
+    print(f"Loaded {len(cached_embeddings)} cached embeddings from {cache_dir}")
+
+    # Start background cache writer
+    writer_queue: queue.Queue = queue.Queue()
+    writer_thread = threading.Thread(
+        target=writer_worker,
+        args=(writer_queue, cache_dir, col_name),
+        name="EmbeddingCacheWriter",
+    )
+    writer_thread.start()
+
     # Reservoir sample accumulators
     sample_embeddings: List[np.ndarray] = []
     sample_formulas: List[str] = []
     rng = random.Random(args.seed)
 
     processed = 0
-    for batch_start in range(0, total, args.batch_size):
-        batch_end = min(batch_start + args.batch_size, total)
-        batch_len = batch_end - batch_start
-        print(f"Processing batch {batch_start:,}-{batch_end:,} ...")
+    try:
+        for batch_start in range(0, total, args.batch_size):
+            batch_end = min(batch_start + args.batch_size, total)
+            batch_len = batch_end - batch_start
+            print(f"Processing batch {batch_start:,}-{batch_end:,} ...")
 
-        batch_df = (
-            lf.slice(batch_start, batch_len)
-            .select(["SMILES", "Formula"])
-            .filter(pl.col("SMILES").is_not_null() & pl.col("Formula").is_not_null())
-            .collect()
-        )
-
-        smiles = batch_df["SMILES"].to_list()
-        formulas = batch_df["Formula"].to_list()
-
-        # Sanitize SMILES and filter out invalid ones before embedding
-        sanitized = sanitize_smiles_parallel(smiles)
-        valid_smiles = []
-        valid_formulas = []
-        for s, f in zip(sanitized, formulas):
-            if s:
-                valid_smiles.append(s)
-                valid_formulas.append(f)
-
-        if not valid_smiles:
-            print(
-                f"  Batch {batch_start:,}-{batch_end:,}: no valid SMILES after sanitization, skipping."
+            batch_df = (
+                lf.slice(batch_start, batch_len)
+                .select(["SMILES", "Formula"])
+                .filter(pl.col("SMILES").is_not_null() & pl.col("Formula").is_not_null())
+                .collect()
             )
-            continue
 
-        embeddings = compute_embeddings(
-            valid_smiles,
-            args.embedding,
-            model_batch_size=args.embedding_batch_size,
-            device=args.embedding_device,
-        )
+            smiles = batch_df["SMILES"].to_list()
+            formulas = batch_df["Formula"].to_list()
 
-        for emb, formula in zip(embeddings, valid_formulas):
-            _reservoir_update(
-                sample_embeddings,
-                sample_formulas,
-                emb,
-                formula,
-                max_size=args.sample_size,
-                processed_count=processed,
-                rng=rng,
-            )
-            processed += 1
+            # Sanitize SMILES and filter out invalid ones before embedding
+            sanitized = sanitize_smiles_parallel(smiles)
+            valid_smiles = []
+            valid_formulas = []
+            for s, f in zip(sanitized, formulas):
+                if s:
+                    valid_smiles.append(s)
+                    valid_formulas.append(f)
+
+            if not valid_smiles:
+                print(
+                    f"  Batch {batch_start:,}-{batch_end,:}: no valid SMILES after sanitization, skipping."
+                )
+                continue
+
+            # Split into cached and missing
+            missing_smiles: List[str] = []
+            missing_formulas: List[str] = []
+            missing_indices: List[int] = []
+            cached_indices: List[int] = []
+            cached_embeddings_batch: List[np.ndarray] = []
+
+            for i, s in enumerate(valid_smiles):
+                if s in cached_embeddings:
+                    cached_embeddings_batch.append(cached_embeddings[s])
+                    cached_indices.append(i)
+                else:
+                    missing_smiles.append(s)
+                    missing_formulas.append(valid_formulas[i])
+                    missing_indices.append(i)
+
+            if missing_smiles:
+                print(
+                    f"  Batch {batch_start:,}-{batch_end,:}: computing embeddings for "
+                    f"{len(missing_smiles):,} molecules ({len(cached_embeddings_batch):,} cached) ..."
+                )
+                new_embeddings = compute_embeddings(
+                    missing_smiles,
+                    args.embedding,
+                    model_batch_size=args.embedding_batch_size,
+                    device=args.embedding_device,
+                )
+                writer_queue.put((missing_smiles, new_embeddings))
+                for s, emb in zip(missing_smiles, new_embeddings):
+                    cached_embeddings[s] = emb
+            else:
+                new_embeddings = np.empty((0, 0), dtype=np.float32)
+                print(
+                    f"  Batch {batch_start:,}-{batch_end,:}: all {len(cached_embeddings_batch):,} embeddings cached."
+                )
+
+            # Determine embedding dimension
+            if cached_embeddings_batch:
+                dim = cached_embeddings_batch[0].shape[0]
+            elif new_embeddings.size > 0:
+                dim = new_embeddings.shape[1]
+            else:
+                print(
+                    f"  Batch {batch_start:,}-{batch_end,:}: no embeddings available, skipping."
+                )
+                continue
+
+            # Reconstruct full batch embeddings in original order
+            full_embeddings = np.empty((len(valid_smiles), dim), dtype=np.float32)
+            for idx, emb in zip(cached_indices, cached_embeddings_batch):
+                full_embeddings[idx] = emb
+            for idx, emb in zip(missing_indices, new_embeddings):
+                full_embeddings[idx] = emb
+
+            for emb, formula in zip(full_embeddings, valid_formulas):
+                _reservoir_update(
+                    sample_embeddings,
+                    sample_formulas,
+                    emb,
+                    formula,
+                    max_size=args.sample_size,
+                    processed_count=processed,
+                    rng=rng,
+                )
+                processed += 1
+    finally:
+        writer_queue.put(None)
+        writer_thread.join()
+        print(f"Background writer finished. Cache updated in {cache_dir}")
 
     sample_arr = np.stack(sample_embeddings)
     print(f"Reservoir sample size: {len(sample_arr)}")
