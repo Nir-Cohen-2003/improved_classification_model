@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import lightning as ptl
+from tqdm import tqdm
 import numpy as np
 import polars as pl
 import torch.nn as nn
@@ -1321,6 +1322,44 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
             f"Unexpected keys: {len(unexpected)}"
         )
 
+    elif mode == "encoder_and_head":
+        # Load encoder + pretraining head (fingerprint_head) from a Stage 1 checkpoint.
+        # The classifier is left randomly initialised for Stage 2 finetuning.
+        encoder_dict = {
+            k: v for k, v in new_state_dict.items() if k.startswith("encoder.")
+        }
+        if not encoder_dict:
+            raise ValueError(
+                "No 'encoder.' keys found in checkpoint for encoder_and_head load; "
+                f"checkpoint_path={checkpoint_path}"
+            )
+
+        load_dict = dict(encoder_dict)
+
+        head_dict = {
+            k: v for k, v in new_state_dict.items() if k.startswith("fingerprint_head.")
+        }
+        if head_dict:
+            if hasattr(model, "pretraining_head") and model.pretraining_head is not None:
+                load_dict.update({
+                    k.replace("fingerprint_head.", "pretraining_head.", 1): v
+                    for k, v in head_dict.items()
+                })
+                print(
+                    f"[load_weights] Remapped {len(head_dict)} fingerprint_head keys to pretraining_head."
+                )
+            else:
+                print(
+                    "[load_weights] fingerprint_head keys found in checkpoint but model has no "
+                    "pretraining_head; skipping head load."
+                )
+
+        missing, unexpected = model.load_state_dict(load_dict, strict=False)
+        print(
+            f"[load_weights] Encoder (+ head) load complete. Missing keys: {len(missing)}, "
+            f"Unexpected keys: {len(unexpected)}"
+        )
+
     else:
         # Resume handled by Trainer.fit(ckpt_path=...) usually, but if we want to load weights manually:
         model.load_state_dict(new_state_dict, strict=False)
@@ -1684,7 +1723,15 @@ def _train_non_mlp_classifier(
     threshold = float(training_cfg.positive_threshold)
     beta = float(training_cfg.fbeta_beta)
 
-    for class_idx, class_name in enumerate(target_names):
+    class_iterator = enumerate(target_names)
+    if ctype in ("tabpfn", "tabicl"):
+        class_iterator = tqdm(
+            list(class_iterator),
+            total=len(target_names),
+            desc=f"Fitting {ctype} classes",
+        )
+
+    for class_idx, class_name in class_iterator:
         logger.info(
             f"[_train_non_mlp_classifier] Fitting {ctype} for class {class_idx + 1}/{len(target_names)}: {class_name}"
         )
@@ -2475,6 +2522,8 @@ def train_from_configs(
         spectral_library_path=spectral_library,
         pubchem_path=pubchem,
         data_config=data_cfg,
+        test_fraction=data_cfg.test_fraction,
+        val_fraction=data_cfg.val_fraction,
         batch_size=training_cfg.batch_size,
         lmdb_dir=lmdb_dir,
         barlow_exclusive_batches=use_exclusive_batches,
@@ -2667,11 +2716,13 @@ def train_from_configs(
                 )
             # Stage 2 supports all non-resume load modes:
             # - encoder_only: Load encoder from Stage 1 pretrain checkpoint
+            # - encoder_and_head: Load encoder + pretraining head from Stage 1 checkpoint
             # - strict: Load full model strictly from compatible checkpoint
             # - finetuned_encoder: Load encoder from another Stage 2 finetuned model
             # - finetuned_full: Load full model from another Stage 2 finetuned model
             valid_stage2_modes = [
                 "encoder_only",
+                "encoder_and_head",
                 "strict",
                 "finetuned_encoder",
                 "finetuned_full",

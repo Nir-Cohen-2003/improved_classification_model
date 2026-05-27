@@ -16,6 +16,7 @@ import numpy as np
 import polars as pl
 import torch
 from sklearn.metrics import f1_score, fbeta_score, precision_score, recall_score, roc_auc_score
+from tqdm import tqdm
 from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader as PyGDataLoader
 
@@ -1077,7 +1078,7 @@ def fit_and_evaluate_ensemble(
     instance_dir.mkdir(parents=True, exist_ok=True)
 
     # Loop chunks
-    for i, chunk_neg in enumerate(chunks):
+    for i, chunk_neg in enumerate(tqdm(chunks, desc=f"[{class_name}] ensemble instances")):
         rng = np.random.RandomState(seed + i)
 
         # Truncate negatives if total context would exceed max_context_size
@@ -1465,7 +1466,7 @@ def fit_and_evaluate_hard_negative_ensemble(
     instance_dir.mkdir(parents=True, exist_ok=True)
 
     # Loop chunks
-    for i, chunk_neg in enumerate(chunks):
+    for i, chunk_neg in enumerate(tqdm(chunks, desc=f"[{class_name}] ensemble instances")):
         rng = np.random.RandomState(seed + i)
 
         if n_pos >= max_context_size:
@@ -1858,7 +1859,11 @@ def fit_tab_classifiers(
 
     fitted_classes: List[str] = []
 
-    for class_idx, class_name in enumerate(target_names):
+    for class_idx, class_name in tqdm(
+        enumerate(target_names),
+        total=len(target_names),
+        desc=f"Fitting {backend} classes",
+    ):
         logger.info(
             f"Processing class {class_idx + 1}/{len(target_names)}: {class_name}"
         )

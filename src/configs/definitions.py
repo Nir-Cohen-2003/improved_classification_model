@@ -248,6 +248,8 @@ class EncoderPretrainDataConfig:
     ion_mode: Literal["P", "N"] = "P"
     splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
+    test_fraction: float = 0.1
+    val_fraction: float = 0.1
 
     # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
@@ -612,6 +614,8 @@ class FinetuneDataConfig:
     ion_mode: Literal["P", "N"] = "P"
     splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
+    test_fraction: float = 0.1
+    val_fraction: float = 0.1
 
     # Local additions (preserved from original config.py)
     stratify_by_classes: bool = True

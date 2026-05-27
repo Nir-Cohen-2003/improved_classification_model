@@ -43,12 +43,6 @@ from .target_generation import (
 
 logger = logging.getLogger(__name__)
 
-DEBUG = False
-if DEBUG:
-    print(
-        "[SpectralLightningDataModule] Debug mode is ON, and we will run a shortened version, so DON'T use this in production. Verbose logging enabled."
-    )
-
 
 class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def __init__(
@@ -60,7 +54,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         val_fraction: float = 0.1,
         batch_size: int = 32,
         lmdb_dir: str = "data/lmdb_splits",
-        force_rebuild: bool = False,
         barlow_exclusive_batches: bool = False,
         train_annotation: str | None = None,
         target_classes: list[str] | None = None,
@@ -75,7 +68,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.batch_size = batch_size
         # treat provided lmdb_dir as base runs directory
         self._base_lmdb_dir = Path(lmdb_dir)
-        self.force_rebuild = force_rebuild
         self.barlow_exclusive_batches = barlow_exclusive_batches
 
         # Annotation configuration for graph/target separation
@@ -124,7 +116,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         print(
             f"[SpectralLightningDataModule] __init__ completed — split_column={self.split_column}, "
-            f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}, force_rebuild={self.force_rebuild}"
+            f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}"
         )
 
     def _prepare_data_granular(self, validation: dict, t0: float):
@@ -365,7 +357,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     self.full_graphs_path,
                     self.lmdb_paths[split],
                     self.train_annotation,
-                    self.force_rebuild,
                     self.lmdb_dir,
                     save_meta=True,
                     sid_to_idx=sid_to_idx,
@@ -383,8 +374,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         test_base_path = self.split_dir / "test_base.parquet"
 
         base_graphs_exist = (
-            not self.force_rebuild
-            and base_parquet_path.exists()
+            base_parquet_path.exists()
             and self.full_graphs_path.exists()
             and featurizer_meta_path.exists()
         )
@@ -510,12 +500,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     "MSnLib support not implemented yet- need to find a spectrum key to use there"
                 )
 
-            if DEBUG:
-                df = df.head(100000)
-                print(
-                    f"[SpectralLightningDataModule] _prepare_base_graphs: Debug mode ON, using only {df.height} rows for testing."
-                )
-
             df = prepare_spectral_library(
                 spectral_library=df, pubchem_path=self.pubchem_path
             )
@@ -597,9 +581,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         )
         if train_df is not None:
             train_df.write_parquet(self.split_dir / "train_base.parquet")
-
+        if val_df is not None:
             val_df.write_parquet(self.split_dir / "val_base.parquet")
-
+        if test_df is not None:
             test_df.write_parquet(self.split_dir / "test_base.parquet")
 
         print(
@@ -618,7 +602,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     self.full_graphs_path,
                     self.lmdb_paths[split_name],
                     self.train_annotation,
-                    self.force_rebuild,
                     self.lmdb_dir,
                     save_meta=False,
                     sid_to_idx=sid_to_idx,
@@ -631,9 +614,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         return df
 
     def prepare_data(self):
-        if getattr(self, "_prepare_data_done", False) and not self.force_rebuild:
+        if getattr(self, "_prepare_data_done", False):
             print(
-                "[SpectralLightningDataModule] prepare_data: Already prepared and force_rebuild=False, skipping."
+                "[SpectralLightningDataModule] prepare_data: Already prepared, skipping."
             )
             return
 
@@ -644,142 +627,137 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         bounds_path = self.lmdb_dir / "bounds_meta.json"
         featurizer_meta_path = self.graph_dir / "featurizer_meta.json"
 
-        # Validate existing data unless force_rebuild is set
-        if not self.force_rebuild:
-            print(
-                "[SpectralLightningDataModule] prepare_data: Validating existing data..."
-            )
-            validation = validate_existing_data(
-                self.lmdb_dir,
-                self.lmdb_paths,
-                self.full_graphs_path,
-                self.data_config,
-                self.train_annotation,
-            )
-            all_valid = all(validation["valid"].values())
+        # Validate existing data
+        print(
+            "[SpectralLightningDataModule] prepare_data: Validating existing data..."
+        )
+        validation = validate_existing_data(
+            self.lmdb_dir,
+            self.lmdb_paths,
+            self.full_graphs_path,
+            self.data_config,
+            self.train_annotation,
+        )
+        all_valid = all(validation["valid"].values())
 
-            if all_valid:
-                needs_bounds = self.train_annotation in ("class", "all_classes")
-                metadata_ready = (
-                    featurizer_meta_path.exists()
-                    and (not needs_bounds or bounds_path.exists())
+        if all_valid:
+            needs_bounds = self.train_annotation in ("class", "all_classes")
+            metadata_ready = (
+                featurizer_meta_path.exists()
+                and (not needs_bounds or bounds_path.exists())
+            )
+            if metadata_ready:
+                # Check if all required annotations are present in existing files
+                required_annotations = getattr(
+                    self.data_config, "annotations_to_generate", [self.train_annotation]
                 )
-                if metadata_ready:
-                    # Check if all required annotations are present in existing files
-                    required_annotations = getattr(
-                        self.data_config, "annotations_to_generate", [self.train_annotation]
-                    )
-                    if self.train_annotation not in required_annotations:
-                        required_annotations.append(self.train_annotation)
+                if self.train_annotation not in required_annotations:
+                    required_annotations.append(self.train_annotation)
 
-                    train_path = self.lmdb_dir / "train.parquet"
-                    missing_annotations = []
-                    if train_path.exists():
-                        existing_train = pl.read_parquet(train_path)
-                        for ann in required_annotations:
-                            ann_col = annotation_column_name(ann)
-                            if ann_col not in existing_train.columns:
-                                missing_annotations.append(ann)
+                train_path = self.lmdb_dir / "train.parquet"
+                missing_annotations = []
+                if train_path.exists():
+                    existing_train = pl.read_parquet(train_path)
+                    for ann in required_annotations:
+                        ann_col = annotation_column_name(ann)
+                        if ann_col not in existing_train.columns:
+                            missing_annotations.append(ann)
 
-                    if not missing_annotations:
-                        print(
-                            "[SpectralLightningDataModule] prepare_data: All data files valid with all required annotations. Skipping generation."
-                        )
-                        elapsed = perf_counter() - t0
-                        print(
-                            f"[SpectralLightningDataModule] prepare_data: END (skipped) — took {elapsed:.3f}s"
-                        )
-                        self._prepare_data_done = True
-                        return
-                    else:
-                        print(
-                            f"[SpectralLightningDataModule] prepare_data: Data files valid but missing annotations: {missing_annotations}. Will add them."
-                        )
-                        # Fall through to generation logic which will load existing data and add missing annotations
-                else:
+                if not missing_annotations:
                     print(
-                        f"[SpectralLightningDataModule] prepare_data: Data files valid but metadata files missing. "
-                        f"bounds_exists={bounds_path.exists()}, featurizer_meta_exists={featurizer_meta_path.exists()}, "
-                        f"needs_bounds={needs_bounds}"
+                        "[SpectralLightningDataModule] prepare_data: All data files valid with all required annotations. Skipping generation."
                     )
-                    # Regenerate missing metadata only
-                    if not featurizer_meta_path.exists():
-                        print(
-                            "[SpectralLightningDataModule] prepare_data: Regenerating featurizer metadata..."
-                        )
-                        base_dataset_path = self.graph_dir / "base_dataset.parquet"
-                        df = pl.read_parquet(base_dataset_path)
-                        graph_type = self.data_config.graph_type
-                        featurizer_meta = self.compute_featurizer_meta(
-                            df, self.data_config.formula_length, graph_type
-                        )
-                        with open(featurizer_meta_path, "w") as fh:
-                            json.dump(featurizer_meta, fh)
-                        print(
-                            f"[SpectralLightningDataModule] prepare_data: Wrote featurizer metadata to {featurizer_meta_path}"
-                        )
-                    if needs_bounds and not bounds_path.exists():
-                        print(
-                            "[SpectralLightningDataModule] prepare_data: Regenerating bounds metadata..."
-                        )
-                        train_path = self.lmdb_dir / "train.parquet"
-                        train_df = pl.read_parquet(train_path)
-                        bounds = calculate_and_save_bounds(
-                            train_df,
-                            self.train_annotation,
-                            self.data_config,
-                            bounds_path,
-                        )
-                        self.bounds = bounds
-                        print(
-                            f"[SpectralLightningDataModule] prepare_data: Wrote bounds metadata to {bounds_path}"
-                        )
                     elapsed = perf_counter() - t0
                     print(
-                        f"[SpectralLightningDataModule] prepare_data: END (metadata only) — took {elapsed:.3f}s"
+                        f"[SpectralLightningDataModule] prepare_data: END (skipped) — took {elapsed:.3f}s"
                     )
                     self._prepare_data_done = True
                     return
-
-            if validation["invalid_reasons"]:
-                print(
-                    "[SpectralLightningDataModule] prepare_data: Validation issues found:"
-                )
-                for file_path, errors in validation["invalid_reasons"].items():
-                    for error in errors:
-                        print(f"  - {file_path}: {error}")
-
-            if validation["needs_full_regeneration"]:
-                print(
-                    "[SpectralLightningDataModule] prepare_data: Core data files invalid. Performing full target regeneration."
-                )
-            elif validation["invalid_reasons"]:
-                # SAFETY GUARD: Granular regeneration assumes full_graphs.lmdb is valid.
-                # If full_graphs.lmdb itself is invalid (corrupted, unreadable), we
-                # MUST do full regeneration instead. Only proceed with granular if
-                # full_graphs is valid and only split files are missing/invalid.
-                full_graphs_invalid = not validation["valid"].get("full_graphs", True)
-                if full_graphs_invalid:
-                    print(
-                        "[SpectralLightningDataModule] prepare_data: full_graphs.lmdb is invalid. "
-                        "Granular regeneration requires valid full_graphs.lmdb. "
-                        "Performing full target regeneration instead."
-                    )
-                    # Force full regeneration by continuing past this block
                 else:
                     print(
-                        "[SpectralLightningDataModule] prepare_data: Some splits invalid/missing. Performing granular regeneration."
+                        f"[SpectralLightningDataModule] prepare_data: Data files valid but missing annotations: {missing_annotations}. Will add them."
                     )
-                    self._prepare_data_granular(validation, t0)
-                    self._prepare_data_done = True
-                    return
+                    # Fall through to generation logic which will load existing data and add missing annotations
             else:
-                # Should not happen because of all_valid check above
-                pass
-        else:
+                print(
+                    f"[SpectralLightningDataModule] prepare_data: Data files valid but metadata files missing. "
+                    f"bounds_exists={bounds_path.exists()}, featurizer_meta_exists={featurizer_meta_path.exists()}, "
+                    f"needs_bounds={needs_bounds}"
+                )
+                # Regenerate missing metadata only
+                if not featurizer_meta_path.exists():
+                    print(
+                        "[SpectralLightningDataModule] prepare_data: Regenerating featurizer metadata..."
+                    )
+                    base_dataset_path = self.graph_dir / "base_dataset.parquet"
+                    df = pl.read_parquet(base_dataset_path)
+                    graph_type = self.data_config.graph_type
+                    featurizer_meta = self.compute_featurizer_meta(
+                        df, self.data_config.formula_length, graph_type
+                    )
+                    with open(featurizer_meta_path, "w") as fh:
+                        json.dump(featurizer_meta, fh)
+                    print(
+                        f"[SpectralLightningDataModule] prepare_data: Wrote featurizer metadata to {featurizer_meta_path}"
+                    )
+                if needs_bounds and not bounds_path.exists():
+                    print(
+                        "[SpectralLightningDataModule] prepare_data: Regenerating bounds metadata..."
+                    )
+                    train_path = self.lmdb_dir / "train.parquet"
+                    train_df = pl.read_parquet(train_path)
+                    bounds = calculate_and_save_bounds(
+                        train_df,
+                        self.train_annotation,
+                        self.data_config,
+                        bounds_path,
+                    )
+                    self.bounds = bounds
+                    print(
+                        f"[SpectralLightningDataModule] prepare_data: Wrote bounds metadata to {bounds_path}"
+                    )
+                elapsed = perf_counter() - t0
+                print(
+                    f"[SpectralLightningDataModule] prepare_data: END (metadata only) — took {elapsed:.3f}s"
+                )
+                self._prepare_data_done = True
+                return
+
+        if validation["invalid_reasons"]:
             print(
-                "[SpectralLightningDataModule] prepare_data: force_rebuild=True, performing full regeneration."
+                "[SpectralLightningDataModule] prepare_data: Validation issues found:"
             )
+            for file_path, errors in validation["invalid_reasons"].items():
+                for error in errors:
+                    print(f"  - {file_path}: {error}")
+
+        if validation["needs_full_regeneration"]:
+            print(
+                "[SpectralLightningDataModule] prepare_data: Core data files invalid. Performing full target regeneration."
+            )
+        elif validation["invalid_reasons"]:
+            # SAFETY GUARD: Granular regeneration assumes full_graphs.lmdb is valid.
+            # If full_graphs.lmdb itself is invalid (corrupted, unreadable), we
+            # MUST do full regeneration instead. Only proceed with granular if
+            # full_graphs is valid and only split files are missing/invalid.
+            full_graphs_invalid = not validation["valid"].get("full_graphs", True)
+            if full_graphs_invalid:
+                print(
+                    "[SpectralLightningDataModule] prepare_data: full_graphs.lmdb is invalid. "
+                    "Granular regeneration requires valid full_graphs.lmdb. "
+                    "Performing full target regeneration instead."
+                )
+                # Force full regeneration by continuing past this block
+            else:
+                print(
+                    "[SpectralLightningDataModule] prepare_data: Some splits invalid/missing. Performing granular regeneration."
+                )
+                self._prepare_data_granular(validation, t0)
+                self._prepare_data_done = True
+                return
+        else:
+            # Should not happen because of all_valid check above
+            pass
 
         # Phase 1: Base Graph Generation & Base Split Loading
         # The base graphs phase now splits the dataset and saves *_base.parquet files
