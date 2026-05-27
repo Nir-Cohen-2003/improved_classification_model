@@ -33,16 +33,10 @@ model_config:
   # NEW: classifier backend configuration
   classifier:
     classifier_type: tabicl
-    embedding_source: encoder
+    embedding_source: head
     tabicl_params: {}
     # Ensemble parameters (specific to tabpfn / tabicl)
     max_context_size: 20000
     negatives_per_instance: 10000
     predict_batch_size: 4096
     ensemble_seed: 42
-
-  # Legacy head field (ignored when classifier_type != "mlp")
-  head:
-    num_layers: 2
-    use_layer_norm: true
-    dropout: 0.1

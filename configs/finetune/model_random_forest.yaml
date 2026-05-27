@@ -33,16 +33,10 @@ model_config:
   # NEW: classifier backend configuration
   classifier:
     classifier_type: random_forest
-    embedding_source: encoder
+    embedding_source: head
     random_forest_params:
       tree_method: hist
       device: cuda
       eval_metric: logloss
       max_depth: 10
       n_estimators: 100
-
-  # Legacy head field (ignored when classifier_type != "mlp")
-  head:
-    num_layers: 2
-    use_layer_norm: true
-    dropout: 0.1

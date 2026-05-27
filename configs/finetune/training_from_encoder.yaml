@@ -29,16 +29,16 @@ training_config:
     - piprazine_benzyl
     - piprazine_phenyl
     # - piprazine_benzoyl
-    # - phenidate_common
-    # - phenidate_piparadol_like
-    # - phencyclidine
+    - phenidate_common
+    - phenidate_piparadol_like
+    - phencyclidine
     # - orphine_common
     # - orphine_spirorphine
-    # - nitazene
+    - nitazene
     - fentanyl_common
-    # - fentanyl_all_tails
+    - fentanyl_all_tails
     # - fentanyl_car_oct_remi
-    # - fentanyl_benzyl
+    - fentanyl_benzyl
     # - cannabinoid_classical
     # - cannabinoid_non_classical
     - cannabinoid_aminoalkylindole
@@ -47,6 +47,8 @@ training_config:
     # - benzodiazepine_2,3
     # - benzodiazepine_1,5
     # - benzodiazepine_traizo
+    - utipioiod_phenyl
+    - utipioiod_benzyl
 
   train_annotation: all_classes
 
@@ -66,7 +68,7 @@ training_config:
   focal_gamma: 2.0
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
-  load_mode: encoder_only
+  load_mode: encoder_and_head
   checkpoint_path: logs/gnn_pretrain/version_17/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null

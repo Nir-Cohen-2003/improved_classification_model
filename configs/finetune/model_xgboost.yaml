@@ -33,7 +33,7 @@ model_config:
   # NEW: classifier backend configuration
   classifier:
     classifier_type: xgboost
-    embedding_source: encoder
+    embedding_source: head
     xgboost_params:
       tree_method: hist
       device: cuda
@@ -41,9 +41,3 @@ model_config:
       max_depth: 6
       learning_rate: 0.1
       n_estimators: 100
-
-  # Legacy head field (ignored when classifier_type != "mlp")
-  head:
-    num_layers: 2
-    use_layer_norm: true
-    dropout: 0.1
