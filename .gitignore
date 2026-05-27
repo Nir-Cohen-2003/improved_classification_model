@@ -28,3 +28,5 @@ tabpfn_results/
 **.npy
 **.pkl
 tabpfn_results_ensemble/fitted_classifiers/**.json
+analysis_results/plots/
+analysis_results/
