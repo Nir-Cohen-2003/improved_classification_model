@@ -49,6 +49,7 @@ EMBEDDING_DIMS = {
 # Embedding helpers
 # ---------------------------------------------------------------------------
 
+
 def _compute_fingerprint_embeddings(smiles_list: List[str]) -> np.ndarray:
     params = FingerprintParams()
     fps, _valid = get_fp_list(smiles_list, params)
@@ -105,12 +106,15 @@ def compute_embeddings(
 ) -> np.ndarray:
     if embedding_type == "fingerprint":
         return _compute_fingerprint_embeddings(smiles_list)
-    return _compute_model_embeddings(smiles_list, embedding_type, model_batch_size, device)
+    return _compute_model_embeddings(
+        smiles_list, embedding_type, model_batch_size, device
+    )
 
 
 # ---------------------------------------------------------------------------
 # Similarity helpers
 # ---------------------------------------------------------------------------
+
 
 def _pairwise_cosine_and_mse(
     embeddings: np.ndarray,
@@ -137,27 +141,19 @@ def _pairwise_cosine_and_mse(
         if not valid_groups:
             return np.array([]), np.array([])
 
-        # Distribute pair budget across groups proportionally
-        total_members = sum(len(g) for g in valid_groups)
         for group in valid_groups:
-            group_n_pairs = max(1, int(n_pairs * len(group) / total_members))
-            group_max = len(group) * (len(group) - 1) // 2
-            group_n_pairs = min(group_n_pairs, group_max)
+            embs = embeddings[group]
+            k = len(embs)
 
-            seen = set()
-            attempts = 0
-            while len(seen) < group_n_pairs and attempts < group_n_pairs * 20:
-                i, j = rng.choice(group, size=2, replace=False)
-                key = (min(i, j), max(i, j))
-                if key not in seen:
-                    seen.add(key)
-                    a = embeddings[i]
-                    b = embeddings[j]
-                    cos_vals.append(
-                        float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
-                    )
-                    mse_vals.append(float(np.mean((a - b) ** 2)))
-                attempts += 1
+            norms = np.linalg.norm(embs, axis=1, keepdims=True)
+            normed = embs / (norms + 1e-12)
+            cos_mat = normed @ normed.T
+            cos_vals.extend(cos_mat[np.triu_indices(k, k=1)].tolist())
+
+            sq = np.sum(embs**2, axis=1)
+            dot = embs @ embs.T
+            mse_mat = (sq[:, None] + sq[None, :] - 2 * dot) / embs.shape[1]
+            mse_vals.extend(mse_mat[np.triu_indices(k, k=1)].tolist())
     else:
         # Random pairs across entire sample
         seen = set()
@@ -175,7 +171,9 @@ def _pairwise_cosine_and_mse(
                 a = embeddings[i]
                 b = embeddings[j]
                 cos_vals.append(
-                    float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+                    float(
+                        np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12)
+                    )
                 )
                 mse_vals.append(float(np.mean((a - b) ** 2)))
             attempts += 1
@@ -186,6 +184,7 @@ def _pairwise_cosine_and_mse(
 # ---------------------------------------------------------------------------
 # Reservoir sampling helpers
 # ---------------------------------------------------------------------------
+
 
 def _reservoir_update(
     sample_embeddings: List[np.ndarray],
@@ -209,6 +208,7 @@ def _reservoir_update(
 # ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
+
 
 def _print_stats(name: str, arr: np.ndarray) -> None:
     if len(arr) == 0:
@@ -244,16 +244,16 @@ def _write_stats(f, name: str, arr: np.ndarray) -> None:
 # Main
 # ---------------------------------------------------------------------------
 
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Compute molecular embedding similarity distributions from a parquet file.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "Available embedding types:\n  "
-            + "\n  ".join(EMBEDDING_TYPES)
-        ),
+        epilog=("Available embedding types:\n  " + "\n  ".join(EMBEDDING_TYPES)),
     )
-    parser.add_argument("parquet", help="Path to parquet file containing SMILES and Formula columns.")
+    parser.add_argument(
+        "parquet", help="Path to parquet file containing SMILES and Formula columns."
+    )
     parser.add_argument(
         "--embedding",
         choices=EMBEDDING_TYPES,
@@ -289,10 +289,12 @@ def main() -> None:
     parser.add_argument(
         "--embedding-batch-size",
         type=int,
-        default=32,
+        default=64,
         help="Batch size passed to mol_embed_service (default: 32).",
     )
-    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Random seed (default: 42)."
+    )
     parser.add_argument(
         "--output",
         default="similarity_distributions.txt",
@@ -328,8 +330,7 @@ def main() -> None:
         print(f"Processing batch {batch_start:,}-{batch_end:,} ...")
 
         batch_df = (
-            lf
-            .slice(batch_start, batch_len)
+            lf.slice(batch_start, batch_len)
             .select(["SMILES", "Formula"])
             .filter(pl.col("SMILES").is_not_null() & pl.col("Formula").is_not_null())
             .collect()
@@ -348,7 +349,9 @@ def main() -> None:
                 valid_formulas.append(f)
 
         if not valid_smiles:
-            print(f"  Batch {batch_start:,}-{batch_end:,}: no valid SMILES after sanitization, skipping.")
+            print(
+                f"  Batch {batch_start:,}-{batch_end:,}: no valid SMILES after sanitization, skipping."
+            )
             continue
 
         embeddings = compute_embeddings(
