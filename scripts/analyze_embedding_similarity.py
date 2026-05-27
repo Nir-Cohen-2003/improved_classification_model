@@ -1,0 +1,409 @@
+"""Compute molecular embedding similarity distributions from a SMILES parquet file.
+
+Reads a parquet file lazily, computes embeddings in configurable batches,
+samples pairs, and reports MSE and cosine similarity distributions for:
+1. All molecule pairs
+2. Molecule pairs sharing the same molecular formula
+"""
+
+import argparse
+import random
+import sys
+from pathlib import Path
+from typing import List
+
+import numpy as np
+import polars as pl
+from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
+from parallel_rdkit.mol import sanitize_smiles_parallel
+
+# ---------------------------------------------------------------------------
+# Embedding options
+# ---------------------------------------------------------------------------
+EMBEDDING_TYPES = [
+    "fingerprint",
+    "chemberta-v1",
+    "chemberta-v2",
+    "chemberta-v3",
+    "cddd",
+    "chemformer",
+    "molformer",
+    "chemeleon",
+    "mist-1.8B",
+    "mist-28M",
+]
+
+EMBEDDING_DIMS = {
+    "chemberta-v1": 768,
+    "chemberta-v2": 384,
+    "chemberta-v3": 384,
+    "cddd": 512,
+    "chemformer": 384,
+    "molformer": 768,
+    "chemeleon": 2048,
+    "mist-1.8B": 2304,
+    "mist-28M": 512,
+}
+
+# ---------------------------------------------------------------------------
+# Embedding helpers
+# ---------------------------------------------------------------------------
+
+def _compute_fingerprint_embeddings(smiles_list: List[str]) -> np.ndarray:
+    params = FingerprintParams()
+    fps, _valid = get_fp_list(smiles_list, params)
+    return fps.astype(np.float32)
+
+
+def _compute_model_embeddings(
+    smiles_list: List[str],
+    model_name: str,
+    batch_size: int,
+    device: str,
+) -> np.ndarray:
+    try:
+        from mol_embed_service import embed_smiles
+    except ImportError as exc:
+        raise ImportError(
+            f"mol_embed_service is required for embedding type '{model_name}'. "
+            "Ensure it is installed in the pixi environment."
+        ) from exc
+
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:
+        temp_path = tmp.name
+
+    try:
+        embed_smiles(
+            smiles_list=smiles_list,
+            model=model_name,
+            output_path=temp_path,
+            batch_size=batch_size,
+            device=device,
+        )
+        embeddings = np.load(temp_path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+    expected_dim = EMBEDDING_DIMS[model_name]
+    if embeddings.shape != (len(smiles_list), expected_dim):
+        raise ValueError(
+            f"Embedding shape mismatch for model '{model_name}': "
+            f"expected ({len(smiles_list)}, {expected_dim}), got {embeddings.shape}. "
+            f"SMILES count: {len(smiles_list)}"
+        )
+
+    return embeddings
+
+
+def compute_embeddings(
+    smiles_list: List[str],
+    embedding_type: str,
+    model_batch_size: int,
+    device: str,
+) -> np.ndarray:
+    if embedding_type == "fingerprint":
+        return _compute_fingerprint_embeddings(smiles_list)
+    return _compute_model_embeddings(smiles_list, embedding_type, model_batch_size, device)
+
+
+# ---------------------------------------------------------------------------
+# Similarity helpers
+# ---------------------------------------------------------------------------
+
+def _pairwise_cosine_and_mse(
+    embeddings: np.ndarray,
+    formulas: List[str],
+    n_pairs: int,
+    same_formula: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample pairs and return (cosine_values, mse_values)."""
+    n = len(embeddings)
+    if n < 2:
+        return np.array([]), np.array([])
+
+    rng = np.random.default_rng(42)
+    cos_vals = []
+    mse_vals = []
+
+    if same_formula:
+        # Group indices by formula
+        formula_to_indices: dict[str, List[int]] = {}
+        for idx, f in enumerate(formulas):
+            formula_to_indices.setdefault(f, []).append(idx)
+
+        valid_groups = [idxs for idxs in formula_to_indices.values() if len(idxs) >= 2]
+        if not valid_groups:
+            return np.array([]), np.array([])
+
+        # Distribute pair budget across groups proportionally
+        total_members = sum(len(g) for g in valid_groups)
+        for group in valid_groups:
+            group_n_pairs = max(1, int(n_pairs * len(group) / total_members))
+            group_max = len(group) * (len(group) - 1) // 2
+            group_n_pairs = min(group_n_pairs, group_max)
+
+            seen = set()
+            attempts = 0
+            while len(seen) < group_n_pairs and attempts < group_n_pairs * 20:
+                i, j = rng.choice(group, size=2, replace=False)
+                key = (min(i, j), max(i, j))
+                if key not in seen:
+                    seen.add(key)
+                    a = embeddings[i]
+                    b = embeddings[j]
+                    cos_vals.append(
+                        float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+                    )
+                    mse_vals.append(float(np.mean((a - b) ** 2)))
+                attempts += 1
+    else:
+        # Random pairs across entire sample
+        seen = set()
+        max_possible = n * (n - 1) // 2
+        n_pairs = min(n_pairs, max_possible)
+        attempts = 0
+        while len(seen) < n_pairs and attempts < n_pairs * 20:
+            i, j = rng.integers(0, n, size=2)
+            if i == j:
+                attempts += 1
+                continue
+            key = (min(int(i), int(j)), max(int(i), int(j)))
+            if key not in seen:
+                seen.add(key)
+                a = embeddings[i]
+                b = embeddings[j]
+                cos_vals.append(
+                    float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+                )
+                mse_vals.append(float(np.mean((a - b) ** 2)))
+            attempts += 1
+
+    return np.array(cos_vals), np.array(mse_vals)
+
+
+# ---------------------------------------------------------------------------
+# Reservoir sampling helpers
+# ---------------------------------------------------------------------------
+
+def _reservoir_update(
+    sample_embeddings: List[np.ndarray],
+    sample_formulas: List[str],
+    new_embedding: np.ndarray,
+    new_formula: str,
+    max_size: int,
+    processed_count: int,
+    rng: random.Random,
+) -> None:
+    if len(sample_embeddings) < max_size:
+        sample_embeddings.append(new_embedding)
+        sample_formulas.append(new_formula)
+    else:
+        j = rng.randint(0, processed_count)
+        if j < max_size:
+            sample_embeddings[j] = new_embedding
+            sample_formulas[j] = new_formula
+
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+def _print_stats(name: str, arr: np.ndarray) -> None:
+    if len(arr) == 0:
+        print(f"\n{name}: (no pairs sampled)")
+        return
+    print(f"\n{name}:")
+    print(f"  count : {len(arr)}")
+    print(f"  mean  : {np.mean(arr):.6f}")
+    print(f"  std   : {np.std(arr):.6f}")
+    print(f"  min   : {np.min(arr):.6f}")
+    print(f"  25%   : {np.percentile(arr, 25):.6f}")
+    print(f"  50%   : {np.percentile(arr, 50):.6f}")
+    print(f"  75%   : {np.percentile(arr, 75):.6f}")
+    print(f"  max   : {np.max(arr):.6f}")
+
+
+def _write_stats(f, name: str, arr: np.ndarray) -> None:
+    if len(arr) == 0:
+        f.write(f"{name}: (no pairs sampled)\n\n")
+        return
+    f.write(f"{name}:\n")
+    f.write(f"  count : {len(arr)}\n")
+    f.write(f"  mean  : {np.mean(arr):.6f}\n")
+    f.write(f"  std   : {np.std(arr):.6f}\n")
+    f.write(f"  min   : {np.min(arr):.6f}\n")
+    f.write(f"  25%   : {np.percentile(arr, 25):.6f}\n")
+    f.write(f"  50%   : {np.percentile(arr, 50):.6f}\n")
+    f.write(f"  75%   : {np.percentile(arr, 75):.6f}\n")
+    f.write(f"  max   : {np.max(arr):.6f}\n\n")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Compute molecular embedding similarity distributions from a parquet file.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Available embedding types:\n  "
+            + "\n  ".join(EMBEDDING_TYPES)
+        ),
+    )
+    parser.add_argument("parquet", help="Path to parquet file containing SMILES and Formula columns.")
+    parser.add_argument(
+        "--embedding",
+        choices=EMBEDDING_TYPES,
+        default="fingerprint",
+        help="Embedding type to compute (default: fingerprint).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=500_000,
+        help="Number of molecules to process per batch (default: 500000).",
+    )
+    parser.add_argument(
+        "--sample-size",
+        type=int,
+        default=50_000,
+        help=(
+            "Number of molecules to retain in the reservoir sample for pairwise "
+            "comparison (default: 50000)."
+        ),
+    )
+    parser.add_argument(
+        "--n-pairs",
+        type=int,
+        default=500_000,
+        help="Number of pairs to sample for similarity computation (default: 500000).",
+    )
+    parser.add_argument(
+        "--embedding-device",
+        default="cuda",
+        help="Device for mol_embed_service models (default: cuda).",
+    )
+    parser.add_argument(
+        "--embedding-batch-size",
+        type=int,
+        default=32,
+        help="Batch size passed to mol_embed_service (default: 32).",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
+    parser.add_argument(
+        "--output",
+        default="similarity_distributions.txt",
+        help="Output file for results (default: similarity_distributions.txt).",
+    )
+    args = parser.parse_args()
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+
+    parquet_path = Path(args.parquet)
+    if not parquet_path.exists():
+        raise FileNotFoundError(f"Parquet file not found: {parquet_path}")
+
+    # Lazy scan to get total row count without loading data
+    lf = pl.scan_parquet(str(parquet_path))
+    total = lf.select(pl.len()).collect().item()
+    print(f"Total molecules: {total}")
+
+    if total == 0:
+        print("No molecules found. Exiting.")
+        sys.exit(0)
+
+    # Reservoir sample accumulators
+    sample_embeddings: List[np.ndarray] = []
+    sample_formulas: List[str] = []
+    rng = random.Random(args.seed)
+
+    processed = 0
+    for batch_start in range(0, total, args.batch_size):
+        batch_end = min(batch_start + args.batch_size, total)
+        batch_len = batch_end - batch_start
+        print(f"Processing batch {batch_start:,}-{batch_end:,} ...")
+
+        batch_df = (
+            lf
+            .slice(batch_start, batch_len)
+            .select(["SMILES", "Formula"])
+            .filter(pl.col("SMILES").is_not_null() & pl.col("Formula").is_not_null())
+            .collect()
+        )
+
+        smiles = batch_df["SMILES"].to_list()
+        formulas = batch_df["Formula"].to_list()
+
+        # Sanitize SMILES and filter out invalid ones before embedding
+        sanitized = sanitize_smiles_parallel(smiles)
+        valid_smiles = []
+        valid_formulas = []
+        for s, f in zip(sanitized, formulas):
+            if s:
+                valid_smiles.append(s)
+                valid_formulas.append(f)
+
+        if not valid_smiles:
+            print(f"  Batch {batch_start:,}-{batch_end:,}: no valid SMILES after sanitization, skipping.")
+            continue
+
+        embeddings = compute_embeddings(
+            valid_smiles,
+            args.embedding,
+            model_batch_size=args.embedding_batch_size,
+            device=args.embedding_device,
+        )
+
+        for emb, formula in zip(embeddings, valid_formulas):
+            _reservoir_update(
+                sample_embeddings,
+                sample_formulas,
+                emb,
+                formula,
+                max_size=args.sample_size,
+                processed_count=processed,
+                rng=rng,
+            )
+            processed += 1
+
+    sample_arr = np.stack(sample_embeddings)
+    print(f"Reservoir sample size: {len(sample_arr)}")
+
+    # All-pairs similarities
+    print("Sampling all-pairs similarities ...")
+    all_cos, all_mse = _pairwise_cosine_and_mse(
+        sample_arr, sample_formulas, args.n_pairs, same_formula=False
+    )
+
+    # Same-formula similarities
+    print("Sampling same-formula similarities ...")
+    same_cos, same_mse = _pairwise_cosine_and_mse(
+        sample_arr, sample_formulas, args.n_pairs, same_formula=True
+    )
+
+    # Report
+    _print_stats("All pairs - Cosine Similarity", all_cos)
+    _print_stats("All pairs - MSE", all_mse)
+    _print_stats("Same Formula - Cosine Similarity", same_cos)
+    _print_stats("Same Formula - MSE", same_mse)
+
+    # Save
+    with open(args.output, "w") as f:
+        f.write(f"Embedding type : {args.embedding}\n")
+        f.write(f"Total molecules: {total}\n")
+        f.write(f"Sample size    : {len(sample_arr)}\n")
+        f.write(f"Pairs sampled  : {args.n_pairs}\n\n")
+        _write_stats(f, "All pairs - Cosine Similarity", all_cos)
+        _write_stats(f, "All pairs - MSE", all_mse)
+        _write_stats(f, "Same Formula - Cosine Similarity", same_cos)
+        _write_stats(f, "Same Formula - MSE", same_mse)
+
+    print(f"\nResults saved to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
