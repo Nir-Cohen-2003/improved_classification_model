@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import List
 
+import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
@@ -241,6 +242,49 @@ def _write_stats(f, name: str, arr: np.ndarray) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Distribution I/O
+# ---------------------------------------------------------------------------
+
+
+def _save_distribution(arr: np.ndarray, path: Path) -> None:
+    if len(arr) == 0:
+        path.write_text("(no pairs sampled)\n")
+        return
+    np.savetxt(path, arr, fmt="%.8f")
+
+
+def _plot_histograms(
+    all_cos: np.ndarray,
+    same_cos: np.ndarray,
+    all_mse: np.ndarray,
+    same_mse: np.ndarray,
+    path: Path,
+) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+
+    axes[0].hist(all_cos, bins=100, alpha=0.6, label="All pairs", density=True)
+    if len(same_cos) > 0:
+        axes[0].hist(same_cos, bins=100, alpha=0.6, label="Same formula", density=True)
+    axes[0].set_xlabel("Cosine Similarity")
+    axes[0].set_ylabel("Density")
+    axes[0].set_title("Cosine Similarity Distribution")
+    axes[0].legend()
+
+    axes[1].hist(all_mse, bins=100, alpha=0.6, label="All pairs", density=True)
+    if len(same_mse) > 0:
+        axes[1].hist(same_mse, bins=100, alpha=0.6, label="Same formula", density=True)
+    axes[1].set_xlabel("MSE")
+    axes[1].set_ylabel("Density")
+    axes[1].set_title("MSE Distribution")
+    axes[1].legend()
+
+    plt.tight_layout()
+    plt.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"Histogram plot saved to {path}")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -394,7 +438,21 @@ def main() -> None:
     _print_stats("Same Formula - Cosine Similarity", same_cos)
     _print_stats("Same Formula - MSE", same_mse)
 
-    # Save
+    # Save raw distributions
+    out_base = Path(args.output).with_suffix("")
+    out_dir = out_base.parent
+    out_stem = out_base.name
+
+    _save_distribution(all_cos, out_dir / f"{out_stem}_all_pairs_cosine.txt")
+    _save_distribution(all_mse, out_dir / f"{out_stem}_all_pairs_mse.txt")
+    _save_distribution(same_cos, out_dir / f"{out_stem}_same_formula_cosine.txt")
+    _save_distribution(same_mse, out_dir / f"{out_stem}_same_formula_mse.txt")
+
+    _plot_histograms(
+        all_cos, same_cos, all_mse, same_mse, out_dir / f"{out_stem}_histograms.png"
+    )
+
+    # Save summary
     with open(args.output, "w") as f:
         f.write(f"Embedding type : {args.embedding}\n")
         f.write(f"Total molecules: {total}\n")
