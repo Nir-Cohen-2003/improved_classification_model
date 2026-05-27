@@ -573,11 +573,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 column=self.split_column,
                 test_fraction=self.test_fraction,
                 validate_fraction=self.val_fraction,
-                split_mode=self.data_config.mces_split_mode,
                 initial_distinction_threshold=self.data_config.mces_initial_threshold,
                 min_distinction_threshold=self.data_config.mces_min_threshold,
                 min_ratio=self.data_config.mces_min_ratio,
-                max_exact_calculations=self.data_config.mces_max_exact_calculations,
             )
         else:
             train_df, val_df, test_df = split_by_given_column_balanced_positives(

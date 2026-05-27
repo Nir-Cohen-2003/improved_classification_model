@@ -69,17 +69,13 @@ def split_by_mces(
     column: str = "base_inchikey",
     test_fraction: float = 0.1,
     validate_fraction: float = 0.1,
-    split_mode: Literal[
-        "lower_bound_only", "exact_mces", "selective_exact"
-    ] = "lower_bound_only",
     initial_distinction_threshold: int = 10,
     min_distinction_threshold: int = 2,
     min_ratio: float = 0.7,
-    max_exact_calculations: Optional[int] = None,
 ) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
     """
-    Split a dataframe using MCES (Maximum Common Edge Subgraph) distance-based
-    structural distinctness.
+    Split a dataframe using MCES (Maximum Common Edge Subgraph) lower-bound
+    distance-based structural distinctness.
 
     Each unique value in *column* is treated as a molecule.  A representative
     SMILES per molecule is passed to ``mces_splitting``, which clusters
@@ -91,28 +87,19 @@ def split_by_mces(
         Input DataFrame.  Must contain both *column* and a ``smiles`` column.
     test_fraction, validate_fraction :
         Target fractions for test and validation.
-    split_mode :
-        Which ``mces_splitting`` algorithm to use.
     initial_distinction_threshold :
         Starting MCES threshold for distinctness.
     min_distinction_threshold :
         Lowest threshold to try.
     min_ratio :
         Minimum required size ratio for validation/test vs target.
-    max_exact_calculations :
-        Budget for exact MCES calculations (used by ``exact_mces`` and
-        ``selective_exact`` modes).
 
     Returns
     -------
     (train_df, val_df, test_df)
     """
     try:
-        from mces_splitting import (
-            split_dataset_lower_bound_only,
-            split_dataset_with_exact_mces,
-            split_dataset_with_selective_exact_calculation,
-        )
+        from mces_splitting import split_dataset_lower_bound_only
     except ImportError as exc:
         raise ImportError(
             "mces_splitting is required for MCES splitting but is not installed. "
@@ -125,54 +112,65 @@ def split_by_mces(
             f"but found columns: {frame.columns}"
         )
 
+    # Drop rows with missing SMILES — mces_splitting cannot handle None values
+    n_before = frame.height
+    frame = frame.filter(pl.col("smiles").is_not_null())
+    n_after = frame.height
+    if n_after < n_before:
+        print(
+            f"[split_by_mces] Dropped {n_before - n_after} rows with missing 'smiles' "
+            f"before MCES splitting."
+        )
+    if frame.height == 0:
+        raise ValueError(
+            f"MCES splitting: after filtering out null smiles, dataframe is empty. "
+            f"Original height was {n_before}."
+        )
+
+    # Validate and standardize SMILES via parallel_rdkit MS-Ready conversion.
+    # Sentinel values returned by msready_smiles_parallel:
+    #   ""           -> invalid/unparseable SMILES
+    #   "<INORGANIC>" -> inorganic molecule (no carbon)
+    # Both must be dropped before mces_splitting.
+    from parallel_rdkit import msready_smiles_parallel
+
+    smiles_raw = frame["smiles"].to_list()
+    msready = msready_smiles_parallel(smiles_raw)
+
+    valid_mask = [s not in ("", "<INORGANIC>") and s is not None for s in msready]
+    n_invalid = len(msready) - sum(valid_mask)
+    if n_invalid > 0:
+        print(
+            f"[split_by_mces] Dropped {n_invalid} rows with invalid/inorganic SMILES "
+            f"(sentinel values: '', '<INORGANIC>', 'NOT FOUND', etc.)."
+        )
+
+    # Replace original SMILES with standardized MS-Ready versions
+    frame = frame.with_columns(pl.Series("smiles", msready))
+    frame = frame.filter(pl.Series(valid_mask))
+
+    if frame.height == 0:
+        raise ValueError(
+            f"MCES splitting: after filtering out invalid/inorganic smiles, dataframe is empty. "
+            f"Original height was {n_before}."
+        )
+
     # One representative SMILES per group key
     unique_df = frame.group_by(column).agg(pl.col("smiles").first())
     smiles_list = unique_df["smiles"].to_list()
     key_list = unique_df[column].to_list()
 
-    if split_mode == "lower_bound_only":
-        train_smiles, val_smiles, test_smiles, threshold = (
-            split_dataset_lower_bound_only(
-                smiles_list,
-                validation_fraction=validate_fraction,
-                test_fraction=test_fraction,
-                initial_distinction_threshold=initial_distinction_threshold,
-                min_distinction_threshold=min_distinction_threshold,
-                threshold_step=-1,
-                min_ratio=min_ratio,
-            )
+    train_smiles, val_smiles, test_smiles, threshold = (
+        split_dataset_lower_bound_only(
+            smiles_list,
+            validation_fraction=validate_fraction,
+            test_fraction=test_fraction,
+            initial_distinction_threshold=initial_distinction_threshold,
+            min_distinction_threshold=min_distinction_threshold,
+            threshold_step=-1,
+            min_ratio=min_ratio,
         )
-    elif split_mode == "exact_mces":
-        train_smiles, val_smiles, test_smiles, threshold = (
-            split_dataset_with_exact_mces(
-                smiles_list,
-                validation_fraction=validate_fraction,
-                test_fraction=test_fraction,
-                initial_distinction_threshold=initial_distinction_threshold,
-                min_distinction_threshold=min_distinction_threshold,
-                threshold_step=-1,
-                min_ratio=min_ratio,
-                max_exact_calculations=max_exact_calculations,
-            )
-        )
-    elif split_mode == "selective_exact":
-        train_smiles, val_smiles, test_smiles, threshold = (
-            split_dataset_with_selective_exact_calculation(
-                smiles_list,
-                validation_fraction=validate_fraction,
-                test_fraction=test_fraction,
-                initial_distinction_threshold=initial_distinction_threshold,
-                min_distinction_threshold=min_distinction_threshold,
-                threshold_step=-1,
-                min_ratio=min_ratio,
-                max_exact_calculations=max_exact_calculations or 1000,
-            )
-        )
-    else:
-        raise ValueError(
-            f"Unknown mces_split_mode: {split_mode!r}. "
-            f"Expected 'lower_bound_only', 'exact_mces', or 'selective_exact'."
-        )
+    )
 
     # Map SMILES back to group keys (handles the unlikely case where two keys
     # share an identical SMILES).
