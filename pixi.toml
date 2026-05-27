@@ -87,22 +87,22 @@ cmd = "python -m src.training.hyperparam_tune  --data-config configs/finetune/da
 
 
 [tasks.tune-finetune-from-encoder]
-cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --tuning-config configs/finetune/tuning.yaml --checkpoint-path PATH/TO/PRETRAIN_ENCODER/best_model.ckpt --load-mode encoder_only"
+cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --tuning-config configs/finetune/tuning.yaml --checkpoint-path PATH/TO/PRETRAIN_ENCODER/best_model.ckpt "
 
 
 # =============================================================================
 # Stage 3b: Finetune with Non-MLP Classifiers (XGBoost, RF, TabPFN, TabICL)
 # =============================================================================
 [tasks.finetune-xgboost]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_xgboost.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_xgboost.yaml --training-config configs/finetune/training_from_encoder.yaml "
 
 
 [tasks.finetune-random-forest]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_random_forest.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_random_forest.yaml --training-config configs/finetune/training_from_encoder.yaml "
 
 
 [tasks.finetune-tabpfn]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabpfn.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabpfn.yaml --training-config configs/finetune/training_from_encoder.yaml"
 
 
 [tasks.finetune-tabicl]
@@ -230,6 +230,21 @@ args = [
   { "arg" = "loss_xlim",       "default" = "-0.1 0.1" },
   { "arg" = "targets_parquet", "default" = "analysis_results/molecule_targets.parquet" },
 ]
+
+# =============================================================================
+# Analyze Embedding Similarity Distributions
+# =============================================================================
+[tasks.analyze-embedding-similarity]
+cmd = "PYTHONPATH=. python scripts/analyze_embedding_similarity.py {{ parquet }} --embedding {{ embedding }} --batch-size {{ batch_size }} --sample-size {{ sample_size }} --n-pairs {{ n_pairs }} --output {{ output }}"
+args = [
+  { "arg" = "parquet",       "default" = "data/processed_data/combined_library.parquet" },
+  { "arg" = "embedding",     "default" = "fingerprint" },
+  { "arg" = "batch_size",    "default" = "500000" },
+  { "arg" = "sample_size",   "default" = "50000" },
+  { "arg" = "n_pairs",       "default" = "500000" },
+  { "arg" = "output",        "default" = "similarity_distributions.txt" },
+]
+
 
 [dependencies]
 python = "3.12.*"
