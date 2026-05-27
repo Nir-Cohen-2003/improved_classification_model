@@ -82,10 +82,10 @@ def _(all_cos, all_mse, print_stats, same_cos, same_mse):
 
 @app.cell(hide_code=True)
 def _(mo):
-    cos_min = mo.ui.slider(start=-1.0, stop=1.0, step=0.01, value=-1.0, label="Cosine min")
-    cos_max = mo.ui.slider(start=-1.0, stop=1.0, step=0.01, value=1.0, label="Cosine max")
-    mse_min = mo.ui.slider(start=0.0, stop=1.0, step=0.0001, value=0.0, label="MSE min")
-    mse_max = mo.ui.slider(start=0.0, stop=1.0, step=0.0001, value=1.0, label="MSE max")
+    cos_min = mo.ui.number(start=-1.0, stop=1.0, step=0.01, value=-1.0, label="Cosine min")
+    cos_max = mo.ui.number(start=-1.0, stop=1.0, step=0.01, value=1.0, label="Cosine max")
+    mse_min = mo.ui.number(start=0.0, stop=1.0, step=0.0001, value=0.0, label="MSE min")
+    mse_max = mo.ui.number(start=0.0, stop=1.0, step=0.0001, value=1.0, label="MSE max")
     return cos_max, cos_min, mse_max, mse_min
 
 
