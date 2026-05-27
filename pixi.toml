@@ -251,6 +251,18 @@ args = [
 
 
 # =============================================================================
+# PubChem MS-Ready Deduplication
+# =============================================================================
+[tasks.dedup-pubchem-msready]
+cmd = "PYTHONPATH=. python scripts/dedup_pubchem_msready.py --input {{ input }} --output {{ output }} --batch-size {{ batch_size }}"
+args = [
+  { "arg" = "input",      "default" = "data/pubchem_sorted.parquet" },
+  { "arg" = "output",     "default" = "data/pubchem_msready_deduped.parquet" },
+  { "arg" = "batch_size", "default" = "1000000" },
+]
+
+
+# =============================================================================
 # PubChem Retrieval using Pretrained Encoder
 # =============================================================================
 [tasks.retrieval-from-pubchem]
@@ -306,6 +318,7 @@ umap-learn = "*"
 mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}
 tabpfn = ">=8.0.0,<9"
+mces_splitting = "*"
 [pypi-dependencies]
 cddd-onnx = ">=0.1.0"
 onnxruntime-gpu = ">=1.24.3, <2"
