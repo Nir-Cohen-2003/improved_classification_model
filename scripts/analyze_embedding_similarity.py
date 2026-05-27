@@ -246,11 +246,34 @@ def _write_stats(f, name: str, arr: np.ndarray) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _load_distribution(path: Path) -> np.ndarray:
+    if not path.exists():
+        raise FileNotFoundError(f"Distribution file not found: {path}")
+    text = path.read_text()
+    if text.strip() == "(no pairs sampled)":
+        return np.array([])
+    return np.loadtxt(path)
+
+
 def _save_distribution(arr: np.ndarray, path: Path) -> None:
     if len(arr) == 0:
         path.write_text("(no pairs sampled)\n")
         return
     np.savetxt(path, arr, fmt="%.8f")
+
+
+def _empirical_cdf(arr: np.ndarray):
+    """Return (sorted_values, fraction <= value)."""
+    s = np.sort(arr)
+    frac = np.arange(1, len(s) + 1) / len(s)
+    return s, frac
+
+
+def _empirical_survival(arr: np.ndarray):
+    """Return (sorted_values, fraction >= value)."""
+    s = np.sort(arr)
+    frac = 1.0 - (np.arange(len(s)) / len(s))
+    return s, frac
 
 
 def _plot_histograms(
@@ -260,28 +283,59 @@ def _plot_histograms(
     same_mse: np.ndarray,
     path: Path,
 ) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
 
-    axes[0].hist(all_cos, bins=100, alpha=0.6, label="All pairs", density=True)
+    # Histograms
+    axes[0, 0].hist(all_cos, bins=100, alpha=0.6, label="All pairs", density=True)
     if len(same_cos) > 0:
-        axes[0].hist(same_cos, bins=100, alpha=0.6, label="Same formula", density=True)
-    axes[0].set_xlabel("Cosine Similarity")
-    axes[0].set_ylabel("Density")
-    axes[0].set_title("Cosine Similarity Distribution")
-    axes[0].legend()
+        axes[0, 0].hist(
+            same_cos, bins=100, alpha=0.6, label="Same formula", density=True
+        )
+    axes[0, 0].set_xlabel("Cosine Similarity")
+    axes[0, 0].set_ylabel("Density")
+    axes[0, 0].set_title("Cosine Similarity Distribution")
+    axes[0, 0].legend()
 
-    axes[1].hist(all_mse, bins=100, alpha=0.6, label="All pairs", density=True)
+    axes[0, 1].hist(all_mse, bins=100, alpha=0.6, label="All pairs", density=True)
     if len(same_mse) > 0:
-        axes[1].hist(same_mse, bins=100, alpha=0.6, label="Same formula", density=True)
-    axes[1].set_xlabel("MSE")
-    axes[1].set_ylabel("Density")
-    axes[1].set_title("MSE Distribution")
-    axes[1].legend()
+        axes[0, 1].hist(
+            same_mse, bins=100, alpha=0.6, label="Same formula", density=True
+        )
+    axes[0, 1].set_xlabel("MSE")
+    axes[0, 1].set_ylabel("Density")
+    axes[0, 1].set_title("MSE Distribution")
+    axes[0, 1].legend()
+
+    # 1-CDF (survival) for cosine: fraction >= x
+    if len(all_cos) > 0:
+        x, y = _empirical_survival(all_cos)
+        axes[1, 0].plot(x, y, label="All pairs")
+    if len(same_cos) > 0:
+        x, y = _empirical_survival(same_cos)
+        axes[1, 0].plot(x, y, label="Same formula")
+    axes[1, 0].set_xlabel("Cosine Similarity")
+    axes[1, 0].set_ylabel("Fraction >= x")
+    axes[1, 0].set_title("Cosine Similarity Survival (1-CDF)")
+    axes[1, 0].legend()
+    axes[1, 0].set_ylim(0, 1)
+
+    # CDF for MSE: fraction <= x
+    if len(all_mse) > 0:
+        x, y = _empirical_cdf(all_mse)
+        axes[1, 1].plot(x, y, label="All pairs")
+    if len(same_mse) > 0:
+        x, y = _empirical_cdf(same_mse)
+        axes[1, 1].plot(x, y, label="Same formula")
+    axes[1, 1].set_xlabel("MSE")
+    axes[1, 1].set_ylabel("Fraction <= x")
+    axes[1, 1].set_title("MSE CDF")
+    axes[1, 1].legend()
+    axes[1, 1].set_ylim(0, 1)
 
     plt.tight_layout()
     plt.savefig(path, dpi=150)
     plt.close(fig)
-    print(f"Histogram plot saved to {path}")
+    print(f"Plot saved to {path}")
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +350,17 @@ def main() -> None:
         epilog=("Available embedding types:\n  " + "\n  ".join(EMBEDDING_TYPES)),
     )
     parser.add_argument(
-        "parquet", help="Path to parquet file containing SMILES and Formula columns."
+        "parquet",
+        nargs="?",
+        help="Path to parquet file containing SMILES and Formula columns.",
+    )
+    parser.add_argument(
+        "--plot-only",
+        action="store_true",
+        help=(
+            "Skip computation and generate plots/summary from existing .txt files "
+            "derived from the --output stem."
+        ),
     )
     parser.add_argument(
         "--embedding",
@@ -345,6 +409,44 @@ def main() -> None:
         help="Output file for results (default: similarity_distributions.txt).",
     )
     args = parser.parse_args()
+
+    if not args.parquet and not args.plot_only:
+        parser.error("Either provide a parquet file or use --plot-only.")
+
+    out_base = Path(args.output).with_suffix("")
+    out_dir = out_base.parent
+    out_stem = out_base.name
+
+    if args.plot_only:
+        all_cos = _load_distribution(
+            out_dir / f"{out_stem}_all_pairs_cosine.txt"
+        )
+        all_mse = _load_distribution(out_dir / f"{out_stem}_all_pairs_mse.txt")
+        same_cos = _load_distribution(
+            out_dir / f"{out_stem}_same_formula_cosine.txt"
+        )
+        same_mse = _load_distribution(
+            out_dir / f"{out_stem}_same_formula_mse.txt"
+        )
+
+        _print_stats("All pairs - Cosine Similarity", all_cos)
+        _print_stats("All pairs - MSE", all_mse)
+        _print_stats("Same Formula - Cosine Similarity", same_cos)
+        _print_stats("Same Formula - MSE", same_mse)
+
+        _plot_histograms(
+            all_cos, same_cos, all_mse, same_mse, out_dir / f"{out_stem}_histograms.png"
+        )
+
+        with open(args.output, "w") as f:
+            f.write(f"Plot-only mode from stem: {out_stem}\n\n")
+            _write_stats(f, "All pairs - Cosine Similarity", all_cos)
+            _write_stats(f, "All pairs - MSE", all_mse)
+            _write_stats(f, "Same Formula - Cosine Similarity", same_cos)
+            _write_stats(f, "Same Formula - MSE", same_mse)
+
+        print(f"\nResults saved to {args.output}")
+        return
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -439,10 +541,6 @@ def main() -> None:
     _print_stats("Same Formula - MSE", same_mse)
 
     # Save raw distributions
-    out_base = Path(args.output).with_suffix("")
-    out_dir = out_base.parent
-    out_stem = out_base.name
-
     _save_distribution(all_cos, out_dir / f"{out_stem}_all_pairs_cosine.txt")
     _save_distribution(all_mse, out_dir / f"{out_stem}_all_pairs_mse.txt")
     _save_distribution(same_cos, out_dir / f"{out_stem}_same_formula_cosine.txt")
