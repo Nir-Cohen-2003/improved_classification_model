@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import yaml
+from tqdm import tqdm
 
 from src.common_tabpfn import (
     compute_aggregate_metrics,
@@ -469,7 +470,11 @@ def main():
     per_class_metrics: Dict[str, dict] = {}
     all_predictions: Dict[str, Dict[str, dict]] = {}
 
-    for class_idx, class_name in enumerate(target_names):
+    for class_idx, class_name in tqdm(
+        enumerate(target_names),
+        total=len(target_names),
+        desc=f"Fitting {args.backend} classes",
+    ):
         logger.info(
             f"Processing class {class_idx + 1}/{len(target_names)}: {class_name}"
         )

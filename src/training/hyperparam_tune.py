@@ -843,6 +843,8 @@ def main():
         spectral_library_path=spectral_library,
         pubchem_path=args.pubchem,
         data_config=data_cfg,
+        test_fraction=data_cfg.test_fraction,
+        val_fraction=data_cfg.val_fraction,
         batch_size=training_cfg.batch_size,
         lmdb_dir=str(lmdb_dir),
         train_annotation=training_cfg.train_annotation,

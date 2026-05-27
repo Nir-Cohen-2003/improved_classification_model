@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 import yaml
+from tqdm import tqdm
 
 from src.common_tabpfn import (
     compute_aggregate_metrics,
@@ -305,7 +306,11 @@ def run_case(
         "test": (X_test, y_test, pt_test),
     }
 
-    for class_idx, class_name in enumerate(target_names):
+    for class_idx, class_name in tqdm(
+        enumerate(target_names),
+        total=len(target_names),
+        desc=f"[{case_name}] Fitting {args.backend} classes",
+    ):
         logger.info(
             f"[{case_name}] Processing class {class_idx + 1}/{len(target_names)}: {class_name}"
         )
