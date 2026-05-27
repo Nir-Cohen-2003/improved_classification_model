@@ -535,6 +535,31 @@ def process_molecule_batch(
     return results
 
 
+def print_metrics(metrics: dict, k_values: List[int], header: str = "Retrieval Metrics") -> None:
+    """Print formatted metrics to stdout."""
+    print("\n" + "=" * 60)
+    print(header)
+    print("=" * 60)
+    print(f"Molecules evaluated        : {metrics['n_molecules']}")
+    print(f"Avg retrieval set size     : {metrics['avg_retrieval_set_size']:.2f}")
+    print(f"Median retrieval set size  : {metrics['median_retrieval_set_size']:.2f}")
+    print()
+    print(f"{'Metric':<30} {'MSE':>12} {'Cosine':>12}")
+    print("-" * 60)
+    print(f"{'Avg rank':<30} {metrics['mse_avg_rank']:>12.2f} {metrics['cosine_avg_rank']:>12.2f}")
+    print(f"{'Median rank':<30} {metrics['mse_median_rank']:>12.2f} {metrics['cosine_median_rank']:>12.2f}")
+    print(f"{'Avg relative rank':<30} {metrics['mse_avg_relative_rank']:>12.4f} {metrics['cosine_avg_relative_rank']:>12.4f}")
+    print(f"{'Median relative rank':<30} {metrics['mse_median_relative_rank']:>12.4f} {metrics['cosine_median_relative_rank']:>12.4f}")
+    print()
+    for k in k_values:
+        print(
+            f"{'Top-' + str(k) + ' recall':<30} "
+            f"{metrics[f'mse_top_{k}_recall']:>12.4f} "
+            f"{metrics[f'cosine_top_{k}_recall']:>12.4f}"
+        )
+    print("=" * 60)
+
+
 def compute_aggregate_metrics(
     results: List[dict],
     k_values: List[int],
@@ -769,32 +794,19 @@ def main() -> None:
         )
         all_results.extend(batch_results)
 
+        # Print rolling metrics after each batch
+        rolling_metrics = compute_aggregate_metrics(all_results, k_values)
+        print_metrics(
+            rolling_metrics,
+            k_values,
+            header=f"Rolling Metrics (after batch {b + 1}/{n_batches})",
+        )
+
     # ------------------------------------------------------------------
-    # 6. Compute and report metrics
+    # 6. Compute and report final metrics
     # ------------------------------------------------------------------
     metrics = compute_aggregate_metrics(all_results, k_values)
-
-    print("\n" + "=" * 60)
-    print("Retrieval Metrics")
-    print("=" * 60)
-    print(f"Molecules evaluated        : {metrics['n_molecules']}")
-    print(f"Avg retrieval set size     : {metrics['avg_retrieval_set_size']:.2f}")
-    print(f"Median retrieval set size  : {metrics['median_retrieval_set_size']:.2f}")
-    print()
-    print(f"{'Metric':<30} {'MSE':>12} {'Cosine':>12}")
-    print("-" * 60)
-    print(f"{'Avg rank':<30} {metrics['mse_avg_rank']:>12.2f} {metrics['cosine_avg_rank']:>12.2f}")
-    print(f"{'Median rank':<30} {metrics['mse_median_rank']:>12.2f} {metrics['cosine_median_rank']:>12.2f}")
-    print(f"{'Avg relative rank':<30} {metrics['mse_avg_relative_rank']:>12.4f} {metrics['cosine_avg_relative_rank']:>12.4f}")
-    print(f"{'Median relative rank':<30} {metrics['mse_median_relative_rank']:>12.4f} {metrics['cosine_median_relative_rank']:>12.4f}")
-    print()
-    for k in k_values:
-        print(
-            f"{'Top-' + str(k) + ' recall':<30} "
-            f"{metrics[f'mse_top_{k}_recall']:>12.4f} "
-            f"{metrics[f'cosine_top_{k}_recall']:>12.4f}"
-        )
-    print("=" * 60)
+    print_metrics(metrics, k_values, header="Final Retrieval Metrics")
 
     # Save detailed results
     output_data = {
