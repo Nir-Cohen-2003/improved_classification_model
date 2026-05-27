@@ -218,7 +218,19 @@ class XGBoostClassifierBackend(ClassifierBackend):
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         if self.model is None:
             raise RuntimeError("XGBoost backend has not been fitted yet.")
-        proba = self.model.predict_proba(X)
+
+        batch_size = int(self.params.get("predict_batch_size", 32768))
+        n_samples = X.shape[0]
+
+        if n_samples <= batch_size:
+            proba = self.model.predict_proba(X)
+        else:
+            chunks = []
+            for start in range(0, n_samples, batch_size):
+                end = min(start + batch_size, n_samples)
+                chunks.append(self.model.predict_proba(X[start:end]))
+            proba = np.vstack(chunks) if chunks[0].ndim == 2 else np.concatenate(chunks)
+
         # Return probability of the positive class
         if proba.ndim == 2 and proba.shape[1] >= 2:
             return proba[:, 1].astype(np.float32)
@@ -289,7 +301,19 @@ class RandomForestClassifierBackend(ClassifierBackend):
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         if self.model is None:
             raise RuntimeError("RandomForest backend has not been fitted yet.")
-        proba = self.model.predict_proba(X)
+
+        batch_size = int(self.params.get("predict_batch_size", 32768))
+        n_samples = X.shape[0]
+
+        if n_samples <= batch_size:
+            proba = self.model.predict_proba(X)
+        else:
+            chunks = []
+            for start in range(0, n_samples, batch_size):
+                end = min(start + batch_size, n_samples)
+                chunks.append(self.model.predict_proba(X[start:end]))
+            proba = np.vstack(chunks) if chunks[0].ndim == 2 else np.concatenate(chunks)
+
         if proba.ndim == 2 and proba.shape[1] >= 2:
             return proba[:, 1].astype(np.float32)
         return proba.astype(np.float32)
