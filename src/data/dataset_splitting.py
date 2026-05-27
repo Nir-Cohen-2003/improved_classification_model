@@ -64,6 +64,144 @@ def split_by_given_column(
     return train_data, validate_data, test_data
 
 
+def split_by_mces(
+    frame: pl.DataFrame,
+    column: str = "base_inchikey",
+    test_fraction: float = 0.1,
+    validate_fraction: float = 0.1,
+    split_mode: Literal[
+        "lower_bound_only", "exact_mces", "selective_exact"
+    ] = "lower_bound_only",
+    initial_distinction_threshold: int = 10,
+    min_distinction_threshold: int = 2,
+    min_ratio: float = 0.7,
+    max_exact_calculations: Optional[int] = None,
+) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
+    """
+    Split a dataframe using MCES (Maximum Common Edge Subgraph) distance-based
+    structural distinctness.
+
+    Each unique value in *column* is treated as a molecule.  A representative
+    SMILES per molecule is passed to ``mces_splitting``, which clusters
+    structurally similar molecules and distributes clusters across train/val/test.
+
+    Parameters
+    ----------
+    frame :
+        Input DataFrame.  Must contain both *column* and a ``smiles`` column.
+    test_fraction, validate_fraction :
+        Target fractions for test and validation.
+    split_mode :
+        Which ``mces_splitting`` algorithm to use.
+    initial_distinction_threshold :
+        Starting MCES threshold for distinctness.
+    min_distinction_threshold :
+        Lowest threshold to try.
+    min_ratio :
+        Minimum required size ratio for validation/test vs target.
+    max_exact_calculations :
+        Budget for exact MCES calculations (used by ``exact_mces`` and
+        ``selective_exact`` modes).
+
+    Returns
+    -------
+    (train_df, val_df, test_df)
+    """
+    try:
+        from mces_splitting import (
+            split_dataset_lower_bound_only,
+            split_dataset_with_exact_mces,
+            split_dataset_with_selective_exact_calculation,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "mces_splitting is required for MCES splitting but is not installed. "
+            "Add it to your pixi environment: pixi add mces_splitting"
+        ) from exc
+
+    if "smiles" not in frame.columns:
+        raise ValueError(
+            f"MCES splitting requires a 'smiles' column in the dataframe, "
+            f"but found columns: {frame.columns}"
+        )
+
+    # One representative SMILES per group key
+    unique_df = frame.group_by(column).agg(pl.col("smiles").first())
+    smiles_list = unique_df["smiles"].to_list()
+    key_list = unique_df[column].to_list()
+
+    if split_mode == "lower_bound_only":
+        train_smiles, val_smiles, test_smiles, threshold = (
+            split_dataset_lower_bound_only(
+                smiles_list,
+                validation_fraction=validate_fraction,
+                test_fraction=test_fraction,
+                initial_distinction_threshold=initial_distinction_threshold,
+                min_distinction_threshold=min_distinction_threshold,
+                threshold_step=-1,
+                min_ratio=min_ratio,
+            )
+        )
+    elif split_mode == "exact_mces":
+        train_smiles, val_smiles, test_smiles, threshold = (
+            split_dataset_with_exact_mces(
+                smiles_list,
+                validation_fraction=validate_fraction,
+                test_fraction=test_fraction,
+                initial_distinction_threshold=initial_distinction_threshold,
+                min_distinction_threshold=min_distinction_threshold,
+                threshold_step=-1,
+                min_ratio=min_ratio,
+                max_exact_calculations=max_exact_calculations,
+            )
+        )
+    elif split_mode == "selective_exact":
+        train_smiles, val_smiles, test_smiles, threshold = (
+            split_dataset_with_selective_exact_calculation(
+                smiles_list,
+                validation_fraction=validate_fraction,
+                test_fraction=test_fraction,
+                initial_distinction_threshold=initial_distinction_threshold,
+                min_distinction_threshold=min_distinction_threshold,
+                threshold_step=-1,
+                min_ratio=min_ratio,
+                max_exact_calculations=max_exact_calculations or 1000,
+            )
+        )
+    else:
+        raise ValueError(
+            f"Unknown mces_split_mode: {split_mode!r}. "
+            f"Expected 'lower_bound_only', 'exact_mces', or 'selective_exact'."
+        )
+
+    # Map SMILES back to group keys (handles the unlikely case where two keys
+    # share an identical SMILES).
+    smiles_to_keys: dict[str, list] = {}
+    for key, smiles in zip(key_list, smiles_list):
+        smiles_to_keys.setdefault(smiles, []).append(key)
+
+    train_keys = [k for sm in train_smiles for k in smiles_to_keys[sm]]
+    val_keys = [k for sm in val_smiles for k in smiles_to_keys[sm]] if val_smiles else []
+    test_keys = [k for sm in test_smiles for k in smiles_to_keys[sm]]
+
+    train_df = frame.filter(pl.col(column).is_in(train_keys))
+    val_df = (
+        frame.filter(pl.col(column).is_in(val_keys))
+        if validate_fraction > 0
+        else None
+    )
+    test_df = frame.filter(pl.col(column).is_in(test_keys))
+
+    print(
+        f"[split_by_mces] MCES split complete: threshold={threshold}, "
+        f"train_groups={len(train_smiles)}, "
+        f"val_groups={len(val_smiles) if val_smiles else 0}, "
+        f"test_groups={len(test_smiles)}"
+    )
+
+    return train_df, val_df, test_df
+
+
 def split_by_given_column_balanced_positives(
     frame: pl.DataFrame,
     column: str = 'base_inchikey',
@@ -72,7 +210,6 @@ def split_by_given_column_balanced_positives(
     positive_column: str = 'mol_annotation',
     positive_index: int = 0,
     random_seed: int = 42,
-    splitting_method: Literal["random", "mces"] = "random"
 ) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
     """
     Split by `column` (property-disjoint groups) while ensuring the positive class (from `positive_column` at `positive_index`)
@@ -87,9 +224,6 @@ def split_by_given_column_balanced_positives(
 
     Returns (train, validate_or_None, test).
     """
-    if splitting_method == "mces":
-        raise NotImplementedError("MCES splitting is not implemented yet.")
-    
     pl.set_random_seed(random_seed)
     rnd = random.Random(random_seed)
 

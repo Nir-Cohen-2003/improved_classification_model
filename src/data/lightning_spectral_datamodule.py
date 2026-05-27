@@ -20,6 +20,7 @@ from .data_preprocessing import apply_bounds_filter, prepare_spectral_library
 from .dataset_splitting import (
     split_by_given_column_balanced_positives,
     split_by_given_column_multilabel_stratified,
+    split_by_mces,
 )
 from .graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
 from .lmdb_graph_ops import (
@@ -565,6 +566,18 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 validate_fraction=self.val_fraction,
                 positive_column="universal_all_classes",
                 random_seed=self.data_config.splitting_seed,
+            )
+        elif self.data_config.splitting_method == "mces":
+            train_df, val_df, test_df = split_by_mces(
+                df,
+                column=self.split_column,
+                test_fraction=self.test_fraction,
+                validate_fraction=self.val_fraction,
+                split_mode=self.data_config.mces_split_mode,
+                initial_distinction_threshold=self.data_config.mces_initial_threshold,
+                min_distinction_threshold=self.data_config.mces_min_threshold,
+                min_ratio=self.data_config.mces_min_ratio,
+                max_exact_calculations=self.data_config.mces_max_exact_calculations,
             )
         else:
             train_df, val_df, test_df = split_by_given_column_balanced_positives(

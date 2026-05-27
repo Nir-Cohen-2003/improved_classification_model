@@ -251,6 +251,15 @@ class EncoderPretrainDataConfig:
     test_fraction: float = 0.1
     val_fraction: float = 0.1
 
+    # MCES splitting configuration
+    mces_split_mode: Literal[
+        "lower_bound_only", "exact_mces", "selective_exact"
+    ] = "lower_bound_only"
+    mces_initial_threshold: int = 10
+    mces_min_threshold: int = 2
+    mces_min_ratio: float = 0.7
+    mces_max_exact_calculations: Optional[int] = None
+
     # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
     per_class_max_mass: Optional[Dict[str, float]] = None
@@ -616,6 +625,15 @@ class FinetuneDataConfig:
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
+
+    # MCES splitting configuration
+    mces_split_mode: Literal[
+        "lower_bound_only", "exact_mces", "selective_exact"
+    ] = "lower_bound_only"
+    mces_initial_threshold: int = 10
+    mces_min_threshold: int = 2
+    mces_min_ratio: float = 0.7
+    mces_max_exact_calculations: Optional[int] = None
 
     # Local additions (preserved from original config.py)
     stratify_by_classes: bool = True
