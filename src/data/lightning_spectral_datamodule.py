@@ -513,9 +513,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     "MSnLib support not implemented yet- need to find a spectrum key to use there"
                 )
 
-            df = prepare_spectral_library(
-                spectral_library=df, pubchem_path=self.pubchem_path
-            )
+            df = prepare_spectral_library(spectral_library=df)
 
             print(
                 "[SpectralLightningDataModule] _prepare_base_graphs: Computing universal class annotations for stratification."

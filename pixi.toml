@@ -11,7 +11,7 @@ preview = ["pixi-build"]
 cuda = "12.8"
 
 [tasks]
-test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input data/processed_data/combined_library.parquet",  }
+test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input ",  }
 check = { cmd = "pyrefly check ./src",  }
 test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py",  }
 test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py",  }
@@ -110,14 +110,14 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 
 [tasks.finetune-tabicl]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
 
 
 # =============================================================================
 # Stage 3c: Finetune MLP on Pretraining Head Output (predicted fingerprints/embeddings)
 # =============================================================================
 [tasks.finetune-mlp-on-head]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_on_head.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_on_head.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
 
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.
@@ -132,7 +132,7 @@ cmd = "python -m src.inference.main --output inference_results"
 cmd = "PYTHONPATH=. python scripts/tabpfn_finetuned_ensemble.py --finetuned-checkpoint {{ finetuned_checkpoint }} --tabpfn-checkpoint {{ tabpfn_checkpoint }} --tabpfn-results-dir {{ tabpfn_results_dir }} --data-config {{ data_config }} --output-dir {{ output_dir }} --backend {{ backend }} --negatives-per-instance {{ negatives_per_instance }} --force"
 args = [
   { "arg" = "finetuned_checkpoint", "default" = "logs/gnn_finetune/version_56" },
-  { "arg" = "tabpfn_checkpoint",    "default" = "logs/gnn_pretrain/version_9" },
+  { "arg" = "tabpfn_checkpoint",    "default" = "logs/gnn_pretrain/version_17" },
   { "arg" = "tabpfn_results_dir",   "default" = "tabpfn_results_ensemble" },
   { "arg" = "data_config",          "default" = "configs/finetune/data.yaml" },
   { "arg" = "output_dir",           "default" = "ensemble_results" },
@@ -145,7 +145,7 @@ args = [
 # TabPFN / TabICL Chromatogram Inference with Pre-Fitted Classifiers
 # =============================================================================
 [tasks.tabpfn-chromatogram]
-cmd = "PYTHONPATH=. python scripts/tabpfn_chromatogram.py --checkpoint-path logs/gnn_pretrain/version_9 --fitted-classifiers-dir tabpfn_results/fitted_classifiers --input data/chromatogram.txt --output tabpfn_chromatogram_results --backend tabicl --device cuda --batch-size 256 --predict-batch-size 4096 --threshold 0.5"
+cmd = "PYTHONPATH=. python scripts/tabpfn_chromatogram.py --checkpoint-path logs/gnn_pretrain/version_17 --fitted-classifiers-dir tabpfn_results/fitted_classifiers --input data/chromatogram.txt --output tabpfn_chromatogram_results --backend tabicl --device cuda --batch-size 256 --predict-batch-size 4096 --threshold 0.5"
 
 
 # =============================================================================
@@ -154,7 +154,7 @@ cmd = "PYTHONPATH=. python scripts/tabpfn_chromatogram.py --checkpoint-path logs
 [tasks.tabpfn-fp-ablation]
 cmd = "PYTHONPATH=. python scripts/tabpfn_fp_ablation.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --backend {{ backend }} --negatives-per-instance {{ negatives_per_instance }} --force"
 args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_9" },
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_17" },
   { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
   { "arg" = "output_dir",     "default" = "fp_ablation_results" },
   { "arg" = "negatives_per_instance", "default" = "50000" },
@@ -168,7 +168,7 @@ args = [
 [tasks.tabpfn-hard-negatives]
 cmd = "PYTHONPATH=. python scripts/tabpfn_hard_negatives.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --hard-negative-mode {{ hard_negative_mode }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
 args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_9" },
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_17" },
   { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
   { "arg" = "output_dir",     "default" = "tabpfn_hard_neg_results" },
   { "arg" = "hard_negative_mode", "default" = "predicted" },
@@ -183,7 +183,7 @@ args = [
 [tasks.run-hard-negative-modes]
 cmd = "PYTHONPATH=. python scripts/run_tabpfn_hard_negative_modes.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
 args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_9" },
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_17" },
   { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
   { "arg" = "output_dir",     "default" = "tabpfn_hard_neg_modes" },
   { "arg" = "negatives_per_instance", "default" = "50000" },
@@ -203,6 +203,13 @@ args = [
   { "arg" = "case_name",           "default" = "case_1_pred_fp" },
 ]
 
+
+
+# =============================================================================
+# Check TabPFN Ensemble Performance (one-off)
+# =============================================================================
+[tasks.check-tabpfn-amphetamine]
+cmd = "PYTHONPATH=. python scripts/check_tabpfn_amphetamine_perf.py"
 
 
 # =============================================================================
