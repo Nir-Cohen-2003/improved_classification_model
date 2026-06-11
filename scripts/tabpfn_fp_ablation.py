@@ -47,7 +47,7 @@ def _get_safe_cname(cname: str) -> str:
 
 
 def _resolve_fingerprint_targets_dir(
-    graphs_dir: Path,
+    search_dir: Path,
     data_config: Dict[str, Any],
     targets_dir_override: Optional[Path] = None,
 ) -> Path:
@@ -65,16 +65,16 @@ def _resolve_fingerprint_targets_dir(
             )
         return targets_dir_override
 
-    if not graphs_dir.exists():
-        raise FileNotFoundError(f"graphs_dir not found: {graphs_dir}")
+    if not search_dir.exists():
+        raise FileNotFoundError(f"search_dir not found: {search_dir}")
 
     # Fast path: flat layout
-    direct_parquet = graphs_dir / "train.parquet"
+    direct_parquet = search_dir / "train.parquet"
     if direct_parquet.exists():
         try:
             schema = pl.scan_parquet(str(direct_parquet)).collect_schema()
             if expected_ann_col in schema:
-                return graphs_dir
+                return search_dir
         except Exception:
             pass
 
@@ -82,8 +82,8 @@ def _resolve_fingerprint_targets_dir(
     # Search recursively for target directories containing train.parquet
     candidates = [
         p
-        for p in graphs_dir.rglob("train.parquet")
-        if p.parent != graphs_dir  # exclude flat layout
+        for p in search_dir.rglob("train.parquet")
+        if p.parent != search_dir  # exclude flat layout
     ]
 
     matches = []
@@ -98,7 +98,7 @@ def _resolve_fingerprint_targets_dir(
 
     if len(matches) == 0:
         raise FileNotFoundError(
-            f"No target directory under {graphs_dir} contains train.parquet "
+            f"No target directory under {search_dir} contains train.parquet "
             f"with fingerprint annotation column '{expected_ann_col}'. "
             f"Candidate directories: {[c.parent.name for c in candidates] or 'none'}. "
             f"Please ensure data was prepared with fingerprint annotation."
@@ -711,7 +711,7 @@ def main():
     # Resolve annotation directories
     # ------------------------------------------------------------------
     annotation_dir = _resolve_targets_dir(
-        lmdb_graph_dir,
+        split_dir,
         expected_ann_col,
         data_config=ckpt_configs["data_config"],
         target_annotation=target_annotation,
@@ -722,7 +722,7 @@ def main():
     logger.info(f"Using class annotations: {annotation_dir}")
 
     fingerprint_dir = _resolve_fingerprint_targets_dir(
-        lmdb_graph_dir,
+        split_dir,
         data_config=ckpt_configs["data_config"],
         targets_dir_override=args.fingerprint_targets_dir,
     )

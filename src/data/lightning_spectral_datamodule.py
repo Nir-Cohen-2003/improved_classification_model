@@ -76,7 +76,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         if train_annotation:
             self.train_annotation = train_annotation
         elif (
-            hasattr(data_config, "annotations_to_generate")
+            data_config.annotations_to_generate
             and data_config.annotations_to_generate
         ):
             self.train_annotation = data_config.annotations_to_generate[0]
@@ -134,6 +134,18 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Ensure base splits exist (they may have been removed or created by an older run)
         _ = self._prepare_base_graphs_if_needed()
+
+        # Re-validate after base graphs may have been created. The validation
+        # dict passed from prepare_data is stale — it was computed BEFORE
+        # _prepare_base_graphs_if_needed() ran and may falsely mark splits as
+        # invalid even though they were just created.
+        validation = validate_existing_data(
+            self.lmdb_dir,
+            self.lmdb_paths,
+            self.full_graphs_path,
+            self.data_config,
+            self.train_annotation,
+        )
 
         # Load base dataset for column access (formulas, etc.)
         base_dataset_path = self.graph_dir / "base_dataset.parquet"
@@ -234,8 +246,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             train_df = train_df.sort(["precursor_mass", "mol_label"])
 
         # Add annotations for regenerated splits
-        required_annotations = getattr(
-            self.data_config, "annotations_to_generate", [self.train_annotation]
+        required_annotations = (
+            self.data_config.annotations_to_generate or [self.train_annotation]
         )
         if self.train_annotation not in required_annotations:
             required_annotations.append(self.train_annotation)
@@ -587,15 +599,20 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 random_seed=self.data_config.splitting_seed,
             )
 
-        print(
-            "[SpectralLightningDataModule] _prepare_base_graphs: Saving base splits..."
-        )
-        if train_df is not None:
-            train_df.write_parquet(self.split_dir / "train_base.parquet")
-        if val_df is not None:
-            val_df.write_parquet(self.split_dir / "val_base.parquet")
-        if test_df is not None:
-            test_df.write_parquet(self.split_dir / "test_base.parquet")
+        if not self.data_config.existing_split_dir:
+            print(
+                "[SpectralLightningDataModule] _prepare_base_graphs: Saving base splits..."
+            )
+            if train_df is not None:
+                train_df.write_parquet(self.split_dir / "train_base.parquet")
+            if val_df is not None:
+                val_df.write_parquet(self.split_dir / "val_base.parquet")
+            if test_df is not None:
+                test_df.write_parquet(self.split_dir / "test_base.parquet")
+        else:
+            print(
+                "[SpectralLightningDataModule] _prepare_base_graphs: Using existing split, skipping base split save."
+            )
 
         print(
             "[SpectralLightningDataModule] _prepare_base_graphs: Splitting graphs to train/val/test.lmdb from base full_graphs.lmdb..."
@@ -625,7 +642,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         return df
 
     def prepare_data(self):
-        if getattr(self, "_prepare_data_done", False):
+        if self._prepare_data_done:
             print(
                 "[SpectralLightningDataModule] prepare_data: Already prepared, skipping."
             )
@@ -659,8 +676,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             )
             if metadata_ready:
                 # Check if all required annotations are present in existing files
-                required_annotations = getattr(
-                    self.data_config, "annotations_to_generate", [self.train_annotation]
+                required_annotations = (
+                    self.data_config.annotations_to_generate or [self.train_annotation]
                 )
                 if self.train_annotation not in required_annotations:
                     required_annotations.append(self.train_annotation)
@@ -775,8 +792,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         _ = self._prepare_base_graphs_if_needed()
 
         # Determine all required annotations (data_config might have annotations_to_generate)
-        required_annotations = getattr(
-            self.data_config, "annotations_to_generate", [self.train_annotation]
+        required_annotations = (
+            self.data_config.annotations_to_generate or [self.train_annotation]
         )
         if self.train_annotation not in required_annotations:
             required_annotations.append(self.train_annotation)
@@ -958,11 +975,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def _close_datasets(self):
         """Close any open LMDB environments to prevent 'already open' errors."""
         for split, dataset in list(self.datasets.items()):
-            if hasattr(dataset, "lmdb_dataset") and hasattr(dataset.lmdb_dataset, "env"):
+            if dataset.lmdb_dataset is not None and dataset.lmdb_dataset.env is not None:
                 env = dataset.lmdb_dataset.env
-                if env is not None:
-                    env.close()
-                    dataset.lmdb_dataset.env = None
+                env.close()
+                dataset.lmdb_dataset.env = None
         self.datasets.clear()
 
     def setup(self, stage=None):
@@ -1119,6 +1135,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self._close_datasets()
         print(f"[SpectralLightningDataModule] teardown: END")
 
+    def _ensure_datasets_loaded(self):
+        """Re-run setup if datasets were cleared (e.g., after teardown)."""
+        if not self.datasets:
+            print(
+                "[SpectralLightningDataModule] Datasets not loaded; calling setup()"
+            )
+            self.setup()
+
     @property
     def train_dataset(self):
         return self.datasets.get("train")
@@ -1132,6 +1156,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         return self.datasets.get("test")
 
     def train_dataloader(self, batch_size=None):
+        self._ensure_datasets_loaded()
         t0 = perf_counter()
         print(
             f"[SpectralLightningDataModule] train_dataloader: requested batch_size={batch_size or self.batch_size}"
@@ -1202,6 +1227,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         return dl
 
     def val_dataloader(self, batch_size=None):
+        self._ensure_datasets_loaded()
         t0 = perf_counter()
         print(
             f"[SpectralLightningDataModule] val_dataloader: requested batch_size={batch_size or self.batch_size}"
@@ -1223,6 +1249,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         return dl
 
     def test_dataloader(self, batch_size=None):
+        self._ensure_datasets_loaded()
         t0 = perf_counter()
         print(
             f"[SpectralLightningDataModule] test_dataloader: requested batch_size={batch_size or self.batch_size}"

@@ -20,12 +20,12 @@ training_config:
     - amphetamine
     # - aminoindane
     - cathinone
-    # - cathines
+    - cathines
     # - tryptamine
     # - phenethylamine
     # - lysergamide
-    # - phenmetrazine_common
-    # - phenmetrazine_phenmetrazol_like
+    - phenmetrazine_common
+    - phenmetrazine_phenmetrazol_like
     - piprazine_benzyl
     - piprazine_phenyl
     # - piprazine_benzoyl
@@ -69,7 +69,7 @@ training_config:
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_and_head
-  checkpoint_path: logs/gnn_pretrain/version_17/best_model.ckpt
+  checkpoint_path: logs/gnn_pretrain/version_17/best_model.ckpt #17 is multilabel_stratified, 18 is mces
   # encoder_checkpoint: null
   # head_checkpoint: null
 

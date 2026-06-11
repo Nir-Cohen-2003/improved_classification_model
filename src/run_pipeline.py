@@ -2,7 +2,7 @@ import argparse
 import sys
 import json
 from pathlib import Path
-from dataclasses import asdict
+from dataclasses import asdict, fields as dataclass_fields
 from typing import Optional, Dict, Any, Literal
 
 from .configs import (
@@ -50,8 +50,9 @@ def run_stage(
         training_cfg.checkpoint_path = checkpoint_path
 
     if override_training_args:
+        valid_fields = {f.name for f in dataclass_fields(training_cfg)}
         for k, v in override_training_args.items():
-            if hasattr(training_cfg, k):
+            if k in valid_fields:
                 setattr(training_cfg, k, v)
                 print(f"  [Override] training_config.{k} = {v}")
 

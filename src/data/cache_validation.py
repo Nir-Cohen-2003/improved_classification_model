@@ -38,9 +38,7 @@ def validate_existing_data(
     formula_length = data_config.formula_length
 
     # Get fingerprint params for schema generation
-    fp_params: FingerprintParams | None = getattr(
-        data_config, "fingerprint_params", None
-    )
+    fp_params: FingerprintParams | None = data_config.fingerprint_params
     n_bits = fp_params.fpSize if fp_params is not None else None
 
     schema_kwargs = {

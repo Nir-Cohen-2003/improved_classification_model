@@ -368,7 +368,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
         if cfg.use_focal_loss:
             start_epoch = cfg.start_focal_loss
             target_gamma = cfg.focal_gamma
-            total_epochs = cfg.epochs if hasattr(cfg, 'epochs') else cfg.head_pretrain_epochs
+            total_epochs = cfg.epochs
             current_epoch = self.current_epoch
             
             if current_epoch < start_epoch:

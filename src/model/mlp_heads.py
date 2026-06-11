@@ -35,6 +35,7 @@ class UnfoldingMLP(nn.Module):
 
         layer_sizes = self._compute_layer_sizes(input_dim, output_dim, num_layers)
 
+        self.output_dim = output_dim
         self.mlp = gnn.MLP(
             channel_list=layer_sizes,
             dropout=dropout_rate,

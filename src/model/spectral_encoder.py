@@ -148,10 +148,10 @@ class SpectralEncoder(nn.Module):
     ):
         super().__init__()
         # Extract architecture config from either FinetuneModelConfig or PretrainEncoderConfig
-        if hasattr(config, "encoder_architecture"):
+        if isinstance(config, FinetuneModelConfig):
             # FinetuneModelConfig: encoder_architecture contains GNNArchitectureConfig
             arch = config.encoder_architecture
-        elif hasattr(config, "architecture"):
+        elif isinstance(config, PretrainEncoderConfig):
             # PretrainEncoderConfig: architecture contains GNNArchitectureConfig
             arch = config.architecture
         else:

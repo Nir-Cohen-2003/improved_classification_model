@@ -69,8 +69,8 @@ def get_edges_all_to_all(number_of_fragments) -> pl.Series:
     Legacy wrapper for backwards compatibility.
     Converts input to list if needed and returns Polars Series.
     """
-    if hasattr(number_of_fragments, '__iter__') and not isinstance(number_of_fragments, (list, tuple)):
-        number_of_fragments = list(number_of_fragments)
+    if isinstance(number_of_fragments, pl.Series):
+        number_of_fragments = number_of_fragments.to_list()
     
     spectra_edges = []
     for num in number_of_fragments:

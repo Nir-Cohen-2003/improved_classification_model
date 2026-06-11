@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import lightning as L
@@ -275,6 +276,8 @@ class Stage1LitModule(L.LightningModule):
         self.data_config = data_config
         self.eval_prefix = "test"
         self.test_focus_class = None
+        self.fbeta_metric_name = "fbeta_1.0"
+        self.last_epoch_metrics = {"train": {}, "val": {}, "test": {}}
 
         # Determine if target is an embedding (continuous vector) or fingerprint (bit vector)
         self.is_embedding_target = training_config.train_annotation in EMBEDDING_DIMS
@@ -502,7 +505,7 @@ class Stage1LitModule(L.LightningModule):
                 f"No trainable loss was computed in training_step. "
                 f"SSL active: {ssl_active}, "
                 f"is_embedding_target: {self.is_embedding_target}, "
-                f"batch.y shape: {(batch.y.shape if hasattr(batch, 'y') and batch.y is not None else 'None')}, "
+                f"batch.y shape: {(batch.y.shape if batch.y is not None else 'None')}, "
                 f"fp_pred_1 shape: {fp_pred_1.shape}, "
                 f"ssl_weight={self.training_config.ssl_weight}, "
                 f"ssl_start_epoch={self.training_config.ssl_start_epoch}, "
@@ -604,6 +607,56 @@ class Stage1LitModule(L.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         self._log_fp_metrics(batch, prefix="val")
+
+    @torch.no_grad()
+    def save_split_embeddings(
+        self,
+        dataloader,
+        split_name: str,
+        output_dir: Path,
+        device: str,
+    ) -> Path:
+        """
+        Run inference on *split_name* and write a parquet with:
+          - spectrum_id
+          - encoder_embedding  (float32 array, shape = encoder_dim)
+          - head_output        (float32 array, shape = target_dim)
+        Returns the written path.
+        """
+        import numpy as np
+        import polars as pl
+
+        self.model.eval()
+        self.model.to(device)
+
+        all_ids: list[np.ndarray] = []
+        all_enc: list[np.ndarray] = []
+        all_head: list[np.ndarray] = []
+
+        for batch in dataloader:
+            batch = batch.to(device)
+            ids = batch.spectrum_id.cpu().numpy()
+            enc = self.model.get_embedding(batch).cpu().numpy()
+            head = self.model.get_head_output(batch).cpu().numpy()
+            all_ids.append(ids)
+            all_enc.append(enc)
+            all_head.append(head)
+
+        ids = np.concatenate(all_ids)
+        enc = np.concatenate(all_enc)
+        head = np.concatenate(all_head)
+
+        df = pl.DataFrame({
+            "spectrum_id": ids.astype(np.int64),
+            "encoder_embedding": enc.tolist(),
+            "head_output": head.tolist(),
+        })
+
+        out_path = output_dir / f"{split_name}_embeddings.parquet"
+        df.write_parquet(out_path)
+        print(f"[Stage1LitModule] Saved {split_name} embeddings to {out_path} "
+              f"(n={len(df)}, encoder_dim={enc.shape[1]}, head_dim={head.shape[1]})")
+        return out_path
 
     def test_step(self, batch, batch_idx):
         self._log_fp_metrics(batch, prefix=self.eval_prefix)

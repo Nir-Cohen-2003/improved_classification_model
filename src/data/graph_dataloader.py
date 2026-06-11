@@ -27,13 +27,13 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
 
     # Validate required attributes exist
     required_attrs = ["x", "edge_index", "energy", "spectrum_id", "mass"]
-    for attr in required_attrs:
-        if not hasattr(graph, attr) or getattr(graph, attr) is None:
-            raise ValueError(
-                f"Graph missing required attribute '{attr}' for serialization. "
-                f"Graph has attributes: {list(graph.keys())}. "
-                f"Spectrum ID: {graph.spectrum_id}"
-            )
+    missing = [attr for attr in required_attrs if vars(graph)[attr] is None]
+    if missing:
+        raise ValueError(
+            f"Graph missing required attribute(s) {missing} for serialization. "
+            f"Graph has attributes: {list(graph.keys())}. "
+            f"Spectrum ID: {graph.spectrum_id}"
+        )
 
     edge_attr = graph.edge_attr
     edge_attr_np = None
@@ -42,7 +42,7 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
 
     raw = {
         "x": graph.x.cpu().numpy(),
-        "ei": graph.edge_index.as_tensor().cpu().numpy() if hasattr(graph.edge_index, "as_tensor") else graph.edge_index.cpu().numpy(),
+        "ei": graph.edge_index.as_tensor().cpu().numpy() if isinstance(graph.edge_index, EdgeIndex) else graph.edge_index.cpu().numpy(),
         "ea": edge_attr_np,
         "e": float(_to_scalar(graph.energy)),
         "sid": int(_to_scalar(graph.spectrum_id)),
@@ -54,7 +54,7 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
     # the same LMDB graphs to be reused with different annotation types (fingerprint,
     # all_classes, single class) without rebuilding the graph structure.
     # PyG Data has y=None by default, so hasattr(graph, "y") would incorrectly return True.
-    if hasattr(graph, "mol_label"):
+    if graph.mol_label is not None:
         raw["ml"] = int(_to_scalar(graph.mol_label))
 
     return raw
@@ -81,8 +81,7 @@ def _numpy_dict_to_data(raw: dict) -> Data:
 
     if "y" in raw:
         g.y = torch.from_numpy(raw["y"])
-    if "ml" in raw:
-        g.mol_label = torch.tensor(raw["ml"], dtype=torch.int64)
+    g.mol_label = torch.tensor(raw["ml"], dtype=torch.int64) if raw.get("ml") is not None else None
     if "pt" in raw:
         g.possible_targets = torch.from_numpy(raw["pt"])
 
@@ -267,7 +266,7 @@ class AnnotatedLMDBGraphDataset(Dataset):
             sid = int(row["spectrum_id"])
             ann_value = row[ann_col]
             # Handle both array types and scalar values
-            if hasattr(ann_value, "__iter__") and not isinstance(
+            if isinstance(ann_value, (list, tuple, np.ndarray)) and not isinstance(
                 ann_value, (str, bytes)
             ):
                 self._lookup[sid] = np.array(ann_value, dtype=np.float32)
@@ -285,7 +284,7 @@ class AnnotatedLMDBGraphDataset(Dataset):
             for row in possible_targets_df.iter_rows(named=True):
                 sid = int(row["spectrum_id"])
                 pt_value = row["possible_targets"]
-                if hasattr(pt_value, "__iter__") and not isinstance(
+                if isinstance(pt_value, (list, tuple, np.ndarray)) and not isinstance(
                     pt_value, (str, bytes)
                 ):
                     self._possible_targets_lookup[sid] = np.array(

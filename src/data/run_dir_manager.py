@@ -9,15 +9,13 @@ from .mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 def get_target_dir_name(train_annotation: str, data_config) -> str:
     """Compute the target subdirectory name based on train_annotation."""
     if train_annotation == "fingerprint":
-        params = getattr(data_config, "fingerprint_params", None)
+        params = data_config.fingerprint_params
         if params is None:
             raise ValueError(
                 "train_annotation='fingerprint' requires data_config.fingerprint_params"
             )
         if is_dataclass(params):
             fp_dict = asdict(params)
-        elif hasattr(params, "__dict__"):
-            fp_dict = dict(params.__dict__)
         else:
             fp_dict = str(params)
         fp_hash = hashlib.md5(
@@ -30,7 +28,7 @@ def get_target_dir_name(train_annotation: str, data_config) -> str:
         ).hexdigest()[:8]
         return f"all_classes_{class_hash}"
     elif train_annotation == "class":
-        class_name = getattr(data_config, "target_class", None)
+        class_name = data_config.target_class
         if class_name is None:
             raise ValueError(
                 "train_annotation='class' requires data_config.target_class"
@@ -45,8 +43,8 @@ def get_target_dir_name(train_annotation: str, data_config) -> str:
 
 def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -> str:
     """Compute the splitting subdirectory name (named, not hashed)."""
-    method = getattr(data_config, "splitting_method", "multilabel_stratified")
-    seed = getattr(data_config, "splitting_seed", 42)
+    method = data_config.splitting_method
+    seed = data_config.splitting_seed
     return f"{method}_{test_fraction}_{val_fraction}_{seed}"
 
 
@@ -62,9 +60,30 @@ def select_or_create_run_dir(
     """
     base_lmdb_dir.mkdir(parents=True, exist_ok=True)
 
-    if not hasattr(data_config, "splitting_method") or not hasattr(
-        data_config, "splitting_seed"
-    ):
+    existing_split_dir = data_config.existing_split_dir
+    if existing_split_dir:
+        existing_split_path = Path(existing_split_dir)
+        if not existing_split_path.exists():
+            raise FileNotFoundError(
+                f"existing_split_dir does not exist: {existing_split_path}"
+            )
+        for split_name in ("train", "test"):
+            split_path = existing_split_path / f"{split_name}_base.parquet"
+            if not split_path.exists():
+                raise FileNotFoundError(
+                    f"Existing split directory {existing_split_path} is missing required file: {split_path}"
+                )
+        graph_dir = existing_split_path.parent
+        split_dir = existing_split_path
+        lmdb_dir = split_dir / get_target_dir_name(train_annotation, data_config)
+        lmdb_dir.mkdir(parents=True, exist_ok=True)
+        print(
+            f"[run_dir_manager] Using existing split: graph_dir={graph_dir}, "
+            f"split_dir={split_dir}, target_dir={lmdb_dir}"
+        )
+        return {"graph_dir": graph_dir, "split_dir": split_dir, "lmdb_dir": lmdb_dir}
+
+    if data_config.splitting_method is None or data_config.splitting_seed is None:
         raise AttributeError(
             "data_config must define splitting_method and splitting_seed for cache hashing. "
             f"data_config={data_config}"
@@ -90,8 +109,8 @@ def select_or_create_run_dir(
     # 2. Splitting subdir — named, not hashed
     split_dir_name = get_split_dir_name(
         data_config,
-        getattr(data_config, "test_fraction", 0.1),
-        getattr(data_config, "val_fraction", 0.1),
+        data_config.test_fraction,
+        data_config.val_fraction,
     )
     split_dir = graph_dir / split_dir_name
     split_dir.mkdir(parents=True, exist_ok=True)

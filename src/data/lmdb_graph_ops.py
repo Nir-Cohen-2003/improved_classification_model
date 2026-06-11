@@ -191,8 +191,7 @@ def split_graphs_to_lmdb(
         sid_to_idx = {}
         for i in range(len(full_graphs_dataset)):
             graph = full_graphs_dataset[i]
-            if hasattr(graph, "spectrum_id"):
-                sid_to_idx[int(graph.spectrum_id.item())] = i
+            sid_to_idx[int(graph.spectrum_id.item())] = i
 
     # Filter graphs by spectrum_id and write to split LMDB in split_df order
     path_str = str(lmdb_path)

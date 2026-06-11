@@ -36,7 +36,7 @@ def validate_configs(data_cfg, model_cfg, training_cfg, stage: str):
         if not is_dataclass(cfg):
             raise RuntimeError(f"{cfg} is not a dataclass instance")
         for f in dataclass_fields(cfg):
-            val = getattr(cfg, f.name, None)
+            val = vars(cfg)[f.name]
             if val is None and not field_is_optional(f):
                 missing[name].append(f.name)
 
@@ -217,11 +217,11 @@ Examples:
         )
         
         # Override CLI args for pretrain stage
-        if args.ssl_method is not None and hasattr(training_cfg, 'ssl_method'):
+        if args.ssl_method is not None:
             training_cfg.ssl_method = args.ssl_method
-        if args.ssl_weight is not None and hasattr(training_cfg, 'ssl_weight'):
+        if args.ssl_weight is not None:
             training_cfg.ssl_weight = args.ssl_weight
-        if args.ssl_start_epoch is not None and hasattr(training_cfg, 'ssl_start_epoch'):
+        if args.ssl_start_epoch is not None:
             training_cfg.ssl_start_epoch = args.ssl_start_epoch
             
     elif args.stage == "head_pretrain":
@@ -270,14 +270,13 @@ Examples:
     # Common CLI overrides
     if args.checkpoint_path is not None:
         # Only set checkpoint_path if load_mode is not resume or if explicitly provided
-        if hasattr(training_cfg, 'load_mode') and training_cfg.load_mode != "resume":
-            if hasattr(training_cfg, 'checkpoint_path'):
-                training_cfg.checkpoint_path = str(args.checkpoint_path)
+        if training_cfg.load_mode != "resume":
+            training_cfg.checkpoint_path = str(args.checkpoint_path)
     
     # Override data paths if provided via CLI
-    if args.spectral_library is not None and hasattr(data_cfg, 'spectral_library_path'):
+    if args.spectral_library is not None:
         data_cfg.spectral_library_path = str(args.spectral_library)
-    if args.lmdb_dir is not None and hasattr(data_cfg, 'lmdb_dir'):
+    if args.lmdb_dir is not None:
         data_cfg.lmdb_dir = str(args.lmdb_dir)
 
     # Validate configs

@@ -90,7 +90,7 @@ def _load_configs(ckpt_dir: Path):
     )
     # ensure consistency (training pipeline mutated these)
     # Handle both old and new config structures
-    if hasattr(model_cfg, "encoder_architecture"):
+    if isinstance(model_cfg, FinetuneModelConfig):
         model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
         model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
     else:

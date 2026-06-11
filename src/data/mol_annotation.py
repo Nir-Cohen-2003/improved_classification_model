@@ -36,7 +36,7 @@ EMBEDDING_MODELS = list(EMBEDDING_DIMS.keys())
 # Define nested SMARTS patterns for supported classes and subclasses
 NESTED_PATTERNS = {
     "amphetamine": {
-        "general": "[NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccccc1",
+        "general": "[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccccc1",
     },
     "aminoindane": {
         "general": "[CH2]1[CH]([NH,NH2])[CH2](c2ccccc21)",
@@ -69,7 +69,10 @@ NESTED_PATTERNS = {
         "common": "COC(=O)[CH](c1ccccc1)[CH]1[CH2][CH2][CH2][CH2][NH]1",
         "piparadol_like": "[OH,H]C(c1ccccc1)(c2ccccc2)[CH1]3[NH][CH2][CH2,CH2CH2][CH2]3",
     },
-    "phencyclidine": {"general": "c1ccccc1C2(CCCCC2)N"},
+    "phencyclidine": {  # scary, recursive SMARTS.
+        "common": "c1ccccc1C2(CCCCC2)[N&!$(N@1ccccc1)&!$(N@2(CCCCC2))]([H])[H,[C&A;!$([C]=O)]]",
+        "thio": "c1(C2(CCCCC2)[N&!$(N@1cccS1)&!$(N@2(CCCCC2))][H,C;!H0;!$([C]=O)])cccS1",
+    },
     "orphine": {
         "common": "CC(c1ccccc1)N2CCC(CC2)N3c4ccccc4NC3=O",
         "spirorphine": "CC(c1ccccc1)N2CCC3(CC2)C(=O)NCN3c4ccccc4",

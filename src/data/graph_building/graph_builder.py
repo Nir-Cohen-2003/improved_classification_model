@@ -587,8 +587,7 @@ def get_graphs(
             "sid": int(all_spectrum_ids[i]),
             "m": float(all_masses[i]),
         }
-        if not inference:
-            g["ml"] = int(all_mol_labels[i])
+        g["ml"] = int(all_mol_labels[i]) if not inference else None
 
         graphs.append(g)
 

@@ -46,7 +46,7 @@ class MoleculeExclusiveSampler(Sampler):
             for idx in range(len(dataset)):
                 try:
                     data = dataset[idx]
-                    mol_label = getattr(data, mol_label_attr, None)
+                    mol_label = vars(data).get(mol_label_attr)
                     if mol_label is not None:
                         if isinstance(mol_label, torch.Tensor):
                             mol_label = mol_label.item()
@@ -142,7 +142,7 @@ def create_molecule_exclusive_batch(
         for idx in range(len(dataset)):
             try:
                 data = dataset[idx]
-                mol_label = getattr(data, mol_label_attr, None)
+                mol_label = vars(data).get(mol_label_attr)
                 if mol_label is not None:
                     if isinstance(mol_label, torch.Tensor):
                         mol_label = mol_label.item()

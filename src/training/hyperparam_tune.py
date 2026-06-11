@@ -10,23 +10,35 @@ import torch
 from lightning.pytorch.callbacks import ModelCheckpoint
 
 from ..configs import (
+    EncoderPretrainDataConfig,
     FinetuneDataConfig,
     FinetuneModelConfig,
     FinetuneTrainingConfig,
     GNNArchitectureConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
     TuningConfig,
     load_yaml_to_dataclass,
 )
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
-from ..data.mol_annotation import FLAT_CLASSES
+from ..data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 from ..model.simple_gnn import SimpleGNNClassifier
+from ..model.stage1_model import SpectralFingerprintRegressor
+from .stage1_module import Stage1LitModule
 from .trainer import GNNLitModule, compute_class_weight_from_meta, load_weights
 from .tuning_logger import TuningStudyLogger
 
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Hyperparameter tuning (maximize val fbeta)"
+        description="Hyperparameter tuning (maximize val fbeta or val cosine_sim)"
+    )
+    p.add_argument(
+        "--stage",
+        type=str,
+        default="finetune",
+        choices=["pretrain", "finetune"],
+        help="Training stage to tune: pretrain (encoder) or finetune (classifier)",
     )
     p.add_argument(
         "--spectral-library", dest="spectral_library", type=Path, default=None
@@ -448,7 +460,7 @@ def build_objective(
         for key, value in combined_sources.items():
             if key.startswith("val/") or key.startswith("test/"):
                 val_metrics[key] = (
-                    float(value.item()) if hasattr(value, "item") else float(value)
+                    float(value.item()) if isinstance(value, torch.Tensor) else float(value)
                 )
 
         # Get the objective value (fbeta) for optuna
@@ -513,6 +525,389 @@ def build_objective(
         )
 
         return fbeta_value
+
+    return objective
+
+
+def build_pretrain_objective(
+    dm: SpectralLightningDataModule,
+    base_data_cfg: EncoderPretrainDataConfig,
+    base_model_cfg: PretrainEncoderConfig,
+    base_training_cfg: PretrainEncoderTrainingConfig,
+    tuning_cfg: TuningConfig,
+    study_logger: TuningStudyLogger,
+):
+    """Build Optuna objective for Stage 1 (encoder pretraining)."""
+
+    def _tune_cat(trial, name, choices, base_value):
+        if choices:
+            return trial.suggest_categorical(name, list(choices))
+        return base_value
+
+    def objective(trial: optuna.Trial):
+        # Sample hyperparameters
+        lr = trial.suggest_float("lr", tuning_cfg.lr_min, tuning_cfg.lr_max, log=True)
+        dropout = trial.suggest_float(
+            "dropout", tuning_cfg.dropout_min, tuning_cfg.dropout_max
+        )
+        optimizer = trial.suggest_categorical(
+            "optimizer", list(tuning_cfg.optimizer_choices)
+        )
+        momentum = trial.suggest_float(
+            "momentum", tuning_cfg.momentum_min, tuning_cfg.momentum_max
+        )
+        weight_decay = trial.suggest_float(
+            "weight_decay", tuning_cfg.weight_decay_min, tuning_cfg.weight_decay_max
+        )
+        batch_size = trial.suggest_categorical(
+            "batch_size", list(tuning_cfg.batch_size_choices)
+        )
+
+        # Architecture params
+        encoder_arch = base_model_cfg.architecture
+        hidden_dim = _tune_cat(
+            trial, "hidden_dim", tuning_cfg.hidden_dim_choices, encoder_arch.hidden_dim
+        )
+        depth = trial.suggest_int("depth", tuning_cfg.depth_min, tuning_cfg.depth_max)
+        conv_type = _tune_cat(
+            trial, "conv_type", tuning_cfg.conv_type_choices, encoder_arch.conv_type
+        )
+        pooling = _tune_cat(
+            trial, "pooling", tuning_cfg.pooling_choices, encoder_arch.pooling
+        )
+        node_featurizer_type = _tune_cat(
+            trial,
+            "node_featurizer_type",
+            tuning_cfg.node_featurizer_type_choices,
+            encoder_arch.node_featurizer_type,
+        )
+        edge_featurizer_type = _tune_cat(
+            trial,
+            "edge_featurizer_type",
+            tuning_cfg.edge_featurizer_type_choices,
+            encoder_arch.edge_featurizer_type,
+        )
+
+        # gnn_heads is required by Transformer, GTConv, TGTConv, and RGTConv
+        head_using_convs = {"Transformer", "GTConv", "TGTConv", "RGTConv"}
+        if conv_type in head_using_convs and tuning_cfg.gnn_heads_choices:
+            gnn_heads = trial.suggest_categorical(
+                "gnn_heads", list(tuning_cfg.gnn_heads_choices)
+            )
+        else:
+            gnn_heads = encoder_arch.gnn_heads
+
+        # Pooling transformer params
+        transformer_poolings = {"Transformer", "GTPool", "TGTPool"}
+        if pooling in transformer_poolings and tuning_cfg.pooling_transformer_heads_choices:
+            pooling_transformer_heads = trial.suggest_categorical(
+                "pooling_transformer_heads",
+                list(tuning_cfg.pooling_transformer_heads_choices),
+            )
+        else:
+            pooling_transformer_heads = encoder_arch.pooling_transformer_heads
+
+        if pooling == "Transformer" and tuning_cfg.pooling_transformer_dim_feedforward_choices:
+            pooling_transformer_dim_feedforward = trial.suggest_categorical(
+                "pooling_transformer_dim_feedforward",
+                list(tuning_cfg.pooling_transformer_dim_feedforward_choices),
+            )
+        else:
+            pooling_transformer_dim_feedforward = (
+                encoder_arch.pooling_transformer_dim_feedforward
+            )
+
+        # GTPool / TGTPool shared params
+        if pooling in ("GTPool", "TGTPool"):
+            if tuning_cfg.pooling_gt_ffn_expansion_choices:
+                pooling_gt_ffn_expansion = trial.suggest_categorical(
+                    "pooling_gt_ffn_expansion",
+                    list(tuning_cfg.pooling_gt_ffn_expansion_choices),
+                )
+            else:
+                pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
+
+            if tuning_cfg.pooling_gt_concat_heads_choices:
+                pooling_gt_concat_heads = trial.suggest_categorical(
+                    "pooling_gt_concat_heads",
+                    list(tuning_cfg.pooling_gt_concat_heads_choices),
+                )
+            else:
+                pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
+
+            if pooling == "GTPool" and tuning_cfg.gt_pooling_aggregators_choices:
+                gt_pooling_aggregators = trial.suggest_categorical(
+                    "gt_pooling_aggregators",
+                    list(tuning_cfg.gt_pooling_aggregators_choices),
+                )
+            else:
+                gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
+        else:
+            pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
+            pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
+            gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
+
+        # Transformer-like gate / qkv_bias
+        transformer_using = conv_type in ("GTConv", "TGTConv", "RGTConv") or pooling in (
+            "GTPool",
+            "TGTPool",
+        )
+        if transformer_using and tuning_cfg.transformer_gate_choices:
+            transformer_gate = trial.suggest_categorical(
+                "transformer_gate", list(tuning_cfg.transformer_gate_choices)
+            )
+        else:
+            transformer_gate = encoder_arch.transformer_gate
+
+        if transformer_using and tuning_cfg.transformer_qkv_bias_choices:
+            transformer_qkv_bias = trial.suggest_categorical(
+                "transformer_qkv_bias", list(tuning_cfg.transformer_qkv_bias_choices)
+            )
+        else:
+            transformer_qkv_bias = encoder_arch.transformer_qkv_bias
+
+        # TGT-specific pair hidden dim
+        tgt_using = conv_type == "TGTConv" or pooling == "TGTPool"
+        if tgt_using and tuning_cfg.tgt_pair_hidden_dim_choices:
+            tgt_pair_hidden_dim = trial.suggest_categorical(
+                "tgt_pair_hidden_dim", list(tuning_cfg.tgt_pair_hidden_dim_choices)
+            )
+        else:
+            tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
+
+        # RGTConv-specific iterations
+        rgt_using = conv_type == "RGTConv"
+        if rgt_using and tuning_cfg.rgt_iterations_choices:
+            rgt_iterations = trial.suggest_categorical(
+                "rgt_iterations", list(tuning_cfg.rgt_iterations_choices)
+            )
+        else:
+            rgt_iterations = encoder_arch.rgt_iterations
+
+        # Embedding loss type (Stage 1 only)
+        embedding_loss_type = _tune_cat(
+            trial,
+            "embedding_loss_type",
+            tuning_cfg.embedding_loss_type_choices,
+            base_training_cfg.embedding_loss_type,
+        )
+
+        # Clone configs
+        from copy import deepcopy
+
+        data_cfg = deepcopy(base_data_cfg)
+
+        # Create encoder architecture config with tuned parameters
+        encoder_arch_cfg = GNNArchitectureConfig(
+            conv_type=conv_type,
+            node_featurizer_type=node_featurizer_type,
+            edge_featurizer_type=edge_featurizer_type,
+            hidden_dim=hidden_dim,
+            depth=depth,
+            pooling=pooling,
+            dropout=dropout,
+            gnn_heads=gnn_heads,
+            pooling_transformer_heads=pooling_transformer_heads,
+            pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward,
+            pooling_gt_ffn_expansion=pooling_gt_ffn_expansion,
+            pooling_gt_concat_heads=pooling_gt_concat_heads,
+            gt_pooling_aggregators=gt_pooling_aggregators,
+            transformer_gate=transformer_gate,
+            transformer_qkv_bias=transformer_qkv_bias,
+            tgt_pair_hidden_dim=tgt_pair_hidden_dim,
+            rgt_iterations=rgt_iterations,
+        )
+
+        # Copy remaining architecture params from base config
+        base_arch = encoder_arch
+        encoder_arch_cfg.formula_length = data_cfg.formula_length
+        encoder_arch_cfg.graph_type = data_cfg.graph_type
+        encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
+        encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
+        encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
+
+        # Validate architecture compatibility before model construction
+        validate_architecture_config(encoder_arch_cfg)
+
+        model_cfg = PretrainEncoderConfig(
+            architecture=encoder_arch_cfg,
+            projection_dim=base_model_cfg.projection_dim,
+            projection_head=base_model_cfg.projection_head,
+            fingerprint_dim=base_model_cfg.fingerprint_dim,
+            fingerprint_head=base_model_cfg.fingerprint_head,
+        )
+
+        training_cfg = PretrainEncoderTrainingConfig(
+            epochs=tuning_cfg.epochs_per_trial,
+            lr=lr,
+            optimizer=optimizer,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            scheduler=None,
+            batch_size=batch_size,
+            early_stop_patience=base_training_cfg.early_stop_patience,
+            min_delta=base_training_cfg.min_delta,
+            train_annotation=base_training_cfg.train_annotation,
+            embedding_loss_type=embedding_loss_type,
+            fingerprint_loss_type=base_training_cfg.fingerprint_loss_type,
+            asl_gamma_neg=base_training_cfg.asl_gamma_neg,
+            asl_gamma_pos=base_training_cfg.asl_gamma_pos,
+            asl_clip=base_training_cfg.asl_clip,
+            asl_pos_penalty=base_training_cfg.asl_pos_penalty,
+            prediction_clip=base_training_cfg.prediction_clip,
+            tanimoto_threshold=base_training_cfg.tanimoto_threshold,
+            use_ssl=base_training_cfg.use_ssl,
+            ssl_method=base_training_cfg.ssl_method,
+            ssl_weight=base_training_cfg.ssl_weight,
+            ssl_start_epoch=base_training_cfg.ssl_start_epoch,
+            temperature=base_training_cfg.temperature,
+            positive_mode=base_training_cfg.positive_mode,
+            aug_prob=base_training_cfg.aug_prob,
+            aug_noise_std=base_training_cfg.aug_noise_std,
+            checkpoint_dir=None,
+            checkpoint_path=None,
+            load_mode="from_scratch",
+        )
+
+        # Ensure reproducibility per trial
+        if tuning_cfg.seed is not None:
+            pl.seed_everything(tuning_cfg.seed + trial.number, workers=True)
+
+        # Update datamodule batch size
+        dm.batch_size = training_cfg.batch_size
+        dm.setup()
+
+        # Resolve target dimension
+        train_annotation = training_cfg.train_annotation
+        if train_annotation in EMBEDDING_DIMS:
+            target_dim = EMBEDDING_DIMS[train_annotation]
+        elif train_annotation == "fingerprint":
+            if data_cfg.fingerprint_params is None:
+                raise ValueError(
+                    "fingerprint_params is required for fingerprint pretraining tuning"
+                )
+            target_dim = data_cfg.fingerprint_params.fpSize
+        else:
+            target_dim = 2
+
+        meta = dm.featurizer_meta
+        norm_vec = meta.get("norm_vec_formula_elements")
+        max_dbe = meta.get("max_dbe_val")
+        node_feature_dim = meta.get("node_feature_dim")
+        edge_feature_dim = meta.get("edge_feature_dim")
+
+        model = SpectralFingerprintRegressor(
+            config=model_cfg,
+            norm_vec_formula_elements=norm_vec,
+            max_dbe_val=max_dbe,
+            target_dim=target_dim,
+            projection_dim=model_cfg.projection_dim,
+            node_feature_dim=node_feature_dim,
+            edge_feature_dim=edge_feature_dim,
+        )
+
+        lit = Stage1LitModule(
+            model_config=model_cfg,
+            training_config=training_cfg,
+            data_config=data_cfg,
+            norm_vec_formula_elements=norm_vec,
+            max_dbe_val=max_dbe,
+            target_dim=target_dim,
+            model=model,
+        )
+
+        trial_ckpt_dir = study_logger.get_log_dir() / f"trial_{trial.number}"
+        trial_ckpt_dir.mkdir(parents=True, exist_ok=True)
+        monitor_metric = "val/cosine_sim"
+
+        trial_ckpt_cb = ModelCheckpoint(
+            dirpath=str(trial_ckpt_dir),
+            monitor=monitor_metric,
+            mode="max",
+            save_top_k=1,
+            filename="best_model",
+        )
+
+        trainer = pl.Trainer(
+            max_epochs=training_cfg.epochs,
+            accelerator="auto",
+            devices="auto",
+            enable_progress_bar=False,
+            logger=False,
+            callbacks=[trial_ckpt_cb],
+        )
+        trainer.fit(lit, datamodule=dm)
+
+        val_results = trainer.validate(lit, datamodule=dm, verbose=False)
+        val_metrics_raw = (
+            val_results[0]
+            if isinstance(val_results, (list, tuple)) and len(val_results) > 0
+            else {}
+        )
+
+        val_metrics: Dict[str, float] = {}
+        combined_sources = {}
+        combined_sources.update(trainer.callback_metrics)
+        combined_sources.update(val_metrics_raw)
+
+        for key, value in combined_sources.items():
+            if key.startswith("val/") or key.startswith("test/"):
+                val_metrics[key] = (
+                    float(value.item()) if isinstance(value, torch.Tensor) else float(value)
+                )
+
+        if monitor_metric not in val_metrics:
+            raise RuntimeError(
+                f"Objective metric '{monitor_metric}' not found in validation metrics. "
+                f"Available metrics: {sorted(val_metrics.keys())}"
+            )
+        cosine_value = val_metrics[monitor_metric]
+
+        trial_params = {
+            "lr": lr,
+            "dropout": dropout,
+            "optimizer": optimizer,
+            "batch_size": batch_size,
+            "embedding_loss_type": embedding_loss_type,
+            "hidden_dim": hidden_dim,
+            "depth": depth,
+            "conv_type": conv_type,
+            "pooling": pooling,
+            "node_featurizer_type": node_featurizer_type,
+            "edge_featurizer_type": edge_featurizer_type,
+            "gnn_heads": gnn_heads,
+            "pooling_transformer_heads": pooling_transformer_heads,
+            "pooling_transformer_dim_feedforward": pooling_transformer_dim_feedforward,
+            "pooling_gt_ffn_expansion": pooling_gt_ffn_expansion,
+            "pooling_gt_concat_heads": pooling_gt_concat_heads,
+            "gt_pooling_aggregators": gt_pooling_aggregators,
+            "transformer_gate": transformer_gate,
+            "transformer_qkv_bias": transformer_qkv_bias,
+            "tgt_pair_hidden_dim": tgt_pair_hidden_dim,
+            "rgt_iterations": rgt_iterations,
+        }
+
+        checkpoint_path_str = (
+            str(trial_ckpt_cb.best_model_path)
+            if trial_ckpt_cb.best_model_path
+            else None
+        )
+
+        study_logger.append_trial_result(
+            trial_number=trial.number,
+            params=trial_params,
+            val_metrics=val_metrics,
+            checkpoint_path=checkpoint_path_str,
+        )
+
+        study_logger.save_trial_config(
+            trial_number=trial.number,
+            data_cfg=data_cfg,
+            model_cfg=model_cfg,
+            training_cfg=training_cfg,
+        )
+
+        return cosine_value
 
     return objective
 
@@ -801,16 +1196,25 @@ def run_test_evaluation(
 def main():
     args = parse_args()
 
-    # Load configs from YAML files
-    data_cfg = load_yaml_to_dataclass(args.data_config, FinetuneDataConfig)
-    model_cfg = load_yaml_to_dataclass(args.model_config, FinetuneModelConfig)
-    training_cfg = load_yaml_to_dataclass(args.training_config, FinetuneTrainingConfig)
+    # Load configs from YAML files based on stage
+    if args.stage == "pretrain":
+        data_cfg = load_yaml_to_dataclass(args.data_config, EncoderPretrainDataConfig)
+        model_cfg = load_yaml_to_dataclass(args.model_config, PretrainEncoderConfig)
+        training_cfg = load_yaml_to_dataclass(
+            args.training_config, PretrainEncoderTrainingConfig
+        )
+    else:
+        data_cfg = load_yaml_to_dataclass(args.data_config, FinetuneDataConfig)
+        model_cfg = load_yaml_to_dataclass(args.model_config, FinetuneModelConfig)
+        training_cfg = load_yaml_to_dataclass(
+            args.training_config, FinetuneTrainingConfig
+        )
     tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
 
     # Resolve spectral library path from CLI or data config
     spectral_library = args.spectral_library
     if spectral_library is None:
-        if hasattr(data_cfg, "spectral_library_path") and data_cfg.spectral_library_path:
+        if data_cfg.spectral_library_path:
             spectral_library = Path(data_cfg.spectral_library_path)
         else:
             raise ValueError(
@@ -821,7 +1225,7 @@ def main():
     # Resolve LMDB directory from CLI or data config
     lmdb_dir = args.lmdb_dir
     if lmdb_dir is None:
-        if hasattr(data_cfg, "lmdb_dir") and data_cfg.lmdb_dir:
+        if data_cfg.lmdb_dir:
             lmdb_dir = Path(data_cfg.lmdb_dir)
         else:
             lmdb_dir = Path("data/lmdb_splits")
@@ -839,17 +1243,41 @@ def main():
     )
 
     # Build datamodule once
-    dm = SpectralLightningDataModule(
-        spectral_library_path=spectral_library,
-        pubchem_path=args.pubchem,
-        data_config=data_cfg,
-        test_fraction=data_cfg.test_fraction,
-        val_fraction=data_cfg.val_fraction,
-        batch_size=training_cfg.batch_size,
-        lmdb_dir=str(lmdb_dir),
-        train_annotation=training_cfg.train_annotation,
-        target_classes=training_cfg.target_classes,
-    )
+    if args.stage == "pretrain":
+        # For pretrain, determine if Barlow Twins exclusive batches are needed
+        use_exclusive_batches = (
+            training_cfg.ssl_method == "barlow_twins"
+            and training_cfg.use_ssl
+            and training_cfg.ssl_weight > 0
+        )
+        if use_exclusive_batches:
+            print(
+                "[Tuning] Using molecule-exclusive batches for Barlow Twins pretraining"
+            )
+        dm = SpectralLightningDataModule(
+            spectral_library_path=spectral_library,
+            pubchem_path=args.pubchem,
+            data_config=data_cfg,
+            test_fraction=data_cfg.test_fraction,
+            val_fraction=data_cfg.val_fraction,
+            batch_size=training_cfg.batch_size,
+            lmdb_dir=str(lmdb_dir),
+            barlow_exclusive_batches=use_exclusive_batches,
+            train_annotation=training_cfg.train_annotation,
+            target_classes=training_cfg.target_classes,
+        )
+    else:
+        dm = SpectralLightningDataModule(
+            spectral_library_path=spectral_library,
+            pubchem_path=args.pubchem,
+            data_config=data_cfg,
+            test_fraction=data_cfg.test_fraction,
+            val_fraction=data_cfg.val_fraction,
+            batch_size=training_cfg.batch_size,
+            lmdb_dir=str(lmdb_dir),
+            train_annotation=training_cfg.train_annotation,
+            target_classes=training_cfg.target_classes,
+        )
     dm.prepare_data()
     dm.setup()
 
@@ -863,16 +1291,29 @@ def main():
         load_if_exists=bool(tuning_cfg.storage),
     )
 
-    obj = build_objective(
-        dm,
-        data_cfg,
-        model_cfg,
-        training_cfg,
-        tuning_cfg,
-        study_logger,
-        args.checkpoint_path,
-        args.load_mode,
-    )
+    if args.stage == "pretrain":
+        obj = build_pretrain_objective(
+            dm,
+            data_cfg,
+            model_cfg,
+            training_cfg,
+            tuning_cfg,
+            study_logger,
+        )
+        metric_name = "cosine_sim"
+    else:
+        obj = build_objective(
+            dm,
+            data_cfg,
+            model_cfg,
+            training_cfg,
+            tuning_cfg,
+            study_logger,
+            args.checkpoint_path,
+            args.load_mode,
+        )
+        metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
+
     study.optimize(
         obj,
         n_trials=tuning_cfg.trials,
@@ -895,13 +1336,12 @@ def main():
         print("=" * 60)
         return
 
-    fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
     print("\n" + "=" * 60)
     print("TUNING COMPLETE")
     print("=" * 60)
     print(f"Best trial: #{study.best_trial.number}")
     print(f"Best params: {study.best_trial.params}")
-    print(f"Best val {fbeta_metric_name}: {study.best_value:.4f}")
+    print(f"Best val {metric_name}: {study.best_value:.4f}")
     print(f"Log directory: {study_logger.get_log_dir()}")
     print("=" * 60)
 
@@ -934,27 +1374,29 @@ def main():
     # Also save legacy tuning_results.json for backwards compatibility
     out = {
         "best_params": study.best_trial.params,
-        f"best_val_{fbeta_metric_name}": study.best_value,
-        "fbeta_beta": training_cfg.fbeta_beta,
+        f"best_val_{metric_name}": study.best_value,
         "study_name": tuning_cfg.study_name,
         "log_dir": str(study_logger.get_log_dir()),
     }
+    if args.stage != "pretrain":
+        out["fbeta_beta"] = training_cfg.fbeta_beta
     out_path = Path("tuning_results.json")
     out_path.write_text(json.dumps(out, indent=2))
     print(f"[Tuning] Saved summary to {out_path}")
 
-    # Run test evaluation with best model
-    print("\n[Tuning] Running test evaluation with best model...")
-    run_test_evaluation(
-        study=study,
-        study_logger=study_logger,
-        dm=dm,
-        base_data_cfg=data_cfg,
-        base_model_cfg=model_cfg,
-        base_training_cfg=training_cfg,
-        tuning_cfg=tuning_cfg,
-        checkpoint_path=best_ckpt_path,
-    )
+    # Run test evaluation with best model (finetune only for now)
+    if args.stage != "pretrain":
+        print("\n[Tuning] Running test evaluation with best model...")
+        run_test_evaluation(
+            study=study,
+            study_logger=study_logger,
+            dm=dm,
+            base_data_cfg=data_cfg,
+            base_model_cfg=model_cfg,
+            base_training_cfg=training_cfg,
+            tuning_cfg=tuning_cfg,
+            checkpoint_path=best_ckpt_path,
+        )
 
 
 if __name__ == "__main__":

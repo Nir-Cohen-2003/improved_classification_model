@@ -38,5 +38,5 @@ model_config:
       tree_method: hist
       device: cuda
       eval_metric: logloss
-      max_depth: 10
+      max_depth: 5
       n_estimators: 100

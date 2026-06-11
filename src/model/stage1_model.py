@@ -78,3 +78,16 @@ class SpectralFingerprintRegressor(nn.Module):
         self.eval()
         fp_logits, _ = self.forward(batch)
         return torch.sigmoid(fp_logits)
+
+    @torch.no_grad()
+    def get_embedding(self, batch: Data) -> torch.Tensor:
+        """Return the raw encoder pooled vector (no head applied)."""
+        self.eval()
+        return self.encoder(batch)
+
+    @torch.no_grad()
+    def get_head_output(self, batch: Data) -> torch.Tensor:
+        """Return the fingerprint_head logits (no sigmoid)."""
+        self.eval()
+        x = self.encoder(batch)
+        return self.fingerprint_head(x)

@@ -346,7 +346,7 @@ def main():
     # Resolve annotation directory
     # ------------------------------------------------------------------
     annotation_dir = _resolve_targets_dir(
-        lmdb_graph_dir,
+        split_dir,
         expected_ann_col,
         data_config=ckpt_configs["data_config"],
         target_annotation=target_annotation,

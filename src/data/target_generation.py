@@ -6,6 +6,7 @@ from time import perf_counter
 import numpy as np
 import polars as pl
 
+from ..configs.definitions import FinetuneDataConfig
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
     EMBEDDING_DIMS,
@@ -68,9 +69,9 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
             get_embedding_polars(
                 df["smiles"],
                 model_name=model_name,
-                cache_dir=getattr(data_config, "embedding_cache_dir", None),
-                batch_size=getattr(data_config, "embedding_batch_size", 32),
-                device=getattr(data_config, "embedding_device", "cuda"),
+                cache_dir=data_config.embedding_cache_dir,
+                batch_size=data_config.embedding_batch_size,
+                device=data_config.embedding_device,
             ).alias(ann_col)
         )
         print(
@@ -217,8 +218,8 @@ def calculate_and_save_bounds(
             custom_bounds,
         ) in data_config.per_class_elemental_bounds.items():
             # If we are training a single class, its specific custom bounds should apply to 'global'
-            if train_annotation == "class" and hasattr(
-                data_config, "target_class"
+            if train_annotation == "class" and isinstance(
+                data_config, FinetuneDataConfig
             ):
                 if class_name == data_config.target_class:
                     if "global" in bounds:

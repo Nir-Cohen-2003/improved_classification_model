@@ -141,7 +141,7 @@ class GTConv(MessagePassing):
         nn.init.xavier_uniform_(self.WV.weight)
         nn.init.xavier_uniform_(self.WO.weight)
 
-        if hasattr(self.res_proj, "weight") and self.res_proj.weight is not None:
+        if isinstance(self.res_proj, nn.Linear) and self.res_proj.weight is not None:
             nn.init.xavier_uniform_(self.res_proj.weight)
 
         if self.edge_dim is not None:
@@ -169,7 +169,7 @@ class GTConv(MessagePassing):
         self.norm2.reset_parameters()
         # self.ffn is Sequential now
         for layer in self.ffn:
-            if hasattr(layer, "reset_parameters"):
+            if isinstance(layer, nn.Linear):
                 layer.reset_parameters()
 
     def forward(

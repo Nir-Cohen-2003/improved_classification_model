@@ -112,7 +112,7 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
 
     # Drop projection head if present — we only need fingerprint logits for analysis.
     # This saves a small amount of GPU memory and compute during inference.
-    if hasattr(model, "projection_head") and model.projection_head is not None:
+    if model.projection_head is not None:
         model.projection_head = None
 
     model.to(device)
@@ -255,7 +255,7 @@ def main():
     expected_ann_col = annotation_column_name(train_annotation)
 
     targets_dir = _resolve_targets_dir(
-        graphs_dir,
+        split_dir,
         expected_ann_col,
         data_config=ckpt_configs["data_config"],
         target_annotation=train_annotation,
@@ -361,7 +361,7 @@ def main():
 
                     all_ids.extend(batch.spectrum_id.cpu().numpy().tolist())
                     all_errors.extend(error.tolist())
-                    if hasattr(batch, "mol_label"):
+                    if batch.mol_label is not None:
                         ml = batch.mol_label.cpu().numpy()
                         if ml.ndim == 0:
                             all_mols.append(int(ml))

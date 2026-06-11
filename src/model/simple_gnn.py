@@ -74,9 +74,7 @@ class SimpleGNNClassifier(nn.Module):
         ):
             # We need to know the output dimension of the pretraining head.
             # This is typically set externally when the head is built.
-            self._classifier_input_dim = getattr(
-                self.pretraining_head, "output_dim", self.encoder.output_dim
-            )
+            self._classifier_input_dim = self.pretraining_head.output_dim
         else:
             self._classifier_input_dim = self.encoder.output_dim
 

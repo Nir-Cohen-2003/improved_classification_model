@@ -113,20 +113,20 @@ class TGTConv(nn.Module):
         if self.gate:
             nn.init.xavier_uniform_(self.WG.weight)
 
-        if hasattr(self.res_proj, "weight") and self.res_proj.weight is not None:
+        if self.res_proj is not None and self.res_proj.weight is not None:
             nn.init.xavier_uniform_(self.res_proj.weight)
         
         if self.edge_dim is not None:
             nn.init.xavier_uniform_(self.edge_out_proj.weight)
             for layer in self.ffn_e:
-                if hasattr(layer, "reset_parameters"):
+                if isinstance(layer, nn.Linear):
                     layer.reset_parameters()
 
         self.norm1.reset_parameters()
         self.norm2.reset_parameters()
         self.pair_norm.reset_parameters()
         for layer in self.ffn:
-            if hasattr(layer, "reset_parameters"):
+            if isinstance(layer, nn.Linear):
                 layer.reset_parameters()
 
     def forward(

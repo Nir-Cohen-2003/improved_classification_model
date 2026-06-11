@@ -420,8 +420,9 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
                 f"Got y shape {y.shape}. Please fit one backend per class."
             )
         y_flat = y.ravel().astype(np.int64)
+        tabpfn_kwargs = {"ignore_pretraining_limits": True, **self.tabpfn_kwargs}
         self.model = TabPFNClassifier(
-            device=self.device, **self.tabpfn_kwargs
+            device=self.device, **tabpfn_kwargs
         )
         assert self.model is not None
         self.model.fit(X, y_flat, **kwargs)

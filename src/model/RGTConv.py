@@ -38,7 +38,6 @@ class RGTConv(nn.Module):
         self.gt_conv.reset_parameters()
         if (
             self.proj is not None
-            and hasattr(self.proj, "weight")
             and self.proj.weight is not None
         ):
             nn.init.xavier_uniform_(self.proj.weight)

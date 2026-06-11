@@ -46,6 +46,19 @@ def _get_safe_cname(cname: str) -> str:
     return re.sub(r"[^\w\-]", "_", cname)
 
 
+class _LoadModelOnce:
+    """Picklable callable to ensure a TabICL model is loaded only once."""
+
+    def __init__(self, clf, original_load_model):
+        self.clf = clf
+        self.original_load_model = original_load_model
+
+    def __call__(self):
+        if hasattr(self.clf, "model_") and self.clf.model_ is not None:
+            return
+        self.original_load_model()
+
+
 def load_configs_from_checkpoint(checkpoint_dir: Path) -> dict:
     configs_path = checkpoint_dir / "configs_used.json"
     if not configs_path.exists():
@@ -141,7 +154,7 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             **_filter_kwargs(FinetuneModelConfig, model_kwargs)
         )
 
-        if hasattr(model_cfg, "encoder_architecture"):
+        if isinstance(model_cfg, FinetuneModelConfig):
             model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
             model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
 
@@ -195,7 +208,7 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             **_filter_kwargs(PretrainEncoderConfig, model_kwargs)
         )
 
-        if hasattr(model_cfg, "architecture"):
+        if isinstance(model_cfg, PretrainEncoderConfig):
             model_cfg.architecture.formula_length = data_cfg.formula_length
             model_cfg.architecture.graph_type = data_cfg.graph_type
 
@@ -252,7 +265,7 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
 
 
 def _resolve_targets_dir(
-    graphs_dir: Path,
+    search_dir: Path,
     expected_ann_col: str,
     data_config: Dict[str, Any],
     target_annotation: str,
@@ -269,16 +282,16 @@ def _resolve_targets_dir(
             )
         return targets_dir_override
 
-    if not graphs_dir.exists():
-        raise FileNotFoundError(f"graphs_dir not found: {graphs_dir}")
+    if not search_dir.exists():
+        raise FileNotFoundError(f"search_dir not found: {search_dir}")
 
     # Fast path: flat layout where parquets live next to LMDBs
-    direct_parquet = graphs_dir / "train.parquet"
+    direct_parquet = search_dir / "train.parquet"
     if direct_parquet.exists():
         try:
             schema = pl.scan_parquet(str(direct_parquet)).collect_schema()
             if expected_ann_col in schema:
-                return graphs_dir
+                return search_dir
         except Exception:
             pass
 
@@ -286,8 +299,8 @@ def _resolve_targets_dir(
     # Search recursively for target directories containing train.parquet
     candidates = [
         p
-        for p in graphs_dir.rglob("train.parquet")
-        if p.parent != graphs_dir  # exclude flat layout
+        for p in search_dir.rglob("train.parquet")
+        if p.parent != search_dir  # exclude flat layout
     ]
 
     matches = []
@@ -302,7 +315,7 @@ def _resolve_targets_dir(
 
     if len(matches) == 0:
         raise FileNotFoundError(
-            f"No target directory under {graphs_dir} contains train.parquet "
+            f"No target directory under {search_dir} contains train.parquet "
             f"with expected annotation column '{expected_ann_col}'. "
             f"Please ensure data was prepared with annotation '{expected_ann_col}'."
         )
@@ -310,7 +323,20 @@ def _resolve_targets_dir(
     if len(matches) == 1:
         return matches[0]
 
-    # Disambiguation strategy 1: annotation completeness score
+    # Disambiguation strategy 1: prefer directory whose name matches the target annotation
+    name_matches = [
+        m for m in matches
+        if m.name == target_annotation or m.name.startswith(f"{target_annotation}_")
+    ]
+    if len(name_matches) == 1:
+        logger.info(
+            f"Selected targets directory via name match: {name_matches[0].name}"
+        )
+        return name_matches[0]
+    if len(name_matches) > 1:
+        matches = name_matches
+
+    # Disambiguation strategy 2: annotation completeness score
     expected_ann_cols = {
         f"mol_annotation_{ann}"
         for ann in data_config.get("annotations_to_generate", [])
@@ -335,7 +361,7 @@ def _resolve_targets_dir(
             return best[0]
         matches = best
 
-    # Disambiguation strategy 2: recency fallback
+    # Disambiguation strategy 3: recency fallback
     most_recent = max(matches, key=lambda p: p.stat().st_mtime)
     logger.warning(
         f"Multiple target directories contain annotation '{expected_ann_col}'. "
@@ -914,7 +940,7 @@ def fit_and_evaluate(
     if backend == "tabpfn":
         from tabpfn import TabPFNClassifier
 
-        clf = TabPFNClassifier(device=device)
+        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True)
         ext = "tabpfn_fit"
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
@@ -930,7 +956,7 @@ def fit_and_evaluate(
     )
     clf.fit(X_ctx, y_ctx)
 
-    splits = {
+    all_splits = {
         "train": (X_train, y_train, pt_train),
         "val": (X_val, y_val, pt_val),
         "test": (X_test, y_test, pt_test),
@@ -938,7 +964,8 @@ def fit_and_evaluate(
     predictions: Dict[str, dict] = {}
     metrics: Dict[str, dict] = {}
 
-    for split_name, (X_split, y_split, pt_split) in splits.items():
+    for split_name in eval_splits:
+        X_split, y_split, pt_split = all_splits[split_name]
         if y_split.ndim == 1:
             y_c = y_split
             pt_c = pt_split
@@ -962,15 +989,14 @@ def fit_and_evaluate(
             "in_bounds": mask,
         }
 
-        if split_name in eval_splits:
-            if mask.sum() > 0:
-                m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
-                if m is not None:
-                    metrics[split_name] = m
-            else:
-                logger.info(
-                    f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
-                )
+        if mask.sum() > 0:
+            m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
+            if m is not None:
+                metrics[split_name] = m
+        else:
+            logger.info(
+                f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
+            )
 
     if save_dir is not None:
         safe_name = _get_safe_cname(class_name)
@@ -1077,6 +1103,20 @@ def fit_and_evaluate_ensemble(
     instance_dir = ensemble_predictions_dir / _get_safe_cname(class_name)
     instance_dir.mkdir(parents=True, exist_ok=True)
 
+    # Create classifier once and reuse across chunks to avoid reloading model weights
+    if backend == "tabpfn":
+        from tabpfn import TabPFNClassifier
+
+        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True)
+    elif backend == "tabicl":
+        from tabicl import TabICLClassifier
+
+        clf = TabICLClassifier(kv_cache=True, device=device)
+        # Monkey-patch _load_model so the checkpoint is only loaded on the first fit()
+        clf._load_model = _LoadModelOnce(clf, clf._load_model)
+    else:
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+
     # Loop chunks
     for i, chunk_neg in enumerate(tqdm(chunks, desc=f"[{class_name}] ensemble instances")):
         rng = np.random.RandomState(seed + i)
@@ -1111,33 +1151,24 @@ def fit_and_evaluate_ensemble(
             f"({n_pos} pos, {len(chunk_neg)} neg)"
         )
 
-        if backend == "tabpfn":
-            from tabpfn import TabPFNClassifier
-            clf = TabPFNClassifier(device=device)
-        elif backend == "tabicl":
-            from tabicl import TabICLClassifier
-            clf = TabICLClassifier(kv_cache=True, device=device)
-        else:
-            raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
-
         try:
             clf.fit(X_ctx, y_ctx)
         except RuntimeError as exc:
             logger.error(
                 f"[{class_name}] RuntimeError during fit of instance {i}: {exc}. Skipping chunk."
             )
-            del clf
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             continue
 
-        # Predict on splits
+        # Predict only on eval_splits
         X_train_infer = X_train if X_train_predict is None else X_train_predict
-        splits = {
+        all_splits = {
             "train": (X_train_infer, y_train, pt_train),
             "val": (X_val, y_val, pt_val),
             "test": (X_test, y_test, pt_test),
         }
+        splits = {k: v for k, v in all_splits.items() if k in eval_splits}
 
         instance_probs: Dict[str, np.ndarray] = {}
         try:
@@ -1160,7 +1191,6 @@ def fit_and_evaluate_ensemble(
             logger.error(
                 f"[{class_name}] RuntimeError during predict of instance {i}: {exc}. Skipping chunk."
             )
-            del clf
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             continue
@@ -1182,20 +1212,16 @@ def fit_and_evaluate_ensemble(
             with open(meta_path, "w") as fh:
                 json.dump(meta, fh, indent=2)
 
-        del clf
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    # Average predictions
+    # Average predictions only over eval_splits
     X_train_infer = X_train if X_train_predict is None else X_train_predict
-    splits = {
+    all_splits = {
         "train": (X_train_infer, y_train, pt_train),
         "val": (X_val, y_val, pt_val),
         "test": (X_test, y_test, pt_test),
     }
     averaged_predictions: Dict[str, np.ndarray] = {}
 
-    for split_name in splits:
+    for split_name in eval_splits:
         instance_files = sorted(instance_dir.glob(f"instance_*_{split_name}.npy"))
         if not instance_files:
             raise RuntimeError(
@@ -1207,11 +1233,12 @@ def fit_and_evaluate_ensemble(
         np.save(str(instance_dir / f"averaged_{split_name}.npy"), avg_probs)
         averaged_predictions[split_name] = avg_probs
 
-    # Build predictions dict and compute metrics
+    # Build predictions dict and compute metrics only for eval_splits
     predictions: Dict[str, dict] = {}
     metrics: Dict[str, dict] = {}
 
-    for split_name, (X_split, y_split, pt_split) in splits.items():
+    for split_name in eval_splits:
+        X_split, y_split, pt_split = all_splits[split_name]
         if y_split.ndim == 1:
             y_c = y_split
             pt_c = pt_split
@@ -1229,15 +1256,14 @@ def fit_and_evaluate_ensemble(
             "in_bounds": mask,
         }
 
-        if split_name in eval_splits:
-            if mask.sum() > 0:
-                m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
-                if m is not None:
-                    metrics[split_name] = m
-            else:
-                logger.info(
-                    f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
-                )
+        if mask.sum() > 0:
+            m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
+            if m is not None:
+                metrics[split_name] = m
+        else:
+            logger.info(
+                f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
+            )
 
     # Report context size of the first instance as representative
     first_chunk_neg = len(chunks[0]) if chunks else 0
@@ -1289,23 +1315,23 @@ def _select_hard_negatives(
     if n_neg == 0 or n_pos == 0:
         return np.zeros(len(y_cand), dtype=bool), neg_mask.copy()
 
-    pos_vectors = distance_vectors[pos_mask]
-    neg_vectors = distance_vectors[neg_mask]
-
-    # Normalize for cosine similarity
-    pos_norm = pos_vectors / (np.linalg.norm(pos_vectors, axis=1, keepdims=True) + 1e-10)
-    neg_norm = neg_vectors / (np.linalg.norm(neg_vectors, axis=1, keepdims=True) + 1e-10)
+    # Normalize in-place to avoid extra copies
+    norms = np.linalg.norm(distance_vectors, axis=1, keepdims=True) + 1e-10
+    np.divide(distance_vectors, norms, out=distance_vectors)
 
     # Chunked computation to avoid huge intermediate matrices
     chunk_size = 10000
     nearest_sim = np.empty(n_neg, dtype=np.float32)
+    neg_indices = np.where(neg_mask)[0]
+    pos_indices = np.where(pos_mask)[0]
+
     for i in range(0, n_neg, chunk_size):
-        chunk = neg_norm[i : i + chunk_size]
-        sim = chunk @ pos_norm.T  # (chunk_size, n_pos)
+        chunk_neg_idx = neg_indices[i : i + chunk_size]
+        chunk = distance_vectors[chunk_neg_idx]
+        sim = chunk @ distance_vectors[pos_indices].T  # (chunk_size, n_pos)
         nearest_sim[i : i + chunk_size] = sim.max(axis=1)
 
     # Rank negatives by closeness to positives (highest similarity = hardest)
-    neg_indices = np.where(neg_mask)[0]
     sorted_neg_indices = neg_indices[np.argsort(-nearest_sim)]
 
     n_hard = min(int(n_pos * hard_negative_cap_ratio), n_neg)
@@ -1365,9 +1391,9 @@ def fit_and_evaluate_hard_negative_ensemble(
     else:
         pt_c = pt_train[:, class_idx]
 
-    mask = pt_c > 0.5
-    X_cand = X_train[mask]
-    y_cand = y_c[mask]
+    cand_mask = pt_c > 0.5
+    cand_idx = np.where(cand_mask)[0]
+    y_cand = y_c[cand_mask]
 
     if len(y_cand) == 0:
         raise ValueError(
@@ -1375,29 +1401,35 @@ def fit_and_evaluate_hard_negative_ensemble(
             f"Cannot build context."
         )
 
-    positives = X_cand[y_cand == 1]
-    negatives = X_cand[y_cand == 0]
+    pos_mask_cand = y_cand == 1
+    neg_mask_cand = y_cand == 0
+    n_pos = int(pos_mask_cand.sum())
+    n_neg = int(neg_mask_cand.sum())
 
-    if len(positives) == 0:
+    if n_pos == 0:
         raise ValueError(
             f"Class index {class_idx} has 0 positive samples within bounds in training split. "
             f"Cannot build context."
         )
 
-    n_pos = len(positives)
+    pos_idx = cand_idx[pos_mask_cand]
+    neg_idx = cand_idx[neg_mask_cand]
 
     # Hard negative selection
-    if hard_negative_mode is not None and len(negatives) > 0:
+    hard_neg_idx = np.array([], dtype=cand_idx.dtype)
+    easy_neg_idx = neg_idx.copy()
+    n_hard = 0
+
+    if hard_negative_mode is not None and n_neg > 0:
         if hard_negative_mode == "predicted":
-            distance_vectors = X_cand
+            dist_vecs = X_train[cand_idx].copy()
         elif hard_negative_mode == "ground_truth":
             if X_train_ground_truth is None:
                 raise ValueError(
                     f"hard_negative_mode='ground_truth' but X_train_ground_truth is None. "
                     f"Ground truth vectors must be provided for this mode."
                 )
-            gt_cand = X_train_ground_truth[mask]
-            distance_vectors = gt_cand
+            dist_vecs = X_train_ground_truth[cand_idx].copy()
         else:
             raise ValueError(
                 f"Unknown hard_negative_mode: {hard_negative_mode}. "
@@ -1405,15 +1437,12 @@ def fit_and_evaluate_hard_negative_ensemble(
             )
 
         hard_neg_mask, easy_neg_mask = _select_hard_negatives(
-            distance_vectors, y_cand, hard_negative_cap_ratio
+            dist_vecs, y_cand, hard_negative_cap_ratio
         )
-        hard_negatives = X_cand[hard_neg_mask]
-        easy_negatives = X_cand[easy_neg_mask]
-        n_hard = len(hard_negatives)
-    else:
-        hard_negatives = np.zeros((0, X_train.shape[1]), dtype=X_train.dtype)
-        easy_negatives = negatives
-        n_hard = 0
+        hard_neg_idx = cand_idx[hard_neg_mask]
+        easy_neg_idx = cand_idx[easy_neg_mask]
+        n_hard = len(hard_neg_idx)
+        del dist_vecs
 
     # Determine how many easy negatives fit per instance
     if n_pos >= max_context_size:
@@ -1422,7 +1451,7 @@ def fit_and_evaluate_hard_negative_ensemble(
             f"Truncating positives; no negatives will be included."
         )
         n_hard = 0
-        hard_negatives = hard_negatives[:0]
+        hard_neg_idx = hard_neg_idx[:0]
         max_easy = 0
     else:
         room_after_pos = max_context_size - n_pos
@@ -1432,72 +1461,78 @@ def fit_and_evaluate_hard_negative_ensemble(
                 f"exceed max_context_size ({max_context_size}). Truncating hard negatives."
             )
             n_hard = room_after_pos
-            hard_negatives = hard_negatives[:n_hard]
+            hard_neg_idx = hard_neg_idx[:room_after_pos]
         max_easy = max_context_size - n_pos - n_hard
 
-    n_easy_total = len(easy_negatives)
+    n_easy_total = len(easy_neg_idx)
 
     if n_easy_total == 0 and n_hard == 0:
         logger.warning(
             f"[{class_name}] No negatives found. Falling back to single instance with only positives."
         )
         n_chunks = 1
-        chunks = [np.zeros((0, X_train.shape[1]), dtype=X_train.dtype)]
+        chunks_idx = [np.array([], dtype=cand_idx.dtype)]
     else:
         # Build chunks: each chunk is hard negatives + a slice of easy negatives
         n_per_chunk = min(negatives_per_instance, max_easy) if max_easy > 0 else 0
         if n_easy_total == 0:
             n_chunks = 1
-            chunks = [hard_negatives]
+            chunks_idx = [hard_neg_idx]
         elif n_per_chunk <= 0:
             # Only hard negatives fit
             n_chunks = 1
-            chunks = [hard_negatives]
+            chunks_idx = [hard_neg_idx]
         else:
             n_chunks = math.ceil(n_easy_total / n_per_chunk)
-            chunks = []
+            chunks_idx = []
             for i in range(n_chunks):
                 start = i * n_per_chunk
                 end = min(start + n_per_chunk, n_easy_total)
-                chunk = np.concatenate([hard_negatives, easy_negatives[start:end]], axis=0)
-                chunks.append(chunk)
+                chunks_idx.append(np.concatenate([hard_neg_idx, easy_neg_idx[start:end]]))
 
     instance_dir = ensemble_predictions_dir / _get_safe_cname(class_name)
     instance_dir.mkdir(parents=True, exist_ok=True)
 
+    # Create classifier once and reuse across chunks to avoid reloading model weights
+    if backend == "tabpfn":
+        from tabpfn import TabPFNClassifier
+
+        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True)
+    elif backend == "tabicl":
+        from tabicl import TabICLClassifier
+
+        clf = TabICLClassifier(kv_cache=True, device=device)
+        # Monkey-patch _load_model so the checkpoint is only loaded on the first fit()
+        clf._load_model = _LoadModelOnce(clf, clf._load_model)
+    else:
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+
     # Loop chunks
-    for i, chunk_neg in enumerate(tqdm(chunks, desc=f"[{class_name}] ensemble instances")):
+    for i, chunk_idx in enumerate(tqdm(chunks_idx, desc=f"[{class_name}] ensemble instances")):
         rng = np.random.RandomState(seed + i)
 
         if n_pos >= max_context_size:
-            pos_trunc = positives[:max_context_size]
-            X_ctx = pos_trunc
-            y_ctx = np.ones(len(pos_trunc), dtype=np.int64)
+            ctx_idx = pos_idx[:max_context_size]
+            X_ctx = X_train[ctx_idx]
+            y_ctx = np.ones(len(ctx_idx), dtype=np.int64)
         else:
-            X_ctx = np.concatenate([positives, chunk_neg], axis=0)
+            ctx_idx = np.concatenate([pos_idx, chunk_idx])
+            shuffle_idx = None
+            if len(ctx_idx) > 1:
+                shuffle_idx = rng.permutation(len(ctx_idx))
+                ctx_idx = ctx_idx[shuffle_idx]
+            X_ctx = X_train[ctx_idx]
             y_ctx = np.concatenate([
                 np.ones(n_pos, dtype=np.int64),
-                np.zeros(len(chunk_neg), dtype=np.int64)
+                np.zeros(len(chunk_idx), dtype=np.int64)
             ])
-
-        if len(X_ctx) > 1:
-            shuffle_idx = rng.permutation(len(X_ctx))
-            X_ctx = X_ctx[shuffle_idx]
-            y_ctx = y_ctx[shuffle_idx]
+            if shuffle_idx is not None:
+                y_ctx = y_ctx[shuffle_idx]
 
         logger.info(
             f"[{class_name}] Fitting instance {i+1}/{n_chunks} on context size {len(X_ctx)} "
-            f"({n_pos} pos, {len(chunk_neg)} neg, {n_hard} hard)"
+            f"({n_pos} pos, {len(chunk_idx)} neg, {n_hard} hard)"
         )
-
-        if backend == "tabpfn":
-            from tabpfn import TabPFNClassifier
-            clf = TabPFNClassifier(device=device)
-        elif backend == "tabicl":
-            from tabicl import TabICLClassifier
-            clf = TabICLClassifier(kv_cache=True, device=device)
-        else:
-            raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
 
         try:
             clf.fit(X_ctx, y_ctx)
@@ -1505,17 +1540,17 @@ def fit_and_evaluate_hard_negative_ensemble(
             logger.error(
                 f"[{class_name}] RuntimeError during fit of instance {i}: {exc}. Skipping chunk."
             )
-            del clf
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             continue
 
-        X_train_infer = X_train
-        splits = {
-            "train": (X_train_infer, y_train, pt_train),
+        # Predict only on eval_splits
+        all_splits = {
+            "train": (X_train, y_train, pt_train),
             "val": (X_val, y_val, pt_val),
             "test": (X_test, y_test, pt_test),
         }
+        splits = {k: v for k, v in all_splits.items() if k in eval_splits}
 
         instance_probs: Dict[str, np.ndarray] = {}
         try:
@@ -1538,7 +1573,6 @@ def fit_and_evaluate_hard_negative_ensemble(
             logger.error(
                 f"[{class_name}] RuntimeError during predict of instance {i}: {exc}. Skipping chunk."
             )
-            del clf
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             continue
@@ -1562,20 +1596,15 @@ def fit_and_evaluate_hard_negative_ensemble(
             with open(meta_path, "w") as fh:
                 json.dump(meta, fh, indent=2)
 
-        del clf
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    # Average predictions
-    X_train_infer = X_train
-    splits = {
-        "train": (X_train_infer, y_train, pt_train),
+    # Average predictions only over eval_splits
+    all_splits = {
+        "train": (X_train, y_train, pt_train),
         "val": (X_val, y_val, pt_val),
         "test": (X_test, y_test, pt_test),
     }
     averaged_predictions: Dict[str, np.ndarray] = {}
 
-    for split_name in splits:
+    for split_name in eval_splits:
         instance_files = sorted(instance_dir.glob(f"instance_*_{split_name}.npy"))
         if not instance_files:
             raise RuntimeError(
@@ -1587,11 +1616,12 @@ def fit_and_evaluate_hard_negative_ensemble(
         np.save(str(instance_dir / f"averaged_{split_name}.npy"), avg_probs)
         averaged_predictions[split_name] = avg_probs
 
-    # Build predictions dict and compute metrics
+    # Build predictions dict and compute metrics only for eval_splits
     predictions: Dict[str, dict] = {}
     metrics: Dict[str, dict] = {}
 
-    for split_name, (X_split, y_split, pt_split) in splits.items():
+    for split_name in eval_splits:
+        X_split, y_split, pt_split = all_splits[split_name]
         if y_split.ndim == 1:
             y_c = y_split
             pt_c = pt_split
@@ -1609,17 +1639,16 @@ def fit_and_evaluate_hard_negative_ensemble(
             "in_bounds": mask,
         }
 
-        if split_name in eval_splits:
-            if mask.sum() > 0:
-                m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
-                if m is not None:
-                    metrics[split_name] = m
-            else:
-                logger.info(
-                    f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
-                )
+        if mask.sum() > 0:
+            m = _compute_split_metrics(y_c[mask], probs[mask], threshold)
+            if m is not None:
+                metrics[split_name] = m
+        else:
+            logger.info(
+                f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
+            )
 
-    first_chunk_neg = len(chunks[0]) if chunks else 0
+    first_chunk_neg = len(chunks_idx[0]) if chunks_idx else 0
     if n_pos >= max_context_size:
         ctx_size = max_context_size
         ctx_neg = 0
@@ -1762,6 +1791,7 @@ def fit_tab_classifiers(
         )
 
     lmdb_graph_dir = _resolve_graphs_dir(lmdb_dir)
+    split_dir = _resolve_split_dir(lmdb_graph_dir, data_config_dict)
 
     ckpt_configs = load_configs_from_checkpoint(checkpoint_path)
     training_kwargs = ckpt_configs.get("training_config", {})
@@ -1779,13 +1809,14 @@ def fit_tab_classifiers(
     expected_ann_col = annotation_column_name(target_annotation)
 
     annotation_dir = _resolve_targets_dir(
-        lmdb_graph_dir,
+        split_dir,
         expected_ann_col,
         data_config=ckpt_configs["data_config"],
         target_annotation=target_annotation,
         targets_dir_override=targets_dir_override,
     )
     logger.info(f"Using LMDB graphs: {lmdb_graph_dir}")
+    logger.info(f"Using split dir: {split_dir}")
     logger.info(f"Using annotations: {annotation_dir}")
 
     logger.info("Loading model from checkpoint...")

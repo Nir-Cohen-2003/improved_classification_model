@@ -184,17 +184,14 @@ def main():
         help="Optional base directory for intermediate instance predictions",
     )
     parser.add_argument(
+        "--mode",
+        choices=["predicted", "ground_truth", "both"],
+        default="predicted",
+        help="Which hard-negative mode(s) to run. 'predicted' (default) uses predicted embeddings; "
+             "'ground_truth' uses ground-truth annotation vectors; 'both' runs both sequentially.",
+    )
+    parser.add_argument(
         "--force", action="store_true", help="Overwrite output directories"
-    )
-    parser.add_argument(
-        "--skip-predicted",
-        action="store_true",
-        help="Skip the predicted hard-negative run (mode 2)",
-    )
-    parser.add_argument(
-        "--skip-ground-truth",
-        action="store_true",
-        help="Skip the ground-truth hard-negative run (mode 3)",
     )
     args = parser.parse_args()
 
@@ -210,14 +207,14 @@ def main():
     env["PYTHONPATH"] = str(project_root)
 
     runs = []
-    if not args.skip_predicted:
+    if args.mode in ("predicted", "both"):
         runs.append((
             "hard_neg_predicted",
             project_root / "scripts" / "tabpfn_hard_negatives.py",
             args.output_dir / "hard_neg_predicted",
             ["--hard-negative-mode", "predicted"],
         ))
-    if not args.skip_ground_truth:
+    if args.mode in ("ground_truth", "both"):
         extra = ["--hard-negative-mode", "ground_truth"]
         if args.ground_truth_annotation_type is not None:
             extra += ["--ground-truth-annotation-type", args.ground_truth_annotation_type]

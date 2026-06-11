@@ -44,20 +44,7 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
             mapped_params[k] = v
 
     try:
-        if hasattr(FingerprintParams, "from_dict"):
-            inst = FingerprintParams.from_dict(mapped_params)
-        else:
-            valid_keys = {
-                p.name
-                for p in inspect.signature(
-                    FingerprintParams.__init__
-                ).parameters.values()
-                if p.name != "self"
-            }
-            filtered_params = {
-                k: v for k, v in mapped_params.items() if k in valid_keys
-            }
-            inst = FingerprintParams(**filtered_params)
+        inst = FingerprintParams(**mapped_params)
     except Exception as exc:
         raise TypeError(
             f"Failed to construct FingerprintParams from config. "
@@ -763,6 +750,9 @@ class FinetuneTrainingConfig:
     # Whether to freeze encoder weights during training
     freeze_encoder: bool = False
 
+    # Optional override for precomputed embeddings directory (Stage 3 fast path)
+    precomputed_embeddings_path: Optional[str] = None
+
 
 # =============================================================================
 # Tuning Config (Shared)
@@ -822,6 +812,9 @@ class TuningConfig:
         default_factory=lambda: [True, False]
     )
     gt_pooling_aggregators_choices: List[List[str]] = field(default_factory=list)
+
+    # Embedding loss type choices (for Stage 1 encoder pretraining on embeddings)
+    embedding_loss_type_choices: List[str] = field(default_factory=list)
 
     # Legacy field retained for backward compatibility
     featurizer_type_choices: List[str] = field(default_factory=list)

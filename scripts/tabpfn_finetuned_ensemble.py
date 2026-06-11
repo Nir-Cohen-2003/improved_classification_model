@@ -212,7 +212,7 @@ def main():
     expected_ann_col = annotation_column_name(target_annotation)
 
     annotation_dir = _resolve_targets_dir(
-        lmdb_graph_dir,
+        split_dir,
         expected_ann_col,
         data_config=ft_configs["data_config"],
         target_annotation=target_annotation,

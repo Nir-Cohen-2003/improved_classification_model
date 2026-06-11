@@ -24,7 +24,7 @@ def test_gt_pool_initialization():
     
     encoder = SpectralEncoder(config, norm_vec, max_dbe)
     assert encoder.pooling == "GTPool"
-    assert hasattr(encoder.pool, "gt_conv")
+    assert encoder.pool.gt_conv
     assert encoder.pool.gt_conv.heads == 4  # Verifies pooling_transformer_heads used
     # Accessing the FFN expansion is tricky because it's baked into the Sequential layers,
     # but we can check the weight shapes if needed. 

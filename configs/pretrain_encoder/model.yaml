@@ -27,7 +27,7 @@ model_config:
 
     # Transformer pooling
     pooling_transformer_heads: 8
-    pooling_transformer_dim_feedforward: 8
+    pooling_transformer_dim_feedforward: 16
     pooling_gt_ffn_expansion: 2
     pooling_gt_concat_heads: true
 

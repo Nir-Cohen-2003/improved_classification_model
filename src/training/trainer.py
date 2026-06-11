@@ -14,7 +14,7 @@ except Exception as e:
     logger.warning(f"Failed to set float32 matmul precision: {e}")
 import csv
 import json
-from dataclasses import fields as dataclass_fields
+from dataclasses import fields as dataclass_fields, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -45,7 +45,12 @@ from ..data.head_pretrain_data import (
     load_smiles_and_labels_from_file,
 )
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
-from ..data.mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
+from ..data.mol_annotation import (
+    CLASS_TO_TOPLEVEL,
+    EMBEDDING_DIMS,
+    FLAT_CLASSES,
+    annotation_column_name,
+)
 from ..model.classifier_backends import (
     BACKEND_REGISTRY,
     ClassifierBackend,
@@ -466,15 +471,11 @@ class GNNLitModule(ptl.LightningModule):
             loss = self._get_loss()(logits, y.float())
 
             # Apply mask if enabled
-            if possible_targets is not None and getattr(
-                self.training_config, "use_formula_to_mask_loss", True
-            ):
+            if possible_targets is not None and self.training_config.use_formula_to_mask_loss:
                 loss = loss * possible_targets.float()
 
             # Average over non-masked elements
-            if possible_targets is not None and getattr(
-                self.training_config, "use_formula_to_mask_loss", True
-            ):
+            if possible_targets is not None and self.training_config.use_formula_to_mask_loss:
                 valid_elements = possible_targets.sum()
                 if valid_elements > 0:
                     loss = loss.sum() / valid_elements
@@ -569,11 +570,6 @@ class GNNLitModule(ptl.LightningModule):
                 on_epoch=True,
                 batch_size=bs,
                 sync_dist=True,
-            )
-
-        if not hasattr(batch, "spectrum_id"):
-            raise RuntimeError(
-                "Batch missing 'spectrum_id'. Ensure DataModule provides it for test output."
             )
 
         ids = batch.spectrum_id
@@ -889,9 +885,8 @@ class PerClassMetricsCSVLogger(Callback):
         self.per_class_dir.mkdir(parents=True, exist_ok=True)
 
     def setup(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule, stage: str | None = None):
-        # Get the fbeta metric name from the module if available
-        if hasattr(pl_module, "fbeta_metric_name"):
-            self.fbeta_metric_name = pl_module.fbeta_metric_name
+        # Get the fbeta metric name from the module
+        self.fbeta_metric_name = pl_module.fbeta_metric_name
 
     def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
         """Write per-class metrics at the end of each training epoch (after validation)."""
@@ -910,7 +905,7 @@ class PerClassMetricsCSVLogger(Callback):
                 continue
 
             split, full_name = key.split("/", 1)
-            val = value.item() if hasattr(value, "item") else float(value)
+            val = value.item() if isinstance(value, torch.Tensor) else float(value)
 
             # Check if this is a per-class metric
             for cname in self.target_names:
@@ -982,7 +977,7 @@ class EpochMetricsLogger(Callback):
                 continue
 
             split, full_name = key.split("/", 1)
-            val = value.item() if hasattr(value, "item") else float(value)
+            val = value.item() if isinstance(value, torch.Tensor) else float(value)
             general_data[f"{split}_{full_name}"] = val
 
         self.epoch_metrics.append(general_data)
@@ -1072,17 +1067,8 @@ class FinalMetricsWriter(Callback):
 
         if best_metrics:
             metrics = best_metrics
-        elif hasattr(pl_module, "last_epoch_metrics"):
-            metrics = pl_module.last_epoch_metrics
         else:
-            # Fallback for Stage 1 or others
-            metrics = {"train": {}, "val": {}}
-            # Try to grab from trainer.callback_metrics
-            for k, v in trainer.callback_metrics.items():
-                if k.startswith("train/"):
-                    metrics["train"][k.replace("train/", "")] = v.item()
-                elif k.startswith("val/"):
-                    metrics["val"][k.replace("val/", "")] = v.item()
+            metrics = pl_module.last_epoch_metrics
 
         payload = {
             "train": metrics.get("train"),
@@ -1099,13 +1085,7 @@ class FinalMetricsWriter(Callback):
                 "No logger configured; cannot determine output directory for final test metrics."
             )
 
-        if hasattr(pl_module, "last_epoch_metrics"):
-            metrics = pl_module.last_epoch_metrics.get("test")
-        else:
-            metrics = {}
-            for k, v in trainer.callback_metrics.items():
-                if k.startswith("test/"):
-                    metrics[k.replace("test/", "")] = v.item()
+        metrics = pl_module.last_epoch_metrics.get("test", {})
 
         payload = {
             "test": metrics,
@@ -1340,7 +1320,7 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
             k: v for k, v in new_state_dict.items() if k.startswith("fingerprint_head.")
         }
         if head_dict:
-            if hasattr(model, "pretraining_head") and model.pretraining_head is not None:
+            if model.pretraining_head is not None:
                 load_dict.update({
                     k.replace("fingerprint_head.", "pretraining_head.", 1): v
                     for k, v in head_dict.items()
@@ -1601,6 +1581,7 @@ def _load_pretraining_head_from_checkpoint(
 def _extract_embeddings_for_classifier(
     model: SimpleGNNClassifier,
     datamodule: SpectralLightningDataModule,
+    training_cfg: FinetuneTrainingConfig,
     device: str,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Extract embeddings and labels from all splits for non-MLP classifiers.
@@ -1612,6 +1593,142 @@ def _extract_embeddings_for_classifier(
     - ``pt`` : possible_targets  (n_samples, n_classes) or (n_samples,)
     - ``ids``: spectrum_ids      (n_samples,)
     """
+    # ------------------------------------------------------------------
+    # Fast path: load precomputed embeddings from Stage 1
+    # ------------------------------------------------------------------
+    embedding_source = model.config.classifier.embedding_source
+    if embedding_source not in ("encoder", "head"):
+        # Only fast-path for known embedding sources
+        pass
+    else:
+        # Determine where to look for precomputed embeddings
+        if training_cfg.precomputed_embeddings_path is not None:
+            embeddings_dir = Path(training_cfg.precomputed_embeddings_path)
+        elif training_cfg.checkpoint_path is not None:
+            embeddings_dir = Path(training_cfg.checkpoint_path).parent / "precomputed_embeddings"
+        else:
+            embeddings_dir = None
+
+        if embeddings_dir is not None and embeddings_dir.exists():
+            required_files = [
+                embeddings_dir / f"{split}_embeddings.parquet"
+                for split in ("train", "val", "test")
+            ]
+            if all(f.exists() for f in required_files):
+                print(
+                    f"[_extract_embeddings] Fast path: loading precomputed embeddings from {embeddings_dir}"
+                )
+                results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+                ann_col = annotation_column_name(training_cfg.train_annotation)
+
+                for split in ("train", "val", "test"):
+                    embeddings_df = pl.read_parquet(embeddings_dir / f"{split}_embeddings.parquet")
+                    annotations_df = pl.read_parquet(datamodule.lmdb_dir / f"{split}.parquet")
+
+                    # Select only needed columns from annotations
+                    needed_cols = ["spectrum_id", ann_col]
+                    if "possible_targets" in annotations_df.columns:
+                        needed_cols.append("possible_targets")
+
+                    # Validate annotation column exists
+                    if ann_col not in annotations_df.columns:
+                        raise ValueError(
+                            f"Annotation column '{ann_col}' not found in {datamodule.lmdb_dir / f'{split}.parquet'}. "
+                            f"Available columns: {annotations_df.columns.tolist()}. "
+                            f"train_annotation='{training_cfg.train_annotation}'"
+                        )
+
+                    annotations_df = annotations_df.select(needed_cols)
+                    joined = embeddings_df.join(annotations_df, on="spectrum_id", how="inner")
+
+                    if len(joined) != len(embeddings_df):
+                        raise ValueError(
+                            f"Embedding/annotation join mismatch for {split}: "
+                            f"embeddings={len(embeddings_df)}, joined={len(joined)}. "
+                            f"Splits or featurization may have changed since pretraining."
+                        )
+                    if len(joined) != len(annotations_df):
+                        raise ValueError(
+                            f"Embedding/annotation coverage mismatch for {split}: "
+                            f"annotations={len(annotations_df)}, joined={len(joined)}. "
+                            f"Some spectra in the split are missing precomputed embeddings."
+                        )
+
+                    # Select embedding column
+                    if embedding_source == "encoder":
+                        emb_col = "encoder_embedding"
+                    else:
+                        emb_col = "head_output"
+
+                    X = np.vstack(joined[emb_col].to_list()).astype(np.float32)
+                    ids = joined["spectrum_id"].to_numpy().astype(np.int64)
+
+                    # Extract labels
+                    y_raw = joined[ann_col].to_list()
+                    first_y = y_raw[0]
+                    if hasattr(first_y, "__len__") and not isinstance(first_y, (str, bytes)):
+                        y = np.vstack(y_raw).astype(np.float32)
+                    else:
+                        y = np.array(y_raw, dtype=np.float32)
+
+                    # Extract possible_targets
+                    if "possible_targets" in joined.columns:
+                        pt_raw = joined["possible_targets"].to_list()
+                        first_pt = pt_raw[0]
+                        if hasattr(first_pt, "__len__") and not isinstance(first_pt, (str, bytes)):
+                            pt = np.vstack(pt_raw).astype(np.float32)
+                        else:
+                            pt = np.array(pt_raw, dtype=np.float32)
+                    else:
+                        pt = np.ones_like(y)
+
+                    # Apply target_classes slicing if configured
+                    if training_cfg.target_classes is not None and y.ndim > 1:
+                        target_indices = [
+                            FLAT_CLASSES.index(c)
+                            for c in training_cfg.target_classes
+                            if c in FLAT_CLASSES
+                        ]
+                        if target_indices:
+                            y = y[:, target_indices]
+                            if pt.ndim > 1:
+                                pt = pt[:, target_indices]
+                            elif pt.ndim == 1 and len(pt) == y.shape[0]:
+                                # pt is per-sample scalar (unlikely), keep as-is
+                                pass
+
+                    # Shape assertion
+                    expected_dim = model.classifier_input_dim
+                    actual_dim = X.shape[1]
+                    if actual_dim != expected_dim:
+                        raise ValueError(
+                            f"Precomputed embedding dim mismatch for {split}: expected {expected_dim} "
+                            f"(embedding_source='{embedding_source}'), got {actual_dim}. "
+                            f"Checkpoint may have been trained with a different head or encoder config."
+                        )
+
+                    results[split] = (X, y, pt, ids)
+                    logger.info(
+                        f"[_extract_embeddings] {split} (fast path): X={X.shape}, y={y.shape}, "
+                        f"pt={pt.shape}, ids={ids.shape}"
+                    )
+
+                return results
+            else:
+                missing = [f.name for f in required_files if not f.exists()]
+                print(
+                    f"[_extract_embeddings] Precomputed embeddings dir exists but missing files: {missing}. "
+                    f"Falling back to live extraction."
+                )
+        else:
+            print(
+                f"[_extract_embeddings] No precomputed embeddings found at {embeddings_dir}. "
+                f"Falling back to live extraction."
+            )
+
+    # ------------------------------------------------------------------
+    # Fallback: live extraction through the dataloader
+    # ------------------------------------------------------------------
     from torch_geometric.loader import DataLoader as PyGDataLoader
 
     model.eval()
@@ -1704,7 +1821,7 @@ def _train_non_mlp_classifier(
     # 1. Extract embeddings
     # ------------------------------------------------------------------
     embeddings = _extract_embeddings_for_classifier(
-        model, datamodule, device=device
+        model, datamodule, training_cfg=training_cfg, device=device
     )
     X_train, y_train, pt_train, ids_train = embeddings["train"]
     X_val, y_val, pt_val, ids_val = embeddings["val"]
@@ -2447,10 +2564,10 @@ def _train_head_pretrain(
 
 def _dataclass_to_dict(obj):
     """Recursively convert a dataclass (or plain object) to plain dicts/lists."""
-    if hasattr(obj, "__dataclass_fields__"):
+    if is_dataclass(obj):
         result = {}
         for field_name in obj.__dataclass_fields__:
-            value = getattr(obj, field_name)
+            value = obj.__dict__[field_name]
             result[field_name] = _dataclass_to_dict(value)
         return result
     elif isinstance(obj, (list, tuple)):
@@ -2459,10 +2576,8 @@ def _dataclass_to_dict(obj):
         return {k: _dataclass_to_dict(v) for k, v in obj.items()}
     elif isinstance(obj, Path):
         return str(obj)
-    elif hasattr(obj, "__dict__"):
-        return {k: _dataclass_to_dict(v) for k, v in vars(obj).items()}
     else:
-        return obj
+        return {k: _dataclass_to_dict(v) for k, v in vars(obj).items()}
 
 
 def train_from_configs(
@@ -2485,8 +2600,7 @@ def train_from_configs(
     # Determine spectral library path
     if spectral_library is None:
         if (
-            hasattr(data_cfg, "spectral_library_path")
-            and data_cfg.spectral_library_path
+            data_cfg.spectral_library_path
         ):
             spectral_library = Path(data_cfg.spectral_library_path)
         else:
@@ -2496,7 +2610,7 @@ def train_from_configs(
 
     # Determine LMDB directory (ensure it's a string, never None)
     if lmdb_dir is None:
-        if hasattr(data_cfg, "lmdb_dir") and data_cfg.lmdb_dir:
+        if data_cfg.lmdb_dir and data_cfg.lmdb_dir:
             lmdb_dir = data_cfg.lmdb_dir
         else:
             lmdb_dir = "data/lmdb_splits"
@@ -2970,7 +3084,7 @@ def train_from_configs(
             lit.eval_prefix = "train"
             trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
             train_metrics = {
-                k.replace("train/", ""): (v.item() if hasattr(v, "item") else float(v))
+                k.replace("train/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
                 if k.startswith("train/")
             }
@@ -2978,7 +3092,7 @@ def train_from_configs(
             lit.eval_prefix = "val"
             trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
             val_metrics = {
-                k.replace("val/", ""): (v.item() if hasattr(v, "item") else float(v))
+                k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
                 if k.startswith("val/")
             }
@@ -2986,7 +3100,7 @@ def train_from_configs(
             lit.eval_prefix = "test"
             trainer.test(lit, datamodule=dm, ckpt_path=best_path)
             test_metrics = {
-                k.replace("test/", ""): (v.item() if hasattr(v, "item") else float(v))
+                k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
                 if k.startswith("test/")
             }
@@ -3003,6 +3117,22 @@ def train_from_configs(
             print(
                 f"[train_from_configs] Saved combined best-model metrics to {out_path}"
             )
+
+            # --- Save frozen-encoder reusable embeddings ---
+            embeddings_dir = ckpt_dir / "precomputed_embeddings"
+            embeddings_dir.mkdir(parents=True, exist_ok=True)
+            for split_name, dl in [
+                ("train", dm.train_dataloader()),
+                ("val", dm.val_dataloader()),
+                ("test", dm.test_dataloader()),
+            ]:
+                lit.save_split_embeddings(
+                    dataloader=dl,
+                    split_name=split_name,
+                    output_dir=embeddings_dir,
+                    device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
+                )
+            print(f"[train_from_configs] Saved precomputed embeddings to {embeddings_dir}")
         else:
             print(
                 f"[train_from_configs] Saving train predictions with best model at {best_path}"

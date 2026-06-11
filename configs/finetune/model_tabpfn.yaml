@@ -33,7 +33,7 @@ model_config:
   # NEW: classifier backend configuration
   classifier:
     classifier_type: tabpfn
-    embedding_source: encoder
+    embedding_source: head
     tabpfn_params: {}
     # Ensemble parameters (specific to tabpfn / tabicl)
     max_context_size: 20000
