@@ -28,6 +28,7 @@ tuning_config:
   optimizer_choices:
     - adam
     - sgd
+    - muon
 
   # GNN type
   conv_type_choices:

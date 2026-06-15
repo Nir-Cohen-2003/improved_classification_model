@@ -15,6 +15,7 @@ from ..configs import (
 )
 from ..data.mol_annotation import EMBEDDING_DIMS
 from .losses import AsymmetricLoss
+from .muon import build_muon_optimizer
 
 logger = logging.getLogger(__name__)
 from ..data.augmentation import SpectralAugmenter
@@ -397,10 +398,17 @@ class Stage1LitModule(L.LightningModule):
             optimizer = torch.optim.SGD(
                 self.parameters(), lr=lr, momentum=cfg.momentum, weight_decay=wd
             )
+        elif opt_name == "muon":
+            optimizer = build_muon_optimizer(
+                self.parameters(),
+                lr=lr,
+                weight_decay=wd,
+                momentum=cfg.momentum,
+            )
         else:
             raise ValueError(
                 f"Unsupported optimizer '{cfg.optimizer}' in Stage 1 training config. "
-                f"Supported optimizers: adam, adamw, sgd."
+                f"Supported optimizers: adam, adamw, sgd, muon."
             )
 
         if cfg.scheduler:

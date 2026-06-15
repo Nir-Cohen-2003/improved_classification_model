@@ -824,7 +824,7 @@ class TuningConfig:
     depth_max: int = 5
     dropout_min: float = 0.0
     dropout_max: float = 0.3
-    optimizer_choices: List[str] = field(default_factory=lambda: ["adam", "sgd"])
+    optimizer_choices: List[str] = field(default_factory=lambda: ["adam", "sgd", "muon"])
     momentum_min: float = 0.0
     momentum_max: float = 0.99
     weight_decay_min: float = 0.0

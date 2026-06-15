@@ -28,6 +28,7 @@ tuning_config:
   optimizer_choices:
     - adam
     - sgd
+    - muon
   
   # Batch size
   batch_size_choices:

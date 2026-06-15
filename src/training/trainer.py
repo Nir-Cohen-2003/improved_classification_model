@@ -43,6 +43,7 @@ from ..configs import (
     PretrainHeadConfig,
     PretrainHeadTrainingConfig,
 )
+from .muon import build_muon_optimizer
 from ..data.head_pretrain_data import (
     HeadPretrainDataset,
     load_smiles_and_labels_from_file,
@@ -874,12 +875,23 @@ class GNNLitModule(ptl.LightningModule):
 
     def configure_optimizers(self):
         cfg = self.training_config
-        if cfg.optimizer.lower() == "adam":
+        optimizer_name = cfg.optimizer.lower()
+        if optimizer_name == "adam":
             opt = torch.optim.Adam(self.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-        elif cfg.optimizer.lower() == "sgd":
+        elif optimizer_name == "sgd":
             opt = torch.optim.SGD(self.parameters(), lr=cfg.lr, momentum=cfg.momentum, weight_decay=cfg.weight_decay)
+        elif optimizer_name == "muon":
+            opt = build_muon_optimizer(
+                self.parameters(),
+                lr=cfg.lr,
+                weight_decay=cfg.weight_decay,
+                momentum=cfg.momentum,
+            )
         else:
-            opt = torch.optim.Adam(self.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+            raise ValueError(
+                f"Unsupported optimizer '{cfg.optimizer}' in finetuning training config. "
+                f"Supported optimizers: adam, sgd, muon."
+            )
         return opt
 
 

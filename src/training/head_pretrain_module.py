@@ -16,6 +16,7 @@ import torch.nn as nn
 import torchmetrics as tm
 
 from ..configs.definitions import PretrainHeadTrainingConfig
+from .muon import build_muon_optimizer
 
 logger = logging.getLogger(__name__)
 
@@ -794,7 +795,17 @@ class HeadPretrainLitModule(ptl.LightningModule):
             opt = torch.optim.SGD(self.parameters(), lr=lr, momentum=cfg.momentum, weight_decay=cfg.weight_decay)
         elif optimizer_name.lower() == "adamw":
             opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=cfg.weight_decay)
+        elif optimizer_name.lower() == "muon":
+            opt = build_muon_optimizer(
+                self.parameters(),
+                lr=lr,
+                weight_decay=cfg.weight_decay,
+                momentum=cfg.momentum,
+            )
         else:
-            opt = torch.optim.Adam(self.parameters(), lr=lr, weight_decay=cfg.weight_decay)
-        
+            raise ValueError(
+                f"Unsupported optimizer '{cfg.optimizer}' in head pretraining config. "
+                f"Supported optimizers: adam, adamw, sgd, muon."
+            )
+
         return opt
