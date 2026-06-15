@@ -811,7 +811,7 @@ def compute_aggregate_metrics(
             continue
 
         # Macro average
-        macro = {}
+        macro: Dict[str, float | None] = {}
         for key in ("precision", "recall", "f1", "f4", "auroc"):
             vals = [
                 per_class_metrics[c][split][key]

@@ -15,7 +15,7 @@ def _to_scalar(val):
     return val
 
 
-def _graph_to_numpy_dict(graph: Data) -> dict:
+def _graph_to_numpy_dict(graph: Data | None) -> dict:
     # Validate graph is not None with verbose error per AGENTS.md
     if graph is None:
         raise ValueError(
@@ -25,14 +25,23 @@ def _graph_to_numpy_dict(graph: Data) -> dict:
             f"was included in the graphs list passed to serialization."
         )
 
-    # Validate required attributes exist
+    if not isinstance(graph, Data):
+        raise TypeError(
+            f"Expected torch_geometric.data.Data object for serialization, "
+            f"but got {type(graph).__name__}. "
+            f"Value: {graph!r}"
+        )
+
+    # Validate required attributes exist. Use getattr rather than vars()/subscript
+    # because PyG Data stores attributes in an internal _store, so vars(graph)[attr]
+    # can raise KeyError even when the attribute is present.
     required_attrs = ["x", "edge_index", "energy", "spectrum_id", "mass"]
-    missing = [attr for attr in required_attrs if vars(graph)[attr] is None]
+    missing = [attr for attr in required_attrs if getattr(graph, attr, None) is None]
     if missing:
         raise ValueError(
             f"Graph missing required attribute(s) {missing} for serialization. "
             f"Graph has attributes: {list(graph.keys())}. "
-            f"Spectrum ID: {graph.spectrum_id}"
+            f"Spectrum ID: {getattr(graph, 'spectrum_id', None)}"
         )
 
     edge_attr = graph.edge_attr

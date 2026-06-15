@@ -16,7 +16,7 @@ import csv
 import json
 from dataclasses import fields as dataclass_fields, is_dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 import lightning as ptl
 from tqdm import tqdm
@@ -33,10 +33,13 @@ from lightning.pytorch.callbacks import (
 from lightning.pytorch.loggers import CSVLogger
 
 from ..configs import (
+    EncoderPretrainDataConfig,
     FinetuneDataConfig,
     FinetuneModelConfig,
     FinetuneTrainingConfig,
     HeadPretrainDataConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
     PretrainHeadConfig,
     PretrainHeadTrainingConfig,
 )
@@ -136,6 +139,12 @@ class FocalLoss(nn.Module):
 
 
 class GNNLitModule(ptl.LightningModule):
+    # Pyrefly does not infer the inherited nn.Module.__call__ as a callable on
+    # `Self@GNNLitModule`, so `self(batch)` reports "not-callable".
+    # This declaration makes the type explicit; runtime behaviour is identical
+    # to nn.Module.__call__ (which invokes forward with hooks).
+    __call__: Any
+
     def __init__(
         self,
         model: torch.nn.Module,
@@ -167,7 +176,7 @@ class GNNLitModule(ptl.LightningModule):
             self.target_indices = None
             self.num_targets = 0
             self.is_multilabel = self.flat_classes is not None
-            self.target_names = self.flat_classes
+            self.target_names = self.flat_classes or []
 
         if class_weight is not None:
             class_weight = class_weight.float()
@@ -305,7 +314,7 @@ class GNNLitModule(ptl.LightningModule):
         self.prediction_prefix = "test"
         self._skip_prediction_metrics = False
 
-    def _get_loss(self):
+    def _get_loss(self) -> Callable[..., torch.Tensor]:
         if self.loss_fn is None:
             if self.is_multilabel:
                 cfg = self.training_config
@@ -334,7 +343,9 @@ class GNNLitModule(ptl.LightningModule):
                     self._using_focal_loss = False
             else:
                 cfg = self.training_config
-                if cfg.use_focal_loss and cfg.stage == "finetune":
+                # `GNNLitModule` is only used in the finetune stage, so the
+                # legacy `cfg.stage == "finetune"` guard was always true.
+                if cfg.use_focal_loss:
                     self.loss_fn = FocalLoss(
                         alpha=self.class_weight,
                         gamma=self.current_gamma,
@@ -352,6 +363,16 @@ class GNNLitModule(ptl.LightningModule):
                     self._using_focal_loss = False
         elif self._using_focal_loss and not self.is_multilabel:
             self.loss_fn.gamma = self.current_gamma
+        if self.loss_fn is None:
+            # Defensive guard: all branches above assign self.loss_fn, so this
+            # should be unreachable. Raise explicitly rather than letting a None
+            # callable crash inside forward() with a confusing TypeError.
+            raise RuntimeError(
+                f"[GNNLitModule] _get_loss() returned None: loss_fn was not "
+                f"initialised. is_multilabel={self.is_multilabel}, "
+                f"class_weight_is_None={self.class_weight is not None}, "
+                f"_using_focal_loss={self._using_focal_loss}."
+            )
         return self.loss_fn
 
     def forward(self, batch):
@@ -440,7 +461,7 @@ class GNNLitModule(ptl.LightningModule):
 
     def on_train_epoch_start(self):
         cfg = self.training_config
-        if cfg.use_focal_loss and cfg.stage == "finetune" and not self.is_multilabel:
+        if cfg.use_focal_loss and not self.is_multilabel:
             start_epoch = cfg.start_focal_loss
             target_gamma = cfg.focal_gamma
             total_epochs = cfg.epochs
@@ -1189,8 +1210,19 @@ def compute_class_weight_from_meta(
         else:
             norm_counts = {}
 
-        neg_idx = meta.get("neg_idx", num_classes - 1)
-        neg_count = meta.get("neg_count", norm_counts.get(neg_idx, 0))
+        # `meta.get` may return None when the key is present but the value is
+        # None, so normalise to an int with a documented fallback (the negative
+        # class defaults to the last index, which matches the binary
+        # configuration used throughout this project).
+        raw_neg_idx = meta.get("neg_idx", num_classes - 1)
+        if raw_neg_idx is None:
+            raw_neg_idx = num_classes - 1
+        neg_idx: int = int(raw_neg_idx)
+
+        raw_neg_count = meta.get("neg_count", norm_counts.get(neg_idx, 0))
+        if raw_neg_count is None:
+            raw_neg_count = 0
+        neg_count: int = int(raw_neg_count)
 
         weights = np.ones(num_classes, dtype=np.float32)
         for i in range(num_classes):
@@ -1405,9 +1437,17 @@ def _compute_class_weights_from_labels(
             weight_neg = total / (2.0 * n_neg)
 
             # Apply false negative penalty
-            if isinstance(false_negative_penalty, dict) and class_names is not None:
-                class_name = class_names[i] if i < len(class_names) else f"class_{i}"
-                penalty = false_negative_penalty.get(class_name, 1.0)
+            if isinstance(false_negative_penalty, dict):
+                if class_names is not None:
+                    class_name = class_names[i] if i < len(class_names) else f"class_{i}"
+                    penalty = false_negative_penalty.get(class_name, 1.0)
+                else:
+                    # false_negative_penalty is a per-class dict but we have no
+                    # class_names to look up the penalty - fall back to neutral
+                    # weight of 1.0. Raising here would break the contract of
+                    # `_compute_class_weights_from_labels` which promises to
+                    # return a tensor for valid label inputs.
+                    penalty = 1.0
             else:
                 penalty = float(false_negative_penalty)
 
@@ -2109,7 +2149,9 @@ def _train_non_mlp_classifier(
             }
             continue
 
-        macro = {}
+        # Per-metric mean across valid classes; None when no class contributed
+        # a finite value for that key (e.g. AUROC when only one class is present).
+        macro: Dict[str, Optional[float]] = {}
         for key in ("precision", "recall", "f1", "fbeta", "auroc"):
             vals = [
                 per_class_metrics[c][split][key]
@@ -2581,9 +2623,13 @@ def _dataclass_to_dict(obj):
 
 
 def train_from_configs(
-    data_cfg: FinetuneDataConfig,
-    model_cfg: FinetuneModelConfig,
-    training_cfg: FinetuneTrainingConfig,
+    data_cfg: EncoderPretrainDataConfig
+    | HeadPretrainDataConfig
+    | FinetuneDataConfig,
+    model_cfg: PretrainEncoderConfig | PretrainHeadConfig | FinetuneModelConfig,
+    training_cfg: PretrainEncoderTrainingConfig
+    | PretrainHeadTrainingConfig
+    | FinetuneTrainingConfig,
     stage: str = "finetune",
     spectral_library: Optional[Path] = None,
     pubchem: Optional[Path] = None,
@@ -2618,15 +2664,75 @@ def train_from_configs(
     # Ensure lmdb_dir is not None (for type checker)
     assert lmdb_dir is not None, "lmdb_dir should never be None at this point"
 
-    # ensure model has fields expected by model builder: copy necessary data fields
-    model_cfg.formula_length = data_cfg.formula_length
-    model_cfg.graph_type = data_cfg.graph_type
+    # Validate stage and narrow config types before accessing stage-specific fields.
+    # Each branch copies data fields into the appropriate architecture config and
+    # decides whether molecule-exclusive batches are needed.
+    if stage == "pretrain":
+        if not isinstance(data_cfg, EncoderPretrainDataConfig):
+            raise TypeError(
+                f"stage='pretrain' requires EncoderPretrainDataConfig, "
+                f"got {type(data_cfg).__name__}"
+            )
+        if not isinstance(model_cfg, PretrainEncoderConfig):
+            raise TypeError(
+                f"stage='pretrain' requires PretrainEncoderConfig, "
+                f"got {type(model_cfg).__name__}"
+            )
+        if not isinstance(training_cfg, PretrainEncoderTrainingConfig):
+            raise TypeError(
+                f"stage='pretrain' requires PretrainEncoderTrainingConfig, "
+                f"got {type(training_cfg).__name__}"
+            )
+        # Copy data fields into encoder architecture
+        model_cfg.architecture.formula_length = data_cfg.formula_length
+        model_cfg.architecture.graph_type = data_cfg.graph_type
+        use_exclusive_batches = training_cfg.ssl_method == "barlow_twins"
+    elif stage == "finetune":
+        if not isinstance(data_cfg, FinetuneDataConfig):
+            raise TypeError(
+                f"stage='finetune' requires FinetuneDataConfig, "
+                f"got {type(data_cfg).__name__}"
+            )
+        if not isinstance(model_cfg, FinetuneModelConfig):
+            raise TypeError(
+                f"stage='finetune' requires FinetuneModelConfig, "
+                f"got {type(model_cfg).__name__}"
+            )
+        if not isinstance(training_cfg, FinetuneTrainingConfig):
+            raise TypeError(
+                f"stage='finetune' requires FinetuneTrainingConfig, "
+                f"got {type(training_cfg).__name__}"
+            )
+        # Copy data fields into encoder architecture
+        model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+        model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
+        use_exclusive_batches = False
+    elif stage == "head_pretrain":
+        if not isinstance(data_cfg, HeadPretrainDataConfig):
+            raise TypeError(
+                f"stage='head_pretrain' requires HeadPretrainDataConfig, "
+                f"got {type(data_cfg).__name__}"
+            )
+        if not isinstance(model_cfg, PretrainHeadConfig):
+            raise TypeError(
+                f"stage='head_pretrain' requires PretrainHeadConfig, "
+                f"got {type(model_cfg).__name__}"
+            )
+        if not isinstance(training_cfg, PretrainHeadTrainingConfig):
+            raise TypeError(
+                f"stage='head_pretrain' requires PretrainHeadTrainingConfig, "
+                f"got {type(training_cfg).__name__}"
+            )
+        # Cast to the narrower type for the call below.
+        head_data_cfg = cast(HeadPretrainDataConfig, data_cfg)
+        head_model_cfg = cast(PretrainHeadConfig, model_cfg)
+        head_training_cfg = cast(PretrainHeadTrainingConfig, training_cfg)
+        return _train_head_pretrain(head_data_cfg, head_model_cfg, head_training_cfg)
+    else:
+        raise ValueError(
+            f"Unknown stage '{stage}'. Must be one of: pretrain, head_pretrain, finetune."
+        )
 
-    # Automatically determine if we need molecule-exclusive batches (only for Barlow Twins pretraining)
-    use_exclusive_batches = (
-        stage == "pretrain"
-        and training_cfg.ssl_method == "barlow_twins"
-    )
     if use_exclusive_batches:
         print(
             f"[train_from_configs] Using molecule-exclusive batches for Barlow Twins pretraining"
@@ -2667,20 +2773,24 @@ def train_from_configs(
 
     if stage == "pretrain":
         # Stage 1: Pre-training (Fingerprints / SSL / Embeddings)
+        # Types were validated above; cast so pyrefly narrows within this branch.
+        pretrain_model_cfg = cast(PretrainEncoderConfig, model_cfg)
+        pretrain_training_cfg = cast(PretrainEncoderTrainingConfig, training_cfg)
+        pretrain_data_cfg = cast(EncoderPretrainDataConfig, data_cfg)
 
         # Resolve target dimension based on annotation type
-        train_annotation = training_cfg.train_annotation
+        train_annotation = pretrain_training_cfg.train_annotation
         if train_annotation in EMBEDDING_DIMS:
             model_name = train_annotation
             target_dim = EMBEDDING_DIMS[model_name]
             print(f"[train_from_configs] Embedding target: {model_name}, dim={target_dim}")
         elif train_annotation == "fingerprint":
-            if not data_cfg.fingerprint_params:
+            if not pretrain_data_cfg.fingerprint_params:
                 raise ValueError(
                     "data_cfg.fingerprint_params must be defined for Stage 1 pretraining when train_annotation='fingerprint'. "
                     "Ensure that fingerprint_params is configured in your data config."
                 )
-            target_dim = data_cfg.fingerprint_params.fpSize
+            target_dim = pretrain_data_cfg.fingerprint_params.fpSize
             print(f"[train_from_configs] Fingerprint target: dim={target_dim}")
         else:
             # class / all_classes (not typical for Stage 1, but supported)
@@ -2688,41 +2798,41 @@ def train_from_configs(
             print(f"[train_from_configs] Non-fingerprint target: {train_annotation}, dim={target_dim}")
 
         model = SpectralFingerprintRegressor(
-            config=model_cfg,
+            config=pretrain_model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             target_dim=target_dim,
-            projection_dim=model_cfg.projection_dim,
+            projection_dim=pretrain_model_cfg.projection_dim,
             node_feature_dim=node_feature_dim,
             edge_feature_dim=edge_feature_dim,
         )
 
         # Load weights if requested (for Stage 1 pretraining)
         if (
-            training_cfg.load_mode != "from_scratch"
-            and training_cfg.load_mode != "resume"
+            pretrain_training_cfg.load_mode != "from_scratch"
+            and pretrain_training_cfg.load_mode != "resume"
         ):
-            if not training_cfg.checkpoint_path:
+            if not pretrain_training_cfg.checkpoint_path:
                 raise ValueError(
-                    f"load_mode='{training_cfg.load_mode}' requires checkpoint_path but none was provided. "
-                    f"checkpoint_path={training_cfg.checkpoint_path}"
+                    f"load_mode='{pretrain_training_cfg.load_mode}' requires checkpoint_path but none was provided. "
+                    f"checkpoint_path={pretrain_training_cfg.checkpoint_path}"
                 )
             # For Stage 1, only encoder loading makes sense (to initialize encoder from previous pretraining)
-            if training_cfg.load_mode in ["encoder_only", "strict"]:
+            if pretrain_training_cfg.load_mode in ["encoder_only", "strict"]:
                 load_weights(
-                    model, training_cfg.checkpoint_path, training_cfg.load_mode
+                    model, pretrain_training_cfg.checkpoint_path, pretrain_training_cfg.load_mode
                 )
             else:
                 raise ValueError(
-                    f"load_mode='{training_cfg.load_mode}' is not supported for Stage 1 (pretrain). "
+                    f"load_mode='{pretrain_training_cfg.load_mode}' is not supported for Stage 1 (pretrain). "
                     f"Stage 1 only supports: 'from_scratch', 'resume', 'encoder_only', 'strict'. "
                     f"Use 'encoder_only' to load encoder weights from a previous pretraining checkpoint."
                 )
 
         lit = Stage1LitModule(
-            model_config=model_cfg,
-            training_config=training_cfg,
-            data_config=data_cfg,
+            model_config=pretrain_model_cfg,
+            training_config=pretrain_training_cfg,
+            data_config=pretrain_data_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             target_dim=target_dim,
@@ -2734,14 +2844,23 @@ def train_from_configs(
 
     elif stage == "head_pretrain":
         # Stage 2: Head pretraining on embeddings
+        # Cast to the narrower type for the call below.
+        head_data_cfg = cast(HeadPretrainDataConfig, data_cfg)
+        head_model_cfg = cast(PretrainHeadConfig, model_cfg)
+        head_training_cfg = cast(PretrainHeadTrainingConfig, training_cfg)
         return _train_head_pretrain(
-            data_cfg=data_cfg,
-            model_cfg=model_cfg,
-            training_cfg=training_cfg,
+            data_cfg=head_data_cfg,
+            model_cfg=head_model_cfg,
+            training_cfg=head_training_cfg,
         )
 
     else:
         # Stage 3: Fine-tuning / Classification
+        # Types were validated above; cast so pyrefly narrows within this branch.
+        model_cfg = cast(FinetuneModelConfig, model_cfg)
+        training_cfg = cast(FinetuneTrainingConfig, training_cfg)
+        data_cfg = cast(FinetuneDataConfig, data_cfg)
+
         target_indices = None
         if training_cfg.target_classes is not None:
             # Slicing mode: we assume LMDB has all_classes labels
@@ -3025,21 +3144,23 @@ def train_from_configs(
     per_class_cbs = {}
     per_class_csv_logger = None
     if stage == "finetune" and lit.target_names is not None:
+        # lit is GNNLitModule in the finetune branch; cast for the type checker.
+        finetune_lit = cast(GNNLitModule, lit)
         per_class_dir = ckpt_dir / "per_class_metrics"
         per_class_dir.mkdir(parents=True, exist_ok=True)
 
         # Add per-class CSV logger callback
         per_class_csv_logger = PerClassMetricsCSVLogger(
             per_class_dir=per_class_dir,
-            target_names=lit.target_names,
+            target_names=finetune_lit.target_names,
         )
         callbacks.append(per_class_csv_logger)
 
-        for cname in lit.target_names or []:
+        for cname in finetune_lit.target_names or []:
             safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
             cb = ModelCheckpoint(
                 dirpath=str(per_class_dir),
-                monitor=f"val/{lit.fbeta_metric_name}_{cname}",
+                monitor=f"val/{finetune_lit.fbeta_metric_name}_{cname}",
                 mode="max",
                 save_top_k=1,
                 filename=f"best_model_{safe_cname}",
@@ -3078,27 +3199,28 @@ def train_from_configs(
     if ckpt_cb.best_model_path:
         best_path = ckpt_cb.best_model_path
         if stage == "pretrain":
+            pretrain_lit = cast(Stage1LitModule, lit)
             print(
                 f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
             )
-            lit.eval_prefix = "train"
-            trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
+            pretrain_lit.eval_prefix = "train"
+            trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
             train_metrics = {
                 k.replace("train/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
                 if k.startswith("train/")
             }
 
-            lit.eval_prefix = "val"
-            trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
+            pretrain_lit.eval_prefix = "val"
+            trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
             val_metrics = {
                 k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
                 if k.startswith("val/")
             }
 
-            lit.eval_prefix = "test"
-            trainer.test(lit, datamodule=dm, ckpt_path=best_path)
+            pretrain_lit.eval_prefix = "test"
+            trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path)
             test_metrics = {
                 k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
@@ -3109,8 +3231,8 @@ def train_from_configs(
                 "train": train_metrics,
                 "val": val_metrics,
                 "test": test_metrics,
-                "epoch": lit.current_epoch,
-                "hparams": dict(lit.training_config.__dict__),
+                "epoch": pretrain_lit.current_epoch,
+                "hparams": dict(pretrain_lit.training_config.__dict__),
             }
             out_path = Path(logger.log_dir) / "final_metrics.json"
             out_path.write_text(json.dumps(payload, indent=2))
@@ -3126,7 +3248,7 @@ def train_from_configs(
                 ("val", dm.val_dataloader()),
                 ("test", dm.test_dataloader()),
             ]:
-                lit.save_split_embeddings(
+                pretrain_lit.save_split_embeddings(
                     dataloader=dl,
                     split_name=split_name,
                     output_dir=embeddings_dir,
@@ -3134,21 +3256,22 @@ def train_from_configs(
                 )
             print(f"[train_from_configs] Saved precomputed embeddings to {embeddings_dir}")
         else:
+            finetune_lit = cast(GNNLitModule, lit)
             print(
                 f"[train_from_configs] Saving train predictions with best model at {best_path}"
             )
-            lit.prediction_prefix = "train"
-            lit._skip_prediction_metrics = True
-            trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
+            finetune_lit.prediction_prefix = "train"
+            finetune_lit._skip_prediction_metrics = True
+            trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
 
             print(
                 f"[train_from_configs] Saving val predictions with best model at {best_path}"
             )
-            lit.prediction_prefix = "val"
-            lit._skip_prediction_metrics = True
-            trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
-            lit.prediction_prefix = "test"
-            lit._skip_prediction_metrics = False
+            finetune_lit.prediction_prefix = "val"
+            finetune_lit._skip_prediction_metrics = True
+            trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
+            finetune_lit.prediction_prefix = "test"
+            finetune_lit._skip_prediction_metrics = False
 
             print(
                 f"[train_from_configs] Testing with best model at {best_path}"

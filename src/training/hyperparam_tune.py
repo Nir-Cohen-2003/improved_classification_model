@@ -2,7 +2,7 @@ import argparse
 import json
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, Literal
+from typing import Any, Dict, List, Literal, Sequence, Union, cast
 
 import lightning as pl
 import optuna
@@ -27,6 +27,24 @@ from ..model.stage1_model import SpectralFingerprintRegressor
 from .stage1_module import Stage1LitModule
 from .trainer import GNNLitModule, compute_class_weight_from_meta, load_weights
 from .tuning_logger import TuningStudyLogger
+
+# Union type for configs that may be either pretrain or finetune variants
+DataConfigT = Union[EncoderPretrainDataConfig, FinetuneDataConfig]
+ModelConfigT = Union[FinetuneModelConfig, PretrainEncoderConfig]
+TrainingConfigT = Union[FinetuneTrainingConfig, PretrainEncoderTrainingConfig]
+
+# Literal type for valid load_mode values in FinetuneTrainingConfig.
+# The runtime validator in build_objective checks against this same set.
+FinetuneLoadMode = Literal[
+    "from_scratch",
+    "resume",
+    "encoder_only",
+    "strict",
+    "finetuned_encoder",
+    "finetuned_full",
+    "encoder_and_head",
+    "head_only",
+]
 
 
 def parse_args():
@@ -214,9 +232,18 @@ def build_objective(
                     pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
 
                 if pooling == "GTPool" and tuning_cfg.gt_pooling_aggregators_choices:
-                    gt_pooling_aggregators = trial.suggest_categorical(
-                        "gt_pooling_aggregators",
-                        list(tuning_cfg.gt_pooling_aggregators_choices),
+                    # optuna's type stubs only allow atomic categorical choices
+                    # (None/bool/int/float/str), so cast the list-of-lists through Any.
+                    # Runtime behaviour is unchanged: one of the inner lists is sampled.
+                    gt_pooling_aggregators = cast(
+                        List[str],
+                        trial.suggest_categorical(
+                            "gt_pooling_aggregators",
+                            cast(
+                                Sequence[Any],
+                                list(tuning_cfg.gt_pooling_aggregators_choices),
+                            ),
+                        ),
                     )
                 else:
                     gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
@@ -316,7 +343,12 @@ def build_objective(
             raise ValueError(
                 f"Invalid load_mode: {load_mode}. Must be one of: {allowed_load_modes}"
             )
-        validated_load_mode = load_mode if load_mode else "from_scratch"
+        # `load_mode` is typed as plain `str` on build_objective, but the membership
+        # check above and the FinetuneTrainingConfig constructor both expect the
+        # Literal union. Cast here so the type matches without changing behaviour.
+        validated_load_mode: FinetuneLoadMode = cast(
+            FinetuneLoadMode, load_mode if load_mode else "from_scratch"
+        )
 
         training_cfg = FinetuneTrainingConfig(
             epochs=tuning_cfg.epochs_per_trial,
@@ -471,8 +503,10 @@ def build_objective(
             )
         fbeta_value = val_metrics[val_fbeta_key]
 
-        # Save trial config and results thread-safely
-        trial_params = {
+        # Save trial config and results thread-safely.
+        # Values include scalars (int/float/str) and architecture params like
+        # gt_pooling_aggregators (list[str]); use Any to reflect the real mix.
+        trial_params: Dict[str, Any] = {
             "lr": lr,
             "dropout": dropout,
             "optimizer": optimizer,
@@ -636,9 +670,18 @@ def build_pretrain_objective(
                 pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
 
             if pooling == "GTPool" and tuning_cfg.gt_pooling_aggregators_choices:
-                gt_pooling_aggregators = trial.suggest_categorical(
-                    "gt_pooling_aggregators",
-                    list(tuning_cfg.gt_pooling_aggregators_choices),
+                # optuna's type stubs only allow atomic categorical choices
+                # (None/bool/int/float/str), so cast the list-of-lists through Any.
+                # Runtime behaviour is unchanged: one of the inner lists is sampled.
+                gt_pooling_aggregators = cast(
+                    List[str],
+                    trial.suggest_categorical(
+                        "gt_pooling_aggregators",
+                        cast(
+                            Sequence[Any],
+                            list(tuning_cfg.gt_pooling_aggregators_choices),
+                        ),
+                    ),
                 )
             else:
                 gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
@@ -1196,11 +1239,17 @@ def run_test_evaluation(
 def main():
     args = parse_args()
 
-    # Load configs from YAML files based on stage
+    # Load configs from YAML files based on stage.
+    # Use Union types so downstream code can see the per-stage attributes
+    # (e.g. ssl_method on PretrainEncoderTrainingConfig) after isinstance narrowing.
     if args.stage == "pretrain":
-        data_cfg = load_yaml_to_dataclass(args.data_config, EncoderPretrainDataConfig)
-        model_cfg = load_yaml_to_dataclass(args.model_config, PretrainEncoderConfig)
-        training_cfg = load_yaml_to_dataclass(
+        data_cfg: DataConfigT = load_yaml_to_dataclass(
+            args.data_config, EncoderPretrainDataConfig
+        )
+        model_cfg: ModelConfigT = load_yaml_to_dataclass(
+            args.model_config, PretrainEncoderConfig
+        )
+        training_cfg: TrainingConfigT = load_yaml_to_dataclass(
             args.training_config, PretrainEncoderTrainingConfig
         )
     else:
@@ -1244,11 +1293,17 @@ def main():
 
     # Build datamodule once
     if args.stage == "pretrain":
+        # Narrow the Union types to the pretrain variants so we can access
+        # pretrain-only attributes (ssl_method, use_ssl, ssl_weight, ...).
+        pretrain_data_cfg = cast(EncoderPretrainDataConfig, data_cfg)
+        pretrain_training_cfg = cast(
+            PretrainEncoderTrainingConfig, training_cfg
+        )
         # For pretrain, determine if Barlow Twins exclusive batches are needed
         use_exclusive_batches = (
-            training_cfg.ssl_method == "barlow_twins"
-            and training_cfg.use_ssl
-            and training_cfg.ssl_weight > 0
+            pretrain_training_cfg.ssl_method == "barlow_twins"
+            and pretrain_training_cfg.use_ssl
+            and pretrain_training_cfg.ssl_weight > 0
         )
         if use_exclusive_batches:
             print(
@@ -1257,26 +1312,28 @@ def main():
         dm = SpectralLightningDataModule(
             spectral_library_path=spectral_library,
             pubchem_path=args.pubchem,
-            data_config=data_cfg,
-            test_fraction=data_cfg.test_fraction,
-            val_fraction=data_cfg.val_fraction,
-            batch_size=training_cfg.batch_size,
+            data_config=pretrain_data_cfg,
+            test_fraction=pretrain_data_cfg.test_fraction,
+            val_fraction=pretrain_data_cfg.val_fraction,
+            batch_size=pretrain_training_cfg.batch_size,
             lmdb_dir=str(lmdb_dir),
             barlow_exclusive_batches=use_exclusive_batches,
-            train_annotation=training_cfg.train_annotation,
-            target_classes=training_cfg.target_classes,
+            train_annotation=pretrain_training_cfg.train_annotation,
+            target_classes=pretrain_training_cfg.target_classes,
         )
     else:
+        finetune_data_cfg = cast(FinetuneDataConfig, data_cfg)
+        finetune_training_cfg = cast(FinetuneTrainingConfig, training_cfg)
         dm = SpectralLightningDataModule(
             spectral_library_path=spectral_library,
             pubchem_path=args.pubchem,
-            data_config=data_cfg,
-            test_fraction=data_cfg.test_fraction,
-            val_fraction=data_cfg.val_fraction,
-            batch_size=training_cfg.batch_size,
+            data_config=finetune_data_cfg,
+            test_fraction=finetune_data_cfg.test_fraction,
+            val_fraction=finetune_data_cfg.val_fraction,
+            batch_size=finetune_training_cfg.batch_size,
             lmdb_dir=str(lmdb_dir),
-            train_annotation=training_cfg.train_annotation,
-            target_classes=training_cfg.target_classes,
+            train_annotation=finetune_training_cfg.train_annotation,
+            target_classes=finetune_training_cfg.target_classes,
         )
     dm.prepare_data()
     dm.setup()
@@ -1292,27 +1349,35 @@ def main():
     )
 
     if args.stage == "pretrain":
+        pretrain_data_cfg = cast(EncoderPretrainDataConfig, data_cfg)
+        pretrain_model_cfg = cast(PretrainEncoderConfig, model_cfg)
+        pretrain_training_cfg = cast(
+            PretrainEncoderTrainingConfig, training_cfg
+        )
         obj = build_pretrain_objective(
             dm,
-            data_cfg,
-            model_cfg,
-            training_cfg,
+            pretrain_data_cfg,
+            pretrain_model_cfg,
+            pretrain_training_cfg,
             tuning_cfg,
             study_logger,
         )
         metric_name = "cosine_sim"
     else:
+        finetune_data_cfg = cast(FinetuneDataConfig, data_cfg)
+        finetune_model_cfg = cast(FinetuneModelConfig, model_cfg)
+        finetune_training_cfg = cast(FinetuneTrainingConfig, training_cfg)
         obj = build_objective(
             dm,
-            data_cfg,
-            model_cfg,
-            training_cfg,
+            finetune_data_cfg,
+            finetune_model_cfg,
+            finetune_training_cfg,
             tuning_cfg,
             study_logger,
             args.checkpoint_path,
             args.load_mode,
         )
-        metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
+        metric_name = f"fbeta_{finetune_training_cfg.fbeta_beta:.1f}"
 
     study.optimize(
         obj,
@@ -1379,21 +1444,25 @@ def main():
         "log_dir": str(study_logger.get_log_dir()),
     }
     if args.stage != "pretrain":
-        out["fbeta_beta"] = training_cfg.fbeta_beta
+        finetune_training_cfg = cast(FinetuneTrainingConfig, training_cfg)
+        out["fbeta_beta"] = finetune_training_cfg.fbeta_beta
     out_path = Path("tuning_results.json")
     out_path.write_text(json.dumps(out, indent=2))
     print(f"[Tuning] Saved summary to {out_path}")
 
     # Run test evaluation with best model (finetune only for now)
     if args.stage != "pretrain":
+        finetune_data_cfg = cast(FinetuneDataConfig, data_cfg)
+        finetune_model_cfg = cast(FinetuneModelConfig, model_cfg)
+        finetune_training_cfg = cast(FinetuneTrainingConfig, training_cfg)
         print("\n[Tuning] Running test evaluation with best model...")
         run_test_evaluation(
             study=study,
             study_logger=study_logger,
             dm=dm,
-            base_data_cfg=data_cfg,
-            base_model_cfg=model_cfg,
-            base_training_cfg=training_cfg,
+            base_data_cfg=finetune_data_cfg,
+            base_model_cfg=finetune_model_cfg,
+            base_training_cfg=finetune_training_cfg,
             tuning_cfg=tuning_cfg,
             checkpoint_path=best_ckpt_path,
         )

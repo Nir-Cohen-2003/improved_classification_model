@@ -7,7 +7,7 @@ and per-class metrics.
 """
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 import lightning as ptl
 import polars as pl
@@ -99,7 +99,13 @@ class HeadPretrainLitModule(ptl.LightningModule):
         fbeta_beta: Beta parameter for F-beta score
         fbeta_metric_name: Name of the F-beta metric for logging
     """
-    
+
+    # Pyrefly does not infer the inherited nn.Module.__call__ as a callable on
+    # `Self@HeadPretrainLitModule`, so `self(x)` reports "not-callable".
+    # This declaration makes the type explicit; runtime behaviour is identical
+    # to nn.Module.__call__ (which invokes forward with hooks).
+    __call__: Any
+
     def __init__(
         self,
         model: nn.Module,
@@ -140,7 +146,12 @@ class HeadPretrainLitModule(ptl.LightningModule):
             self.target_indices = None
             self.num_targets = 0
             self.is_multilabel = flat_classes is not None
-            self.target_names = flat_classes
+            # Explicit branch so `target_names` is always `list[str]` (never None),
+            # matching the type inferred from the `target_indices is not None` branch.
+            if flat_classes is not None:
+                self.target_names = flat_classes
+            else:
+                self.target_names = []
         
         # Register class weights
         if class_weight is not None:
@@ -289,7 +300,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
             "test": "test_split",
         }
     
-    def _get_loss(self):
+    def _get_loss(self) -> Callable[..., torch.Tensor]:
         """Get or create the loss function."""
         if self.loss_fn is None:
             if self.is_multilabel:
@@ -331,7 +342,18 @@ class HeadPretrainLitModule(ptl.LightningModule):
         # Update focal loss gamma if it changed
         elif self._using_focal_loss:
             self.loss_fn.gamma = self.current_gamma
-        
+
+        if self.loss_fn is None:
+            # Defensive guard: all branches above assign self.loss_fn, so this
+            # should be unreachable. Raise explicitly rather than letting a None
+            # callable crash inside forward() with a confusing TypeError.
+            raise RuntimeError(
+                f"[HeadPretrainLitModule] _get_loss() returned None: loss_fn was not "
+                f"initialised. is_multilabel={self.is_multilabel}, "
+                f"use_focal_loss={self.training_config.use_focal_loss}, "
+                f"class_weight_is_None={self.class_weight is None}, "
+                f"_using_focal_loss={self._using_focal_loss}."
+            )
         return self.loss_fn
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -89,14 +89,16 @@ def _load_configs(ckpt_dir: Path):
         **_filter_kwargs(FinetuneTrainingConfig, training_kwargs)
     )
     # ensure consistency (training pipeline mutated these)
-    # Handle both old and new config structures
-    if isinstance(model_cfg, FinetuneModelConfig):
-        model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
-        model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
-    else:
-        # Legacy support
-        model_cfg.formula_length = data_cfg.formula_length
-        model_cfg.graph_type = data_cfg.graph_type
+    # FinetuneModelConfig is the only supported model config shape; legacy configs
+    # with flat `formula_length`/`graph_type` fields on the model config are no
+    # longer produced, so the old branch was dead code.
+    if not isinstance(model_cfg, FinetuneModelConfig):
+        raise TypeError(
+            f"Expected model_cfg to be FinetuneModelConfig, got {type(model_cfg).__name__}. "
+            f"checkpoint_dir_loaded_from={ckpt_dir}"
+        )
+    model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+    model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
 
     # Resolve target_names (logic mirror from trainer.py)
     if training_cfg.target_classes is not None:

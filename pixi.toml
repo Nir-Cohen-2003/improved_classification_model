@@ -12,13 +12,14 @@ cuda = "12.8"
 
 [tasks]
 test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input ",  }
-check = { cmd = "pyrefly check ./src",  }
+check = { cmd = "pyrefly check",  }
 test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py",  }
 test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py",  }
 # file = "python "
 data = { cmd = "python -m src.data.main",  }
 train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json",  }
 ensemble_test = "python scripts/evaluate_ensemble.py"
+compare-finetuned = "python scripts/compare_finetuned_models.py"
 # =============================================================================
 # Stage 1: Pretrain Encoder (was train-stage1)
 # =============================================================================

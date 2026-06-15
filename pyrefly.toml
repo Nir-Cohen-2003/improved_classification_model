@@ -1,0 +1,44 @@
+# Pyrefly configuration for tidy_amphetamines
+# Resolves imports relative to the project root (so `src.*` and relative imports work)
+# and points to the Pixi-managed Python interpreter.
+
+project-includes = ["src/**/*.py"]
+project-excludes = [
+    "**/.pixi/**",
+    "**/__pycache__/**",
+    "**/.git/**",
+    "**/data/**",
+    "**/logs/**",
+    "**/notebooks/**",
+    "**/scripts/**",
+    "**/tests/**",
+]
+
+search-path = ["."]
+python-interpreter-path = ".pixi/envs/default/bin/python"
+python-version = "3.12"
+python-platform = "linux"
+
+# Some heavy typed dependencies lack stubs; treating them as `Any` keeps the
+# type-check focused on project code rather than external packages.
+replace-imports-with-any = [
+    "rdkit.*",
+    "torch.*",
+    "torch_geometric.*",
+    "lightning.*",
+    "polars.*",
+    "numpy.*",
+    "sklearn.*",
+    "numba.*",
+    "lmdb.*",
+    "tabpfn.*",
+    "tabicl.*",
+    "chemprop.*",
+    "hrms_utils.*",
+    "parallel_rdkit.*",
+    "cddd.*",
+    "onnxruntime.*",
+    "smirk.*",
+    "umap.*",
+    "xgboost.*",
+]

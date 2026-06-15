@@ -177,16 +177,17 @@ class TGTConv(nn.Module):
         A = self.attn_dropout(A)
 
         # 5. Gate & Update
-        Gate_sig = None
+        Gate_sig: Optional[torch.Tensor] = None
         if self.gate:
             G = self.WG(Z).view(B, N, N, self.heads, self.head_dim) # G_ik
             Gate_sig = torch.sigmoid(G)
-        
+
         # Loop over i to avoid OOM by expanding the 6D tensor
         Z_update_list = []
         for i in range(N):
             A_i = A[:, i, :, :, :] # (B, N, N, h)
             if self.gate:
+                assert Gate_sig is not None  # invariant: set when self.gate is True
                 Gate_i = Gate_sig[:, i, :, :, :] # (B, N, h, d)
                 Z_i = torch.einsum('bjkh,bjkhd,bkhd->bjhd', A_i, V, Gate_i)
             else:

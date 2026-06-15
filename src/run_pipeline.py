@@ -3,7 +3,9 @@ import sys
 import json
 from pathlib import Path
 from dataclasses import asdict, fields as dataclass_fields
-from typing import Optional, Dict, Any, Literal
+from typing import Optional, Dict, Any, Literal, cast
+
+from lightning.pytorch.callbacks import ModelCheckpoint
 
 from .configs import (
     FinetuneDataConfig,
@@ -58,7 +60,7 @@ def run_stage(
 
     # Run Training
     stage = "pretrain" if "stage1" in stage_name.lower() else "finetune"
-    trainer, _, _ = train_from_configs(
+    trainer_result: Any = train_from_configs(
         data_cfg=data_cfg,
         model_cfg=model_cfg,
         training_cfg=training_cfg,
@@ -67,15 +69,24 @@ def run_stage(
         pubchem=pubchem,
         lmdb_dir=str(lmdb_dir)
     )
+    trainer: Any = trainer_result[0]
 
     # Return Best Model Path
-    if trainer.checkpoint_callback is None:
+    if trainer is None:
+        raise RuntimeError(
+            f"train_from_configs returned None for trainer. "
+            f"This usually happens when training was not actually executed "
+            f"(e.g. generate_data_only=True). stage={stage}, stage_name={stage_name}"
+        )
+    checkpoint_callback_obj = trainer.checkpoint_callback
+    if checkpoint_callback_obj is None:
         raise RuntimeError(
             f"Trainer checkpoint_callback is None. "
             f"This usually happens when ModelCheckpoint callback was not configured. "
             f"Please ensure checkpointing is enabled in the training configuration."
         )
-    best_model_path = trainer.checkpoint_callback.best_model_path
+    checkpoint_callback = cast(ModelCheckpoint, checkpoint_callback_obj)
+    best_model_path = checkpoint_callback.best_model_path
     if not best_model_path:
         raise RuntimeError(
             f"No best model path found in checkpoint_callback. "

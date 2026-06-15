@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-from typing import Optional, Literal
+from typing import Any, Optional, Literal, cast
 
 # Base formula elements (11 dims, example values)
 NORM_VEC_FORMULA_ELEMENTS = torch.tensor([105, 57, 13, 24, 27, 1, 4, 6, 10, 4, 4], dtype=torch.float32) 
@@ -235,7 +235,7 @@ def get_graph_featurizer(
     """
     if norm_vec_formula_elements.shape[0] != formula_length:
         raise ValueError("norm_vec_formula_elements length mismatch")
-    cls_map = {
+    cls_map: dict[str, type[BaseFeaturizer]] = {
         "onehot": OneHotFeaturizer,
         "learned": LearnedFeaturizer,
         "fourier": FourierConcatCosSinFeaturizer,
@@ -248,6 +248,7 @@ def get_graph_featurizer(
     }
     if featurizer_type not in cls_map:
         raise ValueError(f"Unknown featurizer_type {featurizer_type}")
+
     cls = cls_map[featurizer_type]
     if cls is LearnedFeaturizer:
         if component_embedding_dim is None:
@@ -265,5 +266,7 @@ def get_graph_featurizer(
                 f"but got None. Please specify a valid integer value."
             )
         return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, num_rbf_kernels)
-    return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe)
+    # Runtime narrowing has excluded all special-cased subclasses; cast to Any so
+    # pyrefly does not narrow the remaining union to Never.
+    return cast(Any, cls)(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe)
 

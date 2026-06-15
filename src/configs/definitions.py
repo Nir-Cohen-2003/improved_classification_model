@@ -13,7 +13,7 @@ import logging
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union, cast
 
 import yaml
 from parallel_rdkit.fingerprint import FingerprintParams
@@ -220,7 +220,27 @@ class EncoderPretrainDataConfig:
             "mist-1.8B",
             "mist-28M",
         ]
-    ] = field(default_factory=lambda: ["fingerprint"])
+    ] = field(
+        default_factory=lambda: cast(
+            List[
+                Literal[
+                    "fingerprint",
+                    "class",
+                    "all_classes",
+                    "chemberta-v1",
+                    "chemberta-v2",
+                    "chemberta-v3",
+                    "cddd",
+                    "chemformer",
+                    "molformer",
+                    "chemeleon",
+                    "mist-1.8B",
+                    "mist-28M",
+                ]
+            ],
+            ["fingerprint"],
+        )
+    )
 
     # Fingerprint configuration
     fingerprint_params: Optional[FingerprintParams] = None
@@ -420,10 +440,29 @@ class HeadPretrainDataConfig:
             "chemformer",
             "molformer",
         ]
-    ] = field(default_factory=lambda: ["fingerprint"])
+    ] = field(
+        default_factory=lambda: cast(
+            List[
+                Literal[
+                    "fingerprint",
+                    "chemberta-v1",
+                    "chemberta-v2",
+                    "chemberta-v3",
+                    "cddd",
+                    "chemformer",
+                    "molformer",
+                ]
+            ],
+            ["fingerprint"],
+        )
+    )
 
     # Cache directory for embeddings
     cache_dir: Optional[str] = None
+
+    # Batch size and device for on-the-fly embedding generation
+    embedding_batch_size: int = 256
+    embedding_device: str = "cuda"
 
     # Train/val split ratios
     train_split_ratio: float = 0.8
@@ -588,7 +627,12 @@ class FinetuneDataConfig:
 
     # What annotations to generate during data preparation
     annotations_to_generate: List[Literal["fingerprint", "class", "all_classes"]] = (
-        field(default_factory=lambda: ["all_classes"])
+        field(
+            default_factory=lambda: cast(
+                List[Literal["fingerprint", "class", "all_classes"]],
+                ["all_classes"],
+            )
+        )
     )
 
     # Target class for finetuning (optional, for legacy compatibility)
@@ -891,7 +935,9 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
                     break
 
             if isinstance(v, dict) and field_type and is_dataclass(field_type):
-                filtered_data[k] = load_yaml_to_dataclass_dict(v, field_type)
+                filtered_data[k] = load_yaml_to_dataclass_dict(
+                    v, cast(Type[T], field_type)
+                )
             else:
                 filtered_data[k] = v
         else:
@@ -914,7 +960,7 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
                 )
 
     # Create instance with filtered data so __post_init__ runs with correct values
-    return cls(**filtered_data)
+    return cast(T, cls(**filtered_data))
 
 
 def load_yaml_to_dataclass_dict(data: Dict[str, Any], cls: Type[T]) -> T:
@@ -929,7 +975,7 @@ def load_yaml_to_dataclass_dict(data: Dict[str, Any], cls: Type[T]) -> T:
         if k in valid_keys:
             filtered_data[k] = v
 
-    return cls(**filtered_data)
+    return cast(T, cls(**filtered_data))
 
 
 def compute_config_hash(config_dict: Dict[str, Any]) -> str:
