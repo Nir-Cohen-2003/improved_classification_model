@@ -9,15 +9,25 @@ Reads predictions for the ``val`` and ``test`` splits, supports two parquet layo
 
 Computes per-class, per-split, per-model metrics (precision, recall, F1, F2, F3, F4, AUROC) and
 additionally an ensemble of the models formed by averaging per-class probabilities per
-``spectrum_id``. Writes a JSON report and prints a textual summary to stdout.
+``spectrum_id``. With ``--weight-by-val [BETA]`` the script also derives per-class weights from the
+validation F-beta scores of each model and applies those weights to the TEST ensemble only; the
+validation ensemble always remains a simple (unweighted) mean.
+
+Writes a JSON report and prints a textual summary to stdout.
 
 Usage::
 
-    python scripts/compare_finetuned_models.py \
-        logs/gnn_finetune/version_57 \
-        logs/gnn_finetune/version_63 \
-        --threshold 0.5 \
+    python scripts/compare_finetuned_models.py \\
+        logs/gnn_finetune/version_57 \\
+        logs/gnn_finetune/version_63 \\
+        --threshold 0.5 \\
         --output ensemble_comparison.json
+
+    # F2-weighted TEST ensemble (validation F2 -> per-class test weights):
+    python scripts/compare_finetuned_models.py \\
+        logs/gnn_finetune/version_57 \\
+        logs/gnn_finetune/version_63 \\
+        --weight-by-val 2
 """
 
 from __future__ import annotations
@@ -44,6 +54,7 @@ PROB_PREFIX = "prob_"
 TARGET_PREFIX = "target_"
 LABEL_PREFIX = "label_"
 ENSEMBLE_KEY = "ensemble"
+ENSEMBLE_WEIGHTED_KEY = "ensemble_weighted"
 NULL_INT32 = pl.Int32
 
 
@@ -271,19 +282,22 @@ def compute_class_metrics(
 
 
 # ---------------------------------------------------------------------------
-# Alignment and ensemble
+# Alignment
 # ---------------------------------------------------------------------------
 
 
-def build_aligned_arrays(
+def align_predictions(
     per_model: Dict[str, Dict[str, pl.DataFrame]],
     classes: List[str],
 ) -> Dict[str, Dict[str, Dict[str, object]]]:
     """Outer-join per-(split, class) predictions across all models on ``spectrum_id``.
 
     Returns a nested dict ``{split: {cls: {'per_model': {model: (y_true, y_prob)},
-    'ensemble': (y_true, y_prob)}}}``. The ensemble probability is the mean of available model
-    probabilities (skipping nulls); the ensemble target is the first non-null target across models.
+    'merged': pl.DataFrame, 'ensemble': (y_true, y_prob)}}}``. The merged frame is the outer
+    join on ``spectrum_id`` containing ``t_{model}`` (target) and ``p_{model}`` (probability)
+    columns for every model; the simple ensemble is the null-aware mean of the per-model
+    probabilities. The merged frame is retained so weighted ensembles can be computed on top of
+    the same outer-joined rows without re-merging.
     """
     model_names = list(per_model.keys())
     out: Dict[str, Dict[str, Dict[str, object]]] = {split: {} for split in SPLITS}
@@ -347,8 +361,99 @@ def build_aligned_arrays(
             out[split][cls] = {
                 "per_model": per_model_arrays,
                 "ensemble": {"y_true": y_true_ens, "y_prob": y_prob_ens},
+                "merged": merged,
             }
     return out
+
+
+# ---------------------------------------------------------------------------
+# Ensemble (simple + weighted) and weights
+# ---------------------------------------------------------------------------
+
+
+def compute_weighted_ensemble_arrays(
+    aligned: Dict[str, Dict[str, Dict[str, object]]],
+    model_names: List[str],
+    classes: List[str],
+    weights: Dict[str, Dict[str, float]],
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """Compute weighted-average ensemble arrays for the TEST split only.
+
+    ``weights`` is a per-class dict ``{cls: {model: weight}}``; per-row null probabilities are
+    skipped and the per-row weights are renormalized to sum to 1 over the contributing models.
+    The target is the first non-null target across models (same as the simple ensemble).
+    """
+    out: Dict[str, Dict[str, np.ndarray]] = {}
+    for cls in classes:
+        merged = aligned["test"][cls]["merged"]
+        t_cols = [f"t_{m}" for m in model_names]
+        p_cols = [f"p_{m}" for m in model_names]
+        cls_weights = weights.get(cls, {})
+        weight_list = [float(cls_weights.get(m, 0.0)) for m in model_names]
+
+        weighted_sum_terms = []
+        weight_sum_terms = []
+        for c, w in zip(p_cols, weight_list):
+            # Contribution is w * p when p is non-null, 0 otherwise.
+            weighted_sum_terms.append(pl.col(c).fill_null(0.0) * w)
+            weight_sum_terms.append(
+                pl.when(pl.col(c).is_not_null()).then(w).otherwise(0.0)
+            )
+        weighted_sum_expr = pl.sum_horizontal(weighted_sum_terms)
+        weight_sum_expr = pl.sum_horizontal(weight_sum_terms)
+        weighted_mean_expr = (
+            pl.when(weight_sum_expr > 0)
+            .then(weighted_sum_expr / weight_sum_expr)
+            .otherwise(None)
+            .alias("__y_prob")
+        )
+        df = merged.select(
+            pl.coalesce(t_cols).alias("__y_true"),
+            weighted_mean_expr,
+        )
+        out[cls] = {
+            "y_true": df["__y_true"].to_numpy().astype(np.float64),
+            "y_prob": df["__y_prob"].to_numpy().astype(np.float64),
+        }
+    return out
+
+
+def compute_ensemble_weights(
+    per_model_metrics_val: Dict[str, Dict[str, Dict[str, Optional[float]]]],
+    classes: List[str],
+    model_names: List[str],
+    beta: float,
+) -> Dict[str, Dict[str, float]]:
+    """Compute per-class, per-model weights from validation F-beta scores.
+
+    Returns ``{class: {model: weight}}`` with weights normalized to sum to 1 per class. F-beta
+    values of 0 or NaN for a class are treated as weight 0 (so the model is excluded from that
+    class's weighted ensemble). If all models' F-beta are 0 or NaN for a class, falls back to
+    equal weights (1/n_models) so the weighted ensemble degenerates to a simple mean.
+    """
+    n = len(model_names)
+    equal_weight = 1.0 / n
+    weights: Dict[str, Dict[str, float]] = {}
+    for cls in classes:
+        raw: Dict[str, float] = {}
+        for m in model_names:
+            m_metrics = per_model_metrics_val[cls][m]
+            precision = m_metrics.get("precision")
+            recall = m_metrics.get("recall")
+            if precision is None or recall is None:
+                raw[m] = 0.0
+                continue
+            fbeta_val = f_beta(float(precision), float(recall), beta)
+            if fbeta_val is None or (isinstance(fbeta_val, float) and np.isnan(fbeta_val)):
+                raw[m] = 0.0
+            else:
+                raw[m] = max(0.0, float(fbeta_val))
+        total = sum(raw.values())
+        if total > 0.0:
+            weights[cls] = {m: w / total for m, w in raw.items()}
+        else:
+            weights[cls] = {m: equal_weight for m in model_names}
+    return weights
 
 
 # ---------------------------------------------------------------------------
@@ -356,30 +461,67 @@ def build_aligned_arrays(
 # ---------------------------------------------------------------------------
 
 
-def compute_all_metrics(
+def compute_per_model_metrics(
     aligned: Dict[str, Dict[str, Dict[str, object]]],
     classes: List[str],
     threshold: float,
 ) -> Dict[str, Dict[str, Dict[str, Dict[str, Optional[float]]]]]:
-    """Compute per-class, per-split, per-model and ensemble metrics.
-
-    Returns ``{split: {cls: {model_or_ENSEMBLE_KEY: metrics_dict}}}``.
-    """
+    """Compute per-model metrics for each (split, class)."""
     out: Dict[str, Dict[str, Dict[str, Dict[str, Optional[float]]]]] = {}
     for split in SPLITS:
         out[split] = {}
         for cls in classes:
-            entry = aligned[split][cls]
             per_model_metrics: Dict[str, Dict[str, Optional[float]]] = {}
-            for model_name, arrays in entry["per_model"].items():
+            for model_name, arrays in aligned[split][cls]["per_model"].items():
                 per_model_metrics[model_name] = compute_class_metrics(
                     arrays["y_true"], arrays["y_prob"], threshold
                 )
-            ens_arrays = entry["ensemble"]
-            per_model_metrics[ENSEMBLE_KEY] = compute_class_metrics(
-                ens_arrays["y_true"], ens_arrays["y_prob"], threshold
-            )
             out[split][cls] = per_model_metrics
+    return out
+
+
+def compute_ensemble_metrics(
+    aligned: Dict[str, Dict[str, Dict[str, object]]],
+    classes: List[str],
+    threshold: float,
+    weighted_arrays_test: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
+) -> Dict[str, Dict[str, Dict[str, Optional[float]]]]:
+    """Compute ensemble metrics for each (split, class).
+
+    Returns ``{split: {cls: {ENSEMBLE_KEY: ..., ENSEMBLE_WEIGHTED_KEY: ...}}}``. The simple
+    ensemble is always computed for every (split, class). The weighted ensemble is added only
+    for the ``test`` split when ``weighted_arrays_test`` is provided.
+    """
+    out: Dict[str, Dict[str, Dict[str, Optional[float]]]] = {split: {} for split in SPLITS}
+    for split in SPLITS:
+        for cls in classes:
+            out[split][cls] = {}
+            ens_simple = aligned[split][cls]["ensemble"]
+            out[split][cls][ENSEMBLE_KEY] = compute_class_metrics(
+                ens_simple["y_true"], ens_simple["y_prob"], threshold
+            )
+            if weighted_arrays_test is not None and split == "test":
+                wt = weighted_arrays_test[cls]
+                out[split][cls][ENSEMBLE_WEIGHTED_KEY] = compute_class_metrics(
+                    wt["y_true"], wt["y_prob"], threshold
+                )
+    return out
+
+
+def combine_metrics(
+    per_model_metrics: Dict[str, Dict[str, Dict[str, Dict[str, Optional[float]]]]],
+    ensemble_metrics: Dict[str, Dict[str, Dict[str, Optional[float]]]],
+    classes: List[str],
+) -> Dict[str, Dict[str, Dict[str, Dict[str, Optional[float]]]]]:
+    """Combine per-model and ensemble metrics into a single ``{split: {cls: {key: metrics}}}``."""
+    out: Dict[str, Dict[str, Dict[str, Dict[str, Optional[float]]]]] = {}
+    for split in SPLITS:
+        out[split] = {}
+        for cls in classes:
+            entry: Dict[str, Dict[str, Optional[float]]] = {}
+            entry.update(per_model_metrics[split][cls])
+            entry.update(ensemble_metrics[split][cls])
+            out[split][cls] = entry
     return out
 
 
@@ -387,24 +529,29 @@ def compute_best_f1(
     metrics: Dict[str, Dict[str, Dict[str, Dict[str, Optional[float]]]]],
     model_names: List[str],
     classes: List[str],
+    weighted_ensemble: bool,
 ) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Dict[str, str]]]:
-    """For each (split, class), find which model/ensemble has the highest F1.
+    """For each (split, class), find which contender has the highest F1.
 
-    Counts ties explicitly. Returns ``(counts, winners)`` where ``counts[split][k]`` is the number
-    of classes where key ``k`` won (or ``k == 'ties'`` for the number of tied classes), and
-    ``winners[split][cls]`` is the name of the winning key, or the literal ``'tie'`` if multiple
-    keys share the highest F1.
+    Contenders for the ``val`` split are ``model_names + [ENSEMBLE_KEY]``. For the ``test`` split
+    ``ENSEMBLE_WEIGHTED_KEY`` is added as a contender when ``--weight-by-val`` is set. Returns
+    ``(counts, winners)`` where ``counts[split][k]`` is the number of classes where key ``k`` won
+    (or ``k == 'ties'`` for the number of tied classes), and ``winners[split][cls]`` is the name
+    of the winning key, or the literal ``'tie'`` if multiple keys share the highest F1.
     """
-    all_keys = model_names + [ENSEMBLE_KEY]
+    base_keys = list(model_names) + [ENSEMBLE_KEY]
     counts: Dict[str, Dict[str, int]] = {}
     winners: Dict[str, Dict[str, str]] = {}
     for split in SPLITS:
-        counts[split] = {k: 0 for k in all_keys}
+        split_keys = list(base_keys)
+        if weighted_ensemble and split == "test":
+            split_keys.append(ENSEMBLE_WEIGHTED_KEY)
+        counts[split] = {k: 0 for k in split_keys}
         counts[split]["ties"] = 0
         winners[split] = {}
         for cls in classes:
             per_class = metrics[split][cls]
-            f1_values = {k: float(per_class[k]["f1"] or 0.0) for k in all_keys}
+            f1_values = {k: float(per_class[k]["f1"] or 0.0) for k in split_keys}
             max_f1 = max(f1_values.values())
             tied = [k for k, v in f1_values.items() if v == max_f1]
             if len(tied) > 1:
@@ -417,29 +564,86 @@ def compute_best_f1(
     return counts, winners
 
 
+def build_ensemble_weights_for_json(
+    per_model_metrics: Dict[str, Dict[str, Dict[str, Optional[float]]]],
+    classes: List[str],
+    model_names: List[str],
+    beta: Optional[float],
+    weighted_ensemble: bool,
+) -> Dict[str, Dict[str, Dict[str, float]]]:
+    """Build the ``ensemble_weights`` structure for the JSON report.
+
+    Layout: ``{split: {class: {model: weight}}}``. When ``--weight-by-val`` is not set, both
+    ``val`` and ``test`` store ``1/n_models`` for every (class, model) pair. When it is set, the
+    ``val`` key stores the normalized val F-beta weights (the SOURCE of the test weights) and
+    the ``test`` key stores the same val-derived weights (which are applied to the test
+    ensemble). The validation ensemble itself is always a simple mean; the val key here is the
+    documentation of where the test weights come from.
+    """
+    n = len(model_names)
+    equal_weight = 1.0 / n
+    out: Dict[str, Dict[str, Dict[str, float]]] = {"val": {}, "test": {}}
+    for cls in classes:
+        if not weighted_ensemble:
+            out["val"][cls] = {m: equal_weight for m in model_names}
+            out["test"][cls] = {m: equal_weight for m in model_names}
+        else:
+            assert beta is not None
+            raw: Dict[str, float] = {}
+            for m in model_names:
+                m_metrics = per_model_metrics[cls][m]
+                precision = m_metrics.get("precision")
+                recall = m_metrics.get("recall")
+                if precision is None or recall is None:
+                    raw[m] = 0.0
+                    continue
+                fbeta_val = f_beta(float(precision), float(recall), beta)
+                if fbeta_val is None or (
+                    isinstance(fbeta_val, float) and np.isnan(fbeta_val)
+                ):
+                    raw[m] = 0.0
+                else:
+                    raw[m] = max(0.0, float(fbeta_val))
+            total = sum(raw.values())
+            if total > 0.0:
+                normalized = {m: w / total for m, w in raw.items()}
+            else:
+                normalized = {m: equal_weight for m in model_names}
+            out["val"][cls] = normalized
+            out["test"][cls] = normalized
+    return out
+
+
 def format_stdout_summary(
     threshold: float,
     model_names: List[str],
     classes: List[str],
     counts: Dict[str, Dict[str, int]],
     winners: Dict[str, Dict[str, str]],
+    weighted_ensemble: bool,
+    beta: Optional[float],
 ) -> str:
     """Build a human-readable summary string printed to stdout at the end of the run."""
     lines: List[str] = []
     lines.append(f"Threshold: {threshold}")
     lines.append(f"Models: {model_names}")
     lines.append(f"Classes compared: {classes}")
+    if weighted_ensemble:
+        lines.append(f"Weighted test ensemble: enabled (F{beta} weights from validation)")
     for split in SPLITS:
         lines.append(f"\n=== Split: {split} ===")
-        lines.append("Best-F1 wins per model:")
-        for key in model_names + [ENSEMBLE_KEY]:
+        contender_keys = list(model_names) + [ENSEMBLE_KEY]
+        if weighted_ensemble and split == "test":
+            contender_keys.append(ENSEMBLE_WEIGHTED_KEY)
+        lines.append("Best-F1 wins per contender:")
+        for key in contender_keys:
             lines.append(f"  {key}: {counts[split].get(key, 0)}")
         lines.append(f"  ties: {counts[split].get('ties', 0)}")
         lines.append("Classes won (or tied):")
-        grouped: Dict[str, List[str]] = {k: [] for k in model_names + [ENSEMBLE_KEY, "tie"]}
+        grouped: Dict[str, List[str]] = {k: [] for k in contender_keys + ["tie"]}
         for cls, w in winners[split].items():
             grouped.setdefault(w, []).append(cls)
-        for key in model_names + [ENSEMBLE_KEY, "tie"]:
+        for key in contender_keys + ["tie"]:
             cls_list = grouped.get(key, [])
             if cls_list:
                 lines.append(f"  {key} ({len(cls_list)}): {cls_list}")
@@ -456,7 +660,8 @@ def main() -> int:
         description=(
             "Compare 2+ fine-tuned GNN models by reading their prediction parquets. "
             "Computes per-class precision/recall/F1..F4/AUROC for each model and an ensemble "
-            "(mean of per-model probabilities per spectrum_id)."
+            "(mean of per-model probabilities per spectrum_id). With --weight-by-val, weights "
+            "are derived from validation F-beta and applied to the TEST ensemble only."
         )
     )
     parser.add_argument(
@@ -480,6 +685,24 @@ def main() -> int:
         default=Path("ensemble_comparison.json"),
         help="Path to the output JSON file (default: ensemble_comparison.json).",
     )
+    parser.add_argument(
+        "--weight-by-val",
+        nargs="?",
+        const=1.0,
+        default=None,
+        type=float,
+        metavar="BETA",
+        help=(
+            "If set, compute per-model weights from validation F-beta and apply the resulting "
+            "per-class weights to the TEST ensemble only. The validation ensemble always uses a "
+            "simple (unweighted) mean. If the flag is absent, both val and test ensembles use a "
+            "simple mean. The optional BETA argument selects the F-beta variant (defaulting to "
+            "1.0 for F1 when the flag is passed without a value, e.g. '--weight-by-val' or "
+            "'--weight-by-val 2' for F2). F-beta values of 0 or NaN for a class are treated as "
+            "weight 0 and excluded from that class's weighted ensemble; weights are then "
+            "normalized to sum to 1 per class."
+        ),
+    )
     args = parser.parse_args()
 
     model_dirs: List[Path] = list(args.model_dirs)
@@ -496,6 +719,13 @@ def main() -> int:
         raise ValueError(
             f"--threshold must be in [0.0, 1.0]; got {threshold}. Predictions are probabilities "
             f"and the binary decision is ``prob >= threshold``."
+        )
+
+    weighted_ensemble: bool = args.weight_by_val is not None
+    beta: Optional[float] = args.weight_by_val
+    if weighted_ensemble and beta is not None and beta < 0.0:
+        raise ValueError(
+            f"--weight-by-val BETA must be >= 0.0 when provided; got {beta}."
         )
 
     for d in model_dirs:
@@ -523,27 +753,58 @@ def main() -> int:
 
     classes = infer_common_classes(per_model)
 
-    aligned = build_aligned_arrays(per_model, classes)
-    metrics = compute_all_metrics(aligned, classes, threshold)
-    counts, winners = compute_best_f1(metrics, model_names, classes)
+    aligned = align_predictions(per_model, classes)
+    per_model_metrics = compute_per_model_metrics(aligned, classes, threshold)
+
+    # Compute weights from validation F-beta (only when --weight-by-val is set).
+    weights: Optional[Dict[str, Dict[str, float]]] = None
+    weighted_arrays_test: Optional[Dict[str, Dict[str, np.ndarray]]] = None
+    if weighted_ensemble:
+        assert beta is not None
+        weights = compute_ensemble_weights(
+            per_model_metrics["val"], classes, model_names, beta
+        )
+        weighted_arrays_test = compute_weighted_ensemble_arrays(
+            aligned, model_names, classes, weights
+        )
+
+    ensemble_metrics = compute_ensemble_metrics(
+        aligned, classes, threshold, weighted_arrays_test
+    )
+    metrics = combine_metrics(per_model_metrics, ensemble_metrics, classes)
+
+    counts, winners = compute_best_f1(
+        metrics, model_names, classes, weighted_ensemble
+    )
+
+    ensemble_weights_json = build_ensemble_weights_for_json(
+        per_model_metrics["val"], classes, model_names, beta, weighted_ensemble
+    )
 
     report = {
         "threshold": float(threshold),
         "classes": classes,
         "models": model_names,
         "sklearn_available": _SKLEARN_AVAILABLE,
+        "weighted_ensemble": weighted_ensemble,
+        "weight_by_val_beta": (float(beta) if weighted_ensemble and beta is not None else None),
         "metrics": {
             split: {cls: metrics[split][cls] for cls in classes} for split in SPLITS
         },
         "best_f1_counts": counts,
         "best_f1_per_class": winners,
+        "ensemble_weights": ensemble_weights_json,
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w") as f:
         json.dump(report, f, indent=2, sort_keys=False)
 
     print(f"Wrote comparison report to {output_path}")
-    print(format_stdout_summary(threshold, model_names, classes, counts, winners))
+    print(
+        format_stdout_summary(
+            threshold, model_names, classes, counts, winners, weighted_ensemble, beta
+        )
+    )
     return 0
 
 
