@@ -2618,8 +2618,12 @@ def _dataclass_to_dict(obj):
         return {k: _dataclass_to_dict(v) for k, v in obj.items()}
     elif isinstance(obj, Path):
         return str(obj)
-    else:
+    elif hasattr(obj, "__dict__"):
         return {k: _dataclass_to_dict(v) for k, v in vars(obj).items()}
+    else:
+        # Primitives (str, int, float, bool, None) and other JSON-serializable
+        # scalars are returned as-is.
+        return obj
 
 
 def train_from_configs(
