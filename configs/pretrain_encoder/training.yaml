@@ -5,7 +5,7 @@ training_config:
   # Basic training parameters
   epochs: 50
   lr: 0.0005
-  optimizer: moun
+  optimizer: muon
   batch_size: 32
 
   # Early stopping
