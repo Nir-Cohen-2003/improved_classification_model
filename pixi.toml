@@ -114,6 +114,10 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
 
 
+[tasks.finetune-tabicl-monitored]
+cmd = "./scripts/run_with_monitor.sh python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
+
+
 # =============================================================================
 # Stage 3c: Finetune MLP on Pretraining Head Output (predicted fingerprints/embeddings)
 # =============================================================================

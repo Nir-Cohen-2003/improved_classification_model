@@ -31,7 +31,8 @@ training_config:
     # - piprazine_benzoyl
     - phenidate_common
     - phenidate_piparadol_like
-    - phencyclidine
+    - phencyclidine_common
+    - phencyclidine_thio
     # - orphine_common
     # - orphine_spirorphine
     - nitazene
@@ -69,7 +70,7 @@ training_config:
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_and_head
-  checkpoint_path: logs/gnn_pretrain/version_17/best_model.ckpt #17 is multilabel_stratified, 18 is mces
+  checkpoint_path: logs/gnn_pretrain/version_21/best_model.ckpt #17 is multilabel_stratified, 18 is mces
   # encoder_checkpoint: null
   # head_checkpoint: null
 
