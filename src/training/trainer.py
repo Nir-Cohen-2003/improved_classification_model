@@ -1847,8 +1847,9 @@ def _train_non_mlp_classifier(
 ) -> Dict[str, Any]:
     """Train non-MLP classifier backends on frozen encoder embeddings.
 
-    This implements the full fit/eval/save loop for tree-based and
-    in-context classifiers (XGBoost, Random Forest, TabPFN, TabICL).
+    This implements the full fit/eval/save loop for tree-based,
+    in-context, and matrix-factorization classifiers (XGBoost, Random Forest,
+    TabPFN, TabICL, Macau).
 
     Returns:
         Dict with keys ``per_class_metrics``, ``all_predictions``,
@@ -1956,6 +1957,7 @@ def _train_non_mlp_classifier(
             random_forest_params=classifier_cfg.random_forest_params,
             tabpfn_params=classifier_cfg.tabpfn_params,
             tabicl_params=classifier_cfg.tabicl_params,
+            macau_params=classifier_cfg.macau_params,
             device=device,
         )
 
@@ -2124,6 +2126,9 @@ def _train_non_mlp_classifier(
             ext = "tabpfn_fit"
         elif ctype == "tabicl":
             ext = "pkl"
+        elif ctype == "macau":
+            # Macau/SMURFF persists the trained model as an HDF5 checkpoint.
+            ext = "hdf5"
         else:
             # xgboost / random_forest: use .ubj to avoid collision with .json meta file
             ext = "ubj"

@@ -147,9 +147,9 @@ class ClassifierConfig:
     predicted ChemBERTa embeddings.
     """
 
-    classifier_type: Literal["mlp", "xgboost", "random_forest", "tabpfn", "tabicl"] = (
-        "mlp"
-    )
+    classifier_type: Literal[
+        "mlp", "xgboost", "random_forest", "tabpfn", "tabicl", "macau"
+    ] = "mlp"
 
     # MLP-specific architecture
     mlp_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
@@ -165,6 +165,9 @@ class ClassifierConfig:
 
     # TabICL-specific parameters (forwarded to tabicl.TabICLClassifier)
     tabicl_params: Dict[str, Any] = field(default_factory=dict)
+
+    # Macau/SMURFF-specific parameters (forwarded to smurff.TrainSession)
+    macau_params: Dict[str, Any] = field(default_factory=dict)
 
     # What vector to feed the classifier:
     # "encoder" = pooled GNN encoder output

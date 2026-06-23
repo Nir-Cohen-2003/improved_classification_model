@@ -13,7 +13,7 @@ class SimpleGNNClassifier(nn.Module):
     """GNN encoder + optional pretraining head + classifier backend.
 
     This model supports multiple classifier backends (MLP, XGBoost, RF,
-    TabPFN, TabICL) and can optionally insert a pretraining head
+    TabPFN, TabICL, Macau) and can optionally insert a pretraining head
     (e.g. fingerprint predictor) between the encoder and the classifier.
 
     Architecture modes:
@@ -127,8 +127,8 @@ class SimpleGNNClassifier(nn.Module):
     def get_embedding(self, batch: Data) -> torch.Tensor:
         """Extract the embedding vector that classifiers consume.
 
-        This is useful for non-MLP backends (XGBoost, RF, TabPFN, TabICL)
-        that need a frozen embedding matrix.
+        This is useful for non-MLP backends (XGBoost, RF, TabPFN, TabICL,
+        Macau) that need a frozen embedding matrix.
         """
         x = self.encoder(batch)
         if (

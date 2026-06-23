@@ -108,7 +108,7 @@ cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config con
 
 
 # =============================================================================
-# Stage 3b: Finetune with Non-MLP Classifiers (XGBoost, RF, TabPFN, TabICL)
+# Stage 3b: Finetune with Non-MLP Classifiers (XGBoost, RF, TabPFN, TabICL, Macau)
 # =============================================================================
 [tasks.finetune-xgboost]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_xgboost.yaml --training-config configs/finetune/training_from_encoder.yaml "
@@ -124,6 +124,10 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 [tasks.finetune-tabicl]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
+
+
+[tasks.finetune-macau]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_macau.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
 
 
 [tasks.finetune-tabicl-monitored]
@@ -368,3 +372,4 @@ onnxruntime-gpu = ">=1.24.3, <2"
 gmpy2 = "*"
 tabicl = {extras = ["finetune"]}
 smirk   = "*"
+smurff = ">=1.0,<2"

@@ -1,0 +1,51 @@
+# Stage 3: Finetuning - Model Configuration for Macau/SMURFF Classifier
+# This config uses Macau Bayesian matrix factorization on frozen encoder
+# embeddings (or predicted fingerprints via embedding_source: head).
+
+model_config:
+  # Encoder architecture (should match pretrained encoder)
+  encoder_architecture:
+    conv_type: GTConv
+    node_featurizer_type: learned
+    edge_featurizer_type: none
+    hidden_dim: 16
+    depth: 2
+    pooling: GTPool
+    dropout: 0.1
+
+    gnn_heads: 16
+    gnn_concat_heads: false
+    gnn_ffn_expansion: 2
+
+    transformer_gate: true
+    transformer_qkv_bias: false
+    gt_aggregators:
+      - sum
+    gt_pooling_aggregators:
+      - sum
+
+    rgt_iterations: 2
+
+    pooling_transformer_heads: 8
+    pooling_transformer_dim_feedforward: 8
+    pooling_gt_ffn_expansion: 2
+    pooling_gt_concat_heads: true
+
+  # NEW: classifier backend configuration
+  classifier:
+    classifier_type: macau
+    embedding_source: head
+    macau_params:
+      # Latent dimensionality of the Macau factorization.
+      num_latent: 32
+      # MCMC burn-in iterations (discarded).
+      burnin: 200
+      # MCMC samples kept for prediction.
+      nsamples: 100
+      # Use the CG solver; required for high-dimensional side info such as
+      # 2048-bit fingerprints. Keep False when embedding_source is "head".
+      direct: false
+      # Probit threshold for binarizing the single target column.
+      threshold: 0.5
+      # C++ backend verbosity; 0 = silent.
+      verbose: 0
