@@ -1,5 +1,6 @@
 import os
 import pickle
+import shutil
 from concurrent.futures import ProcessPoolExecutor
 
 import lmdb
@@ -7,6 +8,8 @@ import numpy as np
 import torch
 from torch_geometric import EdgeIndex
 from torch_geometric.data import Batch, Data, Dataset
+
+from .logging_utils import log_call
 
 
 def _to_scalar(val):
@@ -191,7 +194,28 @@ class LMDBGraphDataset(Dataset):
             self.pt_array = np.load(self.possible_targets_path, mmap_mode="r")
 
     @staticmethod
-    def from_graphs(graphs, lmdb_path, append=False):
+    def _serialize_numpy_dicts(numpy_dicts: list[dict]) -> list[bytes]:
+        """
+        Pickle a list of numpy dicts into bytes.
+
+        For batches above ``SERIALIZE_PARALLEL_THRESHOLD`` (500) the work is
+        dispatched across a process pool (up to 8 workers) to amortize the
+        cost of pickling many large numpy arrays. Smaller batches use the
+        cheaper serial path. The LMDB write is not part of this helper.
+        """
+        SERIALIZE_PARALLEL_THRESHOLD = 500
+        if len(numpy_dicts) > SERIALIZE_PARALLEL_THRESHOLD:
+            max_workers = min(os.cpu_count() or 4, 8)
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                with log_call(
+                    "ProcessPoolExecutor.map(pickle.dumps)",
+                    n_graphs=len(numpy_dicts),
+                ):
+                    return list(executor.map(pickle.dumps, numpy_dicts))
+        return [pickle.dumps(d) for d in numpy_dicts]
+
+    @staticmethod
+    def from_graphs(graphs, lmdb_path, append=False, write_batch_size: int = 1000):
         """
         Save a list of PyG Data objects to LMDB.
         If append=True, adds to existing DB.
@@ -201,36 +225,190 @@ class LMDBGraphDataset(Dataset):
         objects directly.
 
         For batches > 500 graphs, pickle serialization is parallelized across
-        multiple processes. The LMDB write itself remains sequential (single
-        write transaction) but is fast since it's just byte copies.
+        multiple processes. The LMDB write itself is performed in chunks of
+        ``write_batch_size`` graphs per write transaction. This avoids
+        ``mdb_txn_commit: Input/output error`` that occurs when a single
+        transaction is asked to commit tens of thousands of large graph
+        blobs (the underlying filesystem/IO can refuse the oversized write).
+
+        Args:
+            graphs: Iterable of PyG ``Data`` objects or pre-converted numpy
+                dicts. ``None`` entries raise ``ValueError`` (they are not
+                silently skipped — callers must filter upstream).
+            lmdb_path: Target LMDB file path. Created if it does not exist;
+                overwritten (per-index) if ``append=False``.
+            append: If True, read the current ``__len__`` from LMDB and start
+                indexing from there. If False, start at index 0.
+            write_batch_size: Number of graphs committed per LMDB write
+                transaction. Defaults to 1000.
         """
         num_graphs = len(graphs)
 
-        # Graphs are expected to be plain dicts with numpy arrays (as returned by
-        # get_graphs()). If Data objects are passed, convert them first.
-        numpy_dicts = [
-            g if isinstance(g, dict) else _graph_to_numpy_dict(g) for g in graphs
-        ]
+        def _disk_info():
+            parent = os.path.dirname(os.path.abspath(lmdb_path)) or "."
+            try:
+                usage = shutil.disk_usage(parent)
+                return (
+                    f"total={usage.total} bytes, free={usage.free} bytes, "
+                    f"used={usage.used} bytes (at {parent!r})"
+                )
+            except Exception as disk_err:
+                return (
+                    f"unavailable ({type(disk_err).__name__}: {disk_err}) "
+                    f"at {parent!r}"
+                )
 
-        # Parallel pickle serialization for large batches
-        SERIALIZE_PARALLEL_THRESHOLD = 500
-        if num_graphs > SERIALIZE_PARALLEL_THRESHOLD:
-            max_workers = min(os.cpu_count() or 4, 8)
-            with ProcessPoolExecutor(max_workers=max_workers) as executor:
-                serialized = list(executor.map(pickle.dumps, numpy_dicts))
-        else:
-            serialized = [pickle.dumps(d) for d in numpy_dicts]
+        # Open the LMDB env once; each chunk uses its own short-lived write txn.
+        try:
+            env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, lock=True)
+        except lmdb.Error as e:
+            raise RuntimeError(
+                f"Failed to open LMDB environment for writing. "
+                f"Path: {lmdb_path!r}. "
+                f"Number of graphs: {num_graphs}. "
+                f"Append: {append}. "
+                f"Write batch size: {write_batch_size}. "
+                f"Disk space: {_disk_info()}. "
+                f"Original lmdb.Error: {e!r}"
+            ) from e
 
-        # Sequential LMDB write (single write transaction — fast byte copies)
-        env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, lock=True)
-        with env.begin(write=True) as txn:
-            # Get current length if appending
-            length_bytes = txn.get(b"__len__")
+        try:
+            # Determine starting index once, before any write txn updates __len__.
+            with env.begin() as txn:
+                length_bytes = txn.get(b"__len__")
             start_idx = pickle.loads(length_bytes) if (append and length_bytes) else 0
-            for i, graph_bytes in enumerate(serialized):
-                txn.put(str(start_idx + i).encode(), graph_bytes)
-            txn.put(b"__len__", pickle.dumps(start_idx + num_graphs))
-        env.close()
+
+            for chunk_start in range(0, num_graphs, write_batch_size):
+                chunk_end = min(chunk_start + write_batch_size, num_graphs)
+                chunk = graphs[chunk_start:chunk_end]
+
+                # Convert to numpy dicts. Raises on None (per existing
+                # _graph_to_numpy_dict contract) — do NOT silently skip.
+                numpy_dicts = [
+                    g if isinstance(g, dict) else _graph_to_numpy_dict(g)
+                    for g in chunk
+                ]
+
+                serialized = LMDBGraphDataset._serialize_numpy_dicts(numpy_dicts)
+
+                try:
+                    with env.begin(write=True) as txn:
+                        for i, graph_bytes in enumerate(serialized):
+                            txn.put(
+                                str(start_idx + chunk_start + i).encode(),
+                                graph_bytes,
+                            )
+                        txn.put(
+                            b"__len__",
+                            pickle.dumps(start_idx + chunk_end),
+                        )
+                except lmdb.Error as e:
+                    raise RuntimeError(
+                        f"LMDB write transaction failed at chunk "
+                        f"[{chunk_start}, {chunk_end}) of {num_graphs} graphs. "
+                        f"Path: {lmdb_path!r}. "
+                        f"Number of graphs: {num_graphs}. "
+                        f"Append: {append}. "
+                        f"Write batch size: {write_batch_size}. "
+                        f"Disk space: {_disk_info()}. "
+                        f"Original lmdb.Error: {e!r}"
+                    ) from e
+        finally:
+            env.close()
+
+    @staticmethod
+    def from_graph_iterator(graphs, lmdb_path, append=False, write_batch_size=1_000):
+        """
+        Stream graphs from an iterator/generator into LMDB, writing in batches.
+
+        Graphs are converted to numpy dicts if needed, serialized in batches
+        (parallel serialization for batches > 500), and written to LMDB in
+        incremental write transactions. This keeps memory bounded: only the
+        current batch is held in memory.
+
+        Args:
+            graphs: Iterator/generator of graph dicts (or PyG Data objects).
+                ``None`` values are skipped silently.
+            lmdb_path: Target LMDB file path. Created if it does not exist;
+                overwritten if ``append=False``.
+            append: If True, read the current ``__len__`` from LMDB and start
+                indexing from there. If False, start at index 0 (overwriting
+                any pre-existing entries with the new keys, but leaving stale
+                entries past the new length in place — callers should remove
+                the LMDB first if a clean overwrite is desired).
+            write_batch_size: Number of graphs accumulated per LMDB write
+                transaction. Defaults to 1_000. Batches larger than the
+                serialization parallel threshold (500) are serialized in a
+                process pool.
+
+        Returns:
+            Total number of graphs written, computed as ``start_idx -
+            original_start``.
+        """
+        env = lmdb.open(lmdb_path, map_size=2**40, subdir=False, lock=True)
+
+        start_idx: int | None = None
+        original_start = 0
+        batch: list[dict] = []
+        total_written = 0
+
+        try:
+            for graph in graphs:
+                if graph is None:
+                    continue
+                if not isinstance(graph, dict):
+                    graph = _graph_to_numpy_dict(graph)
+                batch.append(graph)
+
+                if len(batch) >= write_batch_size:
+                    serialized = LMDBGraphDataset._serialize_numpy_dicts(batch)
+                    with env.begin(write=True) as txn:
+                        if start_idx is None:
+                            length_bytes = txn.get(b"__len__")
+                            if append and length_bytes:
+                                start_idx = pickle.loads(length_bytes)
+                            else:
+                                start_idx = 0
+                            original_start = start_idx
+                        for i, graph_bytes in enumerate(serialized):
+                            txn.put(
+                                str(start_idx + i).encode(),
+                                graph_bytes,
+                            )
+                        txn.put(
+                            b"__len__",
+                            pickle.dumps(start_idx + len(batch)),
+                        )
+                    start_idx += len(batch)
+                    total_written = start_idx - original_start
+                    batch = []
+
+            # Flush any remaining graphs that did not fill a full batch.
+            if batch:
+                serialized = LMDBGraphDataset._serialize_numpy_dicts(batch)
+                with env.begin(write=True) as txn:
+                    if start_idx is None:
+                        length_bytes = txn.get(b"__len__")
+                        if append and length_bytes:
+                            start_idx = pickle.loads(length_bytes)
+                        else:
+                            start_idx = 0
+                        original_start = start_idx
+                    for i, graph_bytes in enumerate(serialized):
+                        txn.put(
+                            str(start_idx + i).encode(),
+                            graph_bytes,
+                        )
+                    txn.put(
+                        b"__len__",
+                        pickle.dumps(start_idx + len(batch)),
+                    )
+                start_idx += len(batch)
+                total_written = start_idx - original_start
+        finally:
+            env.close()
+
+        return total_written
 
 
 class AnnotatedLMDBGraphDataset(Dataset):

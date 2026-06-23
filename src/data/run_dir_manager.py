@@ -3,6 +3,7 @@ import json
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+from .logging_utils import log_function
 from .mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 
 
@@ -48,6 +49,7 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     return f"{method}_{test_fraction}_{val_fraction}_{seed}"
 
 
+@log_function
 def select_or_create_run_dir(
     base_lmdb_dir: Path,
     data_config,

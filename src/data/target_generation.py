@@ -7,6 +7,7 @@ import numpy as np
 import polars as pl
 
 from ..configs.definitions import FinetuneDataConfig
+from .logging_utils import log_function
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
     EMBEDDING_DIMS,
@@ -21,6 +22,7 @@ from .mol_annotation import (
 logger = logging.getLogger(__name__)
 
 
+@log_function
 def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.DataFrame:
     t0 = perf_counter()
     print(
@@ -100,6 +102,7 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
     return df
 
 
+@log_function
 def calculate_and_save_bounds(
     df: pl.DataFrame, train_annotation: str, data_config, bounds_path: Path
 ) -> dict:
@@ -268,6 +271,7 @@ def calculate_and_save_bounds(
     return bounds
 
 
+@log_function
 def restrict_negatives_to_positive_bounds(
     df: pl.DataFrame, train_annotation: str, bounds: dict
 ) -> pl.DataFrame:

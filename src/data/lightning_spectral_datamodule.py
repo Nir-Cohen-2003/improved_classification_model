@@ -28,6 +28,7 @@ from .lmdb_graph_ops import (
     compute_split_metadata,
     split_graphs_to_lmdb,
 )
+from .logging_utils import log_call, log_function
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
     FLAT_CLASSES,
@@ -91,12 +92,18 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.split_meta: dict = {}
 
         # choose or create run directory (uuid'd) based on args fingerprint
-        run_dirs = select_or_create_run_dir(
-            self._base_lmdb_dir,
-            self.data_config,
-            self.spectral_library_path,
-            self.train_annotation,
-        )
+        with log_call(
+            "select_or_create_run_dir",
+            base_lmdb_dir=str(self._base_lmdb_dir),
+            spectral_library_path=str(self.spectral_library_path),
+            train_annotation=self.train_annotation,
+        ):
+            run_dirs = select_or_create_run_dir(
+                self._base_lmdb_dir,
+                self.data_config,
+                self.spectral_library_path,
+                self.train_annotation,
+            )
         self.graph_dir = run_dirs["graph_dir"]
         self.split_dir = run_dirs["split_dir"]
         self.lmdb_dir = run_dirs["lmdb_dir"]
@@ -120,6 +127,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}"
         )
 
+    @log_function
     def _prepare_data_granular(self, validation: dict, t0: float):
         """
         Perform granular regeneration of only invalid splits.
@@ -139,13 +147,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # dict passed from prepare_data is stale — it was computed BEFORE
         # _prepare_base_graphs_if_needed() ran and may falsely mark splits as
         # invalid even though they were just created.
-        validation = validate_existing_data(
-            self.lmdb_dir,
-            self.lmdb_paths,
-            self.full_graphs_path,
-            self.data_config,
-            self.train_annotation,
-        )
+        with log_call("validate_existing_data", lmdb_dir=str(self.lmdb_dir)):
+            validation = validate_existing_data(
+                self.lmdb_dir,
+                self.lmdb_paths,
+                self.full_graphs_path,
+                self.data_config,
+                self.train_annotation,
+            )
 
         # Load base dataset for column access (formulas, etc.)
         base_dataset_path = self.graph_dir / "base_dataset.parquet"
@@ -154,7 +163,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"Base dataset not found at {base_dataset_path}. "
                 f"Cannot perform granular regeneration without base files."
             )
-        base_df = pl.read_parquet(base_dataset_path)
+        with log_call("pl.read_parquet", path=str(base_dataset_path)):
+            base_df = pl.read_parquet(base_dataset_path)
 
         # Set bounds from existing file (only for class-based training)
         if self.train_annotation in ("class", "all_classes"):
@@ -204,9 +214,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         # Delete invalid split files
         for split in splits_to_regenerate:
             lmdb_valid = validation["valid"].get(f"{split}_lmdb", False)
-            delete_split_files(
-                self.lmdb_dir, self.lmdb_paths, split, delete_lmdb=not lmdb_valid
-            )
+            with log_call("delete_split_files", split=split, delete_lmdb=not lmdb_valid):
+                delete_split_files(
+                    self.lmdb_dir, self.lmdb_paths, split, delete_lmdb=not lmdb_valid
+                )
 
         # Reconstruct all splits from base splits (source of truth)
         train_df = None
@@ -222,24 +233,32 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     f"Base split {base_path} not found. "
                     f"Cannot reconstruct {split_name} without base splits."
                 )
-            base_split_df = pl.read_parquet(base_path)
+            with log_call("pl.read_parquet", path=str(base_path)):
+                base_split_df = pl.read_parquet(base_path)
             keys = base_split_df[self.split_column].unique()
             return base_df.filter(pl.col(self.split_column).is_in(keys))
 
         if "train" in splits_to_regenerate:
             train_df = get_split_from_base("train")
         else:
-            train_df = pl.read_parquet(self.lmdb_dir / "train.parquet")
+            with log_call(
+                "pl.read_parquet", path=str(self.lmdb_dir / "train.parquet")
+            ):
+                train_df = pl.read_parquet(self.lmdb_dir / "train.parquet")
         if "val" in splits_to_regenerate:
             val_df = get_split_from_base("val")
         else:
             val_path = self.lmdb_dir / "val.parquet"
             if val_path.exists():
-                val_df = pl.read_parquet(val_path)
+                with log_call("pl.read_parquet", path=str(val_path)):
+                    val_df = pl.read_parquet(val_path)
         if "test" in splits_to_regenerate:
             test_df = get_split_from_base("test")
         else:
-            test_df = pl.read_parquet(self.lmdb_dir / "test.parquet")
+            with log_call(
+                "pl.read_parquet", path=str(self.lmdb_dir / "test.parquet")
+            ):
+                test_df = pl.read_parquet(self.lmdb_dir / "test.parquet")
 
         # Sort training data if configured
         if self.data_config.sort_by_mass and train_df is not None:
@@ -329,10 +348,16 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
                 # Write parquet
                 split_path = self.lmdb_dir / f"{split}.parquet"
-                split_df.write_parquet(split_path)
+                with log_call(
+                    "df.write_parquet",
+                    path=str(split_path),
+                    shape=(split_df.height, split_df.width),
+                ):
+                    split_df.write_parquet(split_path)
 
                 # Post-write validation
-                split_check = pl.read_parquet(split_path)
+                with log_call("pl.read_parquet", path=str(split_path)):
+                    split_check = pl.read_parquet(split_path)
                 errors = validate_dataframe(
                     split_check,
                     self.train_annotation,
@@ -364,22 +389,29 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 and split_df is not None
                 and len(split_df) > 0
             ):
-                sid_to_idx = split_graphs_to_lmdb(
-                    split,
-                    split_df,
-                    self.full_graphs_path,
-                    self.lmdb_paths[split],
-                    self.train_annotation,
-                    self.lmdb_dir,
-                    save_meta=True,
-                    sid_to_idx=sid_to_idx,
-                )
+                with log_call(
+                    "split_graphs_to_lmdb",
+                    split=split,
+                    n_rows=len(split_df),
+                    lmdb_path=str(self.lmdb_paths[split]),
+                ):
+                    sid_to_idx = split_graphs_to_lmdb(
+                        split,
+                        split_df,
+                        self.full_graphs_path,
+                        self.lmdb_paths[split],
+                        self.train_annotation,
+                        self.lmdb_dir,
+                        save_meta=True,
+                        sid_to_idx=sid_to_idx,
+                    )
 
         elapsed = perf_counter() - t0
         print(
             f"[SpectralLightningDataModule] prepare_data: END (granular) — took {elapsed:.3f}s"
         )
 
+    @log_function
     def _prepare_base_graphs_if_needed(self) -> pl.DataFrame:
         base_parquet_path = self.graph_dir / "base_dataset.parquet"
         featurizer_meta_path = self.graph_dir / "featurizer_meta.json"
@@ -397,7 +429,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] _prepare_base_graphs: Base graphs and splits already exist. Loading base dataset..."
             )
-            return pl.read_parquet(base_parquet_path)
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                return pl.read_parquet(base_parquet_path)
 
         t_prep = perf_counter()
 
@@ -405,7 +438,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] _prepare_base_graphs: Base graphs exist but base splits are missing. Computing splits..."
             )
-            df = pl.read_parquet(base_parquet_path)
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                df = pl.read_parquet(base_parquet_path)
 
             # Compute universal_all_classes if not present
             if "universal_all_classes" not in df.columns:
@@ -415,13 +449,21 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 df = df.with_columns(
                     is_all_classes_polars(df["smiles"]).alias("universal_all_classes")
                 )
-                df.write_parquet(base_parquet_path)
+                with log_call(
+                    "df.write_parquet",
+                    path=str(base_parquet_path),
+                    shape=(df.height, df.width),
+                ):
+                    df.write_parquet(base_parquet_path)
         else:
             print(
                 "[SpectralLightningDataModule] _prepare_base_graphs: Building base graphs and dataset..."
             )
 
-            df = pl.read_parquet(self.spectral_library_path)
+            with log_call(
+                "pl.read_parquet", path=str(self.spectral_library_path)
+            ):
+                df = pl.read_parquet(self.spectral_library_path)
 
             # Check if we are loading nist_mspec format (by checking for a characteristic column)
             if "molecular_formula_array" in df.columns:
@@ -526,7 +568,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] _prepare_base_graphs: Saving base dataset..."
             )
-            df.write_parquet(base_parquet_path)
+            with log_call(
+                "df.write_parquet",
+                path=str(base_parquet_path),
+                shape=(df.height, df.width),
+            ):
+                df.write_parquet(base_parquet_path)
 
             # Compute featurizer meta
             print(
@@ -544,7 +591,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             print(
                 "[SpectralLightningDataModule] _prepare_base_graphs: Building full_graphs.lmdb..."
             )
-            build_full_graphs(df, self.data_config, self.full_graphs_path)
+            with log_call(
+                "build_full_graphs",
+                n_rows=len(df),
+                path=str(self.full_graphs_path),
+            ):
+                build_full_graphs(df, self.data_config, self.full_graphs_path)
 
         print(
             "[SpectralLightningDataModule] _prepare_base_graphs: Splitting dataset..."
@@ -561,7 +613,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     if split_name == "val":
                         return None
                     raise FileNotFoundError(f"Existing split {split_path} not found.")
-                existing_split_df = pl.read_parquet(split_path)
+                with log_call("pl.read_parquet", path=str(split_path)):
+                    existing_split_df = pl.read_parquet(split_path)
                 keys = existing_split_df[self.split_column].unique()
                 return df.filter(pl.col(self.split_column).is_in(keys))
 
@@ -602,11 +655,26 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 "[SpectralLightningDataModule] _prepare_base_graphs: Saving base splits..."
             )
             if train_df is not None:
-                train_df.write_parquet(self.split_dir / "train_base.parquet")
+                with log_call(
+                    "df.write_parquet",
+                    path=str(self.split_dir / "train_base.parquet"),
+                    shape=(train_df.height, train_df.width),
+                ):
+                    train_df.write_parquet(self.split_dir / "train_base.parquet")
             if val_df is not None:
-                val_df.write_parquet(self.split_dir / "val_base.parquet")
+                with log_call(
+                    "df.write_parquet",
+                    path=str(self.split_dir / "val_base.parquet"),
+                    shape=(val_df.height, val_df.width),
+                ):
+                    val_df.write_parquet(self.split_dir / "val_base.parquet")
             if test_df is not None:
-                test_df.write_parquet(self.split_dir / "test_base.parquet")
+                with log_call(
+                    "df.write_parquet",
+                    path=str(self.split_dir / "test_base.parquet"),
+                    shape=(test_df.height, test_df.width),
+                ):
+                    test_df.write_parquet(self.split_dir / "test_base.parquet")
         else:
             print(
                 "[SpectralLightningDataModule] _prepare_base_graphs: Using existing split, skipping base split save."
@@ -622,16 +690,22 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             ("test", test_df),
         ]:
             if split_df is not None and len(split_df) > 0:
-                sid_to_idx = split_graphs_to_lmdb(
-                    split_name,
-                    split_df,
-                    self.full_graphs_path,
-                    self.lmdb_paths[split_name],
-                    self.train_annotation,
-                    self.lmdb_dir,
-                    save_meta=False,
-                    sid_to_idx=sid_to_idx,
-                )
+                with log_call(
+                    "split_graphs_to_lmdb",
+                    split=split_name,
+                    n_rows=len(split_df),
+                    lmdb_path=str(self.lmdb_paths[split_name]),
+                ):
+                    sid_to_idx = split_graphs_to_lmdb(
+                        split_name,
+                        split_df,
+                        self.full_graphs_path,
+                        self.lmdb_paths[split_name],
+                        self.train_annotation,
+                        self.lmdb_dir,
+                        save_meta=False,
+                        sid_to_idx=sid_to_idx,
+                    )
 
         prep_elapsed = perf_counter() - t_prep
         print(
@@ -639,6 +713,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         )
         return df
 
+    @log_function
     def prepare_data(self):
         if self._prepare_data_done:
             print(
@@ -657,13 +732,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print(
             "[SpectralLightningDataModule] prepare_data: Validating existing data..."
         )
-        validation = validate_existing_data(
-            self.lmdb_dir,
-            self.lmdb_paths,
-            self.full_graphs_path,
-            self.data_config,
-            self.train_annotation,
-        )
+        with log_call("validate_existing_data", lmdb_dir=str(self.lmdb_dir)):
+            validation = validate_existing_data(
+                self.lmdb_dir,
+                self.lmdb_paths,
+                self.full_graphs_path,
+                self.data_config,
+                self.train_annotation,
+            )
         all_valid = all(validation["valid"].values())
 
         if all_valid:
@@ -683,7 +759,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 train_path = self.lmdb_dir / "train.parquet"
                 missing_annotations = []
                 if train_path.exists():
-                    existing_train = pl.read_parquet(train_path)
+                    with log_call("pl.read_parquet", path=str(train_path)):
+                        existing_train = pl.read_parquet(train_path)
                     for ann in required_annotations:
                         ann_col = annotation_column_name(ann)
                         if ann_col not in existing_train.columns:
@@ -716,7 +793,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         "[SpectralLightningDataModule] prepare_data: Regenerating featurizer metadata..."
                     )
                     base_dataset_path = self.graph_dir / "base_dataset.parquet"
-                    df = pl.read_parquet(base_dataset_path)
+                    with log_call("pl.read_parquet", path=str(base_dataset_path)):
+                        df = pl.read_parquet(base_dataset_path)
                     graph_type = self.data_config.graph_type
                     featurizer_meta = self.compute_featurizer_meta(
                         df, self.data_config.formula_length, graph_type
@@ -731,7 +809,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         "[SpectralLightningDataModule] prepare_data: Regenerating bounds metadata..."
                     )
                     train_path = self.lmdb_dir / "train.parquet"
-                    train_df = pl.read_parquet(train_path)
+                    with log_call("pl.read_parquet", path=str(train_path)):
+                        train_df = pl.read_parquet(train_path)
                     bounds = calculate_and_save_bounds(
                         train_df,
                         self.train_annotation,
@@ -807,7 +886,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             base_path = self.split_dir / f"{split_name}_base.parquet"
 
             if checkpoint_path.exists():
-                splits[split_name] = pl.read_parquet(checkpoint_path)
+                with log_call("pl.read_parquet", path=str(checkpoint_path)):
+                    splits[split_name] = pl.read_parquet(checkpoint_path)
                 print(
                     f"[SpectralLightningDataModule] prepare_data: Loaded checkpoint for {split_name} "
                     f"({splits[split_name].height} rows, columns={splits[split_name].columns})"
@@ -815,7 +895,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             elif target_path.exists():
                 # Target parquet may be missing smiles (dropped for space), which we need
                 # to add new annotations. If smiles is missing, fall back to base.
-                existing_df = pl.read_parquet(target_path)
+                with log_call("pl.read_parquet", path=str(target_path)):
+                    existing_df = pl.read_parquet(target_path)
                 if "smiles" in existing_df.columns:
                     splits[split_name] = existing_df
                     print(
@@ -827,11 +908,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                         f"[SpectralLightningDataModule] prepare_data: Existing target for {split_name} missing 'smiles', "
                         f"falling back to base."
                     )
-                    splits[split_name] = (
-                        pl.read_parquet(base_path) if base_path.exists() else None
-                    )
+                    if base_path.exists():
+                        with log_call("pl.read_parquet", path=str(base_path)):
+                            splits[split_name] = pl.read_parquet(base_path)
+                    else:
+                        splits[split_name] = None
             elif base_path.exists():
-                splits[split_name] = pl.read_parquet(base_path)
+                with log_call("pl.read_parquet", path=str(base_path)):
+                    splits[split_name] = pl.read_parquet(base_path)
                 print(
                     f"[SpectralLightningDataModule] prepare_data: Loaded base split for {split_name} "
                     f"({splits[split_name].height} rows)"
@@ -866,7 +950,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 for split_name, split_df in splits.items():
                     if split_df is not None:
                         checkpoint_path = self.lmdb_dir / f"{split_name}_annotated.parquet"
-                        split_df.write_parquet(checkpoint_path)
+                        with log_call(
+                            "df.write_parquet",
+                            path=str(checkpoint_path),
+                            shape=(split_df.height, split_df.width),
+                        ):
+                            split_df.write_parquet(checkpoint_path)
                 print(
                     f"[SpectralLightningDataModule] prepare_data: Checkpoint saved after '{ann}'."
                 )
@@ -943,7 +1032,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 # We skip old pre-write validation here because schemas.py might not expect missing columns
                 # We save directly
                 split_path = self.lmdb_dir / f"{split_name}.parquet"
-                split_df.write_parquet(split_path)
+                with log_call(
+                    "df.write_parquet",
+                    path=str(split_path),
+                    shape=(split_df.height, split_df.width),
+                ):
+                    split_df.write_parquet(split_path)
                 print(f"[SpectralLightningDataModule] prepare_data: Wrote {split_path}")
 
                 # Compute metadata using the shared helper
@@ -979,6 +1073,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 dataset.lmdb_dataset.env = None
         self.datasets.clear()
 
+    @log_function
     def setup(self, stage=None):
         # Prevent accumulation of open LMDB envs when setup is called multiple times
         self._close_datasets()
@@ -998,7 +1093,12 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"[SpectralLightningDataModule] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}"
             )
             # Load base LMDB dataset (graphs without .y)
-            base_dataset = LMDBGraphDataset(str(self.lmdb_paths[split]), readonly=True)
+            with log_call(
+                "LMDBGraphDataset.open(split_lmdb)", path=str(self.lmdb_paths[split])
+            ):
+                base_dataset = LMDBGraphDataset(
+                    str(self.lmdb_paths[split]), readonly=True
+                )
 
             # Load annotation dataframe for this split
             split_parquet_path = self.lmdb_dir / f"{split}.parquet"
@@ -1012,7 +1112,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 f"[SpectralLightningDataModule] setup: Loading annotations for split='{split}' "
                 f"with train_annotation='{self.train_annotation}'"
             )
-            annotation_df = pl.read_parquet(split_parquet_path)
+            with log_call("pl.read_parquet", path=str(split_parquet_path)):
+                annotation_df = pl.read_parquet(split_parquet_path)
 
             # Get annotation column name
             ann_col = annotation_column_name(self.train_annotation)
@@ -1153,6 +1254,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def test_dataset(self):
         return self.datasets.get("test")
 
+    @log_function
     def train_dataloader(self, batch_size=None):
         self._ensure_datasets_loaded()
         t0 = perf_counter()
@@ -1170,7 +1272,8 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             # Load mol_labels from split parquet for efficient grouping
             train_parquet_path = self.lmdb_dir / "train.parquet"
             if train_parquet_path.exists():
-                train_df = pl.read_parquet(train_parquet_path)
+                with log_call("pl.read_parquet", path=str(train_parquet_path)):
+                    train_df = pl.read_parquet(train_parquet_path)
                 mol_labels = train_df["mol_label"].to_list()
             else:
                 mol_labels = None
@@ -1224,6 +1327,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         )
         return dl
 
+    @log_function
     def val_dataloader(self, batch_size=None):
         self._ensure_datasets_loaded()
         t0 = perf_counter()
@@ -1246,6 +1350,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         )
         return dl
 
+    @log_function
     def test_dataloader(self, batch_size=None):
         self._ensure_datasets_loaded()
         t0 = perf_counter()

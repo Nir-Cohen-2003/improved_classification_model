@@ -15,6 +15,18 @@ test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --
 check = { cmd = "pyrefly check",  }
 test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py",  }
 test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py",  }
+# Fast end-to-end smoke test using a 25k-row subset of the spectral library.
+create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
+
+# Stage 1 (encoder) smoke test.
+test-pretrain-encoder = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
+test-pipeline = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
+
+# Stage 2 (head) smoke test. Requires a SMILES dataset; override --source-file as needed.
+test-pretrain-head = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/test/pretrain_head_training.yaml" }
+
+# Stage 3 (finetune) smoke tests.
+test-finetune-from-scratch = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_scratch_training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_finetune" }
 # file = "python "
 data = { cmd = "python -m src.data.main",  }
 train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json",  }
@@ -116,6 +128,10 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 [tasks.finetune-tabicl-monitored]
 cmd = "./scripts/run_with_monitor.sh python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
+
+
+[tasks.finetune-tabicl-tsp]
+cmd = "tsp ./scripts/run_with_monitor.sh pixi run finetune-tabicl"
 
 
 # =============================================================================
@@ -293,6 +309,21 @@ args = [
   { "arg" = "molecule_id_col",        "default" = "base_inchikey" },
   { "arg" = "output",                 "default" = "retrieval_results.json" },
 ]
+
+
+# Test tasks that need arguments must be defined as explicit tables and are
+# therefore placed after the inline [tasks] section.
+[tasks.test-finetune-from-encoder]
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_21/best_model.ckpt" },
+]
+cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_encoder_training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
+
+[tasks.test-finetune-from-both]
+args = [
+  { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
+]
+cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_both_training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
 
 
 [dependencies]

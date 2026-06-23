@@ -5,6 +5,7 @@ from pathlib import Path
 import polars as pl
 from parallel_rdkit.fingerprint import FingerprintParams
 
+from .logging_utils import log_call, log_function
 from .mol_annotation import FLAT_CLASSES, annotation_column_name
 from .schemas import get_split_schema, validate_schema
 from .graph_dataloader import LMDBGraphDataset
@@ -12,6 +13,7 @@ from .graph_dataloader import LMDBGraphDataset
 logger = logging.getLogger(__name__)
 
 
+@log_function
 def validate_existing_data(
     lmdb_dir: Path,
     lmdb_paths: dict,
@@ -83,7 +85,10 @@ def validate_existing_data(
         if lmdb_path.exists():
             try:
                 # Try to open and count entries
-                temp_dataset = LMDBGraphDataset(str(lmdb_path), readonly=True)
+                with log_call(
+                    "LMDBGraphDataset.open(split_lmdb)", path=str(lmdb_path)
+                ):
+                    temp_dataset = LMDBGraphDataset(str(lmdb_path), readonly=True)
                 lmdb_count = len(temp_dataset)
                 validation_result["valid"][f"{split}_lmdb"] = True
                 validation_result["row_counts"][f"{split}_lmdb"] = lmdb_count
@@ -146,9 +151,12 @@ def validate_existing_data(
     # Validate full_graphs.lmdb (source of all graphs)
     if full_graphs_path.exists():
         try:
-            temp_dataset = LMDBGraphDataset(
-                str(full_graphs_path), readonly=True
-            )
+            with log_call(
+                "LMDBGraphDataset.open(full_graphs)", path=str(full_graphs_path)
+            ):
+                temp_dataset = LMDBGraphDataset(
+                    str(full_graphs_path), readonly=True
+                )
             full_graphs_count = len(temp_dataset)
             validation_result["valid"]["full_graphs"] = True
             validation_result["row_counts"]["full_graphs"] = full_graphs_count
@@ -169,6 +177,7 @@ def validate_existing_data(
     return validation_result
 
 
+@log_function
 def delete_split_files(
     lmdb_dir: Path, lmdb_paths: dict, split: str, delete_lmdb: bool = True
 ):
@@ -186,7 +195,8 @@ def delete_split_files(
                 if file_path.is_dir():
                     import shutil
 
-                    shutil.rmtree(file_path)
+                    with log_call("shutil.rmtree", path=str(file_path)):
+                        shutil.rmtree(file_path)
                 else:
                     file_path.unlink()
                 print(f"[cache_validation] Deleted: {file_path}")

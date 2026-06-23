@@ -46,3 +46,32 @@ This document outlines the strict protocols for AI agents and contributors worki
 * **Rationale:** `parallel_rdkit` is already internally parallel and handles edge cases (invalid SMILES, alignment, zero-padding). Reintroducing custom process pools leads to deadlocks when combined with Polars `map_batches` (which runs inside its own thread pool) and wastes CPU by spawning nested workers.
 * **Past Incident:** A previous regression replaced `parallel_rdkit` with a manual `ProcessPoolExecutor` + RDKit implementation inside `map_batches`, causing a complete pipeline hang at the annotation step. This rule exists to prevent that regression from recurring.
 * **Integration with Polars:** Because `parallel_rdkit` is internally parallel, **never** invoke it inside `pl.col(...).map_batches(...)` or similar Polars lazy-evaluated UDFs. Call it directly on a `pl.Series` (or list) outside of `map_batches`, then assign the result back into the DataFrame with `df.with_columns(...)`.
+
+## VIII. Smoke-Testing Data Pipeline Changes
+When modifying the data pipeline (especially graph building, LMDB operations, or splitting), verify the change end-to-end on a small test dataset before running the full spectral library:
+
+1. **Create the test dataset.** The test dataset must contain rows with non-null `collision_energy_NCE` (the metadata filter rejects null NCE values). Use the dedicated script:
+   ```bash
+   pixi run create-test-dataset
+   ```
+   This writes `test.parquet` (25,000 rows) to the project root by subsetting the spectral library configured in `configs/pretrain_encoder/data.yaml`.
+
+2. **Run the smoke-test pipeline.** This runs data preparation + one training epoch + final test on the small dataset:
+   ```bash
+   pixi run test-pipeline       # alias for test-pretrain-encoder
+   pixi run test-pretrain-encoder
+   ```
+   The command uses `configs/test/training.yaml` (single epoch) and writes LMDBs to `data/lmdb_splits_test` so production data is not touched.
+
+   Additional stage-specific smoke-test tasks are available for quick verification:
+   ```bash
+   pixi run test-pretrain-head          # Stage 2; requires a SMILES source file (override --source-file)
+   pixi run test-finetune-from-scratch  # Stage 3 from-scratch
+   pixi run test-finetune-from-encoder  # Stage 3 loading an encoder checkpoint
+   pixi run test-finetune-from-both     # Stage 3 loading encoder + head checkpoint
+   ```
+   These use the configs under `configs/test/` (single epoch), the `test.parquet` spectral library, and separate `data/lmdb_splits_test_*` output directories. All logs and checkpoints are written under `logs/test/` (e.g. `logs/test/gnn_pretrain`, `logs/test/head_pretrain`, `logs/test/gnn_finetune`) so the main `logs/` directory is not polluted.
+
+3. **Inspect the output.** A successful run creates the expected LMDB files under `data/lmdb_splits_test/<hash>/multilabel_stratified_0.1_0.1_42/` (`full_graphs.lmdb`, `train.lmdb`, `val.lmdb`, `test.lmdb`) and finishes `trainer.test` on train/val/test without errors.
+
+If you add a new script or entry point for testing, add a corresponding `pixi` task in `pixi.toml`.

@@ -4,9 +4,12 @@ import numpy as np
 import polars as pl
 from scipy.stats import entropy
 
+from .logging_utils import log_function
+
 ####################################### Data preprocessing for training purposes ############################
 
 
+@log_function
 def prepare_spectral_library(spectral_library: pl.DataFrame) -> pl.DataFrame:
     """formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens"""
 
@@ -29,9 +32,17 @@ def prepare_spectral_library(spectral_library: pl.DataFrame) -> pl.DataFrame:
 
     print("preparing spectral_library data")
     print(f"initially {spectral_library.height=} rows")
+    spectral_library = _ensure_formula_array_dtypes(spectral_library)
     spectral_library = filter_metadata(spectral_library)
     spectral_library = filter_spectra(spectral_library)
     print(f"after filtering {spectral_library.height=} rows")
+    if spectral_library.height == 0:
+        raise ValueError(
+            "spectral_library was filtered down to 0 rows. "
+            "Check that the input parquet's columns (Ion_mode, Precursor_type, "
+            "Instrument_type, Collision_energy_NCE, num_clean_peaks) match the "
+            "filter expectations in filter_metadata() and filter_spectra()."
+        )
     # we make our own labels!
     if "mol_label" in spectral_library.columns:
         spectral_library = spectral_library.drop("mol_label")
@@ -53,6 +64,30 @@ def prepare_spectral_library(spectral_library: pl.DataFrame) -> pl.DataFrame:
     return spectral_library
 
 
+@log_function
+def _ensure_formula_array_dtypes(
+    df: pl.LazyFrame | pl.DataFrame,
+) -> pl.LazyFrame | pl.DataFrame:
+    """
+    Cast formula array columns to the numeric dtypes expected by downstream code.
+
+    Source parquet files occasionally load Formula_array as ``array[null, 12]``,
+    which breaks array reductions such as ``arr.sum()``. Casting to the expected
+    numeric dtype makes preprocessing robust to that upstream schema quirk.
+    """
+    if "Formula_array" in df.columns:
+        df = df.with_columns(
+            pl.col("Formula_array").cast(pl.Array(pl.Int32, 12)).alias("Formula_array")
+        )
+    if "clean_spectrum_formula_array" in df.columns:
+        df = df.with_columns(
+            pl.col("clean_spectrum_formula_array")
+            .cast(pl.List(pl.Array(pl.Int64, 12)))
+            .alias("clean_spectrum_formula_array")
+        )
+    return df
+
+
 def prepare_chromatogram(chromatogram: pl.DataFrame) -> pl.DataFrame:
 
     needed_columns = [
@@ -72,6 +107,7 @@ def prepare_chromatogram(chromatogram: pl.DataFrame) -> pl.DataFrame:
             missing.append(col)
     if missing:
         raise ValueError(f"Missing required columns: {missing}")
+    chromatogram = _ensure_formula_array_dtypes(chromatogram)
     chromatogram = filter_spectra(chromatogram)
     chromatogram = compute_DBE(
         chromatogram
@@ -81,6 +117,7 @@ def prepare_chromatogram(chromatogram: pl.DataFrame) -> pl.DataFrame:
     return chromatogram
 
 
+@log_function
 def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
     """
     Adds boolean columns per class indicating if the spectrum passed the class's bounds.
@@ -129,6 +166,7 @@ def is_in_bounds(formula_arrays, min_arr, max_arr):
     return is_in_bounds
 
 
+@log_function
 def filter_metadata(spectral_library: pl.DataFrame) -> pl.DataFrame:
     """
     Filter metadata based on instrument type, collision energy, and precursor type.
@@ -162,18 +200,45 @@ def filter_metadata(spectral_library: pl.DataFrame) -> pl.DataFrame:
             ["[M+H]+", "[M+Na]+", "[M+K]+", "[M-H]-", "[M+Cl]-"]
         )
 
+    instrument_filter = (
+        pl.col("Instrument_type").eq("HCD")
+        | pl.col("Instrument_type").str.contains("FT")
+    )
+    if "is_TOF" in spectral_library.columns:
+        instrument_filter = instrument_filter | pl.col("is_TOF")
+
+    condition_counts = {
+        "Collision_energy_NCE not null": spectral_library.filter(
+            pl.col("Collision_energy_NCE").is_not_null()
+        ).height,
+        "num_clean_peaks >= 3": spectral_library.filter(
+            pl.col("num_clean_peaks").ge(3)
+        ).height,
+        "instrument_filter": spectral_library.filter(instrument_filter).height,
+        "Precursor_type matches ion mode": spectral_library.filter(
+            precursor_filter
+        ).height,
+        "all metadata filters combined": spectral_library.filter(
+            pl.col("Collision_energy_NCE").is_not_null(),
+            pl.col("num_clean_peaks").ge(3),
+            instrument_filter,
+            precursor_filter,
+        ).height,
+    }
+    print(f"[filter_metadata] per-condition counts: {condition_counts}")
+
     spectral_library = spectral_library.filter(
         pl.col("Collision_energy_NCE").is_not_null(),
         pl.col("num_clean_peaks").ge(
             3
         ),  # this ensures that there is the minimal information needed, maybe
-        pl.col("Instrument_type").eq("HCD")
-        | pl.col("Instrument_type").str.contains("FT"),
+        instrument_filter,
         precursor_filter,
     )
     return spectral_library
 
 
+@log_function
 def filter_spectra(spectral_library: pl.DataFrame) -> pl.DataFrame:
     """
     Filter spectra based on mass and element composition.
@@ -190,6 +255,7 @@ def filter_spectra(spectral_library: pl.DataFrame) -> pl.DataFrame:
     return spectral_library
 
 
+@log_function
 def reduce_formula_and_combine_halogens(
     spectral_library: pl.LazyFrame | pl.DataFrame,
 ) -> pl.LazyFrame | pl.DataFrame:
@@ -215,11 +281,12 @@ def reduce_formula_and_combine_halogens(
     # H(0), C(1), N(2), O(3), P(6), S(7) are the non-halogens we want to keep
     spectral_library = spectral_library.with_columns(
         # Combine halogens: F(4), Cl(8), Br(10), I(11)
+        # Sum directly over the gathered list instead of materialising a 4-element
+        # array; this avoids Polars' ``arr.sum()`` limitation on ``array[null, 4]``.
         pl.col("Formula_array")
         .arr.to_list()
         .list.gather([4, 8, 10, 11])
-        .list.to_array(width=4)
-        .arr.sum()
+        .list.sum()
         .alias("Halogen_sum"),
         # Keep non-halogens: H(0), C(1), N(2), O(3), P(6), S(7)
         pl.col("Formula_array")
@@ -292,6 +359,7 @@ def reduce_formula_and_combine_halogens(
     return spectral_library
 
 
+@log_function
 def compute_DBE(spectral_library: pl.DataFrame) -> pl.DataFrame:
     """
     Computes the double bond equivalent for each molecule and each fragment.
@@ -333,6 +401,7 @@ def compute_DBE(spectral_library: pl.DataFrame) -> pl.DataFrame:
     return spectral_library
 
 
+@log_function
 def normalize_intensity(spectral_library: pl.DataFrame) -> pl.DataFrame:
     """normalizes the intensity of the spectra"""
     spectral_library = spectral_library.with_columns(

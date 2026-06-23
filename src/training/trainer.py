@@ -2465,7 +2465,10 @@ def _train_head_pretrain(
     )
 
     # Create logger
-    logger = CSVLogger(save_dir="logs", name="head_pretrain")
+    import os
+
+    save_dir = os.environ.get("CUSTOM_LOG_DIR", "logs")
+    logger = CSVLogger(save_dir=save_dir, name="head_pretrain")
     ckpt_dir = Path(logger.log_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2564,14 +2567,14 @@ def _train_head_pretrain(
         )
         lit.prediction_prefix = "val"
         lit._skip_prediction_metrics = True
-        trainer.test(lit, dataloaders=val_loader, ckpt_path=ckpt_cb.best_model_path)
+        trainer.test(lit, dataloaders=val_loader, ckpt_path=ckpt_cb.best_model_path, weights_only=False)
         lit.prediction_prefix = "test"
         lit._skip_prediction_metrics = False
 
         print(
             f"[train_head_pretrain] Testing with best model at {ckpt_cb.best_model_path}"
         )
-        trainer.test(lit, dataloaders=val_loader, ckpt_path=ckpt_cb.best_model_path)
+        trainer.test(lit, dataloaders=val_loader, ckpt_path=ckpt_cb.best_model_path, weights_only=False)
     else:
         print(
             "[train_head_pretrain] No best checkpoint recorded; testing with current weights."
@@ -2589,14 +2592,14 @@ def _train_head_pretrain(
                 lit.test_focus_class = cname
                 lit.prediction_prefix = "val"
                 lit._skip_prediction_metrics = True
-                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path)
+                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path, weights_only=False)
 
                 print(
                     f"[train_head_pretrain] Testing per-class best model for {cname} at {cb.best_model_path}"
                 )
                 lit.prediction_prefix = "test"
                 lit._skip_prediction_metrics = False
-                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path)
+                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path, weights_only=False)
         lit.test_focus_class = None
 
     # 14. Save head checkpoint
@@ -3209,7 +3212,7 @@ def train_from_configs(
         enable_progress_bar=True,
     )
 
-    trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path)
+    trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path, weights_only=False)
 
     # CHANGED: run test using the best saved checkpoint
     if ckpt_cb.best_model_path:
@@ -3220,7 +3223,7 @@ def train_from_configs(
                 f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
             )
             pretrain_lit.eval_prefix = "train"
-            trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
+            trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
             train_metrics = {
                 k.replace("train/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
@@ -3228,7 +3231,7 @@ def train_from_configs(
             }
 
             pretrain_lit.eval_prefix = "val"
-            trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
+            trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
             val_metrics = {
                 k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
@@ -3236,7 +3239,7 @@ def train_from_configs(
             }
 
             pretrain_lit.eval_prefix = "test"
-            trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path)
+            trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
             test_metrics = {
                 k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
                 for k, v in trainer.callback_metrics.items()
@@ -3278,21 +3281,21 @@ def train_from_configs(
             )
             finetune_lit.prediction_prefix = "train"
             finetune_lit._skip_prediction_metrics = True
-            trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path)
+            trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
 
             print(
                 f"[train_from_configs] Saving val predictions with best model at {best_path}"
             )
             finetune_lit.prediction_prefix = "val"
             finetune_lit._skip_prediction_metrics = True
-            trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path)
+            trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
             finetune_lit.prediction_prefix = "test"
             finetune_lit._skip_prediction_metrics = False
 
             print(
                 f"[train_from_configs] Testing with best model at {best_path}"
             )
-            trainer.test(lit, datamodule=dm, ckpt_path=best_path)
+            trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
     else:
         print(
             "[train_from_configs] No best checkpoint recorded; testing with current weights."
@@ -3309,21 +3312,21 @@ def train_from_configs(
                 lit.test_focus_class = cname
                 lit.prediction_prefix = "train"
                 lit._skip_prediction_metrics = True
-                trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=cb.best_model_path)
+                trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
 
                 print(
                     f"[train_from_configs] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
                 )
                 lit.prediction_prefix = "val"
                 lit._skip_prediction_metrics = True
-                trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=cb.best_model_path)
+                trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
 
                 print(
                     f"[train_from_configs] Testing per-class best model for {cname} at {cb.best_model_path}"
                 )
                 lit.prediction_prefix = "test"
                 lit._skip_prediction_metrics = False
-                trainer.test(lit, datamodule=dm, ckpt_path=cb.best_model_path)
+                trainer.test(lit, datamodule=dm, ckpt_path=cb.best_model_path, weights_only=False)
         lit.test_focus_class = None
 
     return trainer, lit, dm

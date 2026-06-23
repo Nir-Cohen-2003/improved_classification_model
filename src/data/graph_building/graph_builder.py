@@ -2,13 +2,12 @@ import math
 import os
 from concurrent.futures import ProcessPoolExecutor
 from time import time
-from typing import List, cast
+from typing import Iterator, List, Union
 
 import numpy as np
 import polars as pl
 
-from ...configs import EncoderPretrainDataConfig, HeadPretrainDataConfig, FinetuneDataConfig
-from typing import Union
+from ...configs import EncoderPretrainDataConfig, FinetuneDataConfig, HeadPretrainDataConfig
 from .edge_generation import compute_edges_parallel
 
 # ---------------------------------------------------------------------------
@@ -281,27 +280,98 @@ def _build_graph_arrays_chunk_vectorized_wrapper(args: tuple) -> dict:
 DataConfigType = Union[EncoderPretrainDataConfig, HeadPretrainDataConfig, FinetuneDataConfig]
 
 
-def get_graphs(
+# Parallelism threshold: only worth spawning processes for large batches
+PARALLEL_THRESHOLD = 1_000
+VECTORIZED_CHUNK_SIZE = 20_000
+
+
+def _iter_graph_dicts_from_chunk(chunk_result: dict) -> Iterator[dict]:
+    """
+    Yield per-spectrum numpy dicts from a single chunk result.
+
+    The chunk result must have keys:
+        'nodes', 'edge_index', 'edge_attr', 'node_offsets', 'edge_offsets',
+        'energies', 'masses', 'spectrum_ids', 'mol_labels'
+
+    Each yielded dict has keys: "x", "ei", "ea", "e", "sid", "m", "ml"
+    matching the format produced by the previous `get_graphs` and expected by
+    `LMDBGraphDataset.from_graphs` / `LMDBGraphDataset.from_graph_iterator`.
+
+    Edge indices are localized by subtracting the spectrum's local node start
+    and validated against num_nodes with a verbose error if the offset is wrong.
+    """
+    nodes = chunk_result["nodes"]
+    edge_index = chunk_result["edge_index"]
+    edge_attr = chunk_result["edge_attr"]
+    node_offsets = chunk_result["node_offsets"]
+    edge_offsets = chunk_result["edge_offsets"]
+    energies = chunk_result["energies"]
+    masses = chunk_result["masses"]
+    spectrum_ids = chunk_result["spectrum_ids"]
+    mol_labels = chunk_result["mol_labels"]
+
+    chunk_size = len(energies)
+    if mol_labels is None:
+        has_mol_labels = False
+    else:
+        has_mol_labels = True
+
+    for i in range(chunk_size):
+        n_start, n_end = int(node_offsets[i]), int(node_offsets[i + 1])
+        e_start, e_end = int(edge_offsets[i]), int(edge_offsets[i + 1])
+
+        x = nodes[n_start:n_end]
+        edge_index_local = (edge_index[:, e_start:e_end] - n_start).copy()
+        num_nodes = x.shape[0]
+
+        if edge_index_local.size > 0 and edge_index_local.max() >= num_nodes:
+            raise ValueError(
+                f"Graph at chunk-relative index {i} (spectrum_id={int(spectrum_ids[i])}): "
+                f"edge_index max={int(edge_index_local.max())} but num_nodes={num_nodes}. "
+                f"This indicates an offset mismatch in graph construction."
+            )
+
+        if edge_attr is not None:
+            ea_slice = edge_attr[e_start:e_end]
+        else:
+            ea_slice = None
+
+        g = {
+            "x": x,
+            "ei": edge_index_local,
+            "ea": ea_slice,
+            "e": float(energies[i]),
+            "sid": int(spectrum_ids[i]),
+            "m": float(masses[i]),
+        }
+        g["ml"] = int(mol_labels[i]) if has_mol_labels else None
+        yield g
+
+
+def iter_graphs(
     data: pl.DataFrame | pl.LazyFrame,
     data_config: DataConfigType,
     inference: bool = False,
-) -> List[dict]:
+) -> Iterator[dict]:
     """
-    Create graphs for training or inference.
+    Stream per-spectrum numpy dicts for training or inference.
 
-    Returns a list of plain dicts with numpy arrays (not PyG Data objects).
-    This avoids the overhead of creating torch tensors just to serialize them
-    back to numpy for LMDB storage. Callers that need PyG Data objects
-    (e.g. inference) should convert via graph_dataloader._numpy_dict_to_data().
+    This is the streaming counterpart to `get_graphs`. It performs the same
+    validation, data prep, bulk extraction, edge generation, and parallel
+    chunk construction as `get_graphs`, but yields each graph as soon as it
+    is available rather than accumulating a giant in-memory list. It never
+    concatenates the per-chunk arrays into a single global array.
 
-    For large batches, graph array construction is parallelized across
-    multiple processes using chunk-based ProcessPoolExecutor dispatch.
-    Edge generation is always parallelized via ThreadPoolExecutor (in edge_generation.py).
+    The function is a generator. Consumers can write graphs to disk (e.g.
+    LMDB) one at a time, bounding peak memory to a single chunk.
 
-    Args:
-        data: Input dataframe with spectrum data
-        data_config: Data configuration (from config.py)
-        inference: Whether the data contains molecular information
+    For callers that need a `List[dict]`, use `get_graphs` (a thin wrapper
+    that materializes this iterator).
+
+    Returns:
+        Iterator of per-spectrum dicts with keys "x", "ei", "ea", "e", "sid",
+        "m", "ml". Annotations (".y", "possible_targets") are NOT included
+        here — they are injected at train time by AnnotatedLMDBGraphDataset.
     """
     graph_type = data_config.graph_type
     formula_length = data_config.formula_length
@@ -328,7 +398,10 @@ def get_graphs(
 
     missing_columns = [col for col in required_columns if col not in present_columns]
     if missing_columns:
-        raise ValueError(f"Missing required columns in dataframe: {missing_columns}")
+        raise ValueError(
+            f"Missing required columns in dataframe: {missing_columns}. "
+            f"Present columns: {present_columns}"
+        )
 
     data = data.select(required_columns)
 
@@ -340,7 +413,7 @@ def get_graphs(
     data = data.with_columns(pl.col("precursor_mass").round(4))
     num_spectra = data.height
     if num_spectra == 0:
-        return []
+        return
     end_data_prep = time()
 
     # ------------------------------------------------------------------
@@ -377,7 +450,7 @@ def get_graphs(
     end_edge_gen = time()
 
     # ------------------------------------------------------------------
-    # Phase C: Graph construction (parallel for large batches)
+    # Phase C: Graph construction (parallel for large batches) — streamed
     # ------------------------------------------------------------------
     start_graph_gen = time()
 
@@ -404,205 +477,182 @@ def get_graphs(
                 f"(graph_type='{graph_type}', formula_length={formula_length}). "
                 f"This indicates corrupted edge data for this spectrum."
             )
-    edges_per_spectrum = np.array([edges.shape[0] // per_edge_len for edges in edges_list], dtype=np.int64)
+    edges_per_spectrum = np.array(
+        [edges.shape[0] // per_edge_len for edges in edges_list], dtype=np.int64
+    )
     edge_offsets = np.concatenate([[0], np.cumsum(edges_per_spectrum)])
-    
+
     # Concatenate all edges into single array
-    all_edges_concatenated = np.concatenate(edges_list) if edges_list else np.empty(0, dtype=np.int64)
-    
+    all_edges_concatenated = (
+        np.concatenate(edges_list)
+        if edges_list
+        else np.empty(0, dtype=np.int64)
+    )
+
     # Reshape to (total_edges, per_edge_len) if there are edges
     if all_edges_concatenated.size > 0:
         all_edges_concatenated = all_edges_concatenated.reshape(-1, per_edge_len)
     else:
         all_edges_concatenated = all_edges_concatenated.reshape(0, per_edge_len)
-    
+
     # Concatenate formulas into single array
-    all_formulas_concatenated = np.vstack(formula_arrays) if formula_arrays else np.empty((0, formula_length), dtype=np.int64)
-    
-    # Concatenate intensities and DBE
-    all_intensities_concatenated = np.concatenate([np.array(lst, dtype=np.float32) for lst in intensity_lists]) if intensity_lists else np.empty(0, dtype=np.float32)
-    all_dbe_concatenated = np.concatenate([np.array(lst, dtype=np.float32) for lst in dbe_lists]) if dbe_lists else np.empty(0, dtype=np.float32)
-    
-    # Compute node offsets
-    node_offsets = np.concatenate([[0], np.cumsum(num_peaks)])
-    
-    # Encode ion modes as uint8 for efficient storage
-    ion_modes_encoded = np.array([0 if m == "P" else 1 if m == "N" else 2 for m in ion_modes], dtype=np.uint8)
-    if np.any(ion_modes_encoded == 2):
-        invalid_modes = [ion_modes[i] for i in np.where(ion_modes_encoded == 2)[0]]
-        raise ValueError(f"Invalid ion mode values found: {set(invalid_modes)}. Expected 'P' or 'N'.")
-
-    # Parallelism threshold: only worth spawning processes for large batches
-    PARALLEL_THRESHOLD = 1_000
-    VECTORIZED_CHUNK_SIZE = 20_000
-
-    if num_spectra <= PARALLEL_THRESHOLD:
-        # Single-process: use vectorized function
-        chunk_result = _build_graph_arrays_chunk_vectorized(
-            all_formulas=all_formulas_concatenated,
-            all_intensities=all_intensities_concatenated,
-            all_dbe=all_dbe_concatenated,
-            all_edges=all_edges_concatenated,
-            node_offsets=node_offsets,
-            edge_offsets=edge_offsets,
-            energies=energies,
-            masses=masses,
-            spectrum_ids=spectrum_ids,
-            ion_modes=ion_modes_encoded,
-            mol_labels=mol_labels,
-            formula_length=formula_length,
-            node_dim=node_dim,
-            per_edge_len=per_edge_len,
-            target_dtype=target_dtype,
-            inference=inference,
-        )
-        chunk_results = [chunk_result]
-    else:
-        # Multi-process: chunk the data using vectorized arrays
-        max_workers = min(os.cpu_count() or 16, 16)
-        num_chunks = math.ceil(num_spectra / VECTORIZED_CHUNK_SIZE)
-        
-        chunk_args = []
-        for chunk_idx in range(num_chunks):
-            start = chunk_idx * VECTORIZED_CHUNK_SIZE
-            end = min(start + VECTORIZED_CHUNK_SIZE, num_spectra)
-            
-            # Slice offsets to get boundaries for this chunk
-            chunk_node_offsets = node_offsets[start:end+1] - node_offsets[start]
-            chunk_edge_offsets = edge_offsets[start:end+1] - edge_offsets[start]
-            
-            # Slice concatenated arrays
-            n_start, n_end = node_offsets[start], node_offsets[end]
-            e_start, e_end = edge_offsets[start], edge_offsets[end]
-            
-            chunk_args.append(
-                (
-                    all_formulas_concatenated[n_start:n_end],
-                    all_intensities_concatenated[n_start:n_end],
-                    all_dbe_concatenated[n_start:n_end],
-                    all_edges_concatenated[e_start:e_end],
-                    chunk_node_offsets,
-                    chunk_edge_offsets,
-                    energies[start:end],
-                    masses[start:end],
-                    spectrum_ids[start:end],
-                    ion_modes_encoded[start:end],
-                    mol_labels[start:end] if mol_labels is not None else None,
-                    formula_length,
-                    node_dim,
-                    per_edge_len,
-                    target_dtype,
-                    inference,
-                )
-            )
-
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            chunk_results = list(
-                executor.map(_build_graph_arrays_chunk_vectorized_wrapper, chunk_args)
-            )
-    end_parallel_graph_part = time()
-    # ------------------------------------------------------------------
-    # Phase D: Build PyG Data objects in parent process using offsets
-    # ------------------------------------------------------------------
-    
-    # Combine all chunks into single concatenated arrays with global offsets
-    all_nodes = np.concatenate([r['nodes'] for r in chunk_results])
-    adjusted_edge_indices = []
-    edge_node_offset_base = 0
-    for r in chunk_results:
-        adjusted_edge_indices.append(r['edge_index'] + edge_node_offset_base)
-        edge_node_offset_base = edge_node_offset_base + r['node_offsets'][-1]
-    all_edge_index = np.concatenate(adjusted_edge_indices, axis=1)
-    all_edge_attr = np.concatenate([r['edge_attr'] for r in chunk_results]) if chunk_results[0]['edge_attr'] is not None else None
-    
-    # Build per-spectrum global offsets from chunk offsets
-    # Each chunk result contains node_offsets and edge_offsets that are local to that chunk
-    # We need to concatenate them and add the cumulative offset
-    global_node_offsets_list = []
-    global_edge_offsets_list = []
-    node_offset_base = 0
-    edge_offset_base = 0
-    
-    for r in chunk_results:
-        chunk_node_offsets = r['node_offsets'][:-1] + node_offset_base  # Exclude last element, add base
-        chunk_edge_offsets = r['edge_offsets'][:-1] + edge_offset_base
-        global_node_offsets_list.append(chunk_node_offsets)
-        global_edge_offsets_list.append(chunk_edge_offsets)
-        # Update base for next chunk
-        node_offset_base = node_offset_base + r['node_offsets'][-1]
-        edge_offset_base = edge_offset_base + r['edge_offsets'][-1]
-    
-    # Concatenate all offsets and add final offset
-    global_node_offsets = np.concatenate(global_node_offsets_list + [np.array([node_offset_base])])
-    global_edge_offsets = np.concatenate(global_edge_offsets_list + [np.array([edge_offset_base])])
-    
-    # Concatenate per-spectrum metadata
-    all_energies = np.concatenate([r['energies'] for r in chunk_results])
-    all_masses = np.concatenate([r['masses'] for r in chunk_results])
-    all_spectrum_ids = np.concatenate([r['spectrum_ids'] for r in chunk_results])
-    all_mol_labels = None
-    all_mol_annotations = None
-    if not inference:
-        all_mol_labels = np.concatenate([r['mol_labels'] for r in chunk_results])
-    
-    if all_spectrum_ids is None:
-        raise RuntimeError("Spectrum IDs missing while building graphs.")
-    if not inference and all_mol_labels is None:
-        raise RuntimeError(
-            f"Missing training labels while building graphs. "
-            f"mol_labels={type(all_mol_labels)}"
-        )
-    if not inference:
-        all_mol_labels = cast(np.ndarray, all_mol_labels)
-
-    graphs: List[dict] = []
-    for i in range(num_spectra):
-        # Get slice boundaries using per-spectrum global offsets
-        n_start, n_end = int(global_node_offsets[i]), int(global_node_offsets[i + 1])
-        e_start, e_end = int(global_edge_offsets[i]), int(global_edge_offsets[i + 1])
-
-        # Slice arrays for this spectrum
-        x = all_nodes[n_start:n_end]
-        edge_index_local = (all_edge_index[:, e_start:e_end] - n_start).copy()
-        num_nodes = x.shape[0]
-
-        if edge_index_local.size > 0 and edge_index_local.max() >= num_nodes:
-            raise ValueError(
-                f"Graph {i} (spectrum_id={all_spectrum_ids[i]}): edge_index max={edge_index_local.max()} "
-                f"but num_nodes={num_nodes}. This indicates an offset mismatch in graph construction."
-            )
-
-        if all_edge_attr is not None:
-            edge_attr = all_edge_attr[e_start:e_end]
-        else:
-            edge_attr = None
-
-        # Build numpy dict in the same format as LMDBGraphDataset expects.
-        # This avoids creating PyG Data objects just to tear them down for serialization.
-        g = {
-            "x": x,
-            "ei": edge_index_local,
-            "ea": edge_attr,
-            "e": float(all_energies[i]),
-            "sid": int(all_spectrum_ids[i]),
-            "m": float(all_masses[i]),
-        }
-        g["ml"] = int(all_mol_labels[i]) if not inference else None
-
-        graphs.append(g)
-
-    end_graph_gen = time()
-
-    print(
-        f"[get_graphs] {num_spectra} spectra | "
-        f"prep={end_data_prep - start_data_prep:.2f}s "
-        f"extract={end_extraction - start_extraction:.2f}s "
-        f"edges={end_edge_gen - start_edge_gen:.2f}s "
-        f"graphs={end_graph_gen - start_graph_gen:.2f}s "
-        f"parallel_graph={end_parallel_graph_part - start_graph_gen:.2f}s "
-        f"sequential_graph={end_graph_gen - end_parallel_graph_part:.2f}s "
-        f"total={end_graph_gen - start_data_prep:.2f}s"
-        f"{' (parallel)' if num_spectra > PARALLEL_THRESHOLD else ' (sequential)'}"
+    all_formulas_concatenated = (
+        np.vstack(formula_arrays)
+        if formula_arrays
+        else np.empty((0, formula_length), dtype=np.int64)
     )
 
-    return graphs
+    # Concatenate intensities and DBE
+    all_intensities_concatenated = (
+        np.concatenate([np.array(lst, dtype=np.float32) for lst in intensity_lists])
+        if intensity_lists
+        else np.empty(0, dtype=np.float32)
+    )
+    all_dbe_concatenated = (
+        np.concatenate([np.array(lst, dtype=np.float32) for lst in dbe_lists])
+        if dbe_lists
+        else np.empty(0, dtype=np.float32)
+    )
+
+    # Compute node offsets
+    node_offsets = np.concatenate([[0], np.cumsum(num_peaks)])
+
+    # Encode ion modes as uint8 for efficient storage
+    ion_modes_encoded = np.array(
+        [0 if m == "P" else 1 if m == "N" else 2 for m in ion_modes], dtype=np.uint8
+    )
+    if np.any(ion_modes_encoded == 2):
+        invalid_modes = [ion_modes[i] for i in np.where(ion_modes_encoded == 2)[0]]
+        raise ValueError(
+            f"Invalid ion mode values found: {set(invalid_modes)}. "
+            f"Expected 'P' or 'N'. Offending spectrum_ids: "
+            f"{[int(spectrum_ids[i]) for i in np.where(ion_modes_encoded == 2)[0][:10]]}"
+        )
+
+    try:
+        if num_spectra <= PARALLEL_THRESHOLD:
+            # Single-process: use vectorized function. The single chunk
+            # result is fully materialized locally (no IPC), so we can
+            # yield from it directly.
+            chunk_result = _build_graph_arrays_chunk_vectorized(
+                all_formulas=all_formulas_concatenated,
+                all_intensities=all_intensities_concatenated,
+                all_dbe=all_dbe_concatenated,
+                all_edges=all_edges_concatenated,
+                node_offsets=node_offsets,
+                edge_offsets=edge_offsets,
+                energies=energies,
+                masses=masses,
+                spectrum_ids=spectrum_ids,
+                ion_modes=ion_modes_encoded,
+                mol_labels=mol_labels,
+                formula_length=formula_length,
+                node_dim=node_dim,
+                per_edge_len=per_edge_len,
+                target_dtype=target_dtype,
+                inference=inference,
+            )
+            yield from _iter_graph_dicts_from_chunk(chunk_result)
+        else:
+            # Multi-process: chunk the data using vectorized arrays.
+            # Iterate over executor.map() and yield from each chunk as soon
+            # as it arrives. This avoids holding all chunk arrays in memory
+            # at once — only one chunk is resident at any time.
+            max_workers = min(os.cpu_count() or 16, 16)
+            num_chunks = math.ceil(num_spectra / VECTORIZED_CHUNK_SIZE)
+
+            chunk_args = []
+            for chunk_idx in range(num_chunks):
+                start = chunk_idx * VECTORIZED_CHUNK_SIZE
+                end = min(start + VECTORIZED_CHUNK_SIZE, num_spectra)
+
+                # Slice offsets to get boundaries for this chunk
+                chunk_node_offsets = node_offsets[start : end + 1] - node_offsets[start]
+                chunk_edge_offsets = edge_offsets[start : end + 1] - edge_offsets[start]
+
+                # Slice concatenated arrays
+                n_start, n_end = node_offsets[start], node_offsets[end]
+                e_start, e_end = edge_offsets[start], edge_offsets[end]
+
+                chunk_args.append(
+                    (
+                        all_formulas_concatenated[n_start:n_end],
+                        all_intensities_concatenated[n_start:n_end],
+                        all_dbe_concatenated[n_start:n_end],
+                        all_edges_concatenated[e_start:e_end],
+                        chunk_node_offsets,
+                        chunk_edge_offsets,
+                        energies[start:end],
+                        masses[start:end],
+                        spectrum_ids[start:end],
+                        ion_modes_encoded[start:end],
+                        mol_labels[start:end] if mol_labels is not None else None,
+                        formula_length,
+                        node_dim,
+                        per_edge_len,
+                        target_dtype,
+                        inference,
+                    )
+                )
+
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                for chunk_result in executor.map(
+                    _build_graph_arrays_chunk_vectorized_wrapper, chunk_args
+                ):
+                    yield from _iter_graph_dicts_from_chunk(chunk_result)
+    finally:
+        end_graph_gen = time()
+        graph_gen_time = end_graph_gen - start_graph_gen
+        # All graph construction/slicing is now done while streaming; assign the
+        # whole elapsed time to the path actually taken for reporting parity
+        # with the old separate parallel/sequential phase labels.
+        if num_spectra > PARALLEL_THRESHOLD:
+            parallel_time = graph_gen_time
+            sequential_time = 0.0
+            mode = "parallel"
+        else:
+            parallel_time = 0.0
+            sequential_time = graph_gen_time
+            mode = "sequential"
+        print(
+            f"[get_graphs] {num_spectra} spectra | "
+            f"prep={end_data_prep - start_data_prep:.2f}s "
+            f"extract={end_extraction - start_extraction:.2f}s "
+            f"edges={end_edge_gen - start_edge_gen:.2f}s "
+            f"graphs={graph_gen_time:.2f}s "
+            f"parallel_graph={parallel_time:.2f}s "
+            f"sequential_graph={sequential_time:.2f}s "
+            f"total={end_graph_gen - start_data_prep:.2f}s"
+            f" ({mode})"
+        )
+
+
+def get_graphs(
+    data: pl.DataFrame | pl.LazyFrame,
+    data_config: DataConfigType,
+    inference: bool = False,
+) -> List[dict]:
+    """
+    Materialize the streaming graph iterator into a `List[dict]`.
+
+    Thin wrapper around `iter_graphs` for callers that need the full list
+    materialized in memory (e.g. tests, inference, ad-hoc analyses). The
+    streaming variant (`iter_graphs`) is the preferred entry point for
+    production paths that write to LMDB in batches — it bounds peak memory
+    to a single chunk.
+
+    Returns a list of plain dicts with numpy arrays (not PyG Data objects).
+    This avoids the overhead of creating torch tensors just to serialize them
+    back to numpy for LMDB storage. Callers that need PyG Data objects
+    (e.g. inference) should convert via graph_dataloader._numpy_dict_to_data().
+
+    For large batches, graph array construction is parallelized across
+    multiple processes using chunk-based ProcessPoolExecutor dispatch.
+    Edge generation is always parallelized via ThreadPoolExecutor (in edge_generation.py).
+
+    Args:
+        data: Input dataframe with spectrum data
+        data_config: Data configuration (from config.py)
+        inference: Whether the data contains molecular information
+    """
+    return list(iter_graphs(data, data_config, inference=inference))

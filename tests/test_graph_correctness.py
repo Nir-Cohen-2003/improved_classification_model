@@ -10,11 +10,14 @@ Test 2 (test_parallel_matches_sequential):
     path, then verifies that every graph matches the single-process result exactly.
 
 Both tests share the same spectra definitions via the `make_test_dataframe` helper.
+
+Note: ``get_graphs`` returns plain dicts (not PyG ``Data`` objects). Dict keys
+are: "x" (node features), "ei" (edge_index), "ea" (edge_attr or None),
+"e" (energy), "sid" (spectrum_id), "m" (mass), "ml" (mol_label or None).
 """
 
 import numpy as np
 import polars as pl
-import torch
 
 from src.configs import FinetuneDataConfig
 from src.data.graph_building.graph_builder import get_graphs
@@ -133,25 +136,24 @@ def make_test_dataframe(spectra: list[dict], n_repeats: int = 1) -> pl.DataFrame
     return pl.DataFrame(rows)
 
 
-def graphs_to_summary(graphs: list) -> list[dict]:
-    """Convert a list of PyG Data objects into a serialisable summary for comparison."""
-    summaries = []
-    for g in graphs:
-        summaries.append(
-            {
-                "spectrum_id": g.spectrum_id.item(),
-                "num_nodes": g.x.shape[0],
-                "num_edges": g.edge_index.shape[1],
-                "x": g.x.numpy().tolist(),
-                "edge_index": g.edge_index.numpy().tolist(),
-                "edge_attr": g.edge_attr.numpy().tolist()
-                if g.edge_attr.numel() > 0
-                else [],
-                "energy": g.energy.item(),
-                "mass": g.mass.item(),
-            }
-        )
-    return summaries
+def _graph_to_summary(g: dict) -> dict:
+    """Convert a single graph dict (from get_graphs) into a serialisable summary."""
+    edge_attr = g["ea"]
+    return {
+        "spectrum_id": int(g["sid"]),
+        "num_nodes": int(g["x"].shape[0]),
+        "num_edges": int(g["ei"].shape[1]),
+        "x": g["x"].tolist(),
+        "edge_index": g["ei"].tolist(),
+        "edge_attr": edge_attr.tolist() if edge_attr is not None else [],
+        "energy": float(g["e"]),
+        "mass": float(g["m"]),
+    }
+
+
+def graphs_to_summary(graphs: list[dict]) -> list[dict]:
+    """Convert a list of graph dicts into serialisable summaries for comparison."""
+    return [_graph_to_summary(g) for g in graphs]
 
 
 def print_graph_summary(summary: dict, label: str = "") -> None:
@@ -195,8 +197,9 @@ def test_small_batch_graphs_by_hand():
     print("TEST 1: Small batch (single-process) — 3 hand-defined spectra")
     print("=" * 70)
 
-    # get_graphs sorts by precursor_mass, so expected order is:
-    # mass=100 (spectrum A), mass=150 (spectrum C), mass=200 (spectrum B)
+    # get_graphs preserves the input row order (spectrum_id ascending),
+    # so graphs are in the same order as SPECTRA: A (sid=1), B (sid=2),
+    # C (sid=3).
     summaries = graphs_to_summary(graphs)
     for s in summaries:
         print_graph_summary(s, label="small")
@@ -204,56 +207,63 @@ def test_small_batch_graphs_by_hand():
     # --- Structural assertions ---
     assert len(graphs) == 3, f"Expected 3 graphs, got {len(graphs)}"
 
-    # After sorting by precursor_mass: A(100), C(150), B(200)
-    g_a, g_c, g_b = graphs[0], graphs[1], graphs[2]
+    # Input order: A (sid=1), B (sid=2), C (sid=3)
+    g_a, g_b, g_c = graphs[0], graphs[1], graphs[2]
 
     # Spectrum A: 3 fragments, 6 edges (3 pairs, each bidirectional)
-    assert g_a.x.shape[0] == 3, f"Spectrum A: expected 3 nodes, got {g_a.x.shape[0]}"
-    assert g_a.edge_index.shape[1] == 6, (
-        f"Spectrum A: expected 6 edges, got {g_a.edge_index.shape[1]}"
+    assert g_a["x"].shape[0] == 3, (
+        f"Spectrum A: expected 3 nodes, got {g_a['x'].shape[0]}"
+    )
+    assert g_a["ei"].shape[1] == 6, (
+        f"Spectrum A: expected 6 edges, got {g_a['ei'].shape[1]}"
     )
 
     # Spectrum B: 2 fragments, 2 edges (1 pair, bidirectional)
-    assert g_b.x.shape[0] == 2, f"Spectrum B: expected 2 nodes, got {g_b.x.shape[0]}"
-    assert g_b.edge_index.shape[1] == 2, (
-        f"Spectrum B: expected 2 edges, got {g_b.edge_index.shape[1]}"
+    assert g_b["x"].shape[0] == 2, (
+        f"Spectrum B: expected 2 nodes, got {g_b['x'].shape[0]}"
+    )
+    assert g_b["ei"].shape[1] == 2, (
+        f"Spectrum B: expected 2 edges, got {g_b['ei'].shape[1]}"
     )
 
     # Spectrum C: 3 fragments, 2 edges (only frag0-frag2 pair)
-    assert g_c.x.shape[0] == 3, f"Spectrum C: expected 3 nodes, got {g_c.x.shape[0]}"
-    assert g_c.edge_index.shape[1] == 2, (
-        f"Spectrum C: expected 2 edges, got {g_c.edge_index.shape[1]}"
+    assert g_c["x"].shape[0] == 3, (
+        f"Spectrum C: expected 3 nodes, got {g_c['x'].shape[0]}"
+    )
+    assert g_c["ei"].shape[1] == 2, (
+        f"Spectrum C: expected 2 edges, got {g_c['ei'].shape[1]}"
     )
 
     # --- Edge attribute sign correctness (the bug we fixed) ---
     # For each pair of edges (i->j) and (j->i), the edge attrs should be negations.
     for g, name in [(g_a, "A"), (g_b, "B"), (g_c, "C")]:
-        ei = g.edge_index  # (2, num_edges)
-        ea = g.edge_attr  # (num_edges, formula_length)
-        if ea.numel() == 0:
+        ei = g["ei"]  # (2, num_edges)
+        ea = g["ea"]  # (num_edges, formula_length) or None
+        if ea is None or ea.size == 0:
             continue
         for k in range(ei.shape[1]):
-            src, dst = ei[0, k].item(), ei[1, k].item()
+            src, dst = int(ei[0, k]), int(ei[1, k])
             # Find the reverse edge
             for m in range(ei.shape[1]):
-                if ei[0, m].item() == dst and ei[1, m].item() == src:
+                if int(ei[0, m]) == dst and int(ei[1, m]) == src:
                     forward_attr = ea[k]
                     reverse_attr = ea[m]
-                    assert torch.allclose(forward_attr, -reverse_attr), (
-                        f"Spectrum {name}: edge ({src}->{dst}) attr {forward_attr.tolist()} "
-                        f"is not the negation of reverse edge ({dst}->{src}) attr {reverse_attr.tolist()}. "
+                    assert np.allclose(forward_attr, -reverse_attr), (
+                        f"Spectrum {name}: edge ({src}->{dst}) attr "
+                        f"{forward_attr.tolist()} is not the negation of reverse "
+                        f"edge ({dst}->{src}) attr {reverse_attr.tolist()}. "
                         f"The undirected tree diff sign fix may not be applied."
                     )
                     break
 
     # --- All edge indices must be valid ---
     for g, name in [(g_a, "A"), (g_b, "B"), (g_c, "C")]:
-        if g.edge_index.numel() > 0:
-            assert g.edge_index.min().item() >= 0, (
-                f"Spectrum {name}: negative edge index"
-            )
-            assert g.edge_index.max().item() < g.x.shape[0], (
-                f"Spectrum {name}: edge index {g.edge_index.max().item()} >= num_nodes {g.x.shape[0]}"
+        ei = g["ei"]
+        if ei.size > 0:
+            assert int(ei.min()) >= 0, f"Spectrum {name}: negative edge index"
+            assert int(ei.max()) < g["x"].shape[0], (
+                f"Spectrum {name}: edge index {int(ei.max())} >= num_nodes "
+                f"{g['x'].shape[0]}"
             )
 
     print("\n--- All assertions passed for small batch test ---")
@@ -277,10 +287,13 @@ def test_parallel_matches_sequential():
         annotations_to_generate=["class"],
     )
     ref_graphs = get_graphs(df_small, data_config, inference=False)
+    # Build a mass-indexed reference (get_graphs preserves input row order;
+    # SPECTRA order is A=100, B=200, C=150). Matching by mass keeps the test
+    # robust to the input-order guarantee (the parallel run yields in the
+    # same order, so this is also positional, but mass-based lookup is
+    # explicit and avoids silent order coupling).
+    ref_by_mass = {_graph_to_summary(g)["mass"]: _graph_to_summary(g) for g in ref_graphs}
     ref_summaries = graphs_to_summary(ref_graphs)
-    # Index reference by (mass, energy, ion_mode pattern) for matching
-    # Since we sort by mass, the reference order is deterministic
-    # ref[0] = mass 100, ref[1] = mass 150, ref[2] = mass 200
 
     # --- Parallel path: 400 repeats * 3 spectra = 1200 > 1000 threshold ---
     N_REPEATS = 17_000
@@ -297,24 +310,20 @@ def test_parallel_matches_sequential():
         f"Expected {N_REPEATS * 3} graphs, got {len(par_graphs)}"
     )
 
-    # After sorting by mass, the pattern repeats: 400x(mass=100), 400x(mass=150), 400x(mass=200)
-    # Each group of 400 should match the corresponding reference graph.
+    # The pattern repeats in input order (A, B, C), not mass-sorted order.
+    # Each group of N_REPEATS should match the corresponding reference graph
+    # identified by mass.
     mismatches = 0
     for i, g in enumerate(par_graphs):
-        mass = g.mass.item()
-        # Find reference graph with matching mass
-        if abs(mass - 100.0) < 0.01:
-            ref = ref_summaries[0]
-        elif abs(mass - 150.0) < 0.01:
-            ref = ref_summaries[1]
-        elif abs(mass - 200.0) < 0.01:
-            ref = ref_summaries[2]
-        else:
+        mass = float(g["m"])
+
+        if mass not in ref_by_mass:
             print(f"  MISMATCH: graph {i} has unexpected mass {mass}")
             mismatches += 1
             continue
+        ref = ref_by_mass[mass]
 
-        par_summary = graphs_to_summary([g])[0]
+        par_summary = _graph_to_summary(g)
 
         # Compare node features
         if not np.allclose(par_summary["x"], ref["x"]):
@@ -399,15 +408,15 @@ def test_single_graph_repeated():
         g = get_graphs(df_single, data_config, inference=False)[0]
         graphs.append(g)
         print(
-            f"\n[run {i+1}] Spectrum ID: {g.spectrum_id.item()}, "
-            f"nodes={g.x.shape[0]}, edges={g.edge_index.shape[1]}"
+            f"\n[run {i+1}] Spectrum ID: {g['sid']}, "
+            f"nodes={g['x'].shape[0]}, edges={g['ei'].shape[1]}"
         )
 
     mismatches = 0
     for i in range(3):
         for j in range(i + 1, 3):
-            s1 = graphs_to_summary([graphs[i]])[0]
-            s2 = graphs_to_summary([graphs[j]])[0]
+            s1 = _graph_to_summary(graphs[i])
+            s2 = _graph_to_summary(graphs[j])
 
             if s1["x"] != s2["x"]:
                 print(f"  MISMATCH run {i+1} vs run {j+1}: node features differ")
@@ -469,7 +478,7 @@ def test_random_parallel_sampling():
             ]
         )
         g = get_graphs(df_ref, data_config, inference=False)[0]
-        ref_graphs[spec["precursor_mass"]] = graphs_to_summary([g])[0]
+        ref_graphs[spec["precursor_mass"]] = _graph_to_summary(g)
 
     par_graphs = get_graphs(df_large, data_config, inference=False)
 
@@ -483,14 +492,14 @@ def test_random_parallel_sampling():
     mismatches = 0
     for idx in sorted(sample_indices):
         g = par_graphs[idx]
-        mass = g.mass.item()
+        mass = float(g["m"])
 
         if mass not in ref_graphs:
             print(f"  ERROR: mass {mass} not found in reference")
             mismatches += 1
             continue
 
-        par_summary = graphs_to_summary([g])[0]
+        par_summary = _graph_to_summary(g)
         ref_summary = ref_graphs[mass]
 
         match = True

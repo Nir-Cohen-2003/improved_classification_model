@@ -8,15 +8,25 @@ from time import perf_counter
 import numpy as np
 import polars as pl
 
-from .graph_building.graph_builder import get_graphs
+from .graph_building.graph_builder import iter_graphs
 from .graph_dataloader import LMDBGraphDataset
+from .logging_utils import log_call, log_function
 from .mol_annotation import annotation_column_name
 
 logger = logging.getLogger(__name__)
 
 
+@log_function
 def build_full_graphs(df: pl.DataFrame, data_config, full_graphs_path: Path):
-    """Build all graphs from full_dataset and save to full_graphs.lmdb."""
+    """Build all graphs from full_dataset and save to full_graphs.lmdb.
+
+    Graphs are streamed: each batch is yielded by ``iter_graphs`` and written
+    to LMDB incrementally, so peak memory is bounded by a single batch
+    (default 20 000 spectra — aligned with the vectorized chunk size used
+    inside ``iter_graphs``). Each batch also triggers an internal
+    ``gc.collect()`` after the LMDB write completes to release any residual
+    numpy buffers from the generator before moving on.
+    """
     num_rows = len(df)
     if num_rows == 0:
         print(
@@ -24,7 +34,9 @@ def build_full_graphs(df: pl.DataFrame, data_config, full_graphs_path: Path):
         )
         return
 
-    batch_size = min(100_000, num_rows)
+    # 20k aligns with the vectorized chunk size in iter_graphs and bounds
+    # peak memory to roughly one chunk worth of node + edge arrays.
+    batch_size = min(20_000, num_rows)
     print(
         f"[lmdb_graph_ops] build_full_graphs: Building {num_rows} graphs "
         f"seq_batch_size={batch_size}"
@@ -38,27 +50,33 @@ def build_full_graphs(df: pl.DataFrame, data_config, full_graphs_path: Path):
         end = min(start_idx + batch_size, num_rows)
         batch = df[start_idx:end]
 
-        # Generate graphs for this batch
-        graphs = get_graphs(batch, data_config)
+        # Stream graphs: iter_graphs yields dicts as soon as each chunk
+        # finishes building. from_graph_iterator batches the dicts, pickles
+        # them, and commits to LMDB in incremental write transactions.
+        graph_iter = iter_graphs(batch, data_config, inference=False)
 
-        # Filter out None graphs
-        valid_graphs = [g for g in graphs if g is not None]
-        total += len(valid_graphs)
-
-        # Write this batch to LMDB
-        if valid_graphs:
-            LMDBGraphDataset.from_graphs(
-                valid_graphs, path_str, append=not first_write
+        with log_call(
+            "LMDBGraphDataset.from_graph_iterator",
+            batch_start=start_idx,
+            batch_end=end,
+        ):
+            written =             LMDBGraphDataset.from_graph_iterator(
+                graph_iter,
+                path_str,
+                append=not first_write,
+                write_batch_size=1_000,
             )
+        total += written
+        if written > 0:
+            first_write = False
             print(
                 f"[lmdb_graph_ops] build_full_graphs: "
-                f"wrote {len(valid_graphs)} graphs (batch_start={start_idx})"
+                f"wrote {written} graphs (batch_start={start_idx})"
             )
-            first_write = False
 
-        # Free memory
-        del graphs
-        del valid_graphs
+        # Release generator state and any residual numpy buffers before
+        # the next batch.
+        del graph_iter
         del batch
         gc.collect()
 
@@ -69,7 +87,8 @@ def build_full_graphs(df: pl.DataFrame, data_config, full_graphs_path: Path):
 
     # Validate the LMDB was written correctly
     try:
-        temp_dataset = LMDBGraphDataset(path_str, readonly=True)
+        with log_call("LMDBGraphDataset.open(full_graphs)", path=path_str):
+            temp_dataset = LMDBGraphDataset(path_str, readonly=True)
         lmdb_count = len(temp_dataset)
         if lmdb_count != total:
             raise ValueError(
@@ -83,6 +102,7 @@ def build_full_graphs(df: pl.DataFrame, data_config, full_graphs_path: Path):
         raise ValueError(f"full_graphs.lmdb validation failed: {e}")
 
 
+@log_function
 def compute_split_metadata(
     split_df: pl.DataFrame, train_annotation: str, total: int
 ) -> dict:
@@ -152,6 +172,7 @@ def compute_split_metadata(
     return meta
 
 
+@log_function
 def split_graphs_to_lmdb(
     split_name: str,
     split_df: pl.DataFrame,
@@ -180,9 +201,10 @@ def split_graphs_to_lmdb(
     )
 
     # Open full_graphs.lmdb
-    full_graphs_dataset = LMDBGraphDataset(
-        str(full_graphs_path), readonly=True
-    )
+    with log_call("LMDBGraphDataset.open(full_graphs)", path=str(full_graphs_path)):
+        full_graphs_dataset = LMDBGraphDataset(
+            str(full_graphs_path), readonly=True
+        )
 
     if sid_to_idx is None:
         print(
@@ -204,7 +226,8 @@ def split_graphs_to_lmdb(
         # Verify the existing LMDB has the expected number of entries.
         # It may have been built from a different split_df (e.g. base split
         # before annotation dropping, or a different target annotation).
-        existing_dataset = LMDBGraphDataset(path_str, readonly=True)
+        with log_call("LMDBGraphDataset.open(existing_split)", path=path_str):
+            existing_dataset = LMDBGraphDataset(path_str, readonly=True)
         existing_count = len(existing_dataset)
         if existing_count == num_rows:
             print(
@@ -222,7 +245,13 @@ def split_graphs_to_lmdb(
 
     if not lmdb_exists:
         if lmdb_path.exists():
-            shutil.rmtree(path_str)
+            # LMDB is opened with subdir=False, so lmdb_path is a single file,
+            # not a directory. shutil.rmtree only works on directories.
+            with log_call("remove_existing_lmdb", path=path_str):
+                if lmdb_path.is_dir():
+                    shutil.rmtree(path_str)
+                else:
+                    lmdb_path.unlink()
         split_graphs = []
         total = 0
 
@@ -236,9 +265,12 @@ def split_graphs_to_lmdb(
 
                 # Write in batches to avoid memory issues
                 if len(split_graphs) >= 10000:
-                    LMDBGraphDataset.from_graphs(
-                        split_graphs, path_str, append=total > 0
-                    )
+                    with log_call(
+                        "LMDBGraphDataset.from_graphs", n_graphs=len(split_graphs)
+                    ):
+                        LMDBGraphDataset.from_graphs(
+                            split_graphs, path_str, append=total > 0
+                        )
                     total += len(split_graphs)
                     print(
                         f"[lmdb_graph_ops] split_graphs_to_lmdb: split='{split_name}' "
@@ -248,7 +280,12 @@ def split_graphs_to_lmdb(
 
         # Write remaining graphs
         if split_graphs:
-            LMDBGraphDataset.from_graphs(split_graphs, path_str, append=total > 0)
+            with log_call(
+                "LMDBGraphDataset.from_graphs", n_graphs=len(split_graphs)
+            ):
+                LMDBGraphDataset.from_graphs(
+                    split_graphs, path_str, append=total > 0
+                )
             total += len(split_graphs)
 
         print(
@@ -266,7 +303,12 @@ def split_graphs_to_lmdb(
         split_df = split_df.filter(pl.col("spectrum_id").is_in(valid_sids))
         if save_meta:
             split_path = lmdb_dir / f"{split_name}.parquet"
-            split_df.write_parquet(split_path)
+            with log_call(
+                "df.write_parquet",
+                path=str(split_path),
+                shape=(split_df.height, split_df.width),
+            ):
+                split_df.write_parquet(split_path)
 
     # Compute and save metadata
     if not save_meta:

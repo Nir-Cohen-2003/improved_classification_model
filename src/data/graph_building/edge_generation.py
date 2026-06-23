@@ -5,7 +5,10 @@ from typing import List
 from concurrent.futures import ThreadPoolExecutor
 import os
 
+from ..logging_utils import log_call, log_function
 
+
+@log_function
 def compute_edges_parallel(
     formula_arrays: List[np.ndarray],
     num_peaks: np.ndarray,
@@ -59,7 +62,8 @@ def compute_edges_parallel(
     max_workers = min(os.cpu_count() or 4, 16)
     
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        results = list(executor.map(lambda a: fn(*a), args_list))
+        with log_call("ThreadPoolExecutor.map(edges)", n_jobs=len(args_list)):
+            results = list(executor.map(lambda a: fn(*a), args_list))
     
     return results
 

@@ -3,6 +3,8 @@ import numpy as np
 import random
 from typing import Optional, Iterable, Set, Literal, List, Dict
 
+from .logging_utils import log_call, log_function
+
 
 def split_by_given_column(
     frame: pl.DataFrame, 
@@ -64,6 +66,7 @@ def split_by_given_column(
     return train_data, validate_data, test_data
 
 
+@log_function
 def split_by_mces(
     frame: pl.DataFrame,
     column: str = "base_inchikey",
@@ -135,7 +138,10 @@ def split_by_mces(
     from parallel_rdkit import msready_smiles_parallel
 
     smiles_raw = frame["smiles"].to_list()
-    msready = msready_smiles_parallel(smiles_raw)
+    with log_call(
+        "parallel_rdkit.msready_smiles_parallel", n_smiles=len(smiles_raw)
+    ):
+        msready = msready_smiles_parallel(smiles_raw)
 
     valid_mask = [s not in ("", "<INORGANIC>") and s is not None for s in msready]
     n_invalid = len(msready) - sum(valid_mask)
@@ -160,17 +166,21 @@ def split_by_mces(
     smiles_list = unique_df["smiles"].to_list()
     key_list = unique_df[column].to_list()
 
-    train_smiles, val_smiles, test_smiles, threshold = (
-        split_dataset_lower_bound_only(
-            smiles_list,
-            validation_fraction=validate_fraction,
-            test_fraction=test_fraction,
-            initial_distinction_threshold=initial_distinction_threshold,
-            min_distinction_threshold=min_distinction_threshold,
-            threshold_step=-1,
-            min_ratio=min_ratio,
+    with log_call(
+        "mces_splitting.split_dataset_lower_bound_only",
+        n_molecules=len(smiles_list),
+    ):
+        train_smiles, val_smiles, test_smiles, threshold = (
+            split_dataset_lower_bound_only(
+                smiles_list,
+                validation_fraction=validate_fraction,
+                test_fraction=test_fraction,
+                initial_distinction_threshold=initial_distinction_threshold,
+                min_distinction_threshold=min_distinction_threshold,
+                threshold_step=-1,
+                min_ratio=min_ratio,
+            )
         )
-    )
 
     # Map SMILES back to group keys (handles the unlikely case where two keys
     # share an identical SMILES).
@@ -200,6 +210,7 @@ def split_by_mces(
     return train_df, val_df, test_df
 
 
+@log_function
 def split_by_given_column_balanced_positives(
     frame: pl.DataFrame,
     column: str = 'base_inchikey',
@@ -384,6 +395,7 @@ def split_by_given_column_with_excel_test_positives(
     return train_df, val_df, test_df
 
 
+@log_function
 def split_by_given_column_multilabel_stratified(
     frame: pl.DataFrame,
     column: str = 'base_inchikey',

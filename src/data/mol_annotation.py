@@ -14,6 +14,8 @@ from parallel_rdkit.mol import sanitize_smiles_parallel
 from parallel_rdkit.screen_smarts import screen_smarts
 from rdkit import Chem, RDLogger
 
+from .logging_utils import log_call, log_function
+
 RDLogger.DisableLog("rdApp.*")
 
 # Embedding dimensions from mol_embed_service
@@ -70,7 +72,7 @@ NESTED_PATTERNS = {
         "piparadol_like": "[OH,H]C(c1ccccc1)(c2ccccc2)[CH1]3[NH][CH2][CH2,CH2CH2][CH2]3",
     },
     "phencyclidine": {  # scary, recursive SMARTS.
-        "common": "c1ccccc1C2(CCCCC2)[N&!$(N@1ccccc1)&!$(N@2(CCCCC2))]([H])[H,[C&A;!$([C]=O)]]",
+        "common": "c1ccccc1C2(CCCCC2)[N&!$(N@1ccccc1)&!$(N@2(CCCCC2))][H,C;!H0;!$([C]=O)]",
         "thio": "c1(C2(CCCCC2)[N&!$(N@1cccS1)&!$(N@2(CCCCC2))][H,C;!H0;!$([C]=O)])cccS1",
     },
     "orphine": {
@@ -146,6 +148,7 @@ def annotation_column_name(annotation_type: str) -> str:
         raise ValueError(f"Unknown annotation_type: {annotation_type}")
 
 
+@log_function
 def _screen_smarts_aligned(
     smiles_list: List[str], smarts_list: List[str]
 ) -> np.ndarray:
@@ -160,11 +163,17 @@ def _screen_smarts_aligned(
 
     Returns an N x M float32 array (N = len(smiles_list), M = len(smarts_list)).
     """
+    n = len(smiles_list)
+    m = len(smarts_list)
+    if n == 0:
+        return np.zeros((n, m), dtype=np.float32)
+
     # Normalize None -> ""
     cleaned = [s if s is not None else "" for s in smiles_list]
 
     # Sanitize preserves length but returns "" for invalid SMILES
-    sanitized = sanitize_smiles_parallel(cleaned)
+    with log_call("parallel_rdkit.mol.sanitize_smiles_parallel", n_smiles=len(smiles_list)):
+        sanitized = sanitize_smiles_parallel(cleaned)
     valid_mask = np.array([s != "" for s in sanitized], dtype=bool)
 
     # Replace invalid entries with a dummy valid SMILES so screen_smarts doesn't drop rows
@@ -177,7 +186,10 @@ def _screen_smarts_aligned(
             for s in safe_smiles:
                 fh.write(s + "\n")
 
-        result = screen_smarts(smarts_list, tmp_path, mode="direct")
+        with log_call(
+            "parallel_rdkit.screen_smarts.screen_smarts", n_patterns=len(smarts_list)
+        ):
+            result = screen_smarts(smarts_list, tmp_path, mode="direct")
     finally:
         os.unlink(tmp_path)
 
@@ -187,6 +199,7 @@ def _screen_smarts_aligned(
     return result
 
 
+@log_function
 def is_class_polars(smiles_series: pl.Series, class_name: str) -> pl.Series:
     """
     Parallelized check for a specific chemical class (e.g. 'amphetamine', 'cathinone').
@@ -212,6 +225,7 @@ def is_class_polars(smiles_series: pl.Series, class_name: str) -> pl.Series:
     )
 
 
+@log_function
 def is_all_classes_polars(smiles_series: pl.Series) -> pl.Series:
     """
     Parallelized check for all chemical classes in FLAT_CLASSES.
@@ -242,6 +256,7 @@ def _get_embedding_cache_path(
     return cache_dir / f"embedding_{model_name}_{cache_key}.npy"
 
 
+@log_function
 def get_embedding_polars(
     smiles_series: pl.Series,
     model_name: str,
@@ -267,7 +282,8 @@ def get_embedding_polars(
     # Try cache
     cache_path = _get_embedding_cache_path(smiles_list, model_name, cache_dir)
     if cache_path is not None and cache_path.exists():
-        embeddings = np.load(cache_path)
+        with log_call("np.load(embedding_cache)", path=str(cache_path), dim=dim):
+            embeddings = np.load(cache_path)
         if embeddings.shape != (len(smiles_list), dim):
             raise ValueError(
                 f"Cached embedding shape mismatch for {cache_path}: "
@@ -293,14 +309,22 @@ def get_embedding_polars(
         temp_path = tmp.name
 
     try:
-        embed_smiles(
-            smiles_list=smiles_list,
-            model=model_name,
-            output_path=temp_path,
+        with log_call(
+            "mol_embed_service.embed_smiles",
+            model_name=model_name,
+            n_smiles=len(smiles_list),
             batch_size=batch_size,
             device=device,
-        )
-        embeddings = np.load(temp_path)
+        ):
+            embed_smiles(
+                smiles_list=smiles_list,
+                model=model_name,
+                output_path=temp_path,
+                batch_size=batch_size,
+                device=device,
+            )
+        with log_call("np.load(embedding_temp)", path=temp_path):
+            embeddings = np.load(temp_path)
     finally:
         Path(temp_path).unlink(missing_ok=True)
 
@@ -313,7 +337,12 @@ def get_embedding_polars(
 
     # Save cache
     if cache_path is not None:
-        np.save(cache_path, embeddings)
+        with log_call(
+            "np.save(embedding_cache)",
+            path=str(cache_path),
+            shape=getattr(embeddings, "shape", None),
+        ):
+            np.save(cache_path, embeddings)
 
     return pl.Series(
         values=embeddings.astype(np.float32),
@@ -321,6 +350,7 @@ def get_embedding_polars(
     )
 
 
+@log_function
 def get_fingerprint_polars(
     smiles_series: pl.Series, params: FingerprintParams
 ) -> pl.Series:
@@ -329,7 +359,12 @@ def get_fingerprint_polars(
     Returns a polars Series of int8 arrays (fingerprints).
     """
     smiles_list = [s if s is not None else "" for s in smiles_series.to_list()]
-    fps, _valid = get_fp_list(smiles_list, params)
+    with log_call(
+        "parallel_rdkit.fingerprint.get_fp_list",
+        n_smiles=len(smiles_list),
+        fp_size=params.fpSize,
+    ):
+        fps, _valid = get_fp_list(smiles_list, params)
     # fps is (N, fpSize) float32; invalid SMILES are already zero-padded by get_fp_list
     return pl.Series(
         values=fps.astype(np.int8),
