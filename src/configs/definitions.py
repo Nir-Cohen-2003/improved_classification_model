@@ -256,7 +256,7 @@ class EncoderPretrainDataConfig:
     # Data loading and splitting
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
-    splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
+    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -651,7 +651,7 @@ class FinetuneDataConfig:
     # Data loading
     sort_by_mass: bool = False
     ion_mode: Literal["P", "N"] = "P"
-    splitting_method: Literal["random", "mces", "multilabel_stratified"] = "random"
+    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1

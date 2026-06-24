@@ -552,5 +552,208 @@ def split_by_given_column_multilabel_stratified(
     else:
         val_df = None
         test_df = get_df_for_split(split_indices[1])
-        
+
+    return train_df, val_df, test_df
+
+
+@log_function
+def split_by_mces_stratified(
+    frame: pl.DataFrame,
+    column: str = "base_inchikey",
+    test_fraction: float = 0.1,
+    validate_fraction: float = 0.1,
+    positive_column: str = "universal_all_classes",
+    random_seed: int = 42,
+    initial_distinction_threshold: int = 10,
+    min_distinction_threshold: int = 2,
+    min_ratio: float = 0.7,
+) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
+    """
+    Hybrid splitter: MCES-based splitting for negative-only groups and
+    multi-label stratified splitting for positive groups.
+
+    For each unique value in *column* (the molecule key) we OR the binary
+    class vectors in *positive_column* across all of the group's rows (a
+    value above 0.5 is treated as 1). A group is classified as
+    **positive** if at least one bit is 1 and **negative** otherwise.
+
+    - **Negative groups**: passed to :func:`split_by_mces` so structurally
+      similar molecules are distributed across train/val/test by MCES
+      lower-bound distance.
+    - **Positive groups**: passed to
+      :func:`split_by_given_column_multilabel_stratified` so that every
+      class is proportionally represented in every split.
+
+    The two subsets are then concatenated. Empty subsets contribute empty
+    DataFrames (or ``None`` for validation when ``validate_fraction <= 0``).
+
+    Parameters
+    ----------
+    frame :
+        Input DataFrame. Must contain *column*, *positive_column*, and
+        ``smiles``.
+    column :
+        Grouping key (defaults to ``base_inchikey``).
+    test_fraction, validate_fraction :
+        Target fractions for test and validation.
+    positive_column :
+        Column of binary class vectors (e.g. ``universal_all_classes``).
+    random_seed :
+        Random seed for the positive-subset stratified split (the MCES
+        split uses its own internal seeding).
+    initial_distinction_threshold, min_distinction_threshold, min_ratio :
+        Forwarded to :func:`split_by_mces` for the negative subset.
+
+    Returns
+    -------
+    (train_df, val_df_or_None, test_df)
+
+    Notes
+    -----
+    Because the negative branch goes through
+    :func:`split_by_mces` -- which standardises SMILES via
+    ``parallel_rdkit.msready_smiles_parallel`` -- rows whose SMILES are
+    invalid, missing, or inorganic are dropped from the negative subset
+    only. **Positives keep every row**, so the positive row count is
+    always preserved. Callers that require a strict per-row invariant
+    should rely on the positive counts in their assertions.
+    """
+    # -------------------------------------------------------------------------
+    # Input validation with verbose error messages (AGENTS.md §III).
+    # -------------------------------------------------------------------------
+    required_columns = {column, positive_column, "smiles"}
+    missing = sorted(required_columns - set(frame.columns))
+    if missing:
+        raise ValueError(
+            f"split_by_mces_stratified: required column(s) missing from "
+            f"input dataframe: {missing}. "
+            f"Available columns: {sorted(frame.columns)}"
+        )
+
+    if frame.height == 0:
+        # No data at all: mirror the contract of the helper functions.
+        if validate_fraction <= 0:
+            return pl.DataFrame(), None, pl.DataFrame()
+        return pl.DataFrame(), pl.DataFrame(), pl.DataFrame()
+
+    # -------------------------------------------------------------------------
+    # 1. Group by *column* and classify each group as positive/negative.
+    # -------------------------------------------------------------------------
+    groups_raw = list(frame.group_by(column).__iter__())
+    # Sort for determinism across runs (polars group_by is non-deterministic).
+    groups_raw.sort(key=lambda x: str(x[0]))
+
+    positive_keys: list = []
+    negative_keys: list = []
+
+    for key, grp in groups_raw:
+        is_positive = False
+        for ann in grp[positive_column]:
+            if ann is None:
+                continue
+            # `ann` is a polars Series view of the array; use the native
+            # polars comparison for the > 0.5 mask.
+            if (ann > 0.5).any():
+                is_positive = True
+                break
+        scalar_key = key[0] if isinstance(key, tuple) else key
+        if is_positive:
+            positive_keys.append(scalar_key)
+        else:
+            negative_keys.append(scalar_key)
+
+    print(
+        f"[split_by_mces_stratified] Group classification: "
+        f"positive_groups={len(positive_keys)}, "
+        f"negative_groups={len(negative_keys)} "
+        f"(total_groups={len(groups_raw)}, input_rows={frame.height})"
+    )
+
+    # -------------------------------------------------------------------------
+    # 2. Split positive subset with multilabel stratification.
+    # -------------------------------------------------------------------------
+    train_pos_df: pl.DataFrame = pl.DataFrame()
+    val_pos_df: Optional[pl.DataFrame] = pl.DataFrame()
+    test_pos_df: pl.DataFrame = pl.DataFrame()
+
+    if positive_keys:
+        pos_df = frame.filter(pl.col(column).is_in(positive_keys))
+        train_pos_df, val_pos_df, test_pos_df = (
+            split_by_given_column_multilabel_stratified(
+                pos_df,
+                column=column,
+                test_fraction=test_fraction,
+                validate_fraction=validate_fraction,
+                positive_column=positive_column,
+                random_seed=random_seed,
+            )
+        )
+    else:
+        # No positive groups: validation must stay None when
+        # validate_fraction <= 0 to keep the return contract.
+        if validate_fraction <= 0:
+            val_pos_df = None
+
+    # -------------------------------------------------------------------------
+    # 3. Split negative subset with MCES.
+    # -------------------------------------------------------------------------
+    train_neg_df: pl.DataFrame = pl.DataFrame()
+    val_neg_df: Optional[pl.DataFrame] = pl.DataFrame()
+    test_neg_df: pl.DataFrame = pl.DataFrame()
+
+    if negative_keys:
+        neg_df = frame.filter(pl.col(column).is_in(negative_keys))
+        try:
+            train_neg_df, val_neg_df, test_neg_df = split_by_mces(
+                neg_df,
+                column=column,
+                test_fraction=test_fraction,
+                validate_fraction=validate_fraction,
+                initial_distinction_threshold=initial_distinction_threshold,
+                min_distinction_threshold=min_distinction_threshold,
+                min_ratio=min_ratio,
+            )
+        except ValueError as exc:
+            # Re-raise with the full input state so the caller can debug
+            # without re-running the pipeline.
+            raise ValueError(
+                f"split_by_mces_stratified: MCES splitting failed on the "
+                f"negative-only subset "
+                f"({len(negative_keys)} groups, {neg_df.height} rows). "
+                f"Original error: {exc}"
+            ) from exc
+    else:
+        if validate_fraction <= 0:
+            val_neg_df = None
+
+    # -------------------------------------------------------------------------
+    # 4. Concatenate pieces from each subset.
+    # -------------------------------------------------------------------------
+    def _safe_concat(*pieces: Optional[pl.DataFrame]) -> pl.DataFrame:
+        non_empty = [p for p in pieces if p is not None and p.height > 0]
+        if not non_empty:
+            return pl.DataFrame()
+        return pl.concat(non_empty)
+
+    train_df = _safe_concat(train_pos_df, train_neg_df)
+    test_df = _safe_concat(test_pos_df, test_neg_df)
+
+    val_pieces = [v for v in (val_pos_df, val_neg_df) if v is not None]
+    if not val_pieces:
+        val_df: Optional[pl.DataFrame] = None
+    else:
+        val_df = _safe_concat(*val_pieces)
+
+    # -------------------------------------------------------------------------
+    # 5. Final logging summary.
+    # -------------------------------------------------------------------------
+    val_rows = val_df.height if val_df is not None else 0
+    n_output = train_df.height + val_rows + test_df.height
+    print(
+        f"[split_by_mces_stratified] Final split sizes: "
+        f"train={train_df.height}, val={val_rows}, test={test_df.height} "
+        f"(output_rows={n_output}, input_rows={frame.height}, "
+        f"lost_to_mces_filtering={frame.height - n_output})"
+    )
+
     return train_df, val_df, test_df
