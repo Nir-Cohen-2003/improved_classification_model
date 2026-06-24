@@ -300,7 +300,7 @@ args = [
 [tasks.retrieval-from-pubchem]
 cmd = "PYTHONPATH=. python scripts/retrieval_from_pubchem.py --checkpoint-dir {{ checkpoint_dir }} --split {{ split }} --pubchem-path {{ pubchem_path }} --base-lmdb-dir {{ base_lmdb_dir }} --batch-size {{ batch_size }} --embedding-batch-size {{ embedding_batch_size }} --device {{ device }} --ppm-tolerance {{ ppm_tolerance }} --k-values {{ k_values }} --molecule-batch-size {{ molecule_batch_size }} --molecule-id-col {{ molecule_id_col }} --output {{ output }}"
 args = [
-  { "arg" = "checkpoint_dir",         "default" = "logs/gnn_pretrain/version_17" },
+  { "arg" = "checkpoint_dir",         "default" = "logs/gnn_pretrain/version_32" },
   { "arg" = "split",                  "default" = "test" },
   { "arg" = "pubchem_path",           "default" = "data/pubchem_sorted.parquet" },
   { "arg" = "base_lmdb_dir",          "default" = "data/lmdb_splits" },

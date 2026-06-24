@@ -42,6 +42,8 @@ import torch
 from torch_geometric.loader import DataLoader as PyGDataLoader
 from tqdm import tqdm
 
+from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
+
 from src.common_tabpfn import load_configs_from_checkpoint, load_model
 from src.configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
 from src.data.graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
@@ -541,11 +543,12 @@ def dedup_rank_and_size(
     scores: np.ndarray,
     is_target: np.ndarray,
     ascending: bool = True,
-) -> Tuple[int, int]:
-    """Deduplicate by exact score and return (target_rank_1based, deduplicated_size).
+) -> Tuple[int, int, int]:
+    """Deduplicate by exact score and return (target_rank_1based, deduplicated_size, top1_idx).
 
     If the target shares a score with other candidates, the target is preserved
-    in the deduplicated list.
+    in the deduplicated list. The returned top1_idx is the index of the highest-
+    scoring deduplicated candidate.
     """
     if ascending:
         order = np.argsort(scores, kind="stable")
@@ -581,14 +584,16 @@ def dedup_rank_and_size(
         else:
             keep_indices.append(current_indices[0])
 
+    top1_idx = keep_indices[0] if keep_indices else -1
+
     # Find target rank
     for rank_1based, idx in enumerate(keep_indices, start=1):
         if idx == target_idx:
-            return rank_1based, len(keep_indices)
+            return rank_1based, len(keep_indices), top1_idx
 
     # Target should always be in the list because we explicitly added it.
     # If somehow missing, append it at the end.
-    return len(keep_indices) + 1, len(keep_indices) + 1
+    return len(keep_indices) + 1, len(keep_indices) + 1, top1_idx
 
 
 def process_molecule_batch(
@@ -673,9 +678,12 @@ def process_molecule_batch(
         if not cand_smiles:
             # No PubChem isomers: candidate set is just the target
             dedup_size = 1
+            result["true_smiles"] = q_smiles
             for strategy in AGGREGATION_STRATEGIES:
                 result[f"rank_mse_{strategy}"] = 1
                 result[f"rank_cosine_{strategy}"] = 1
+                result[f"top1_smiles_mse_{strategy}"] = q_smiles
+                result[f"top1_smiles_cosine_{strategy}"] = q_smiles
             result["retrieval_set_size"] = dedup_size
         else:
             cand_embs = np.stack([smiles_to_emb[s] for s in cand_smiles])
@@ -686,13 +694,14 @@ def process_molecule_batch(
             is_target = np.zeros(len(all_smiles_arr), dtype=bool)
             is_target[-1] = True
 
+            result["true_smiles"] = q_smiles
             dedup_size = None
             for strategy in AGGREGATION_STRATEGIES:
                 q_pred = strategy_preds[strategy][i]
 
                 # MSE scores
                 mse_scores = np.mean((all_embs - q_pred.reshape(1, -1)) ** 2, axis=1)
-                rank_mse, dedup_size_mse = dedup_rank_and_size(
+                rank_mse, dedup_size_mse, top1_mse = dedup_rank_and_size(
                     mse_scores, is_target, ascending=True
                 )
 
@@ -700,7 +709,7 @@ def process_molecule_batch(
                 pred_norm = np.linalg.norm(q_pred)
                 cand_norms = np.linalg.norm(all_embs, axis=1)
                 cos_scores = (all_embs @ q_pred) / (cand_norms * pred_norm + 1e-12)
-                rank_cos, _ = dedup_rank_and_size(
+                rank_cos, _, top1_cos = dedup_rank_and_size(
                     cos_scores, is_target, ascending=False
                 )
 
@@ -709,6 +718,8 @@ def process_molecule_batch(
 
                 result[f"rank_mse_{strategy}"] = rank_mse
                 result[f"rank_cosine_{strategy}"] = rank_cos
+                result[f"top1_smiles_mse_{strategy}"] = all_smiles_arr[top1_mse]
+                result[f"top1_smiles_cosine_{strategy}"] = all_smiles_arr[top1_cos]
 
             result["retrieval_set_size"] = (
                 dedup_size if dedup_size is not None else 1
@@ -766,10 +777,22 @@ def print_metrics(
 
     print("=" * 60)
 
+    # Tanimoto similarity between top-1 retrieved and true molecule (ECFP4, 2048-bit)
+    print("\nTanimoto Similarity (ECFP4, 2048-bit) - Top-1 retrieved vs. true")
+    print("-" * 60)
+    print(f"Mean Tanimoto  : {metrics.get('tanimoto_mean', 0.0):.4f}")
+    print(f"Median Tanimoto: {metrics.get('tanimoto_median', 0.0):.4f}")
+    print(
+        f"Stage time     : {metrics.get('tanimoto_stage_seconds', 0.0):.2f} "
+        "seconds"
+    )
+    print("=" * 60)
+
 
 def compute_aggregate_metrics(
     results: List[dict],
     k_values: List[int],
+    tanimoto_metrics: Optional[Dict[str, float]] = None,
 ) -> dict:
     """Compute aggregate retrieval metrics across all molecules for all strategies."""
     n = len(results)
@@ -818,7 +841,110 @@ def compute_aggregate_metrics(
                 frac = float(np.mean(ranks <= k))
                 metrics[f"{prefix}_top_{k}_recall"] = frac
 
+    if tanimoto_metrics:
+        metrics.update(tanimoto_metrics)
+
     return metrics
+
+
+def compute_tanimoto_similarities(
+    results: List[dict],
+    top1_strategy: str = "mean",
+    top1_metric: str = "cosine",
+) -> Tuple[List[dict], Dict[str, float]]:
+    """Compute 2048-bit ECFP4 Tanimoto similarity between top-1 and true molecules.
+
+    Computes a single Tanimoto/Jaccard similarity per molecule by comparing the
+    true molecule's fingerprint to the fingerprint of the top-1 retrieved
+    candidate. The top-1 candidate is selected from the ranking produced by the
+    specified aggregation strategy and retrieval scoring metric. This avoids
+    generating fingerprints for every candidate. Logs the total elapsed time for
+    the entire stage across all molecules.
+
+    Args:
+        results: Per-molecule result dictionaries, each containing ``true_smiles``
+            and ``top1_smiles_{metric}_{strategy}`` keys.
+        top1_strategy: Aggregation strategy whose top-1 candidate is used.
+        top1_metric: Retrieval scoring metric (``mse`` or ``cosine``) whose top-1
+            candidate is used.
+
+    Returns:
+        Updated results list and a dict of aggregate Tanimoto metrics.
+    """
+    import time
+
+    if top1_strategy not in AGGREGATION_STRATEGIES:
+        raise ValueError(
+            f"Invalid top1_strategy '{top1_strategy}'. "
+            f"Expected one of {AGGREGATION_STRATEGIES}."
+        )
+    if top1_metric not in ("mse", "cosine"):
+        raise ValueError(
+            f"Invalid top1_metric '{top1_metric}'. Expected 'mse' or 'cosine'."
+        )
+
+    start_time = time.time()
+    tanimoto_metrics: Dict[str, float] = {}
+
+    if not results:
+        tanimoto_metrics["tanimoto_stage_seconds"] = 0.0
+        return results, tanimoto_metrics
+
+    top1_key = f"top1_smiles_{top1_metric}_{top1_strategy}"
+
+    # Collect only the true SMILES and the single chosen top-1 SMILES per molecule
+    unique_smiles: set = set()
+    for r in results:
+        unique_smiles.add(r["true_smiles"])
+        unique_smiles.add(r[top1_key])
+
+    unique_smiles_list = list(unique_smiles)
+
+    # ECFP4: Morgan fingerprint with radius 2 and 2048 bits
+    params = FingerprintParams(fp_type="morgan", radius=2, fpSize=2048)
+    fps, valid_mask = get_fp_list(unique_smiles_list, params)
+
+    smiles_to_fp = {
+        smi: fp for smi, fp in zip(unique_smiles_list, fps)
+    }
+    smiles_to_valid = {
+        smi: valid for smi, valid in zip(unique_smiles_list, valid_mask)
+    }
+
+    def _tanimoto(smi1: str, smi2: str) -> float:
+        fp1 = smiles_to_fp[smi1]
+        fp2 = smiles_to_fp[smi2]
+        if not (smiles_to_valid[smi1] and smiles_to_valid[smi2]):
+            return float("nan")
+        intersection = float(np.dot(fp1, fp2))
+        union = float(fp1.sum() + fp2.sum() - intersection)
+        if union <= 0.0:
+            return float("nan")
+        return intersection / union
+
+    sims = []
+    for r in results:
+        sim = _tanimoto(r["true_smiles"], r[top1_key])
+        r["tanimoto"] = sim
+        sims.append(sim)
+
+    sims_arr = np.array(sims, dtype=np.float64)
+    valid_sims = sims_arr[~np.isnan(sims_arr)]
+    if len(valid_sims) > 0:
+        tanimoto_metrics["tanimoto_mean"] = float(np.mean(valid_sims))
+        tanimoto_metrics["tanimoto_median"] = float(np.median(valid_sims))
+    else:
+        tanimoto_metrics["tanimoto_mean"] = 0.0
+        tanimoto_metrics["tanimoto_median"] = 0.0
+
+    elapsed = time.time() - start_time
+    tanimoto_metrics["tanimoto_stage_seconds"] = elapsed
+    logger.info(
+        f"Tanimoto similarity stage ({top1_strategy}/{top1_metric}) completed in "
+        f"{elapsed:.2f} seconds for {len(results)} molecules."
+    )
+
+    return results, tanimoto_metrics
 
 
 def main() -> None:
@@ -894,6 +1020,20 @@ def main() -> None:
         type=int,
         default=None,
         help="Limit evaluation to the first N molecules (for debugging).",
+    )
+    parser.add_argument(
+        "--tanimoto-top1-strategy",
+        choices=AGGREGATION_STRATEGIES,
+        default="mean",
+        help="Aggregation strategy whose top-1 retrieved candidate is compared "
+        "to the true molecule via Tanimoto similarity (default: mean).",
+    )
+    parser.add_argument(
+        "--tanimoto-top1-metric",
+        choices=["mse", "cosine"],
+        default="cosine",
+        help="Scoring metric (mse or cosine) whose top-1 retrieved candidate is "
+        "compared to the true molecule via Tanimoto similarity (default: cosine).",
     )
     parser.add_argument(
         "--output",
@@ -1043,9 +1183,20 @@ def main() -> None:
         logger.info(f"Background writer finished. Cache updated in {cache_dir}")
 
     # ------------------------------------------------------------------
-    # 6. Compute and report final metrics
+    # 7. Compute Tanimoto similarity between top-1 retrieved and true molecules
     # ------------------------------------------------------------------
-    metrics = compute_aggregate_metrics(all_results, k_values)
+    all_results, tanimoto_metrics = compute_tanimoto_similarities(
+        all_results,
+        top1_strategy=args.tanimoto_top1_strategy,
+        top1_metric=args.tanimoto_top1_metric,
+    )
+
+    # ------------------------------------------------------------------
+    # 8. Compute and report final metrics
+    # ------------------------------------------------------------------
+    metrics = compute_aggregate_metrics(
+        all_results, k_values, tanimoto_metrics=tanimoto_metrics
+    )
     print_metrics(metrics, k_values, header="Final Retrieval Metrics")
 
     # Save detailed results
@@ -1058,6 +1209,8 @@ def main() -> None:
             "k_values": k_values,
             "molecule_id_col": args.molecule_id_col,
             "molecule_batch_size": args.molecule_batch_size,
+            "tanimoto_top1_strategy": args.tanimoto_top1_strategy,
+            "tanimoto_top1_metric": args.tanimoto_top1_metric,
         },
         "metrics": metrics,
         "per_molecule": all_results,
