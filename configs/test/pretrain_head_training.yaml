@@ -1,0 +1,26 @@
+# Minimal test config for head pretraining (single epoch).
+
+training_config:
+  epochs: 1
+  lr: 0.001
+  batch_size: 256
+  optimizer: adam
+
+  head_pretrain_epochs: 1
+  head_pretrain_lr: 0.001
+  head_pretrain_batch_size: 256
+  head_pretrain_optimizer: adam
+  head_pretrain_feature_type: fingerprint
+
+  false_negative_penalty_factor: 1.0
+  positive_threshold: 0.5
+  fbeta_beta: 4.0
+
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+
+  early_stop_patience: 1
+  min_delta: 0.0
+
+  load_mode: from_scratch

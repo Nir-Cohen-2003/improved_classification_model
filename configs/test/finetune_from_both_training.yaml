@@ -1,0 +1,29 @@
+# Minimal test config for finetuning from both encoder and head (single epoch).
+
+training_config:
+  epochs: 1
+  lr: 0.001
+  optimizer: adam
+  batch_size: 256
+
+  early_stop_patience: 1
+  min_delta: 0
+
+  train_annotation: all_classes
+
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+
+  fbeta_beta: 4.0
+
+  use_formula_to_mask_loss: true
+
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+
+  load_mode: encoder_and_head
+  # Override with --checkpoint-path when running the test task.
+  checkpoint_path: null
+
+  freeze_encoder: false

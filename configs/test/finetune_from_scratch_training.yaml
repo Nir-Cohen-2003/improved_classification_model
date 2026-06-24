@@ -1,0 +1,39 @@
+# Minimal test config for finetuning from scratch (single epoch).
+
+training_config:
+  epochs: 1
+  lr: 0.001
+  optimizer: adam
+  batch_size: 256
+
+  early_stop_patience: 1
+  min_delta: 0
+
+  train_annotation: all_classes
+
+  target_classes:
+    - amphetamine
+    - cathinone
+    - piprazine_benzyl
+    - piprazine_phenyl
+    - fentanyl_common
+    - cannabinoid_aminoalkylindole
+    - benzodiazepine_1,4
+    - benzodiazepine_thein
+
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+  fbeta_beta: 4.0
+
+  use_formula_to_mask_loss: true
+
+  use_focal_loss: false
+  start_focal_loss: 25
+  focal_gamma: 2.0
+
+  use_asl: true
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
+
+  load_mode: from_scratch
