@@ -375,11 +375,14 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                     f"[SpectralLightningDataModule] _prepare_data_granular: Saved and validated {split}.parquet"
                 )
 
-        # Split graphs from full_graphs.lmdb for regenerated splits
+        # Write target-specific metadata for regenerated splits. Base LMDBs are
+        # owned by _prepare_base_graphs_if_needed(); the granular path must not
+        # rewrite, remove, or resplit them. It only needs to produce the target
+        # parquet and metadata files (annotations + bounds) so that future runs
+        # can validate and skip regeneration.
         print(
-            "[SpectralLightningDataModule] _prepare_data_granular: Splitting graphs from full_graphs.lmdb..."
+            "[SpectralLightningDataModule] _prepare_data_granular: Writing split metadata..."
         )
-        sid_to_idx = None
         for split, split_df in [
             ("train", train_df),
             ("val", val_df),
@@ -390,22 +393,16 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
                 and split_df is not None
                 and len(split_df) > 0
             ):
-                with log_call(
-                    "split_graphs_to_lmdb",
-                    split=split,
-                    n_rows=len(split_df),
-                    lmdb_path=str(self.lmdb_paths[split]),
-                ):
-                    sid_to_idx = split_graphs_to_lmdb(
-                        split,
-                        split_df,
-                        self.full_graphs_path,
-                        self.lmdb_paths[split],
-                        self.train_annotation,
-                        self.lmdb_dir,
-                        save_meta=True,
-                        sid_to_idx=sid_to_idx,
-                    )
+                total = len(split_df)
+                meta = compute_split_metadata(
+                    split_df, self.train_annotation, total
+                )
+                meta_path = self.lmdb_dir / f"{split}_meta.json"
+                with open(meta_path, "w") as fh:
+                    json.dump(meta, fh)
+                print(
+                    f"[SpectralLightningDataModule] _prepare_data_granular: Wrote metadata for split='{split}' to {meta_path}"
+                )
 
         elapsed = perf_counter() - t0
         print(

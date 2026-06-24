@@ -310,16 +310,17 @@ def split_graphs_to_lmdb(
             ):
                 split_df.write_parquet(split_path)
 
-    # Compute and save metadata
-    if not save_meta:
-        return sid_to_idx
+    # Compute and save metadata whenever the caller requested it. Even if the
+    # LMDB itself was reused (it already existed with the right number of
+    # entries), the target-specific metadata file must still be written so that
+    # future prepare_data calls can validate and skip regeneration.
+    if save_meta:
+        meta = compute_split_metadata(split_df, train_annotation, total)
 
-    meta = compute_split_metadata(split_df, train_annotation, total)
-
-    meta_path = lmdb_dir / f"{split_name}_meta.json"
-    with open(meta_path, "w") as fh:
-        json.dump(meta, fh)
-    print(
-        f"[lmdb_graph_ops] split_graphs_to_lmdb: Wrote metadata for split='{split_name}' to {meta_path}"
-    )
+        meta_path = lmdb_dir / f"{split_name}_meta.json"
+        with open(meta_path, "w") as fh:
+            json.dump(meta, fh)
+        print(
+            f"[lmdb_graph_ops] split_graphs_to_lmdb: Wrote metadata for split='{split_name}' to {meta_path}"
+        )
     return sid_to_idx
