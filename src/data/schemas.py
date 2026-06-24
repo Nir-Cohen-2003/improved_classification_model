@@ -39,30 +39,30 @@ REQUIRED_BASE_COLUMNS = {
     "base_inchikey": pl.Utf8,
     "mol_label": pl.UInt32,
     # Formula arrays are integers (atom counts)
-    "Formula_array": pl.Array(pl.Int32, shape=(12,)),  # Shape depends on formula_length config
+    "precursor_formula_array": pl.Array(pl.Int32, shape=(12,)),  # Shape depends on formula_length config
     "DBE": pl.Float64,  # From source data
-    "precursor_mass": pl.Float64,  # From source data
-    "Collision_energy_NCE": pl.Float64,  # From source data
-    "Ion_mode": pl.Utf8,
-    "Instrument_type": pl.Utf8,
-    "Precursor_type": pl.Utf8,
-    "clean_spectrum_intensity": pl.List(pl.Float64),  # From source data
-    "clean_spectrum_formula_array": pl.List(pl.Array(pl.Int64, shape=(12,))),  # From source data
+    "precursor_mz": pl.Float64,  # From source data
+    "collision_energy_NCE": pl.Float64,  # From source data
+    "ion_mode": pl.Utf8,
+    "instrument_type": pl.Utf8,
+    "precursor_type": pl.Utf8,
+    "cleaned_normalized_intensity": pl.List(pl.Float64),  # From source data
+    "cleaned_fragment_formulas": pl.List(pl.Array(pl.Int64, shape=(12,))),  # From source data
     "num_clean_peaks": pl.UInt32,
 }
 
 # Columns that must be numeric (accept any Int/Float variant)
 NUMERIC_COLUMNS = {
     "DBE",
-    "precursor_mass",
-    "Collision_energy_NCE",
+    "precursor_mz",
+    "collision_energy_NCE",
 }
 
 # Columns with array/list inner types that must be numeric
 NUMERIC_ARRAY_COLUMNS = {
-    "Formula_array",
-    "clean_spectrum_intensity",
-    "clean_spectrum_formula_array",
+    "precursor_formula_array",
+    "cleaned_normalized_intensity",
+    "cleaned_fragment_formulas",
 }
 
 

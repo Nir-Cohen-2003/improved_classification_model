@@ -1,14 +1,20 @@
 """Retrieve molecules from PubChem using pretrained spectral encoder predictions.
 
 1. Load a pretrained encoder (default: logs/gnn_pretrain/version_17).
-2. Predict target embeddings for all spectra in a dataset split.
+2. Predict target embeddings for all spectra in a dataset split, preferring
+   precomputed embeddings from ``<checkpoint_dir>/precomputed_embeddings/``.
 3. Aggregate predictions across different spectra of the same molecule using multiple strategies.
 4. For each molecule, query PubChem for isomers within a ppm mass tolerance.
-5. Compute target-encoder embeddings for PubChem isomers (e.g. Chemelon).
-6. Add the real target embedding to the candidate pool.
-7. Score candidates by MSE distance and cosine similarity for each aggregation strategy.
-8. Deduplicate tied scores (preserving the target if tied).
-9. Report top-k recall, average rank, average relative rank, and average retrieval set size.
+5. Compute molecular embeddings for PubChem isomers and for the true molecule
+   using ``mol_embed_service`` (e.g. Chemelon).
+6. Rank all molecular embeddings by MSE distance and cosine similarity to the
+   predicted spectrum embedding.
+7. Report top-k recall, average rank, average relative rank, and average retrieval set size.
+
+The true molecule is included in the candidate pool by default, but its
+embedding is computed fresh via ``mol_embed_service``; the stored annotation
+embedding from training is never used as a candidate.  Use ``--exclude-ground-truth``
+to rank PubChem isomers only.
 
 Example:
     pixi run python scripts/retrieval_from_pubchem.py \
@@ -55,6 +61,20 @@ from src.data.mol_annotation import (
 from src.data.run_dir_manager import select_or_create_run_dir
 
 logger = logging.getLogger(__name__)
+
+# Monoisotopic mass of common adducts (neutral-atom convention).
+# For negative adducts the value is negative so that
+#   neutral_mass = precursor_mz - adduct_mass
+# becomes an addition.
+PRECURSOR_TYPE_ADDUCT_MASS = {
+    "[M+H]+": 1.007825,
+    "[M+Na]+": 22.989769,
+    "[M+K]+": 38.963707,
+    "[M+Li]+": 7.016004,
+    "[M-H]-": -1.007825,
+    "[M+Cl]-": 34.968853,
+    "[M+Br]-": 78.918338,
+}
 
 AGGREGATION_STRATEGIES = ["mean", "median", "density", "robust", "cluster"]
 
@@ -128,6 +148,47 @@ def resolve_data_paths(
         target_dir,
         train_annotation,
     )
+
+
+def load_precomputed_embeddings(
+    checkpoint_dir: Path,
+    split: str,
+    embed_dim: int,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Load precomputed head embeddings if they exist.
+
+    The training pipeline writes ``{split}_embeddings.parquet`` under
+    ``checkpoint_dir/precomputed_embeddings/`` with columns ``spectrum_id``
+    and ``head_output``.  This function returns ``(embeddings, spectrum_ids)``
+    when that file exists and its shape matches ``embed_dim``; otherwise it
+    returns ``None`` so the caller can fall back to live inference.
+    """
+    precomp_path = checkpoint_dir / "precomputed_embeddings" / f"{split}_embeddings.parquet"
+    if not precomp_path.exists():
+        return None
+
+    logger.info(f"Found precomputed embeddings at {precomp_path}")
+    df = pl.read_parquet(precomp_path)
+    required = {"spectrum_id", "head_output"}
+    missing = required - set(df.columns)
+    if missing:
+        logger.warning(
+            f"Precomputed embeddings file missing columns {missing}; "
+            "falling back to inference."
+        )
+        return None
+
+    ids = df["spectrum_id"].to_numpy().astype(np.int64)
+    emb = np.stack(df["head_output"].to_list()).astype(np.float32)
+    if emb.shape[1] != embed_dim:
+        logger.warning(
+            f"Precomputed embedding dim {emb.shape[1]} does not match expected "
+            f"{embed_dim}; falling back to inference."
+        )
+        return None
+
+    logger.info(f"Loaded {len(emb)} precomputed embeddings (dim={embed_dim}).")
+    return emb, ids
 
 
 def run_inference(
@@ -329,6 +390,12 @@ def build_molecule_df(
             f"Available: {base_df.columns}"
         )
 
+    # Optional precursor columns used to fall back when ``exact_mass`` is null
+    # in the base dataset (the PubChem mass query needs a value per molecule).
+    _precursor_mz_col = "precursor_mz"
+    _precursor_type_col = "precursor_type"
+    optional_base_cols = [_precursor_mz_col, _precursor_type_col]
+
     ann_col = annotation_column_name(train_annotation)
     if ann_col not in annotation_df.columns:
         raise ValueError(
@@ -336,7 +403,7 @@ def build_molecule_df(
         )
 
     # Merge base + annotation
-    merged = base_df.select(required_base_cols).join(
+    merged = base_df.select(required_base_cols + optional_base_cols).join(
         annotation_df.select(["spectrum_id", ann_col]),
         on="spectrum_id",
         how="inner",
@@ -367,9 +434,40 @@ def build_molecule_df(
     pred_embeddings_stacked = np.stack(merged["pred_embedding"].to_list()).astype(
         np.float32
     )
-    target_embeddings_stacked = np.stack(merged[ann_col].to_list()).astype(np.float32)
     exact_masses_arr = merged["exact_mass"].to_numpy()
     smiles_arr = merged["smiles"].to_numpy()
+
+    # Fallback: derive neutral monoisotopic mass from precursor info when
+    # ``exact_mass`` is null/NaN in the base dataset.  The PubChem mass query
+    # needs a value per molecule; without this fallback every query returns
+    # zero candidates.  ``neutral_mass = precursor_mz - adduct_mass``
+    # inverts the ionization step that produced the observed ion.
+    if _precursor_mz_col in merged.columns and _precursor_type_col in merged.columns:
+        precursor_mz_arr = merged[_precursor_mz_col].to_numpy()
+        precursor_type_arr = merged[_precursor_type_col].to_list()
+        # Polars converts null floats to NaN; treat NaN as missing.
+        missing_mask = np.isnan(exact_masses_arr)
+        n_missing = int(missing_mask.sum())
+        n_filled = 0
+        n_unknown = 0
+        for i in np.where(missing_mask)[0]:
+            pt = precursor_type_arr[i]
+            pmz = precursor_mz_arr[i]
+            if pt is None or pt not in PRECURSOR_TYPE_ADDUCT_MASS:
+                n_unknown += 1
+                continue
+            if pmz is None or (isinstance(pmz, float) and np.isnan(pmz)):
+                n_unknown += 1
+                continue
+            exact_masses_arr[i] = float(pmz) - PRECURSOR_TYPE_ADDUCT_MASS[pt]
+            n_filled += 1
+        n_remaining = n_missing - n_filled
+        if n_missing > 0:
+            logger.warning(
+                f"exact_mass: {n_missing} missing rows; {n_filled} filled from "
+                f"precursor_mz/precursor_type; {n_unknown} had unknown/missing "
+                f"precursor info; {n_remaining} still missing and will be dropped."
+            )
 
     n_mols = len(unique_mol_ids)
     embed_dim = pred_embeddings_stacked.shape[1]
@@ -397,7 +495,6 @@ def build_molecule_df(
         molecule_id_col: unique_mol_ids,
         "exact_mass": exact_masses_arr[first_idx],
         "smiles": smiles_arr[first_idx],
-        "target_embedding": list(target_embeddings_stacked[first_idx]),
     }
     for strategy in AGGREGATION_STRATEGIES:
         data[f"embedding_{strategy}"] = list(strategy_embeddings[strategy])
@@ -406,7 +503,9 @@ def build_molecule_df(
 
     # Filter out rows with missing essential data
     mol_df = mol_df.filter(
-        pl.col("smiles").is_not_null() & pl.col("exact_mass").is_not_null()
+        pl.col("smiles").is_not_null()
+        & pl.col("exact_mass").is_not_null()
+        & pl.col("exact_mass").is_not_nan()
     )
 
     return mol_df
@@ -539,61 +638,60 @@ def compute_embeddings_for_smiles(
     return embeddings
 
 
-def dedup_rank_and_size(
+def deduplicate_scores(
     scores: np.ndarray,
-    is_target: np.ndarray,
     ascending: bool = True,
-) -> Tuple[int, int, int]:
-    """Deduplicate by exact score and return (target_rank_1based, deduplicated_size, top1_idx).
+) -> np.ndarray:
+    """Deduplicate candidates with exactly tied scores.
 
-    If the target shares a score with other candidates, the target is preserved
-    in the deduplicated list. The returned top1_idx is the index of the highest-
-    scoring deduplicated candidate.
+    Returns the indices of the deduplicated ranking in 1-best order.  When a
+    group of indices shares the same score, only the first index (in stable
+    sort order) is kept.
     """
     if ascending:
         order = np.argsort(scores, kind="stable")
     else:
         order = np.argsort(-scores, kind="stable")
 
-    target_idx = int(np.where(is_target)[0][0])
-
-    current_score = None
-    current_indices: List[int] = []
     keep_indices: List[int] = []
-
+    current_score = None
     for idx in order:
         s = scores[idx]
         if current_score is None or s != current_score:
-            # Flush previous group
-            if current_indices:
-                group_target = [i for i in current_indices if is_target[i]]
-                if group_target:
-                    keep_indices.append(group_target[0])
-                else:
-                    keep_indices.append(current_indices[0])
+            keep_indices.append(idx)
             current_score = s
-            current_indices = [idx]
-        else:
-            current_indices.append(idx)
+    return np.array(keep_indices, dtype=np.int64)
 
-    # Flush last group
-    if current_indices:
-        group_target = [i for i in current_indices if is_target[i]]
-        if group_target:
-            keep_indices.append(group_target[0])
-        else:
-            keep_indices.append(current_indices[0])
 
-    top1_idx = keep_indices[0] if keep_indices else -1
+def rank_of_index(ordered_indices: np.ndarray, query_idx: int) -> int:
+    """Return the 1-based rank of ``query_idx`` inside ``ordered_indices``.
 
-    # Find target rank
-    for rank_1based, idx in enumerate(keep_indices, start=1):
-        if idx == target_idx:
-            return rank_1based, len(keep_indices), top1_idx
+    Returns ``len(ordered_indices) + 1`` if the index is not present.
+    """
+    positions = np.where(ordered_indices == query_idx)[0]
+    if len(positions) == 0:
+        return int(len(ordered_indices)) + 1
+    return int(positions[0]) + 1
 
-    # Target should always be in the list because we explicitly added it.
-    # If somehow missing, append it at the end.
-    return len(keep_indices) + 1, len(keep_indices) + 1, top1_idx
+
+def rank_by_score_group(
+    scores: np.ndarray,
+    query_score: float,
+    ascending: bool = True,
+) -> int:
+    """Return the 1-based rank of the score group containing ``query_score``.
+
+    After deduplicating exactly tied scores, all items whose score equals
+    ``query_score`` share the same rank.  This is needed when the true
+    molecule appears both as a PubChem candidate and as the injected
+    ground-truth candidate, because both copies have identical molecular
+    embeddings and therefore identical scores.
+    """
+    dedup_order = deduplicate_scores(scores, ascending=ascending)
+    dedup_scores = scores[dedup_order]
+    if ascending:
+        return int(np.sum(dedup_scores < query_score)) + 1
+    return int(np.sum(dedup_scores > query_score)) + 1
 
 
 def process_molecule_batch(
@@ -605,13 +703,19 @@ def process_molecule_batch(
     device: str,
     cached_embeddings: Dict[str, np.ndarray],
     writer_queue: queue.Queue,
+    exclude_ground_truth: bool = False,
 ) -> List[dict]:
-    """Process a batch of molecules: query PubChem, embed, score, rank for all strategies."""
+    """Process a batch of molecules: query PubChem, embed, score, rank for all strategies.
+
+    The true molecule is included in the candidate pool by default, but its
+    embedding is computed fresh via ``mol_embed_service`` (the same way as
+    PubChem candidates).  The stored annotation target embedding from training
+    is never used as a candidate, because that is exactly what the spectral
+    encoder was trained to predict.  Use ``exclude_ground_truth=True`` to rank
+    PubChem isomers only.
+    """
     exact_masses = batch_df["exact_mass"].to_numpy()
     smiles_list = batch_df["smiles"].to_list()
-    target_embeddings = np.stack(batch_df["target_embedding"].to_list()).astype(
-        np.float32
-    )
     mol_ids = batch_df[batch_df.columns[0]].to_list()  # first col is molecule_id_col
 
     # Extract strategy embeddings
@@ -632,19 +736,49 @@ def process_molecule_batch(
     # 1. Query PubChem for the whole batch
     batch_isomers = query_pubchem_for_batch(pubchem_path, exact_masses, ppm_tolerance)
 
-    # 2. Collect all unique SMILES across the batch to compute embeddings once
-    all_smiles_set: set = set()
+    # 2. Build per-molecule PubChem SMILES and the combined candidate pool
+    #    (PubChem SMILES + ground truth, deduplicated).  Tracking the combined
+    #    list per molecule lets us avoid duplicating the true molecule when
+    #    it is already present among the PubChem candidates.
     per_mol_smiles: List[List[str]] = []
+    combined_per_mol: List[List[str]] = []
+    n_pubchem_isomers_list: List[int] = []
+    true_in_pubchem_list: List[bool] = []
+    all_combined_set: set = set()
+
     for i in range(n_mols):
         isomer_df = batch_isomers[i]
         raw_smiles = isomer_df["SMILES"].to_list() if len(isomer_df) > 0 else []
         # Sanitize and deduplicate per molecule first (keeps order)
         sanitized = sanitize_and_deduplicate_smiles(raw_smiles)
         per_mol_smiles.append(sanitized)
-        all_smiles_set.update(sanitized)
+        n_pubchem_isomers_list.append(len(sanitized))
 
-    # 3. Compute embeddings for all unique PubChem SMILES in this batch
-    unique_smiles = list(all_smiles_set)
+        q_smiles = smiles_list[i]
+        if q_smiles and q_smiles in sanitized:
+            # True molecule already in PubChem candidates: keep the existing
+            # position; do NOT inject a duplicate copy.
+            true_in_pubchem_list.append(True)
+            combined = list(sanitized)
+        else:
+            true_in_pubchem_list.append(False)
+            combined = list(sanitized)
+            if not exclude_ground_truth and q_smiles:
+                # Append the true molecule exactly once when it is missing
+                # from the PubChem candidate list.
+                combined.append(q_smiles)
+
+        combined_per_mol.append(combined)
+        all_combined_set.update(combined)
+
+    # 3. Compute embeddings for all unique SMILES needed by this batch in a
+    #    single mol_embed_service call / cache lookup.  This includes PubChem
+    #    candidates and any ground-truth molecules not already present in the
+    #    candidate pool.  We never use the stored annotation target embedding
+    #    from training, because that is exactly what the spectral encoder was
+    #    trained to predict.
+    unique_smiles = list(all_combined_set)
+    smiles_to_emb: Dict[str, np.ndarray] = {}
     if unique_smiles:
         missing_smiles = [s for s in unique_smiles if s not in cached_embeddings]
         if missing_smiles:
@@ -654,76 +788,92 @@ def process_molecule_batch(
             writer_queue.put((missing_smiles, new_embeddings))
             for s, emb in zip(missing_smiles, new_embeddings):
                 cached_embeddings[s] = emb
-
         smiles_to_emb = {s: cached_embeddings[s] for s in unique_smiles}
-    else:
-        smiles_to_emb = {}
 
     # 4. Score each molecule for each strategy
     results = []
     for i in range(n_mols):
-        q_target = target_embeddings[i]
         q_smiles = smiles_list[i]
         q_mol_id = mol_ids[i]
         q_mass = exact_masses[i]
 
         cand_smiles = per_mol_smiles[i]
+        n_pubchem_isomers = n_pubchem_isomers_list[i]
+        true_in_pubchem = true_in_pubchem_list[i]
+        has_candidates = n_pubchem_isomers > 0
+        combined_smiles = combined_per_mol[i]
 
         result: Dict[str, Any] = {
             "mol_id": q_mol_id,
             "exact_mass": float(q_mass),
-            "n_pubchem_isomers": len(cand_smiles),
+            "true_smiles": q_smiles,
+            "n_pubchem_isomers": n_pubchem_isomers,
+            "true_in_pubchem": true_in_pubchem,
+            "has_candidates": has_candidates,
         }
 
-        if not cand_smiles:
-            # No PubChem isomers: candidate set is just the target
-            dedup_size = 1
-            result["true_smiles"] = q_smiles
+        if not has_candidates:
+            # No PubChem isomers: not a real retrieval task, even if the true
+            # molecule would be added as a singleton.  Record empty ranks /
+            # top-1 SMILES so aggregate metrics can exclude this row.
+            result["retrieval_set_size"] = 0
             for strategy in AGGREGATION_STRATEGIES:
-                result[f"rank_mse_{strategy}"] = 1
-                result[f"rank_cosine_{strategy}"] = 1
-                result[f"top1_smiles_mse_{strategy}"] = q_smiles
-                result[f"top1_smiles_cosine_{strategy}"] = q_smiles
-            result["retrieval_set_size"] = dedup_size
+                result[f"rank_mse_{strategy}"] = None
+                result[f"rank_cosine_{strategy}"] = None
+                result[f"top1_smiles_mse_{strategy}"] = ""
+                result[f"top1_smiles_cosine_{strategy}"] = ""
         else:
-            cand_embs = np.stack([smiles_to_emb[s] for s in cand_smiles])
+            all_embs = np.stack([smiles_to_emb[s] for s in combined_smiles])
+            all_smiles_arr = np.array(combined_smiles)
 
-            # Append target
-            all_smiles_arr = np.array(cand_smiles + [q_smiles])
-            all_embs = np.vstack([cand_embs, q_target.reshape(1, -1)])
-            is_target = np.zeros(len(all_smiles_arr), dtype=bool)
-            is_target[-1] = True
+            # True-molecule index in the combined pool (single occurrence,
+            # regardless of whether q_smiles came from PubChem or was
+            # appended as the injected ground-truth candidate).
+            if q_smiles and q_smiles in combined_smiles:
+                gt_idx = combined_smiles.index(q_smiles)
+            else:
+                gt_idx = None
 
-            result["true_smiles"] = q_smiles
             dedup_size = None
             for strategy in AGGREGATION_STRATEGIES:
                 q_pred = strategy_preds[strategy][i]
 
-                # MSE scores
+                # MSE scores (lower is better)
                 mse_scores = np.mean((all_embs - q_pred.reshape(1, -1)) ** 2, axis=1)
-                rank_mse, dedup_size_mse, top1_mse = dedup_rank_and_size(
-                    mse_scores, is_target, ascending=True
-                )
+                mse_order = deduplicate_scores(mse_scores, ascending=True)
+                if dedup_size is None:
+                    dedup_size = len(mse_order)
+                top1_mse = mse_order[0]
 
-                # Cosine scores
+                if gt_idx is not None:
+                    # Rank the *score group* of the true molecular embedding
+                    # so any tied copies collapse to the same rank.
+                    rank_mse = rank_by_score_group(
+                        mse_scores, mse_scores[gt_idx], ascending=True
+                    )
+                else:
+                    rank_mse = len(mse_order) + 1
+
+                # Cosine scores (higher is better)
                 pred_norm = np.linalg.norm(q_pred)
                 cand_norms = np.linalg.norm(all_embs, axis=1)
                 cos_scores = (all_embs @ q_pred) / (cand_norms * pred_norm + 1e-12)
-                rank_cos, _, top1_cos = dedup_rank_and_size(
-                    cos_scores, is_target, ascending=False
-                )
+                cos_order = deduplicate_scores(cos_scores, ascending=False)
+                top1_cos = cos_order[0]
 
-                if dedup_size is None:
-                    dedup_size = dedup_size_mse
+                if gt_idx is not None:
+                    rank_cos = rank_by_score_group(
+                        cos_scores, cos_scores[gt_idx], ascending=False
+                    )
+                else:
+                    rank_cos = len(cos_order) + 1
 
                 result[f"rank_mse_{strategy}"] = rank_mse
                 result[f"rank_cosine_{strategy}"] = rank_cos
                 result[f"top1_smiles_mse_{strategy}"] = all_smiles_arr[top1_mse]
                 result[f"top1_smiles_cosine_{strategy}"] = all_smiles_arr[top1_cos]
 
-            result["retrieval_set_size"] = (
-                dedup_size if dedup_size is not None else 1
-            )
+            result["retrieval_set_size"] = dedup_size if dedup_size is not None else 0
 
         results.append(result)
 
@@ -737,9 +887,24 @@ def print_metrics(
     print("\n" + "=" * 60)
     print(header)
     print("=" * 60)
-    print(f"Molecules evaluated        : {metrics['n_molecules']}")
-    print(f"Avg retrieval set size     : {metrics['avg_retrieval_set_size']:.2f}")
-    print(f"Median retrieval set size  : {metrics['median_retrieval_set_size']:.2f}")
+    print(
+        f"Total molecules             : "
+        f"{metrics.get('n_molecules_total', metrics.get('n_molecules', 0))}"
+    )
+    print(
+        f"Evaluable (with candidates) : "
+        f"{metrics.get('n_evaluable', 0)}"
+    )
+    print(
+        f"No PubChem isomers          : "
+        f"{metrics.get('n_no_pubchem_isomers', 0)}"
+    )
+    print(f"Molecules evaluated         : {metrics.get('n_molecules', 0)}")
+    print(f"Avg retrieval set size      : {metrics['avg_retrieval_set_size']:.2f}")
+    print(f"Median retrieval set size   : {metrics['median_retrieval_set_size']:.2f}")
+    print(
+        f"True molecule in PubChem    : {metrics.get('frac_true_in_pubchem', 0.0):.4f}"
+    )
     print()
 
     for strategy in AGGREGATION_STRATEGIES:
@@ -794,9 +959,19 @@ def compute_aggregate_metrics(
     k_values: List[int],
     tanimoto_metrics: Optional[Dict[str, float]] = None,
 ) -> dict:
-    """Compute aggregate retrieval metrics across all molecules for all strategies."""
+    """Compute aggregate retrieval metrics across all molecules for all strategies.
+
+    Molecules with zero PubChem candidates (``has_candidates`` is False) are
+    excluded from the rank / recall / retrieval-set-size aggregations because
+    they do not represent a real retrieval task.  Their counts are still
+    reported via ``n_no_pubchem_isomers`` / ``frac_no_pubchem_isomers`` /
+    ``n_evaluable``.
+    """
     n = len(results)
-    metrics: Dict[str, Any] = {"n_molecules": n}
+    metrics: Dict[str, Any] = {
+        "n_molecules": n,
+        "n_molecules_total": n,
+    }
 
     # Initialize all expected keys so downstream formatting never crashes
     metrics["avg_retrieval_set_size"] = 0.0
@@ -810,11 +985,34 @@ def compute_aggregate_metrics(
             for k in k_values:
                 metrics[f"{metric_name}_{strategy}_top_{k}_recall"] = 0.0
 
-    if n == 0:
+    # Always populate molecule-count summaries, even when n == 0
+    has_candidates_mask = np.array(
+        [bool(r.get("has_candidates", True)) for r in results], dtype=bool
+    )
+    n_no_pubchem_isomers = int((~has_candidates_mask).sum())
+    n_evaluable = int(has_candidates_mask.sum())
+    metrics["n_no_pubchem_isomers"] = n_no_pubchem_isomers
+    metrics["n_evaluable"] = n_evaluable
+    metrics["frac_no_pubchem_isomers"] = (
+        float(n_no_pubchem_isomers / n) if n > 0 else 0.0
+    )
+    metrics["frac_true_in_pubchem"] = (
+        float(np.mean([r.get("true_in_pubchem", False) for r in results]))
+        if n > 0
+        else 0.0
+    )
+
+    # Without any evaluable molecules there are no real ranks to aggregate;
+    # keep the 0.0 defaults and return (with optional Tanimoto overlay).
+    if n == 0 or n_evaluable == 0:
+        if tanimoto_metrics:
+            metrics.update(tanimoto_metrics)
         return metrics
 
+    eval_results = [r for r, h in zip(results, has_candidates_mask) if h]
+
     retrieval_sizes = np.array(
-        [r["retrieval_set_size"] for r in results], dtype=np.int64
+        [r["retrieval_set_size"] for r in eval_results], dtype=np.int64
     )
 
     metrics["avg_retrieval_set_size"] = float(np.mean(retrieval_sizes))
@@ -822,10 +1020,10 @@ def compute_aggregate_metrics(
 
     for strategy in AGGREGATION_STRATEGIES:
         ranks_mse = np.array(
-            [r[f"rank_mse_{strategy}"] for r in results], dtype=np.int64
+            [r[f"rank_mse_{strategy}"] for r in eval_results], dtype=np.int64
         )
         ranks_cos = np.array(
-            [r[f"rank_cosine_{strategy}"] for r in results], dtype=np.int64
+            [r[f"rank_cosine_{strategy}"] for r in eval_results], dtype=np.int64
         )
 
         for metric_name, ranks in [("mse", ranks_mse), ("cosine", ranks_cos)]:
@@ -833,9 +1031,15 @@ def compute_aggregate_metrics(
             metrics[f"{prefix}_avg_rank"] = float(np.mean(ranks))
             metrics[f"{prefix}_median_rank"] = float(np.median(ranks))
 
-            rel_ranks = ranks / retrieval_sizes.astype(np.float64)
-            metrics[f"{prefix}_avg_relative_rank"] = float(np.mean(rel_ranks))
-            metrics[f"{prefix}_median_relative_rank"] = float(np.median(rel_ranks))
+            # Avoid division by zero for molecules with empty candidate sets.
+            with np.errstate(divide="ignore", invalid="ignore"):
+                rel_ranks = np.where(
+                    retrieval_sizes > 0,
+                    ranks / retrieval_sizes.astype(np.float64),
+                    np.nan,
+                )
+            metrics[f"{prefix}_avg_relative_rank"] = float(np.nanmean(rel_ranks))
+            metrics[f"{prefix}_median_relative_rank"] = float(np.nanmedian(rel_ranks))
 
             for k in k_values:
                 frac = float(np.mean(ranks <= k))
@@ -892,11 +1096,16 @@ def compute_tanimoto_similarities(
 
     top1_key = f"top1_smiles_{top1_metric}_{top1_strategy}"
 
-    # Collect only the true SMILES and the single chosen top-1 SMILES per molecule
+    # Collect only the true SMILES and the single chosen top-1 SMILES per
+    # molecule.  Skip empty entries: an empty top-1 SMILES means the molecule
+    # had no PubChem candidates and was excluded from retrieval.
     unique_smiles: set = set()
     for r in results:
-        unique_smiles.add(r["true_smiles"])
-        unique_smiles.add(r[top1_key])
+        if r["true_smiles"]:
+            unique_smiles.add(r["true_smiles"])
+        top1 = r[top1_key]
+        if top1:
+            unique_smiles.add(top1)
 
     unique_smiles_list = list(unique_smiles)
 
@@ -924,9 +1133,15 @@ def compute_tanimoto_similarities(
 
     sims = []
     for r in results:
-        sim = _tanimoto(r["true_smiles"], r[top1_key])
-        r["tanimoto"] = sim
-        sims.append(sim)
+        top1 = r[top1_key]
+        # Molecules without a top-1 candidate (no PubChem isomers) cannot
+        # have a meaningful Tanimoto similarity; record NaN so they are
+        # excluded from the mean / median aggregates below.
+        if not top1 or not r["true_smiles"]:
+            r["tanimoto"] = float("nan")
+        else:
+            r["tanimoto"] = _tanimoto(r["true_smiles"], top1)
+        sims.append(r["tanimoto"])
 
     sims_arr = np.array(sims, dtype=np.float64)
     valid_sims = sims_arr[~np.isnan(sims_arr)]
@@ -1036,6 +1251,13 @@ def main() -> None:
         "compared to the true molecule via Tanimoto similarity (default: cosine).",
     )
     parser.add_argument(
+        "--exclude-ground-truth",
+        action="store_true",
+        help="Rank PubChem isomers only, excluding the true molecule from the "
+        "candidate pool.  By default the true molecule is included with a "
+        "freshly computed molecular embedding.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=Path("retrieval_results.json"),
@@ -1092,22 +1314,31 @@ def main() -> None:
         )
 
     # ------------------------------------------------------------------
-    # 3. Load base dataset and run inference
+    # 3. Load base dataset and obtain spectrum embeddings
     # ------------------------------------------------------------------
     base_df = pl.read_parquet(base_dataset_path)
     annotation_df = pl.read_parquet(annotation_path)
 
-    pred_embeddings, spectrum_ids = run_inference(
-        model,
-        extract_fn,
-        lmdb_path,
-        annotation_path,
-        train_annotation,
-        target_names,
-        args.batch_size,
-        args.device,
+    precomputed = load_precomputed_embeddings(
+        args.checkpoint_dir, args.split, embed_dim
     )
-    logger.info(f"Predicted {len(pred_embeddings)} spectra.")
+    if precomputed is not None:
+        pred_embeddings, spectrum_ids = precomputed
+        logger.info(
+            f"Using {len(pred_embeddings)} precomputed embeddings for {args.split}."
+        )
+    else:
+        pred_embeddings, spectrum_ids = run_inference(
+            model,
+            extract_fn,
+            lmdb_path,
+            annotation_path,
+            train_annotation,
+            target_names,
+            args.batch_size,
+            args.device,
+        )
+        logger.info(f"Predicted {len(pred_embeddings)} spectra.")
 
     # ------------------------------------------------------------------
     # 4. Aggregate predictions per molecule
@@ -1167,6 +1398,7 @@ def main() -> None:
                 args.device,
                 cached_embeddings,
                 writer_queue,
+                exclude_ground_truth=args.exclude_ground_truth,
             )
             all_results.extend(batch_results)
 
@@ -1181,6 +1413,16 @@ def main() -> None:
         writer_queue.put(None)
         writer_thread.join()
         logger.info(f"Background writer finished. Cache updated in {cache_dir}")
+
+    # Summary: report how many molecules had no PubChem isomers, since those
+    # are excluded from the rank / recall / retrieval-set-size aggregates.
+    total = len(all_results)
+    no_isomers = sum(1 for r in all_results if not r.get("has_candidates", True))
+    frac = (no_isomers / total) if total > 0 else 0.0
+    logger.info(
+        f"Retrieval complete: {total} molecules, {no_isomers} had no "
+        f"PubChem isomers ({frac:.2%})"
+    )
 
     # ------------------------------------------------------------------
     # 7. Compute Tanimoto similarity between top-1 retrieved and true molecules
@@ -1211,6 +1453,7 @@ def main() -> None:
             "molecule_batch_size": args.molecule_batch_size,
             "tanimoto_top1_strategy": args.tanimoto_top1_strategy,
             "tanimoto_top1_metric": args.tanimoto_top1_metric,
+            "exclude_ground_truth": args.exclude_ground_truth,
         },
         "metrics": metrics,
         "per_molecule": all_results,

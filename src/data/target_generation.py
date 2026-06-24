@@ -139,16 +139,16 @@ def calculate_and_save_bounds(
             max_mass = per_class_elemental_bounds[target_class].get("max_mass")
 
         if max_mass is not None:
-            pos_class = pos_class.filter(pl.col("precursor_mass") <= max_mass)
+            pos_class = pos_class.filter(pl.col("precursor_mz") <= max_mass)
 
         if pos_class.height > 0:
             bounds["global"] = {
-                "min_formula": pos_class.select(pl.col("Formula_array"))
+                "min_formula": pos_class.select(pl.col("precursor_formula_array"))
                 .to_series()
                 .to_numpy()
                 .min(axis=0)
                 .tolist(),
-                "max_formula": pos_class.select(pl.col("Formula_array"))
+                "max_formula": pos_class.select(pl.col("precursor_formula_array"))
                 .to_series()
                 .to_numpy()
                 .max(axis=0)
@@ -189,16 +189,16 @@ def calculate_and_save_bounds(
                     max_mass = per_class_elemental_bounds[top_level].get("max_mass")
 
             if max_mass is not None:
-                pos_class = pos_class.filter(pl.col("precursor_mass") <= max_mass)
+                pos_class = pos_class.filter(pl.col("precursor_mz") <= max_mass)
 
             if pos_class.height > 0:
                 bounds[class_name] = {
-                    "min_formula": pos_class.select(pl.col("Formula_array"))
+                    "min_formula": pos_class.select(pl.col("precursor_formula_array"))
                     .to_series()
                     .to_numpy()
                     .min(axis=0)
                     .tolist(),
-                    "max_formula": pos_class.select(pl.col("Formula_array"))
+                    "max_formula": pos_class.select(pl.col("precursor_formula_array"))
                     .to_series()
                     .to_numpy()
                     .max(axis=0)
@@ -303,7 +303,7 @@ def restrict_negatives_to_positive_bounds(
 
         is_in_bounds = pl.lit(True)
         if min_formula is not None and max_formula is not None:
-            is_in_bounds = is_in_bounds & pl.col("Formula_array").map_elements(
+            is_in_bounds = is_in_bounds & pl.col("precursor_formula_array").map_elements(
                 lambda arr: (
                     np.all(arr >= min_formula) and np.all(arr <= max_formula)
                 ),
@@ -313,7 +313,7 @@ def restrict_negatives_to_positive_bounds(
             is_in_bounds = is_in_bounds & pl.col("DBE").is_between(min_dbe, max_dbe)
 
         if max_mass is not None:
-            is_in_bounds = is_in_bounds & (pl.col("precursor_mass") <= max_mass)
+            is_in_bounds = is_in_bounds & (pl.col("precursor_mz") <= max_mass)
 
         df = df.with_columns(
             pl.when(is_in_bounds)
@@ -369,12 +369,12 @@ def restrict_negatives_to_positive_bounds(
             return pt
 
         df = df.with_columns(
-            pl.struct(["Formula_array", "DBE", "precursor_mass"])
+            pl.struct(["precursor_formula_array", "DBE", "precursor_mz"])
             .map_batches(
                 lambda x: pl.Series(
                     [
                         get_possible_targets(
-                            row["Formula_array"], row["DBE"], row["precursor_mass"]
+                            row["precursor_formula_array"], row["DBE"], row["precursor_mz"]
                         )
                         for row in x
                     ],

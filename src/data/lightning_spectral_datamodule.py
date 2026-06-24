@@ -263,7 +263,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
 
         # Sort training data if configured
         if self.data_config.sort_by_mass and train_df is not None:
-            train_df = train_df.sort(["precursor_mass", "mol_label"])
+            train_df = train_df.sort(["precursor_mz", "mol_label"])
 
         # Add annotations for regenerated splits
         required_annotations = (
@@ -466,90 +466,52 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             ):
                 df = pl.read_parquet(self.spectral_library_path)
 
-            # Check if we are loading nist_mspec format (by checking for a characteristic column)
-            if "molecular_formula_array" in df.columns:
-                print(
-                    "[SpectralLightningDataModule] _prepare_base_graphs: Detected nist_mspec schema, applying renames and transformations."
+            # Validate canonical spectral-library schema; no format detection or renames.
+            required_cols = [
+                "precursor_formula_array",
+                "precursor_mz",
+                "cleaned_normalized_intensity",
+                "cleaned_fragment_formulas",
+                "collision_energy_NCE",
+                "ion_mode",
+                "instrument_type",
+                "precursor_type",
+                "base_inchikey",
+            ]
+            missing_cols = [col for col in required_cols if col not in df.columns]
+            if missing_cols:
+                raise ValueError(
+                    f"Input dataframe missing required columns: {missing_cols}. "
+                    f"Present columns: {df.columns}"
                 )
-                df = df.rename(
-                    {
-                        "precursor_formula_array": "Formula_array",
-                        "precursor_mz": "precursor_mass",
-                        "cleaned_normalized_intensity": "clean_spectrum_intensity",
-                        "cleaned_fragment_formulas": "clean_spectrum_formula_array",
-                        "collision_energy_NCE": "Collision_energy_NCE",
-                        "ion_mode": "Ion_mode",
-                        "instrument_type": "Instrument_type",
-                        "precursor_type": "Precursor_type",
-                    }
+
+            if "mol_label" not in df.columns:
+                print(
+                    "[SpectralLightningDataModule] _prepare_base_graphs: generating mol_label from base_inchikey using rle_id()"
                 )
                 df = df.with_columns(
-                    pl.col("base_inchikey").rle_id().alias("mol_label"),
-                    pl.col("clean_spectrum_intensity")
+                    pl.col("base_inchikey").rle_id().alias("mol_label")
+                )
+
+            if "num_clean_peaks" not in df.columns:
+                df = df.with_columns(
+                    pl.col("cleaned_normalized_intensity")
                     .list.len()
-                    .alias("num_clean_peaks"),
-                )
-                if "spectrum_id" not in df.columns:
-                    df = df.with_row_index("spectrum_id")
-            else:
-                missing_cols = []
-                required_cols = [
-                    "Formula_array",
-                    "precursor_mass",
-                    "clean_spectrum_intensity",
-                    "clean_spectrum_formula_array",
-                    "Collision_energy_NCE",
-                    "Ion_mode",
-                    "Instrument_type",
-                    "Precursor_type",
-                    "base_inchikey",
-                ]
-                for col in required_cols:
-                    if col not in df.columns:
-                        missing_cols.append(col)
-
-                if missing_cols:
-                    raise ValueError(
-                        f"Input dataframe missing required columns: {missing_cols}"
-                    )
-
-                if "mol_label" not in df.columns:
-                    print(
-                        "[SpectralLightningDataModule] _prepare_base_graphs: generating mol_label from base_inchikey using rle_id()"
-                    )
-                    df = df.with_columns(
-                        pl.col("base_inchikey").rle_id().alias("mol_label")
-                    )
-
-                if "num_clean_peaks" not in df.columns:
-                    df = df.with_columns(
-                        pl.col("clean_spectrum_intensity")
-                        .list.len()
-                        .alias("num_clean_peaks")
-                    )
-
-                if "spectrum_id" not in df.columns:
-                    df = df.with_row_index("spectrum_id")
-
-            if "NIST_ID" in df.columns:  # NIST
-                df = df.rename(
-                    {"NIST_ID": "spectrum_id", "PrecursorMZ": "precursor_mass"}
+                    .alias("num_clean_peaks")
                 )
 
-            if "Ion_mode" in df.columns:
-                target_mode = self.data_config.ion_mode
-                print(
-                    f"[SpectralLightningDataModule] _prepare_base_graphs: Filtering for Ion_mode='{target_mode}'"
-                )
-                initial_count = df.height
-                df = df.filter(pl.col("Ion_mode") == target_mode)
-                print(
-                    f"[SpectralLightningDataModule] _prepare_base_graphs: Filtered from {initial_count} to {df.height} rows based on Ion_mode."
-                )
-            else:
-                print(
-                    "[SpectralLightningDataModule] WARNING: 'Ion_mode' column not found, skipping ion mode filtering."
-                )
+            if "spectrum_id" not in df.columns:
+                df = df.with_row_index("spectrum_id")
+
+            target_mode = self.data_config.ion_mode
+            print(
+                f"[SpectralLightningDataModule] _prepare_base_graphs: Filtering for ion_mode='{target_mode}'"
+            )
+            initial_count = df.height
+            df = df.filter(pl.col("ion_mode") == target_mode)
+            print(
+                f"[SpectralLightningDataModule] _prepare_base_graphs: Filtered from {initial_count} to {df.height} rows based on ion_mode."
+            )
 
             if "FEATURE_ID" in df.columns:  # MSnLib
                 raise NotImplementedError(
@@ -1391,13 +1353,13 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         df: pl.DataFrame, formula_length: int, graph_type: str = "undirected_tree"
     ):
         """
-        Compute featurizer metadata using only the precursor 'Formula_array' (no fragment explosion).
+        Compute featurizer metadata using only the precursor 'precursor_formula_array' (no fragment explosion).
         Returns dict with formula_length, norm_vec_formula_elements, max_dbe_val, max_intensity,
         and computed node/edge feature dimensions.
         """
-        # precursor max across Formula_array (no fragment usage)
+        # precursor max across precursor_formula_array (no fragment usage)
         prec_max = (
-            df.select(pl.col("Formula_array"))
+            df.select(pl.col("precursor_formula_array"))
             .to_series()
             .to_numpy()
             .max(axis=0)
@@ -1410,10 +1372,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             # If shape is (N, something), it means to_numpy() returned object array or something else.
             # Inspect first element
             first_elem = (
-                df.select(pl.col("Formula_array")).head(1).to_series().to_list()[0]
+                df.select(pl.col("precursor_formula_array")).head(1).to_series().to_list()[0]
             )
             print(
-                f"[debug] First element of Formula_array: {first_elem} (len={len(first_elem)})"
+                f"[debug] First element of precursor_formula_array: {first_elem} (len={len(first_elem)})"
             )
 
         if prec_max.shape != (formula_length,):

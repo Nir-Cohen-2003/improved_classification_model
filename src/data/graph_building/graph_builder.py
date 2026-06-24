@@ -378,14 +378,14 @@ def iter_graphs(
 
     # Required columns depend on whether we're doing inference or training
     required_columns = [
-        "precursor_mass",
-        "clean_spectrum_formula_array",
-        "clean_spectrum_intensity",
+        "precursor_mz",
+        "cleaned_fragment_formulas",
+        "cleaned_normalized_intensity",
         "spectrum_DBE",
         "num_clean_peaks",
-        "Collision_energy_NCE",
+        "collision_energy_NCE",
         "spectrum_id",
-        "Ion_mode",
+        "ion_mode",
     ]
     if not inference:
         required_columns.extend(["mol_label"])
@@ -409,8 +409,8 @@ def iter_graphs(
         data = data.collect()
 
     start_data_prep = time()
-    # Data maintains order from split_df (no sort by precursor_mass)
-    data = data.with_columns(pl.col("precursor_mass").round(4))
+    # Data maintains order from split_df (no sort by precursor_mz)
+    data = data.with_columns(pl.col("precursor_mz").round(4))
     num_spectra = data.height
     if num_spectra == 0:
         return
@@ -420,16 +420,16 @@ def iter_graphs(
     # Phase A: Bulk extraction from Polars
     # ------------------------------------------------------------------
     start_extraction = time()
-    formula_lists = data["clean_spectrum_formula_array"].to_list()
+    formula_lists = data["cleaned_fragment_formulas"].to_list()
     formula_arrays = [np.array(f, dtype=np.int64) for f in formula_lists]
 
-    intensity_lists = data["clean_spectrum_intensity"].to_list()
+    intensity_lists = data["cleaned_normalized_intensity"].to_list()
     dbe_lists = data["spectrum_DBE"].to_list()
-    ion_modes = data["Ion_mode"].to_list()
+    ion_modes = data["ion_mode"].to_list()
 
     num_peaks = data["num_clean_peaks"].to_numpy().astype(np.int64)
-    energies = data["Collision_energy_NCE"].to_numpy()
-    masses = data["precursor_mass"].to_numpy()
+    energies = data["collision_energy_NCE"].to_numpy()
+    masses = data["precursor_mz"].to_numpy()
     spectrum_ids = data["spectrum_id"].to_numpy()
 
     mol_labels = None

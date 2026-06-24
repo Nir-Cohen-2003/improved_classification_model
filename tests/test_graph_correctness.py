@@ -65,9 +65,9 @@ FORMULA_LENGTH = 7
 SPECTRA = [
     {
         "spectrum_id": 1,
-        "precursor_mass": 100.0,
-        "Collision_energy_NCE": 30.0,
-        "Ion_mode": "P",
+        "precursor_mz": 100.0,
+        "collision_energy_NCE": 30.0,
+        "ion_mode": "P",
         "formulas": [
             [4, 2, 0, 1, 0, 0, 0],
             [2, 1, 0, 1, 0, 0, 0],
@@ -80,9 +80,9 @@ SPECTRA = [
     },
     {
         "spectrum_id": 2,
-        "precursor_mass": 200.0,
-        "Collision_energy_NCE": 25.0,
-        "Ion_mode": "P",
+        "precursor_mz": 200.0,
+        "collision_energy_NCE": 25.0,
+        "ion_mode": "P",
         "formulas": [[6, 3, 1, 0, 0, 0, 0], [4, 2, 0, 0, 0, 0, 0]],
         "intensities": [800.0, 400.0],
         "dbe": [2.0, 1.0],
@@ -91,9 +91,9 @@ SPECTRA = [
     },
     {
         "spectrum_id": 3,
-        "precursor_mass": 150.0,
-        "Collision_energy_NCE": 35.0,
-        "Ion_mode": "N",
+        "precursor_mz": 150.0,
+        "collision_energy_NCE": 35.0,
+        "ion_mode": "N",
         "formulas": [
             [3, 1, 0, 0, 0, 0, 0],
             [0, 0, 1, 1, 0, 0, 0],
@@ -122,11 +122,11 @@ def make_test_dataframe(spectra: list[dict], n_repeats: int = 1) -> pl.DataFrame
             rows.append(
                 {
                     "spectrum_id": sid_counter,
-                    "precursor_mass": spec["precursor_mass"],
-                    "Collision_energy_NCE": spec["Collision_energy_NCE"],
-                    "Ion_mode": spec["Ion_mode"],
-                    "clean_spectrum_formula_array": spec["formulas"],
-                    "clean_spectrum_intensity": spec["intensities"],
+                    "precursor_mz": spec["precursor_mz"],
+                    "collision_energy_NCE": spec["collision_energy_NCE"],
+                    "ion_mode": spec["ion_mode"],
+                    "cleaned_fragment_formulas": spec["formulas"],
+                    "cleaned_normalized_intensity": spec["intensities"],
                     "spectrum_DBE": spec["dbe"],
                     "num_clean_peaks": len(spec["formulas"]),
                     "mol_annotation": spec["mol_annotation"],
@@ -380,11 +380,11 @@ def test_single_graph_repeated():
         [
             {
                 "spectrum_id": spec["spectrum_id"],
-                "precursor_mass": spec["precursor_mass"],
-                "Collision_energy_NCE": spec["Collision_energy_NCE"],
-                "Ion_mode": spec["Ion_mode"],
-                "clean_spectrum_formula_array": spec["formulas"],
-                "clean_spectrum_intensity": spec["intensities"],
+                "precursor_mz": spec["precursor_mz"],
+                "collision_energy_NCE": spec["collision_energy_NCE"],
+                "ion_mode": spec["ion_mode"],
+                "cleaned_fragment_formulas": spec["formulas"],
+                "cleaned_normalized_intensity": spec["intensities"],
                 "spectrum_DBE": spec["dbe"],
                 "num_clean_peaks": len(spec["formulas"]),
                 "mol_annotation": spec["mol_annotation"],
@@ -449,7 +449,7 @@ def test_random_parallel_sampling():
     """
     Replicate spectra many times, then randomly sample multiple graphs from the
     parallel run and compare each against the corresponding reference.
-    Matching is done by precursor_mass, not spectrum_id (which is unique per replication).
+    Matching is done by precursor_mz, not spectrum_id (which is unique per replication).
     """
     N_REPEATS = 500  # 500 * 3 = 1500 graphs
     df_large = make_test_dataframe(SPECTRA, n_repeats=N_REPEATS)
@@ -465,11 +465,11 @@ def test_random_parallel_sampling():
             [
                 {
                     "spectrum_id": spec["spectrum_id"],
-                    "precursor_mass": spec["precursor_mass"],
-                    "Collision_energy_NCE": spec["Collision_energy_NCE"],
-                    "Ion_mode": spec["Ion_mode"],
-                    "clean_spectrum_formula_array": spec["formulas"],
-                    "clean_spectrum_intensity": spec["intensities"],
+                    "precursor_mz": spec["precursor_mz"],
+                    "collision_energy_NCE": spec["collision_energy_NCE"],
+                    "ion_mode": spec["ion_mode"],
+                    "cleaned_fragment_formulas": spec["formulas"],
+                    "cleaned_normalized_intensity": spec["intensities"],
                     "spectrum_DBE": spec["dbe"],
                     "num_clean_peaks": len(spec["formulas"]),
                     "mol_annotation": spec["mol_annotation"],
@@ -478,7 +478,7 @@ def test_random_parallel_sampling():
             ]
         )
         g = get_graphs(df_ref, data_config, inference=False)[0]
-        ref_graphs[spec["precursor_mass"]] = _graph_to_summary(g)
+        ref_graphs[spec["precursor_mz"]] = _graph_to_summary(g)
 
     par_graphs = get_graphs(df_large, data_config, inference=False)
 

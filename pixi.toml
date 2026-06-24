@@ -18,6 +18,9 @@ test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation
 # Fast end-to-end smoke test using a 25k-row subset of the spectral library.
 create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
 
+# Migrate legacy parquet column names to canonical lowercase names.
+migrate-parquet-columns = { cmd = "python scripts/migrate_parquet_columns.py" }
+
 # Stage 1 (encoder) smoke test.
 test-pretrain-encoder = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
 test-pipeline = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
@@ -302,7 +305,7 @@ cmd = "PYTHONPATH=. python scripts/retrieval_from_pubchem.py --checkpoint-dir {{
 args = [
   { "arg" = "checkpoint_dir",         "default" = "logs/gnn_pretrain/version_32" },
   { "arg" = "split",                  "default" = "test" },
-  { "arg" = "pubchem_path",           "default" = "data/pubchem_sorted.parquet" },
+  { "arg" = "pubchem_path",           "default" = "/home/analytit_admin/Data/chemical_libs/pubchem/pubchem_sorted.parquet" },
   { "arg" = "base_lmdb_dir",          "default" = "data/lmdb_splits" },
   { "arg" = "batch_size",             "default" = "64" },
   { "arg" = "embedding_batch_size",   "default" = "256" },

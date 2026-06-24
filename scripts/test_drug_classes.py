@@ -117,7 +117,7 @@ def main():
 
     # Identify mass column
     mass_col_found = None
-    for c in ["precursor_mass", "precursor_mz", "exact_mass", "mw", "PrecursorMZ"]:
+    for c in ["precursor_mz", "exact_mass", "mw"]:
         if c in df.columns:
             mass_col_found = c
             break

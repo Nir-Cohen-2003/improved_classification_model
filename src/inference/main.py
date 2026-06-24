@@ -205,16 +205,16 @@ def _prepare_chromatogram(
     chromatogram = (
         chromatogram.rename(
             {
-                "Precursor_mz_MSDIAL": "precursor_mass",
-                "precursor_formula": "Formula_array",
-                "cleaned_spectrum_formulas": "clean_spectrum_formula_array",
-                "cleaned_msms_intensity": "clean_spectrum_intensity",
+                "Precursor_mz_MSDIAL": "precursor_mz",
+                "precursor_formula": "precursor_formula_array",
+                "cleaned_spectrum_formulas": "cleaned_fragment_formulas",
+                "cleaned_msms_intensity": "cleaned_normalized_intensity",
             }
         )
         .with_columns(
-            num_clean_peaks=pl.col("clean_spectrum_formula_array").list.len(),
-            Collision_energy_NCE=pl.lit(35.0),
-            Ion_mode=pl.lit("P"),
+            num_clean_peaks=pl.col("cleaned_fragment_formulas").list.len(),
+            collision_energy_NCE=pl.lit(35.0),
+            ion_mode=pl.lit("P"),
         )
         .filter(pl.col("num_clean_peaks") >= 3)
     )
@@ -223,7 +223,7 @@ def _prepare_chromatogram(
     chromatogram = apply_bounds_filter(chromatogram, bounds)
     chromatogram_filtered = chromatogram.clone()
     chromatogram = chromatogram.with_columns(
-        num_clean_peaks=pl.col("clean_spectrum_formula_array").list.len()
+        num_clean_peaks=pl.col("cleaned_fragment_formulas").list.len()
     )
 
     return chromatogram_all, chromatogram_filtered, chromatogram
@@ -364,7 +364,7 @@ def _run_prediction(
 
 def _order_columns(df: pl.DataFrame) -> pl.DataFrame:
     """
-    Reorder columns: Peak ID, spectrum_id, RT (min), precursor_mass, Height,
+    Reorder columns: Peak ID, spectrum_id, RT (min), precursor_mz, Height,
     then score_* columns alphabetically, then remaining columns.
     Also drops all pass_bounds_* columns.
     """
@@ -372,7 +372,7 @@ def _order_columns(df: pl.DataFrame) -> pl.DataFrame:
     score_cols = sorted([c for c in cols if c.startswith("score_")])
     bounds_cols = [c for c in cols if c.startswith("pass_bounds_")]
 
-    priority = ["Peak ID", "spectrum_id", "RT (min)", "precursor_mass", "Height"]
+    priority = ["Peak ID", "spectrum_id", "RT (min)", "precursor_mz", "Height"]
     ordered = [c for c in priority if c in cols]
     ordered.extend(score_cols)
     remaining = [c for c in cols if c not in ordered and c not in bounds_cols]

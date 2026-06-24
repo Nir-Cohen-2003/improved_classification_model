@@ -7,10 +7,10 @@ def fragments_like_amphetamine(annotated_chromatogram: pl.DataFrame) -> pl.DataF
     amphetamine-like compounds.
     """
     return annotated_chromatogram.filter(
-        pl.struct(["Formula_array", "clean_spectrum_formula_array"]).map_batches(
+        pl.struct(["precursor_formula_array", "cleaned_fragment_formulas"]).map_batches(
             function=lambda x: _fragments_like_amphetamine_batch(
-                x.struct.field("Formula_array").to_numpy(),
-                x.struct.field("clean_spectrum_formula_array").to_numpy(),
+                x.struct.field("precursor_formula_array").to_numpy(),
+                x.struct.field("cleaned_fragment_formulas").to_numpy(),
             ),
             return_dtype=pl.Boolean,
         )
@@ -62,15 +62,15 @@ def apply_fragmentation_rules(
 
 
 def _fragments_like_amphetamine_batch(
-Formula_arrays, fragment_formulas_list) -> pl.Series:
+precursor_formula_arrays, fragment_formulas_list) -> pl.Series:
     results = []
-    for Formula_array, fragment_formulas in zip(Formula_arrays, fragment_formulas_list):
-        result = _fragments_like_amphetamine_single(Formula_array, fragment_formulas)
+    for precursor_formula_array, fragment_formulas in zip(precursor_formula_arrays, fragment_formulas_list):
+        result = _fragments_like_amphetamine_single(precursor_formula_array, fragment_formulas)
         results.append(result)
     return pl.Series(results)
 
 
-def _fragments_like_amphetamine_single(Formula_array, fragment_formulas) -> bool:
+def _fragments_like_amphetamine_single(precursor_formula_array, fragment_formulas) -> bool:
     """
     Decide whether any fragment matches the rule:
       - fragment has >5 C and >=1 N
@@ -82,10 +82,10 @@ def _fragments_like_amphetamine_single(Formula_array, fragment_formulas) -> bool
       - Only return True when the rule is satisfied by at least one fragment.
 
     Assumptions:
-      - Formula_array is the reduced 7-element array: [H, C, N, O, P, S, Halogen_sum]
+      - precursor_formula_array is the reduced 7-element array: [H, C, N, O, P, S, Halogen_sum]
       - Element order: H=0, C=1, N=2.
     """
-    Formula_array = np.asarray(Formula_array).ravel()
+    precursor_formula_array = np.asarray(precursor_formula_array).ravel()
     fragment_formulas = np.asarray(fragment_formulas)
 
 
@@ -98,7 +98,7 @@ def _fragments_like_amphetamine_single(Formula_array, fragment_formulas) -> bool
     N_idx = 2
 
     # Use broadcasting: result shape (num_fragms, 7)
-    neutral_losses = Formula_array - fragment_formulas
+    neutral_losses = precursor_formula_array - fragment_formulas
 
     # Build masks for the rule components
     frag_has_C_gt5 = fragment_formulas[:, C_idx] > 5
