@@ -4,41 +4,41 @@
 training_config:
   # Basic training parameters
   epochs: 50
-  lr: 0.001
-  optimizer: adam
-  batch_size: 256
-  
+  lr: 0.0005
+  optimizer: muon
+  batch_size: 32
+
   # Early stopping
   early_stop_patience: 10
   min_delta: 0
-  
+
   # Target classes for multi-label classification
   # target_classes: null
   train_annotation: all_classes
-  
+
   # Class imbalance handling
   false_negative_penalty_factor: 1.5
   positive_threshold: 0.5
-  
+
   # F-beta score parameter
   fbeta_beta: 4.0
-  
+
   # Use formula to mask loss
   use_formula_to_mask_loss: true
-  
+
   # Focal loss
   use_focal_loss: false
   start_focal_loss: 25
   focal_gamma: 2.0
-  
+
   # Checkpoint loading (encoder_and_head = load both, can fine-tune both)
   load_mode: encoder_and_head
   checkpoint_path: logs/gnn_finetune/version_0/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
-  
+
   # Whether to freeze encoder weights
   freeze_encoder: false
-  
+
   # Checkpoint saving
   # checkpoint_dir: logs/gnn_finetune

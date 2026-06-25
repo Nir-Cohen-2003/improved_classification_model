@@ -3,10 +3,10 @@
 
 training_config:
   # Basic training parameters
-  epochs: 100
-  lr: 0.001
-  optimizer: adam
-  batch_size: 256
+  epochs: 50
+  lr: 0.0005
+  optimizer: muon
+  batch_size: 32
 
   # Early stopping
   early_stop_patience: 10
@@ -70,7 +70,7 @@ training_config:
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_and_head
-  checkpoint_path: logs/gnn_pretrain/version_21/best_model.ckpt #17 is multilabel_stratified, 18 is mces
+  checkpoint_path: logs/gnn_pretrain/version_33/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
 

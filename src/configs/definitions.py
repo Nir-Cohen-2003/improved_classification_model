@@ -13,7 +13,7 @@ import logging
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union, cast
+from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, Union, cast, get_args, get_origin
 
 import yaml
 from parallel_rdkit.fingerprint import FingerprintParams
@@ -874,6 +874,26 @@ class TuningConfig:
 T = TypeVar("T")
 
 
+def _unwrap_optional_dataclass(field_type: Any) -> Any:
+    """Return the dataclass type if ``field_type`` is a dataclass or ``Optional[dataclass]``."""
+    if is_dataclass(field_type):
+        return field_type
+    origin = get_origin(field_type)
+    if origin is Union:
+        args = [a for a in get_args(field_type) if a is not type(None)]
+        if len(args) == 1 and is_dataclass(args[0]):
+            return args[0]
+    return None
+
+
+def _coerce_value(value: Any, field_type: Any) -> Any:
+    """Recursively coerce a value to its declared dataclass type when possible."""
+    nested_cls = _unwrap_optional_dataclass(field_type)
+    if isinstance(value, dict) and nested_cls is not None:
+        return load_yaml_to_dataclass_dict(value, nested_cls)
+    return value
+
+
 def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
     """
     Load a YAML config and instantiate a dataclass.
@@ -926,23 +946,12 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
 
     # Filter data to only include valid dataclass fields
     valid_keys = {f.name for f in dataclass_fields(cls)}
+    field_types = {f.name: f.type for f in dataclass_fields(cls)}
     filtered_data = {}
 
     for k, v in data.items():
         if k in valid_keys:
-            # Recursively handle nested dataclasses
-            field_type = None
-            for f in dataclass_fields(cls):
-                if f.name == k:
-                    field_type = f.type
-                    break
-
-            if isinstance(v, dict) and field_type and is_dataclass(field_type):
-                filtered_data[k] = load_yaml_to_dataclass_dict(
-                    v, cast(Type[T], field_type)
-                )
-            else:
-                filtered_data[k] = v
+            filtered_data[k] = _coerce_value(v, field_types[k])
         else:
             # Warn about unknown fields (but not for known sibling keys)
             known_siblings = {
@@ -972,11 +981,12 @@ def load_yaml_to_dataclass_dict(data: Dict[str, Any], cls: Type[T]) -> T:
         raise RuntimeError(f"{cls} is not a dataclass")
 
     valid_keys = {f.name for f in dataclass_fields(cls)}
+    field_types = {f.name: f.type for f in dataclass_fields(cls)}
     filtered_data = {}
 
     for k, v in data.items():
         if k in valid_keys:
-            filtered_data[k] = v
+            filtered_data[k] = _coerce_value(v, field_types[k])
 
     return cast(T, cls(**filtered_data))
 
