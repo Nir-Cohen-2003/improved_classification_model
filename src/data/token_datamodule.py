@@ -647,8 +647,14 @@ class TokenDataEngine:
                 "build_full_tokens",
                 n_rows=len(df),
                 path=str(self.full_tokens_path),
+                dataprep_batch_size=self.data_config.dataprep_batch_size,
             ):
-                build_full_tokens(df, self.data_config, self.full_tokens_path)
+                build_full_tokens(
+                    df,
+                    self.data_config,
+                    self.full_tokens_path,
+                    dataprep_batch_size=self.data_config.dataprep_batch_size,
+                )
 
         print("[TokenDataEngine] _prepare_base_tokens: Splitting dataset...")
         if self.data_config.existing_split_dir:

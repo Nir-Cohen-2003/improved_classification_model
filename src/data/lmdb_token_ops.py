@@ -362,6 +362,7 @@ def build_full_tokens(
     data_config,
     full_tokens_path: Path,
     write_batch_size: int = 1000,
+    dataprep_batch_size: int = 500_000,
 ) -> None:
     """Stream all per-spectrum tokens to ``full_tokens.lmdb``.
 
@@ -369,6 +370,11 @@ def build_full_tokens(
     :func:`encode_token_sample`. Encoded records are committed to LMDB
     in incremental write transactions of ``write_batch_size`` records
     so peak memory is bounded to roughly one batch of encoded bytes.
+
+    The full DataFrame is processed in contiguous chunks of
+    ``dataprep_batch_size`` rows so that per-chunk peak memory stays
+    bounded for large spectral libraries (each chunk's records are
+    appended to the same LMDB environment, with sequential indices).
 
     The ``__len__`` key is updated atomically in the same write
     transaction as the records it counts.
@@ -386,6 +392,12 @@ def build_full_tokens(
             f"got {write_batch_size}."
         )
 
+    if dataprep_batch_size <= 0:
+        raise ValueError(
+            f"build_full_tokens: dataprep_batch_size must be a positive integer, "
+            f"got {dataprep_batch_size}."
+        )
+
     formula_length = int(data_config.formula_length)
     store_mask = bool(data_config.store_mask)
     mask_logic = data_config.mask_logic
@@ -393,7 +405,8 @@ def build_full_tokens(
     print(
         f"[lmdb_token_ops] build_full_tokens: Building {num_rows} tokens "
         f"formula_length={formula_length} store_mask={store_mask} "
-        f"mask_logic={mask_logic!r} write_batch_size={write_batch_size}"
+        f"mask_logic={mask_logic!r} write_batch_size={write_batch_size} "
+        f"dataprep_batch_size={dataprep_batch_size}"
     )
 
     path_str = str(full_tokens_path)
@@ -440,19 +453,37 @@ def build_full_tokens(
             batch_records.clear()
             batch_indices.clear()
 
-        for sample in iter_tokens(df, data_config, inference=False):
-            record = encode_token_sample(
-                sample,
-                formula_length=formula_length,
-                store_mask=store_mask,
+        # Slice the full DataFrame into contiguous chunks of
+        # ``dataprep_batch_size`` rows and process each chunk sequentially.
+        # Records from all chunks are appended to the same LMDB with
+        # sequential global indices so ``__len__`` semantics are preserved.
+        num_chunks = (num_rows + dataprep_batch_size - 1) // dataprep_batch_size
+        for chunk_idx in range(num_chunks):
+            chunk_start = chunk_idx * dataprep_batch_size
+            chunk_end = min(chunk_start + dataprep_batch_size, num_rows)
+            chunk_df = df[chunk_start:chunk_end]
+            print(
+                f"[lmdb_token_ops] build_full_tokens: "
+                f"Processing dataprep batch {chunk_idx + 1}/{num_chunks} "
+                f"(rows {chunk_start}..{chunk_end})"
             )
-            batch_records.append(record)
-            batch_indices.append(total + len(batch_records) - 1)
-            if len(batch_records) >= write_batch_size:
-                _flush_batch()
+            for sample in iter_tokens(chunk_df, data_config, inference=False):
+                record = encode_token_sample(
+                    sample,
+                    formula_length=formula_length,
+                    store_mask=store_mask,
+                )
+                batch_records.append(record)
+                batch_indices.append(total + len(batch_records) - 1)
+                if len(batch_records) >= write_batch_size:
+                    _flush_batch()
 
-        # Flush any remaining records that did not fill a full batch.
-        _flush_batch()
+            # Flush any records accumulated during this dataprep chunk
+            # before moving on to the next chunk, so per-chunk progress
+            # is reflected in __len__ and the write batches do not
+            # straddle chunk boundaries.
+            _flush_batch()
+
     finally:
         env.close()
 

@@ -238,6 +238,9 @@ class EncoderPretrainDataConfig:
     test_fraction: float = 0.1
     val_fraction: float = 0.1
 
+    # Number of spectra to process per in-memory batch during LMDB data preparation.
+    dataprep_batch_size: int = 500_000
+
     # MCES splitting configuration (only lower_bound_only is supported)
     mces_initial_threshold: int = 10
     mces_min_threshold: int = 2
@@ -263,6 +266,11 @@ class EncoderPretrainDataConfig:
         if "fingerprint" in self.annotations_to_generate:
             if self.fingerprint_params is None:
                 self.fingerprint_params = _build_fingerprint_params({})
+        if self.dataprep_batch_size <= 0:
+            raise ValueError(
+                "EncoderPretrainDataConfig.dataprep_batch_size must be a positive "
+                f"integer, got {self.dataprep_batch_size}."
+            )
         if self.max_peaks is None:
             raise ValueError(
                 "EncoderPretrainDataConfig.max_peaks is required (no default — "
@@ -647,6 +655,9 @@ class FinetuneDataConfig:
     test_fraction: float = 0.1
     val_fraction: float = 0.1
 
+    # Number of spectra to process per in-memory batch during LMDB data preparation.
+    dataprep_batch_size: int = 500_000
+
     # MCES splitting configuration (only lower_bound_only is supported)
     mces_initial_threshold: int = 10
     mces_min_threshold: int = 2
@@ -669,6 +680,11 @@ class FinetuneDataConfig:
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
+        if self.dataprep_batch_size <= 0:
+            raise ValueError(
+                "FinetuneDataConfig.dataprep_batch_size must be a positive integer, "
+                f"got {self.dataprep_batch_size}."
+            )
         if self.max_peaks is None:
             raise ValueError(
                 "FinetuneDataConfig.max_peaks is required (no default — "
