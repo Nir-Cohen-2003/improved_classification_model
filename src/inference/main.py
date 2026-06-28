@@ -14,7 +14,7 @@ from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader as PyGDataLoader
 
 from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig
-from ..configs.definitions import ClassifierConfig, GNNArchitectureConfig, MLPHeadConfig
+from ..configs.definitions import ClassifierConfig, EncoderArchitectureConfig, MLPHeadConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.graph_building.graph_builder import get_graphs
 from ..data.graph_dataloader import _numpy_dicts_to_data_list
@@ -68,9 +68,9 @@ def _load_configs(ckpt_dir: Path):
     if "encoder_architecture" in model_kwargs and isinstance(
         model_kwargs["encoder_architecture"], dict
     ):
-        model_kwargs["encoder_architecture"] = GNNArchitectureConfig(
+        model_kwargs["encoder_architecture"] = EncoderArchitectureConfig(
             **_filter_kwargs(
-                GNNArchitectureConfig, model_kwargs["encoder_architecture"]
+                EncoderArchitectureConfig, model_kwargs["encoder_architecture"]
             )
         )
     if "head" in model_kwargs and isinstance(model_kwargs["head"], dict):
@@ -90,7 +90,7 @@ def _load_configs(ckpt_dir: Path):
     )
     # ensure consistency (training pipeline mutated these)
     # FinetuneModelConfig is the only supported model config shape; legacy configs
-    # with flat `formula_length`/`graph_type` fields on the model config are no
+    # with flat `formula_length` fields on the model config are no
     # longer produced, so the old branch was dead code.
     if not isinstance(model_cfg, FinetuneModelConfig):
         raise TypeError(
@@ -98,7 +98,6 @@ def _load_configs(ckpt_dir: Path):
             f"checkpoint_dir_loaded_from={ckpt_dir}"
         )
     model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
-    model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
 
     # Resolve target_names (logic mirror from trainer.py)
     if training_cfg.target_classes is not None:
@@ -144,8 +143,8 @@ def _validate_ensemble_configs(checkpoint_dirs: List[Path]):
         # Validate everything that must match for graph building & dimensions
         if data_cfg.formula_length != data_cfg0.formula_length:
             raise ValueError(f"Mismatch in formula_length: {first_dir} vs {ckpt_dir}")
-        if data_cfg.graph_type != data_cfg0.graph_type:
-            raise ValueError(f"Mismatch in graph_type: {first_dir} vs {ckpt_dir}")
+        if data_cfg.mask_logic != data_cfg0.mask_logic:
+            raise ValueError(f"Mismatch in mask_logic: {first_dir} vs {ckpt_dir}")
         if set(target_names) != set(target_names0):
             raise ValueError(f"Mismatch in target_names: {first_dir} vs {ckpt_dir}")
         if num_classes != num_classes0:

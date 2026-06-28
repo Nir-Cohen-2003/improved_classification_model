@@ -21,6 +21,17 @@ from parallel_rdkit.fingerprint import FingerprintParams
 logger = logging.getLogger(__name__)
 
 
+# Canonical token-feature layout descriptor. Bumping this version changes the
+# run-directory hash in ``src.data.run_dir_manager`` and forces a fresh LMDB.
+DEFAULT_TOKEN_FEATURE_SPEC: Dict[str, Any] = {
+    "version": 1,
+    "fields": ["formula", "dbe", "intensity", "mz"],
+    "formula_layout": "reduced_7",
+    "cont_order": ["dbe", "intensity", "mz"],
+    "cls_cont_order": ["precursor_mz", "energy", "ion_mode_0", "ion_mode_1"],
+}
+
+
 def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
     """
     Construct FingerprintParams from a dictionary, handling key mapping
@@ -61,14 +72,11 @@ def _build_fingerprint_params(params: Mapping[str, Any]) -> FingerprintParams:
 
 
 @dataclass
-class GNNArchitectureConfig:
-    """Shared GNN architecture parameters."""
+class EncoderArchitectureConfig:
+    """Shared encoder architecture parameters (token-based transformer)."""
 
     # Core architecture
-    conv_type: Literal[
-        "GCN", "GAT", "GIN", "Transformer", "GraphSAGE", "GTConv", "TGTConv", "RGTConv"
-    ] = "GCN"
-    node_featurizer_type: Literal[
+    formula_featurizer_type: Literal[
         "onehot",
         "learned",
         "fourier",
@@ -79,52 +87,18 @@ class GNNArchitectureConfig:
         "pos-cos",
         "none",
     ] = "pos-cos"
-    edge_featurizer_type: Literal[
-        "onehot",
-        "learned",
-        "fourier",
-        "rbf",
-        "fourier-sines",
-        "fourier-cos",
-        "abs-sines",
-        "pos-cos",
-        "none",
-    ] = "none"
     hidden_dim: int = 16
     depth: int = 2
-    pooling: Literal["TopK", "SAG", "Transformer", "GTPool", "TGTPool"] = "TopK"
+    pooling: Literal["cls", "mean", "max"] = "cls"
     dropout: float = 0.1
+    heads: int = 4
 
-    # Graph structure parameters (copied from data config for convenience)
+    # Formula length (copied from data config for convenience)
     formula_length: int = 7
-    graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = (
-        "undirected_tree"
-    )
 
-    # GNN/Transformer shared configuration
-    gnn_heads: int = 4
-    gnn_ffn_expansion: int = 4
-    gnn_concat_heads: bool = False
-
-    # Transformer-like convolution shared configuration
-    transformer_gate: bool = True
-    transformer_qkv_bias: bool = False
-
-    # GTConv-specific configuration
-    gt_aggregators: List[str] = field(default_factory=lambda: ["sum"])
-    gt_pooling_aggregators: List[str] = field(default_factory=lambda: ["sum"])
-
-    # TGTConv-specific configuration
-    tgt_pair_hidden_dim: int = 64
-
-    # RGTConv-specific configuration
-    rgt_iterations: int = 2
-
-    # Transformer pooling configuration
-    pooling_transformer_heads: int = 4
-    pooling_transformer_dim_feedforward: int = 32
-    pooling_gt_ffn_expansion: int = 4
-    pooling_gt_concat_heads: bool = False
+    # Positional encoding for token positions (sinusoidal / learned / none)
+    positional_encoding_type: Optional[Literal["sinusoidal", "learned", "none"]] = None
+    positional_encoding_dim: Optional[int] = None
 
 
 @dataclass
@@ -200,12 +174,15 @@ class EncoderPretrainDataConfig:
     """Data configuration for encoder pretraining (Stage 1)."""
 
     formula_length: int = 7
-    graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = (
-        "undirected_tree"
+
+    # Token representation parameters (no defaults for critical fields — fail fast)
+    max_peaks: Optional[int] = None
+    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
+    store_mask: bool = False
+    mask_build_device: Literal["cpu", "gpu"] = "cpu"
+    token_feature_spec: Optional[Dict[str, Any]] = field(
+        default_factory=lambda: dict(DEFAULT_TOKEN_FEATURE_SPEC)
     )
-    positional_encoding_type: Optional[str] = None
-    positional_encoding_dim: Optional[int] = None
-    num_edge_features: int = 7
 
     # What annotations to generate during data preparation
     annotations_to_generate: List[
@@ -286,13 +263,25 @@ class EncoderPretrainDataConfig:
         if "fingerprint" in self.annotations_to_generate:
             if self.fingerprint_params is None:
                 self.fingerprint_params = _build_fingerprint_params({})
+        if self.max_peaks is None:
+            raise ValueError(
+                "EncoderPretrainDataConfig.max_peaks is required (no default — "
+                "set it explicitly per dataset, e.g. max_peaks: 128). "
+                f"Config: {self}"
+            )
+        if self.mask_logic is None:
+            raise ValueError(
+                "EncoderPretrainDataConfig.mask_logic is required (no default — "
+                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
+                f"Config: {self}"
+            )
 
 
 @dataclass
 class PretrainEncoderConfig:
     """Model configuration for encoder pretraining (Stage 1)."""
 
-    architecture: GNNArchitectureConfig = field(default_factory=GNNArchitectureConfig)
+    architecture: EncoderArchitectureConfig = field(default_factory=EncoderArchitectureConfig)
 
     # Projection head for SSL
     projection_dim: int = 128
@@ -306,12 +295,11 @@ class PretrainEncoderConfig:
         """Generate a unique signature for this encoder configuration."""
         arch = self.architecture
         sig_parts = [
-            f"conv={arch.conv_type}",
             f"hidden={arch.hidden_dim}",
             f"depth={arch.depth}",
             f"pool={arch.pooling}",
-            f"node_feat={arch.node_featurizer_type}",
-            f"edge_feat={arch.edge_featurizer_type}",
+            f"formula_feat={arch.formula_featurizer_type}",
+            f"heads={arch.heads}",
         ]
         return "|".join(sig_parts)
 
@@ -621,12 +609,15 @@ class FinetuneDataConfig:
     """Data configuration for finetuning (Stage 3)."""
 
     formula_length: int = 7
-    graph_type: Literal["undirected_tree", "anti_directed_tree", "all_to_all"] = (
-        "undirected_tree"
+
+    # Token representation parameters (no defaults for critical fields — fail fast)
+    max_peaks: Optional[int] = None
+    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
+    store_mask: bool = False
+    mask_build_device: Literal["cpu", "gpu"] = "cpu"
+    token_feature_spec: Optional[Dict[str, Any]] = field(
+        default_factory=lambda: dict(DEFAULT_TOKEN_FEATURE_SPEC)
     )
-    positional_encoding_type: Optional[str] = None
-    positional_encoding_dim: Optional[int] = None
-    num_edge_features: int = 7
 
     # What annotations to generate during data preparation
     annotations_to_generate: List[Literal["fingerprint", "class", "all_classes"]] = (
@@ -678,6 +669,18 @@ class FinetuneDataConfig:
     def __post_init__(self):
         if isinstance(self.fingerprint_params, dict):
             self.fingerprint_params = _build_fingerprint_params(self.fingerprint_params)
+        if self.max_peaks is None:
+            raise ValueError(
+                "FinetuneDataConfig.max_peaks is required (no default — "
+                "set it explicitly per dataset, e.g. max_peaks: 128). "
+                f"Config: {self}"
+            )
+        if self.mask_logic is None:
+            raise ValueError(
+                "FinetuneDataConfig.mask_logic is required (no default — "
+                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
+                f"Config: {self}"
+            )
 
 
 @dataclass
@@ -685,8 +688,8 @@ class FinetuneModelConfig:
     """Model configuration for finetuning (Stage 3)."""
 
     # Encoder architecture
-    encoder_architecture: GNNArchitectureConfig = field(
-        default_factory=GNNArchitectureConfig
+    encoder_architecture: EncoderArchitectureConfig = field(
+        default_factory=EncoderArchitectureConfig
     )
 
     # Classification head (legacy field – kept for backward compatibility.
@@ -709,10 +712,6 @@ class FinetuneModelConfig:
         ft_arch = self.encoder_architecture
 
         mismatches = []
-        if enc_arch.conv_type != ft_arch.conv_type:
-            mismatches.append(
-                f"conv_type: encoder={enc_arch.conv_type}, finetune={ft_arch.conv_type}"
-            )
         if enc_arch.hidden_dim != ft_arch.hidden_dim:
             mismatches.append(
                 f"hidden_dim: encoder={enc_arch.hidden_dim}, finetune={ft_arch.hidden_dim}"
@@ -721,9 +720,14 @@ class FinetuneModelConfig:
             mismatches.append(
                 f"depth: encoder={enc_arch.depth}, finetune={ft_arch.depth}"
             )
-        if enc_arch.pooling != ft_arch.pooling:
+        if enc_arch.formula_featurizer_type != ft_arch.formula_featurizer_type:
             mismatches.append(
-                f"pooling: encoder={enc_arch.pooling}, finetune={ft_arch.pooling}"
+                f"formula_featurizer_type: encoder={enc_arch.formula_featurizer_type}, "
+                f"finetune={ft_arch.formula_featurizer_type}"
+            )
+        if enc_arch.heads != ft_arch.heads:
+            mismatches.append(
+                f"heads: encoder={enc_arch.heads}, finetune={ft_arch.heads}"
             )
 
         if mismatches:
@@ -832,33 +836,14 @@ class TuningConfig:
     momentum_max: float = 0.99
     weight_decay_min: float = 0.0
     weight_decay_max: float = 0.1
-    conv_type_choices: List[str] = field(default_factory=list)
     pooling_choices: List[str] = field(default_factory=list)
     batch_size_choices: List[int] = field(default_factory=lambda: [64])
     false_neg_penalty_min: float = 0.5
     false_neg_penalty_max: float = 5.0
 
-    # Transformer-like shared choices
-    transformer_gate_choices: List[bool] = field(default_factory=lambda: [True, False])
-    transformer_qkv_bias_choices: List[bool] = field(
-        default_factory=lambda: [True, False]
-    )
-    tgt_pair_hidden_dim_choices: List[int] = field(default_factory=list)
-    rgt_iterations_choices: List[int] = field(default_factory=list)
-
-    # Node / edge featurizer choices
-    node_featurizer_type_choices: List[str] = field(default_factory=list)
-    edge_featurizer_type_choices: List[str] = field(default_factory=list)
-
-    # GNN/Transformer shared tuning
-    gnn_heads_choices: List[int] = field(default_factory=list)
-    pooling_transformer_heads_choices: List[int] = field(default_factory=list)
-    pooling_transformer_dim_feedforward_choices: List[int] = field(default_factory=list)
-    pooling_gt_ffn_expansion_choices: List[int] = field(default_factory=list)
-    pooling_gt_concat_heads_choices: List[bool] = field(
-        default_factory=lambda: [True, False]
-    )
-    gt_pooling_aggregators_choices: List[List[str]] = field(default_factory=list)
+    # Token encoder specific choices
+    heads_choices: List[int] = field(default_factory=list)
+    formula_featurizer_type_choices: List[str] = field(default_factory=list)
 
     # Embedding loss type choices (for Stage 1 encoder pretraining on embeddings)
     embedding_loss_type_choices: List[str] = field(default_factory=list)
@@ -933,7 +918,7 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
         # Shared
         TuningConfig: "tuning_config",
         # Sub-configs
-        GNNArchitectureConfig: "architecture",
+        EncoderArchitectureConfig: "architecture",
         MLPHeadConfig: "head",
         ClassifierConfig: "classifier",
     }

@@ -3,7 +3,8 @@
 
 data_config:
   formula_length: 7
-  graph_type: undirected_tree
+  max_peaks: 128
+  mask_logic: formula_dominance
 
   # What annotations to generate during data preparation
   annotations_to_generate:
@@ -30,7 +31,7 @@ data_config:
   val_fraction: 0.1
 
   # Optional: Use existing split from another stage (strongly recommended for zero-leakage workflows)
-  # existing_split_dir: data/lmdb_splits/graphs_c1f3f78da977/multilabel_stratified_0.1_0.1_42
+  # existing_split_dir: data/lmdb_splits/tokens_c1f3f78da977/multilabel_stratified_0.1_0.1_42
 
   # REQUIRED: Path to spectral library (no default, must be provided)
   spectral_library_path: data/processed_data/nist_and_open_260625.parquet

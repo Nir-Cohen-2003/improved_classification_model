@@ -1,12 +1,12 @@
 import torch
 from torch_geometric.data import Data, Batch
-from src.configs import FinetuneModelConfig, GNNArchitectureConfig
+from src.configs import FinetuneModelConfig, EncoderArchitectureConfig
 from src.model.spectral_encoder import SpectralEncoder
 
 def test_gt_pool_initialization():
     formula_length = 7
     config = FinetuneModelConfig(
-        encoder_architecture=GNNArchitectureConfig(
+        encoder_architecture=EncoderArchitectureConfig(
             formula_length=formula_length,
             hidden_dim=16,
             depth=2,
@@ -35,7 +35,7 @@ def test_gt_pool_forward():
     formula_length = 7
     hidden_dim = 16
     config = FinetuneModelConfig(
-        encoder_architecture=GNNArchitectureConfig(
+        encoder_architecture=EncoderArchitectureConfig(
             formula_length=formula_length,
             hidden_dim=hidden_dim,
             depth=1,

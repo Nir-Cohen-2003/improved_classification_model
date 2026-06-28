@@ -1497,7 +1497,7 @@ def _load_pretraining_head_from_checkpoint(
         not contain one.
     """
     from ..configs.definitions import (
-        GNNArchitectureConfig,
+        EncoderArchitectureConfig,
         MLPHeadConfig,
         PretrainEncoderConfig,
     )
@@ -1553,11 +1553,11 @@ def _load_pretraining_head_from_checkpoint(
                 if "architecture" in model_kwargs and isinstance(
                     model_kwargs["architecture"], dict
                 ):
-                    model_kwargs["architecture"] = GNNArchitectureConfig(
+                    model_kwargs["architecture"] = EncoderArchitectureConfig(
                         **{
                             k: v
                             for k, v in model_kwargs["architecture"].items()
-                            if k in {f.name for f in dataclass_fields(GNNArchitectureConfig)}
+                            if k in {f.name for f in dataclass_fields(EncoderArchitectureConfig)}
                         }
                     )
                 if "fingerprint_head" in model_kwargs and isinstance(
@@ -2709,7 +2709,6 @@ def train_from_configs(
             )
         # Copy data fields into encoder architecture
         model_cfg.architecture.formula_length = data_cfg.formula_length
-        model_cfg.architecture.graph_type = data_cfg.graph_type
         use_exclusive_batches = training_cfg.ssl_method == "barlow_twins"
     elif stage == "finetune":
         if not isinstance(data_cfg, FinetuneDataConfig):
@@ -2729,7 +2728,6 @@ def train_from_configs(
             )
         # Copy data fields into encoder architecture
         model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
-        model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
         use_exclusive_batches = False
     elif stage == "head_pretrain":
         if not isinstance(data_cfg, HeadPretrainDataConfig):

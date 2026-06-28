@@ -24,7 +24,7 @@ from src.common_tabpfn import (
 # Import project-specific modules
 from src.configs.definitions import (
     EncoderPretrainDataConfig,
-    GNNArchitectureConfig,
+    EncoderArchitectureConfig,
     MLPHeadConfig,
     PretrainEncoderConfig,
     PretrainEncoderTrainingConfig,
@@ -57,8 +57,8 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
     if "architecture" in model_kwargs and isinstance(
         model_kwargs["architecture"], dict
     ):
-        model_kwargs["architecture"] = GNNArchitectureConfig(
-            **_filter_kwargs(GNNArchitectureConfig, model_kwargs["architecture"])
+        model_kwargs["architecture"] = EncoderArchitectureConfig(
+            **_filter_kwargs(EncoderArchitectureConfig, model_kwargs["architecture"])
         )
     if "fingerprint_head" in model_kwargs and isinstance(
         model_kwargs["fingerprint_head"], dict
@@ -84,7 +84,6 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
     )
 
     model_cfg.architecture.formula_length = data_cfg.formula_length
-    model_cfg.architecture.graph_type = data_cfg.graph_type
 
     train_ann = training_cfg.train_annotation
     if train_ann and train_ann in EMBEDDING_DIMS:

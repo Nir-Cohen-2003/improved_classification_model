@@ -24,7 +24,7 @@ from src.configs.definitions import (
     EncoderPretrainDataConfig,
     FinetuneDataConfig,
     FinetuneModelConfig,
-    GNNArchitectureConfig,
+    EncoderArchitectureConfig,
     MLPHeadConfig,
     PretrainEncoderConfig,
 )
@@ -139,9 +139,9 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         if "encoder_architecture" in model_kwargs and isinstance(
             model_kwargs["encoder_architecture"], dict
         ):
-            model_kwargs["encoder_architecture"] = GNNArchitectureConfig(
+            model_kwargs["encoder_architecture"] = EncoderArchitectureConfig(
                 **_filter_kwargs(
-                    GNNArchitectureConfig, model_kwargs["encoder_architecture"]
+                    EncoderArchitectureConfig, model_kwargs["encoder_architecture"]
                 )
             )
         if "head" in model_kwargs and isinstance(model_kwargs["head"], dict):
@@ -156,7 +156,6 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
 
         if isinstance(model_cfg, FinetuneModelConfig):
             model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
-            model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
 
         target_names = training_kwargs.get("target_classes")
         if target_names is None and "all_classes" in data_cfg.annotations_to_generate:
@@ -185,8 +184,8 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         if "architecture" in model_kwargs and isinstance(
             model_kwargs["architecture"], dict
         ):
-            model_kwargs["architecture"] = GNNArchitectureConfig(
-                **_filter_kwargs(GNNArchitectureConfig, model_kwargs["architecture"])
+            model_kwargs["architecture"] = EncoderArchitectureConfig(
+                **_filter_kwargs(EncoderArchitectureConfig, model_kwargs["architecture"])
             )
         if "fingerprint_head" in model_kwargs and isinstance(
             model_kwargs["fingerprint_head"], dict
@@ -210,7 +209,6 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
 
         if isinstance(model_cfg, PretrainEncoderConfig):
             model_cfg.architecture.formula_length = data_cfg.formula_length
-            model_cfg.architecture.graph_type = data_cfg.graph_type
 
         target_names = training_kwargs.get("target_classes")
         train_ann = training_kwargs.get("train_annotation")

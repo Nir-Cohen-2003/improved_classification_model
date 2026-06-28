@@ -141,8 +141,8 @@ def main():
     tab_data_cfg = tab_configs.get("data_config", {})
     if ft_data_cfg.get("formula_length") != tab_data_cfg.get("formula_length"):
         _mismatch_items.append("formula_length")
-    if ft_data_cfg.get("graph_type") != tab_data_cfg.get("graph_type"):
-        _mismatch_items.append("graph_type")
+    if ft_data_cfg.get("mask_logic") != tab_data_cfg.get("mask_logic"):
+        _mismatch_items.append("mask_logic")
 
     if _mismatch_items:
         raise ValueError(

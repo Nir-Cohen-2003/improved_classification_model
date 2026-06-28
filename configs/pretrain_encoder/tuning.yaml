@@ -29,38 +29,25 @@ tuning_config:
     - adam
     - sgd
     - muon
-  
-  # GNN type
-  conv_type_choices:
-    - GTConv
-  
+
   # Pooling
   pooling_choices:
-    - TopK
-    - SAG
-    - GTPool
-  
+    - cls
+    - mean
+    - max
+
   # Batch size
   batch_size_choices:
     - 64
-  
-  # Transformer-like shared choices
-  transformer_gate_choices:
-    - true
-    - false
-  transformer_qkv_bias_choices:
-    - true
-    - false
 
-  # RGTConv
-  rgt_iterations_choices:
-    - 2
-    - 3
+  # Transformer heads
+  heads_choices:
     - 4
-
-  # Featurizers
-  node_featurizer_type_choices:
+    - 8
+    - 16
+  # Formula featurizer
+  formula_featurizer_type_choices:
     - pos-cos
-    - none
-  edge_featurizer_type_choices:
-    - none
+    - learned
+    - onehot
+    - rbf

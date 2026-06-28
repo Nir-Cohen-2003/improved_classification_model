@@ -41,7 +41,7 @@ from .definitions import (
 # Shared configs
 from .definitions import (
     ClassifierConfig,
-    GNNArchitectureConfig,
+    EncoderArchitectureConfig,
     MLPHeadConfig,
     TuningConfig,
 )
@@ -69,7 +69,7 @@ __all__ = [
     "FinetuneTrainingConfig",
     # Shared
     "ClassifierConfig",
-    "GNNArchitectureConfig",
+    "EncoderArchitectureConfig",
     "MLPHeadConfig",
     "TuningConfig",
     # Utilities

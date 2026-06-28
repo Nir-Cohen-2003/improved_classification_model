@@ -1,8 +1,7 @@
 import argparse
 import json
-from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Sequence, Union, cast
+from typing import Any, Dict, Literal, Union, cast
 
 import lightning as pl
 import optuna
@@ -14,7 +13,7 @@ from ..configs import (
     FinetuneDataConfig,
     FinetuneModelConfig,
     FinetuneTrainingConfig,
-    GNNArchitectureConfig,
+    EncoderArchitectureConfig,
     PretrainEncoderConfig,
     PretrainEncoderTrainingConfig,
     TuningConfig,
@@ -138,190 +137,61 @@ def build_objective(
             print(
                 f"[Trial {trial.number}] Loading from checkpoint: using fixed encoder architecture from checkpoint"
             )
+            formula_featurizer_type = encoder_arch.formula_featurizer_type
             hidden_dim = encoder_arch.hidden_dim
             depth = encoder_arch.depth
-            conv_type = encoder_arch.conv_type
             pooling = encoder_arch.pooling
-            node_featurizer_type = encoder_arch.node_featurizer_type
-            edge_featurizer_type = encoder_arch.edge_featurizer_type
-            gnn_heads = encoder_arch.gnn_heads
-            pooling_transformer_heads = encoder_arch.pooling_transformer_heads
-            pooling_transformer_dim_feedforward = (
-                encoder_arch.pooling_transformer_dim_feedforward
-            )
-            pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
-            pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
-            gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
-            transformer_gate = encoder_arch.transformer_gate
-            transformer_qkv_bias = encoder_arch.transformer_qkv_bias
-            tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
-            rgt_iterations = encoder_arch.rgt_iterations
+            heads = encoder_arch.heads
         else:
             # When training from scratch, encoder architecture IS tunable,
             # but ONLY for parameters that have explicit choices in tuning_cfg.
+            formula_featurizer_type = _tune_cat(
+                trial,
+                "formula_featurizer_type",
+                tuning_cfg.formula_featurizer_type_choices,
+                encoder_arch.formula_featurizer_type,
+            )
             hidden_dim = _tune_cat(
                 trial, "hidden_dim", tuning_cfg.hidden_dim_choices, encoder_arch.hidden_dim
             )
             depth = trial.suggest_int(
                 "depth", tuning_cfg.depth_min, tuning_cfg.depth_max
             )
-            conv_type = _tune_cat(
-                trial, "conv_type", tuning_cfg.conv_type_choices, encoder_arch.conv_type
-            )
             pooling = _tune_cat(
                 trial, "pooling", tuning_cfg.pooling_choices, encoder_arch.pooling
             )
-            node_featurizer_type = _tune_cat(
-                trial,
-                "node_featurizer_type",
-                tuning_cfg.node_featurizer_type_choices,
-                encoder_arch.node_featurizer_type,
+            heads = _tune_cat(
+                trial, "heads", tuning_cfg.heads_choices, encoder_arch.heads
             )
-            edge_featurizer_type = _tune_cat(
-                trial,
-                "edge_featurizer_type",
-                tuning_cfg.edge_featurizer_type_choices,
-                encoder_arch.edge_featurizer_type,
-            )
-
-            # gnn_heads is required by Transformer, GTConv, TGTConv, and RGTConv
-            head_using_convs = {"Transformer", "GTConv", "TGTConv", "RGTConv"}
-            if conv_type in head_using_convs and tuning_cfg.gnn_heads_choices:
-                gnn_heads = trial.suggest_categorical(
-                    "gnn_heads", list(tuning_cfg.gnn_heads_choices)
-                )
-            else:
-                gnn_heads = encoder_arch.gnn_heads
-
-            # Pooling transformer params: Transformer, GTPool, and TGTPool all use heads
-            transformer_poolings = {"Transformer", "GTPool", "TGTPool"}
-            if pooling in transformer_poolings and tuning_cfg.pooling_transformer_heads_choices:
-                pooling_transformer_heads = trial.suggest_categorical(
-                    "pooling_transformer_heads",
-                    list(tuning_cfg.pooling_transformer_heads_choices),
-                )
-            else:
-                pooling_transformer_heads = encoder_arch.pooling_transformer_heads
-
-            if pooling == "Transformer" and tuning_cfg.pooling_transformer_dim_feedforward_choices:
-                pooling_transformer_dim_feedforward = trial.suggest_categorical(
-                    "pooling_transformer_dim_feedforward",
-                    list(tuning_cfg.pooling_transformer_dim_feedforward_choices),
-                )
-            else:
-                pooling_transformer_dim_feedforward = (
-                    encoder_arch.pooling_transformer_dim_feedforward
-                )
-
-            # GTPool / TGTPool shared params
-            if pooling in ("GTPool", "TGTPool"):
-                if tuning_cfg.pooling_gt_ffn_expansion_choices:
-                    pooling_gt_ffn_expansion = trial.suggest_categorical(
-                        "pooling_gt_ffn_expansion",
-                        list(tuning_cfg.pooling_gt_ffn_expansion_choices),
-                    )
-                else:
-                    pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
-
-                if tuning_cfg.pooling_gt_concat_heads_choices:
-                    pooling_gt_concat_heads = trial.suggest_categorical(
-                        "pooling_gt_concat_heads",
-                        list(tuning_cfg.pooling_gt_concat_heads_choices),
-                    )
-                else:
-                    pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
-
-                if pooling == "GTPool" and tuning_cfg.gt_pooling_aggregators_choices:
-                    # optuna's type stubs only allow atomic categorical choices
-                    # (None/bool/int/float/str), so cast the list-of-lists through Any.
-                    # Runtime behaviour is unchanged: one of the inner lists is sampled.
-                    gt_pooling_aggregators = cast(
-                        List[str],
-                        trial.suggest_categorical(
-                            "gt_pooling_aggregators",
-                            cast(
-                                Sequence[Any],
-                                list(tuning_cfg.gt_pooling_aggregators_choices),
-                            ),
-                        ),
-                    )
-                else:
-                    gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
-            else:
-                pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
-                pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
-                gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
-
-            # Transformer-like gate / qkv_bias (used by GTConv, TGTConv, RGTConv, GTPool, TGTPool)
-            transformer_using = conv_type in ("GTConv", "TGTConv", "RGTConv") or pooling in ("GTPool", "TGTPool")
-            if transformer_using and tuning_cfg.transformer_gate_choices:
-                transformer_gate = trial.suggest_categorical(
-                    "transformer_gate", list(tuning_cfg.transformer_gate_choices)
-                )
-            else:
-                transformer_gate = encoder_arch.transformer_gate
-
-            if transformer_using and tuning_cfg.transformer_qkv_bias_choices:
-                transformer_qkv_bias = trial.suggest_categorical(
-                    "transformer_qkv_bias", list(tuning_cfg.transformer_qkv_bias_choices)
-                )
-            else:
-                transformer_qkv_bias = encoder_arch.transformer_qkv_bias
-
-            # TGT-specific pair hidden dim (used by TGTConv conv and TGTPool pooling)
-            tgt_using = conv_type == "TGTConv" or pooling == "TGTPool"
-            if tgt_using and tuning_cfg.tgt_pair_hidden_dim_choices:
-                tgt_pair_hidden_dim = trial.suggest_categorical(
-                    "tgt_pair_hidden_dim", list(tuning_cfg.tgt_pair_hidden_dim_choices)
-                )
-            else:
-                tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
-
-            # RGTConv-specific iterations
-            rgt_using = conv_type == "RGTConv"
-            if rgt_using and tuning_cfg.rgt_iterations_choices:
-                rgt_iterations = trial.suggest_categorical(
-                    "rgt_iterations", list(tuning_cfg.rgt_iterations_choices)
-                )
-            else:
-                rgt_iterations = encoder_arch.rgt_iterations
 
         # Clone configs
         from copy import deepcopy
 
         data_cfg = deepcopy(base_data_cfg)
 
-        # Create encoder architecture config with tuned parameters
-        encoder_arch_cfg = GNNArchitectureConfig(
-            conv_type=conv_type,
-            node_featurizer_type=node_featurizer_type,
-            edge_featurizer_type=edge_featurizer_type,
+        # Create encoder architecture config with tuned parameters.
+        # Token-only fields: nn.TransformerEncoder requires hidden_dim % heads == 0.
+        encoder_arch_cfg = EncoderArchitectureConfig(
+            formula_featurizer_type=formula_featurizer_type,
             hidden_dim=hidden_dim,
             depth=depth,
             pooling=pooling,
             dropout=dropout,
-            gnn_heads=gnn_heads,
-            pooling_transformer_heads=pooling_transformer_heads,
-            pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward,
-            pooling_gt_ffn_expansion=pooling_gt_ffn_expansion,
-            pooling_gt_concat_heads=pooling_gt_concat_heads,
-            gt_pooling_aggregators=gt_pooling_aggregators,
-            transformer_gate=transformer_gate,
-            transformer_qkv_bias=transformer_qkv_bias,
-            tgt_pair_hidden_dim=tgt_pair_hidden_dim,
-            rgt_iterations=rgt_iterations,
+            heads=heads,
         )
 
-        # Copy remaining architecture params from base config
-        base_arch = encoder_arch
+        # Copy data-config-driven values onto the architecture config
         encoder_arch_cfg.formula_length = data_cfg.formula_length
-        encoder_arch_cfg.graph_type = data_cfg.graph_type
-        encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
-        encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
-        encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
 
         # Validate architecture compatibility before model construction
-        validate_architecture_config(encoder_arch_cfg)
+        if encoder_arch_cfg.hidden_dim % encoder_arch_cfg.heads != 0:
+            raise ValueError(
+                f"Architecture validation failed: hidden_dim "
+                f"({encoder_arch_cfg.hidden_dim}) must be divisible by "
+                f"heads ({encoder_arch_cfg.heads}) because nn.TransformerEncoder "
+                f"requires d_model % nhead == 0. Adjust hidden_dim_choices or "
+                f"heads_choices in the tuning config."
+            )
 
         # Create model config with nested encoder architecture
         model_cfg = FinetuneModelConfig(
@@ -380,7 +250,6 @@ def build_objective(
         # Build model + class weights
         # Update encoder architecture with data config values
         model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
-        model_cfg.encoder_architecture.graph_type = data_cfg.graph_type
 
         target_indices = None
         num_classes = 2  # Default
@@ -504,8 +373,7 @@ def build_objective(
         fbeta_value = val_metrics[val_fbeta_key]
 
         # Save trial config and results thread-safely.
-        # Values include scalars (int/float/str) and architecture params like
-        # gt_pooling_aggregators (list[str]); use Any to reflect the real mix.
+        # Values are scalars (int/float/str) for the token-based search space.
         trial_params: Dict[str, Any] = {
             "lr": lr,
             "dropout": dropout,
@@ -514,26 +382,15 @@ def build_objective(
             "false_negative_penalty_factor": false_neg_penalty,
         }
 
-        # Add architecture params if tuned
+        # Add token-architecture params if tuned
         if not loading_from_checkpoint:
             trial_params.update(
                 {
                     "hidden_dim": hidden_dim,
                     "depth": depth,
-                    "conv_type": conv_type,
                     "pooling": pooling,
-                    "node_featurizer_type": node_featurizer_type,
-                    "edge_featurizer_type": edge_featurizer_type,
-                    "gnn_heads": gnn_heads,
-                    "pooling_transformer_heads": pooling_transformer_heads,
-                    "pooling_transformer_dim_feedforward": pooling_transformer_dim_feedforward,
-                    "pooling_gt_ffn_expansion": pooling_gt_ffn_expansion,
-                    "pooling_gt_concat_heads": pooling_gt_concat_heads,
-                    "gt_pooling_aggregators": gt_pooling_aggregators,
-                    "transformer_gate": transformer_gate,
-                    "transformer_qkv_bias": transformer_qkv_bias,
-                    "tgt_pair_hidden_dim": tgt_pair_hidden_dim,
-                    "rgt_iterations": rgt_iterations,
+                    "formula_featurizer_type": formula_featurizer_type,
+                    "heads": heads,
                 }
             )
 
@@ -599,133 +456,23 @@ def build_pretrain_objective(
 
         # Architecture params
         encoder_arch = base_model_cfg.architecture
+        # Token encoder architecture (sample only what has explicit choices)
+        formula_featurizer_type = _tune_cat(
+            trial,
+            "formula_featurizer_type",
+            tuning_cfg.formula_featurizer_type_choices,
+            encoder_arch.formula_featurizer_type,
+        )
         hidden_dim = _tune_cat(
             trial, "hidden_dim", tuning_cfg.hidden_dim_choices, encoder_arch.hidden_dim
         )
         depth = trial.suggest_int("depth", tuning_cfg.depth_min, tuning_cfg.depth_max)
-        conv_type = _tune_cat(
-            trial, "conv_type", tuning_cfg.conv_type_choices, encoder_arch.conv_type
-        )
         pooling = _tune_cat(
             trial, "pooling", tuning_cfg.pooling_choices, encoder_arch.pooling
         )
-        node_featurizer_type = _tune_cat(
-            trial,
-            "node_featurizer_type",
-            tuning_cfg.node_featurizer_type_choices,
-            encoder_arch.node_featurizer_type,
+        heads = _tune_cat(
+            trial, "heads", tuning_cfg.heads_choices, encoder_arch.heads
         )
-        edge_featurizer_type = _tune_cat(
-            trial,
-            "edge_featurizer_type",
-            tuning_cfg.edge_featurizer_type_choices,
-            encoder_arch.edge_featurizer_type,
-        )
-
-        # gnn_heads is required by Transformer, GTConv, TGTConv, and RGTConv
-        head_using_convs = {"Transformer", "GTConv", "TGTConv", "RGTConv"}
-        if conv_type in head_using_convs and tuning_cfg.gnn_heads_choices:
-            gnn_heads = trial.suggest_categorical(
-                "gnn_heads", list(tuning_cfg.gnn_heads_choices)
-            )
-        else:
-            gnn_heads = encoder_arch.gnn_heads
-
-        # Pooling transformer params
-        transformer_poolings = {"Transformer", "GTPool", "TGTPool"}
-        if pooling in transformer_poolings and tuning_cfg.pooling_transformer_heads_choices:
-            pooling_transformer_heads = trial.suggest_categorical(
-                "pooling_transformer_heads",
-                list(tuning_cfg.pooling_transformer_heads_choices),
-            )
-        else:
-            pooling_transformer_heads = encoder_arch.pooling_transformer_heads
-
-        if pooling == "Transformer" and tuning_cfg.pooling_transformer_dim_feedforward_choices:
-            pooling_transformer_dim_feedforward = trial.suggest_categorical(
-                "pooling_transformer_dim_feedforward",
-                list(tuning_cfg.pooling_transformer_dim_feedforward_choices),
-            )
-        else:
-            pooling_transformer_dim_feedforward = (
-                encoder_arch.pooling_transformer_dim_feedforward
-            )
-
-        # GTPool / TGTPool shared params
-        if pooling in ("GTPool", "TGTPool"):
-            if tuning_cfg.pooling_gt_ffn_expansion_choices:
-                pooling_gt_ffn_expansion = trial.suggest_categorical(
-                    "pooling_gt_ffn_expansion",
-                    list(tuning_cfg.pooling_gt_ffn_expansion_choices),
-                )
-            else:
-                pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
-
-            if tuning_cfg.pooling_gt_concat_heads_choices:
-                pooling_gt_concat_heads = trial.suggest_categorical(
-                    "pooling_gt_concat_heads",
-                    list(tuning_cfg.pooling_gt_concat_heads_choices),
-                )
-            else:
-                pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
-
-            if pooling == "GTPool" and tuning_cfg.gt_pooling_aggregators_choices:
-                # optuna's type stubs only allow atomic categorical choices
-                # (None/bool/int/float/str), so cast the list-of-lists through Any.
-                # Runtime behaviour is unchanged: one of the inner lists is sampled.
-                gt_pooling_aggregators = cast(
-                    List[str],
-                    trial.suggest_categorical(
-                        "gt_pooling_aggregators",
-                        cast(
-                            Sequence[Any],
-                            list(tuning_cfg.gt_pooling_aggregators_choices),
-                        ),
-                    ),
-                )
-            else:
-                gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
-        else:
-            pooling_gt_ffn_expansion = encoder_arch.pooling_gt_ffn_expansion
-            pooling_gt_concat_heads = encoder_arch.pooling_gt_concat_heads
-            gt_pooling_aggregators = encoder_arch.gt_pooling_aggregators
-
-        # Transformer-like gate / qkv_bias
-        transformer_using = conv_type in ("GTConv", "TGTConv", "RGTConv") or pooling in (
-            "GTPool",
-            "TGTPool",
-        )
-        if transformer_using and tuning_cfg.transformer_gate_choices:
-            transformer_gate = trial.suggest_categorical(
-                "transformer_gate", list(tuning_cfg.transformer_gate_choices)
-            )
-        else:
-            transformer_gate = encoder_arch.transformer_gate
-
-        if transformer_using and tuning_cfg.transformer_qkv_bias_choices:
-            transformer_qkv_bias = trial.suggest_categorical(
-                "transformer_qkv_bias", list(tuning_cfg.transformer_qkv_bias_choices)
-            )
-        else:
-            transformer_qkv_bias = encoder_arch.transformer_qkv_bias
-
-        # TGT-specific pair hidden dim
-        tgt_using = conv_type == "TGTConv" or pooling == "TGTPool"
-        if tgt_using and tuning_cfg.tgt_pair_hidden_dim_choices:
-            tgt_pair_hidden_dim = trial.suggest_categorical(
-                "tgt_pair_hidden_dim", list(tuning_cfg.tgt_pair_hidden_dim_choices)
-            )
-        else:
-            tgt_pair_hidden_dim = encoder_arch.tgt_pair_hidden_dim
-
-        # RGTConv-specific iterations
-        rgt_using = conv_type == "RGTConv"
-        if rgt_using and tuning_cfg.rgt_iterations_choices:
-            rgt_iterations = trial.suggest_categorical(
-                "rgt_iterations", list(tuning_cfg.rgt_iterations_choices)
-            )
-        else:
-            rgt_iterations = encoder_arch.rgt_iterations
 
         # Embedding loss type (Stage 1 only)
         embedding_loss_type = _tune_cat(
@@ -740,37 +487,29 @@ def build_pretrain_objective(
 
         data_cfg = deepcopy(base_data_cfg)
 
-        # Create encoder architecture config with tuned parameters
-        encoder_arch_cfg = GNNArchitectureConfig(
-            conv_type=conv_type,
-            node_featurizer_type=node_featurizer_type,
-            edge_featurizer_type=edge_featurizer_type,
+        # Create encoder architecture config with tuned parameters.
+        # Token-only fields: nn.TransformerEncoder requires hidden_dim % heads == 0.
+        encoder_arch_cfg = EncoderArchitectureConfig(
+            formula_featurizer_type=formula_featurizer_type,
             hidden_dim=hidden_dim,
             depth=depth,
             pooling=pooling,
             dropout=dropout,
-            gnn_heads=gnn_heads,
-            pooling_transformer_heads=pooling_transformer_heads,
-            pooling_transformer_dim_feedforward=pooling_transformer_dim_feedforward,
-            pooling_gt_ffn_expansion=pooling_gt_ffn_expansion,
-            pooling_gt_concat_heads=pooling_gt_concat_heads,
-            gt_pooling_aggregators=gt_pooling_aggregators,
-            transformer_gate=transformer_gate,
-            transformer_qkv_bias=transformer_qkv_bias,
-            tgt_pair_hidden_dim=tgt_pair_hidden_dim,
-            rgt_iterations=rgt_iterations,
+            heads=heads,
         )
 
-        # Copy remaining architecture params from base config
-        base_arch = encoder_arch
+        # Copy data-config-driven values onto the architecture config
         encoder_arch_cfg.formula_length = data_cfg.formula_length
-        encoder_arch_cfg.graph_type = data_cfg.graph_type
-        encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
-        encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
-        encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
 
         # Validate architecture compatibility before model construction
-        validate_architecture_config(encoder_arch_cfg)
+        if encoder_arch_cfg.hidden_dim % encoder_arch_cfg.heads != 0:
+            raise ValueError(
+                f"Architecture validation failed: hidden_dim "
+                f"({encoder_arch_cfg.hidden_dim}) must be divisible by "
+                f"heads ({encoder_arch_cfg.heads}) because nn.TransformerEncoder "
+                f"requires d_model % nhead == 0. Adjust hidden_dim_choices or "
+                f"heads_choices in the tuning config."
+            )
 
         model_cfg = PretrainEncoderConfig(
             architecture=encoder_arch_cfg,
@@ -914,20 +653,9 @@ def build_pretrain_objective(
             "embedding_loss_type": embedding_loss_type,
             "hidden_dim": hidden_dim,
             "depth": depth,
-            "conv_type": conv_type,
             "pooling": pooling,
-            "node_featurizer_type": node_featurizer_type,
-            "edge_featurizer_type": edge_featurizer_type,
-            "gnn_heads": gnn_heads,
-            "pooling_transformer_heads": pooling_transformer_heads,
-            "pooling_transformer_dim_feedforward": pooling_transformer_dim_feedforward,
-            "pooling_gt_ffn_expansion": pooling_gt_ffn_expansion,
-            "pooling_gt_concat_heads": pooling_gt_concat_heads,
-            "gt_pooling_aggregators": gt_pooling_aggregators,
-            "transformer_gate": transformer_gate,
-            "transformer_qkv_bias": transformer_qkv_bias,
-            "tgt_pair_hidden_dim": tgt_pair_hidden_dim,
-            "rgt_iterations": rgt_iterations,
+            "formula_featurizer_type": formula_featurizer_type,
+            "heads": heads,
         }
 
         checkpoint_path_str = (
@@ -955,42 +683,21 @@ def build_pretrain_objective(
     return objective
 
 
-def validate_architecture_config(arch: GNNArchitectureConfig) -> None:
+def validate_architecture_config(arch: EncoderArchitectureConfig) -> None:
     """Validate architecture hyperparameter compatibility before model construction.
 
-    Raises ValueError with detailed context if sampled parameters are incompatible.
-    In tuning mode, Optuna catches this and marks the trial as failed.
-    In training mode, this same validation is enforced inside the model layers.
+    For the token-based encoder, ``nn.TransformerEncoder`` requires
+    ``hidden_dim`` to be divisible by ``heads``. Raises ``ValueError`` with the
+    actual values if not. In tuning mode, Optuna catches this and marks the
+    trial as failed.
     """
-    head_convs = {"GAT", "Transformer", "GTConv", "TGTConv", "RGTConv"}
-
-    # Head-based convolutions require hidden_dim to be divisible by gnn_heads when concat=False
-    if arch.conv_type in head_convs and not arch.gnn_concat_heads:
-        if arch.hidden_dim % arch.gnn_heads != 0:
-            raise ValueError(
-                f"Architecture validation failed: hidden_dim ({arch.hidden_dim}) must be divisible by "
-                f"gnn_heads ({arch.gnn_heads}) when conv_type='{arch.conv_type}' and "
-                f"gnn_concat_heads=False. "
-                f"Please adjust hidden_dim_choices or gnn_heads in tuning config."
-            )
-
-    # Determine the output dimension of the final conv layer
-    if arch.conv_type in head_convs and arch.gnn_concat_heads:
-        final_dim = arch.hidden_dim * arch.gnn_heads
-    else:
-        final_dim = arch.hidden_dim
-
-    # Transformer-based poolings require final_dim to be divisible by pooling_transformer_heads
-    transformer_poolings = {"Transformer", "GTPool", "TGTPool"}
-    if arch.pooling in transformer_poolings:
-        if final_dim % arch.pooling_transformer_heads != 0:
-            raise ValueError(
-                f"Architecture validation failed: final_dim ({final_dim}) must be divisible by "
-                f"pooling_transformer_heads ({arch.pooling_transformer_heads}) when pooling='{arch.pooling}'. "
-                f"final_dim is determined by hidden_dim={arch.hidden_dim}, conv_type='{arch.conv_type}', "
-                f"gnn_heads={arch.gnn_heads}, and gnn_concat_heads={arch.gnn_concat_heads}. "
-                f"Please adjust pooling_transformer_heads or hidden_dim in tuning config."
-            )
+    if arch.hidden_dim % arch.heads != 0:
+        raise ValueError(
+            f"Architecture validation failed: hidden_dim ({arch.hidden_dim}) "
+            f"must be divisible by heads ({arch.heads}) because "
+            f"nn.TransformerEncoder requires d_model % nhead == 0. "
+            f"Please adjust hidden_dim_choices or heads_choices in the tuning config."
+        )
 
 
 def run_test_evaluation(
@@ -1023,57 +730,19 @@ def run_test_evaluation(
         return best_params[name] if name in best_params else base_value
 
     # Model config - use base or tuned values
-    # Build encoder architecture config with tuned parameters
+    # Build encoder architecture config with token-only tuned parameters
     base_arch = base_model_cfg.encoder_architecture
-    encoder_arch_cfg = GNNArchitectureConfig(
-        conv_type=_best_or_base("conv_type", base_arch.conv_type),
-        node_featurizer_type=_best_or_base(
-            "node_featurizer_type", base_arch.node_featurizer_type
-        ),
-        edge_featurizer_type=_best_or_base(
-            "edge_featurizer_type", base_arch.edge_featurizer_type
+    encoder_arch_cfg = EncoderArchitectureConfig(
+        formula_featurizer_type=_best_or_base(
+            "formula_featurizer_type", base_arch.formula_featurizer_type
         ),
         hidden_dim=_best_or_base("hidden_dim", base_arch.hidden_dim),
         depth=_best_or_base("depth", base_arch.depth),
         pooling=_best_or_base("pooling", base_arch.pooling),
-        formula_length=data_cfg.formula_length,
-        graph_type=data_cfg.graph_type,
         dropout=_best_or_base("dropout", base_arch.dropout),
-        gnn_heads=_best_or_base("gnn_heads", base_arch.gnn_heads),
-        pooling_transformer_heads=_best_or_base(
-            "pooling_transformer_heads", base_arch.pooling_transformer_heads
-        ),
-        pooling_transformer_dim_feedforward=_best_or_base(
-            "pooling_transformer_dim_feedforward",
-            base_arch.pooling_transformer_dim_feedforward,
-        ),
-        pooling_gt_ffn_expansion=_best_or_base(
-            "pooling_gt_ffn_expansion", base_arch.pooling_gt_ffn_expansion
-        ),
-        pooling_gt_concat_heads=_best_or_base(
-            "pooling_gt_concat_heads", base_arch.pooling_gt_concat_heads
-        ),
-        gt_pooling_aggregators=_best_or_base(
-            "gt_pooling_aggregators", base_arch.gt_pooling_aggregators
-        ),
-        transformer_gate=_best_or_base(
-            "transformer_gate", base_arch.transformer_gate
-        ),
-        transformer_qkv_bias=_best_or_base(
-            "transformer_qkv_bias", base_arch.transformer_qkv_bias
-        ),
-        tgt_pair_hidden_dim=_best_or_base(
-            "tgt_pair_hidden_dim", base_arch.tgt_pair_hidden_dim
-        ),
-        rgt_iterations=_best_or_base(
-            "rgt_iterations", base_arch.rgt_iterations
-        ),
+        heads=_best_or_base("heads", base_arch.heads),
+        formula_length=data_cfg.formula_length,
     )
-
-    # Copy remaining architecture params from base config
-    encoder_arch_cfg.gnn_ffn_expansion = base_arch.gnn_ffn_expansion
-    encoder_arch_cfg.gnn_concat_heads = base_arch.gnn_concat_heads
-    encoder_arch_cfg.gt_aggregators = base_arch.gt_aggregators
 
     validate_architecture_config(encoder_arch_cfg)
 

@@ -14,6 +14,7 @@ cuda = "12.8"
 test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input ",  }
 check = { cmd = "pyrefly check",  }
 test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py",  }
+test-token-masks = { cmd = "python -m pytest tests/test_token_mask_builders.py -v",  }
 test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py",  }
 # Fast end-to-end smoke test using a 25k-row subset of the spectral library.
 create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
@@ -338,6 +339,7 @@ python = "3.12.*"
 pip = "*"
 ipykernel = "*"
 pyrefly = "*"
+pytest = "*"
 numpy = "2.1.*" # this version solves some numba version issues that come from hrms_utils
 rdkit = "*"
 polars = ">=1.33.0,<2"

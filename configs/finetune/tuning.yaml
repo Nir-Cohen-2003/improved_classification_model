@@ -30,16 +30,11 @@ tuning_config:
     - sgd
     - muon
 
-  # GNN type
-  conv_type_choices:
-    - GTConv
-    - RGTConv
-
   # Pooling
   pooling_choices:
-    - TopK
-    - SAG
-    - GTPool
+    - cls
+    - mean
+    - max
 
   # Batch size
   batch_size_choices:
@@ -49,29 +44,15 @@ tuning_config:
   false_neg_penalty_min: 0.5
   false_neg_penalty_max: 3.0
 
-  # Transformer-like shared choices (only used when conv_type or pooling is transformer-based)
-  transformer_gate_choices:
-    - true
-    - false
-  transformer_qkv_bias_choices:
-    - true
-    - false
-
-  # RGTConv
-  rgt_iterations_choices:
-    - 2
-    - 3
+  # Transformer heads
+  heads_choices:
     - 4
-
-  # Featurizers
-  node_featurizer_type_choices:
+    - 8
+    - 16
+  # Formula featurizer
+  formula_featurizer_type_choices:
     - pos-cos
     - learned
-    - onehot
-    - rbf
-  edge_featurizer_type_choices:
-    - learned
-    - pos-cos
     - onehot
     - rbf
 
@@ -83,7 +64,7 @@ tuning_config:
   notes: |
     When checkpoint_path is set with load_mode='encoder_only' or 'strict':
     (1) Encoder architecture is FIXED to match checkpoint (hidden_dim, depth,
-        conv_type, pooling, featurizers are NOT tuned)
+        formula_featurizer_type, pooling, heads are NOT tuned)
     (2) freeze_encoder controls whether encoder weights are frozen (true) or
         fine-tuned (false).
     When load_mode='from_scratch', all parameters including encoder architecture

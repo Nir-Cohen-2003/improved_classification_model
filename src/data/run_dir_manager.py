@@ -91,21 +91,20 @@ def select_or_create_run_dir(
             f"data_config={data_config}"
         )
 
-    # 1. Graph Hash — only stuff that impacts graph creation
-    graph_payload = {
+    # 1. Token Hash — only stuff that impacts token creation
+    token_payload = {
         "spectral_library_path": str(spectral_library_path.resolve()),
         "formula_length": data_config.formula_length,
-        "graph_type": data_config.graph_type,
+        "max_peaks": data_config.max_peaks,
+        "mask_logic": data_config.mask_logic,
+        "token_feature_spec": data_config.token_feature_spec,
         "ion_mode": data_config.ion_mode,
-        "positional_encoding_type": data_config.positional_encoding_type,
-        "positional_encoding_dim": data_config.positional_encoding_dim,
-        "num_edge_features": data_config.num_edge_features,
     }
-    graph_fingerprint = hashlib.sha256(
-        json.dumps(graph_payload, sort_keys=True, default=str).encode()
+    token_fingerprint = hashlib.sha256(
+        json.dumps(token_payload, sort_keys=True, default=str).encode()
     ).hexdigest()[:12]
 
-    graph_dir = base_lmdb_dir / f"graphs_{graph_fingerprint}"
+    graph_dir = base_lmdb_dir / f"tokens_{token_fingerprint}"
     graph_dir.mkdir(parents=True, exist_ok=True)
 
     # 2. Splitting subdir — named, not hashed
