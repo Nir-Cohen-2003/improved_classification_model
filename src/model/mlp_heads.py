@@ -1,21 +1,22 @@
 """
-MLP head implementations for GNN output layers.
+MLP head implementations for model output layers.
 Supports both standard MLP and unfolding/expansion MLP architectures.
 """
+from typing import List
+
 import torch
 import torch.nn as nn
-from typing import List
-import torch_geometric.nn as gnn
 
 
 class UnfoldingMLP(nn.Module):
     """
     Constructs an MLP that unfolds from an input dimension to an output dimension.
     Uses a controlled expansion/reduction strategy with layer normalization.
-    
+
     The architecture progressively expands or reduces hidden dimensions based on the specified
     number of layers, calculating appropriate growth factors automatically.
     """
+
     def __init__(
         self,
         input_dim: int,
@@ -36,17 +37,13 @@ class UnfoldingMLP(nn.Module):
         layer_sizes = self._compute_layer_sizes(input_dim, output_dim, num_layers)
 
         self.output_dim = output_dim
-        self.mlp = gnn.MLP(
-            channel_list=layer_sizes,
-            dropout=dropout_rate,
-            norm='layer_norm' if use_layer_norm else None
-        )
+        self.mlp = self._build_mlp(layer_sizes, dropout_rate, use_layer_norm)
 
     def _compute_layer_sizes(
         self,
         input_dim: int,
         output_dim: int,
-        num_layers: int
+        num_layers: int,
     ) -> List[int]:
         """Compute the intermediate layer sizes for the unfolding MLP."""
         layer_sizes = [input_dim]
@@ -71,6 +68,24 @@ class UnfoldingMLP(nn.Module):
 
         return layer_sizes
 
+    @staticmethod
+    def _build_mlp(
+        layer_sizes: List[int], dropout_rate: float, use_layer_norm: bool
+    ) -> nn.Module:
+        """Build a plain PyTorch MLP matching the old PyG ``gnn.MLP`` layout."""
+        layers: List[nn.Module] = []
+        for i in range(len(layer_sizes) - 1):
+            layers.append(nn.Linear(layer_sizes[i], layer_sizes[i + 1]))
+            # The previous PyG MLP used ``plain_last=True``: no norm/activation/dropout
+            # on the final layer.
+            if i < len(layer_sizes) - 2:
+                if use_layer_norm:
+                    layers.append(nn.LayerNorm(layer_sizes[i + 1]))
+                layers.append(nn.ReLU())
+                if dropout_rate > 0.0:
+                    layers.append(nn.Dropout(dropout_rate))
+        return nn.Sequential(*layers)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.mlp(x)
 
@@ -84,14 +99,14 @@ def create_mlp_head(
 ) -> nn.Module:
     """
     Factory function to create an UnfoldingMLP head.
-    
+
     Args:
         input_dim: Input dimension
-        output_dim: Output dimension  
+        output_dim: Output dimension
         num_layers: Number of layers
         dropout_rate: Dropout probability
         use_layer_norm: Whether to use layer normalization
-    
+
     Returns:
         Configured UnfoldingMLP module
     """

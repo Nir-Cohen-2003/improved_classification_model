@@ -10,15 +10,14 @@ import math
 import re
 from dataclasses import fields
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import polars as pl
 import torch
 from sklearn.metrics import f1_score, fbeta_score, precision_score, recall_score, roc_auc_score
+from torch.utils.data import DataLoader
 from tqdm import tqdm
-from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader as PyGDataLoader
 
 from src.configs.definitions import (
     EncoderPretrainDataConfig,
@@ -28,10 +27,15 @@ from src.configs.definitions import (
     MLPHeadConfig,
     PretrainEncoderConfig,
 )
-from src.data.graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
 from src.data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES, annotation_column_name
-from src.model.simple_gnn import SimpleGNNClassifier
-from src.model.stage1_model import SpectralFingerprintRegressor
+from src.data.token_building.token_builder import get_tokens_batch
+from src.data.token_dataloader import (
+    AnnotatedLMDBTokenDataset,
+    LMDBTokenDataset,
+    TokenBatch,
+)
+from src.model.simple_token_classifier import SimpleTokenClassifier
+from src.model.stage1_model import SpectralTokenRegressor
 from src.training.trainer import load_weights
 
 logger = logging.getLogger(__name__)
@@ -93,6 +97,8 @@ def load_configs_from_checkpoint(checkpoint_dir: Path) -> dict:
         "training_config": payload.get("training_config", {}),
         "norm_vec": featurizer_meta.get("norm_vec_formula_elements"),
         "max_dbe": featurizer_meta.get("max_dbe_val"),
+        "max_peaks": featurizer_meta.get("max_peaks"),
+        "mask_logic": featurizer_meta.get("mask_logic"),
         "bounds": bounds,
     }
 
@@ -112,15 +118,31 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
 
     norm_vec = configs["norm_vec"]
     max_dbe = configs["max_dbe"]
+    max_peaks = configs["max_peaks"]
+    mask_logic = configs["mask_logic"]
     if norm_vec is None or max_dbe is None:
         raise ValueError(
             f"featurizer_meta.json in {checkpoint_dir} is malformed. "
             f"Missing 'norm_vec_formula_elements' or 'max_dbe_val'. "
             f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
         )
+    if max_peaks is None:
+        raise ValueError(
+            f"featurizer_meta.json in {checkpoint_dir} is missing 'max_peaks'. "
+            f"This field is required to instantiate token-based models. "
+            f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
+        )
+    if mask_logic is None:
+        raise ValueError(
+            f"featurizer_meta.json in {checkpoint_dir} is missing 'mask_logic'. "
+            f"This field is required to instantiate token-based models. "
+            f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
+        )
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
+    max_peaks_int = int(max_peaks)
+    mask_logic_str = str(mask_logic)
 
     is_finetuned = "encoder_architecture" in model_kwargs
     is_pretrain = "architecture" in model_kwargs and "fingerprint_dim" in model_kwargs
@@ -162,11 +184,13 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             target_names = FLAT_CLASSES
 
         num_classes = len(target_names) if target_names is not None else 0
-        model = SimpleGNNClassifier(
+        model = SimpleTokenClassifier(
             model_cfg,
             norm_vec_formula_elements=max_formula_vec,
             max_dbe_val=max_dbe_val,
             num_classes=num_classes,
+            max_peaks=max_peaks_int,
+            mask_logic=mask_logic_str,
         )
         load_weights(model, str(ckpt_path), mode="finetuned_full")
         model_type = "finetuned"
@@ -231,11 +255,13 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         else:
             target_dim = model_cfg.fingerprint_dim
 
-        model = SpectralFingerprintRegressor(
+        model = SpectralTokenRegressor(
             model_cfg,
             norm_vec_formula_elements=max_formula_vec,
             max_dbe_val=max_dbe_val,
             target_dim=target_dim,
+            max_peaks=max_peaks_int,
+            mask_logic=mask_logic_str,
         )
         load_weights(model, str(ckpt_path), mode="strict")
         model_type = "pretrain"
@@ -411,7 +437,15 @@ def _resolve_split_dir(graphs_dir: Path, data_config: Dict[str, Any]) -> Path:
     return most_recent
 
 
-def _resolve_graphs_dir(lmdb_dir: Path) -> Path:
+def _resolve_tokens_dir(lmdb_dir: Path) -> Path:
+    """Resolve the tokens_<hash> directory under ``lmdb_dir``.
+
+    The token data pipeline (see :func:`src.data.run_dir_manager.select_or_create_run_dir`)
+    stores prepared datasets under ``tokens_<hash>/`` rather than the legacy
+    ``graphs_<hash>/`` directory used by the PyG pipeline. We accept both
+    prefixes for backward compatibility with on-disk data from earlier
+    pipeline runs.
+    """
     if not lmdb_dir.exists():
         raise FileNotFoundError(
             f"lmdb_dir not found: {lmdb_dir}. "
@@ -420,26 +454,66 @@ def _resolve_graphs_dir(lmdb_dir: Path) -> Path:
 
     candidates = [
         p for p in lmdb_dir.iterdir()
-        if p.is_dir() and p.name.startswith("graphs_")
+        if p.is_dir() and (p.name.startswith("tokens_") or p.name.startswith("graphs_"))
     ]
 
     if not candidates:
         raise FileNotFoundError(
-            f"No graphs_* directory found under {lmdb_dir}. "
-            f"Expected a subdirectory starting with 'graphs_'. "
-            f"Please run the data preparation pipeline first."
+            f"No tokens_* (or legacy graphs_*) directory found under {lmdb_dir}. "
+            f"Expected a subdirectory starting with 'tokens_' (or 'graphs_' for "
+            f"legacy data). Please run the data preparation pipeline first."
         )
 
+    # Prefer the new tokens_ prefix when both are present.
+    tokens_only = [p for p in candidates if p.name.startswith("tokens_")]
+    if tokens_only:
+        candidates = tokens_only
+
     if len(candidates) == 1:
-        logger.info(f"Resolved graphs directory: {candidates[0]}")
+        logger.info(f"Resolved tokens directory: {candidates[0]}")
         return candidates[0]
 
     most_recent = max(candidates, key=lambda p: p.stat().st_mtime)
     logger.warning(
-        f"Multiple graphs_* directories found under {lmdb_dir}. "
+        f"Multiple token directories found under {lmdb_dir}. "
         f"Choosing the most recent: {most_recent.name}."
     )
     return most_recent
+
+
+# Backwards-compat alias (the function was renamed during the
+# graph -> tokens migration). New callers should use ``_resolve_tokens_dir``.
+_resolve_graphs_dir = _resolve_tokens_dir
+
+
+def _build_data_config_for_lmdb(
+    data_cfg_dict: Dict[str, Any],
+) -> Union[EncoderPretrainDataConfig, FinetuneDataConfig]:
+    """Reconstruct a token data config from the raw checkpoint dict.
+
+    The token LMDB reader needs ``formula_length``, ``max_peaks``,
+    ``store_mask`` and ``mask_logic``. We pick ``FinetuneDataConfig`` when
+    ``encoder_architecture`` is present in the model config (Stage 3
+    finetuned checkpoint) and ``EncoderPretrainDataConfig`` otherwise (Stage 1
+    pretrain checkpoint). Fail fast if a critical field is missing rather
+    than guessing a default.
+    """
+    if "encoder_architecture" in (data_cfg_dict or {}):
+        cls = FinetuneDataConfig
+    else:
+        cls = EncoderPretrainDataConfig
+    cfg = cls(**_filter_kwargs(cls, data_cfg_dict))
+    if cfg.max_peaks is None:
+        raise ValueError(
+            f"Cannot reconstruct {cls.__name__}: 'max_peaks' missing from data_config. "
+            f"data_config keys: {list(data_cfg_dict.keys())}"
+        )
+    if cfg.mask_logic is None:
+        raise ValueError(
+            f"Cannot reconstruct {cls.__name__}: 'mask_logic' missing from data_config. "
+            f"data_config keys: {list(data_cfg_dict.keys())}"
+        )
+    return cfg
 
 
 def extract_embeddings(
@@ -451,6 +525,7 @@ def extract_embeddings(
     batch_size: int,
     device: str,
     annotation_type: Optional[str] = None,
+    data_config: Optional[Union[EncoderPretrainDataConfig, FinetuneDataConfig]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     lmdb_path = split_dir / f"{split}.lmdb"
     parquet_path = annotation_dir / f"{split}.parquet"
@@ -464,7 +539,6 @@ def extract_embeddings(
             f"Split parquet not found: {parquet_path}. Expected {split}.parquet in {annotation_dir}."
         )
 
-    lmdb_ds = LMDBGraphDataset(str(lmdb_path), readonly=True)
     annotation_df = pl.read_parquet(parquet_path)
 
     resolved_annotation_type: str
@@ -499,7 +573,16 @@ def extract_embeddings(
         annotation_df if "possible_targets" in annotation_df.columns else None
     )
 
-    annotated = AnnotatedLMDBGraphDataset(
+    if data_config is None:
+        raise ValueError(
+            "extract_embeddings requires a token data_config (FinetuneDataConfig "
+            "or EncoderPretrainDataConfig) to open the token LMDB. Pass it via "
+            "the data_config kwarg (callers typically obtain it from "
+            "load_configs_from_checkpoint)."
+        )
+
+    lmdb_ds = LMDBTokenDataset(str(lmdb_path), data_config)
+    annotated = AnnotatedLMDBTokenDataset(
         lmdb_dataset=lmdb_ds,
         annotation_df=annotation_df,
         annotation_type=resolved_annotation_type,
@@ -511,22 +594,40 @@ def extract_embeddings(
     if len(annotated) == 0:
         raise ValueError(f"Split '{split}' has 0 samples in LMDB at {lmdb_path}.")
 
-    loader = PyGDataLoader(
-        annotated, batch_size=batch_size, shuffle=False, num_workers=0
+    # Plain torch DataLoader with collate_fn=annotated.collate. Because the
+    # underlying LMDB dataset returns bare indices, a default collate would
+    # not produce a TokenBatch — explicit collate is required.
+    loader = DataLoader(
+        annotated,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        collate_fn=annotated.collate,
     )
 
     all_X, all_y, all_pt, all_ids = [], [], [], []
     with torch.no_grad():
         for batch in loader:
+            assert isinstance(batch, TokenBatch)
             batch = batch.to(device)
             emb = extract_fn(batch)
             all_X.append(emb.cpu().numpy())
 
+            if batch.y is None:
+                raise RuntimeError(
+                    f"TokenBatch for split '{split}' is missing 'y' (annotation_type="
+                    f"{resolved_annotation_type}). The LMDB / annotation pair is inconsistent."
+                )
             y = batch.y.cpu().numpy()
             if y.ndim == 2 and y.shape[1] == 1:
                 y = y.squeeze(1)
             all_y.append(y)
 
+            if batch.possible_targets is None:
+                raise RuntimeError(
+                    f"TokenBatch for split '{split}' is missing 'possible_targets'. "
+                    f"This is required for TabPFN/TabICL bounds-aware evaluation."
+                )
             pt = batch.possible_targets.cpu().numpy()
             if pt.ndim == 2 and pt.shape[1] == 1:
                 pt = pt.squeeze(1)
@@ -541,28 +642,77 @@ def extract_embeddings(
     return X, y, pt, ids
 
 
-def embed_graphs(
+def _numpy_batch_to_token_batch(
+    batch: Dict[str, np.ndarray], device: torch.device
+) -> TokenBatch:
+    """Convert a numpy batch from :func:`get_tokens_batch` into a :class:`TokenBatch`."""
+    padding_mask = torch.as_tensor(batch["padding_mask"], dtype=torch.bool, device=device)
+    y = None
+    if "mol_label" in batch:
+        y = torch.as_tensor(batch["mol_label"], dtype=torch.long, device=device)
+    return TokenBatch(
+        formula=torch.as_tensor(batch["formula"], dtype=torch.long, device=device),
+        cont=torch.as_tensor(batch["cont"], dtype=torch.float32, device=device),
+        cls_formula=torch.as_tensor(batch["cls_formula"], dtype=torch.long, device=device),
+        cls_cont=torch.as_tensor(batch["cls_cont"], dtype=torch.float32, device=device),
+        padding_mask=padding_mask,
+        lengths=padding_mask.sum(dim=1),
+        spectrum_id=torch.as_tensor(batch["spectrum_id"], dtype=torch.long, device=device),
+        y=y,
+        possible_targets=None,
+    )
+
+
+def embed_tokens(
     extract_fn: Callable,
-    graphs: List[Data],
+    data: pl.DataFrame,
+    data_config: Union[EncoderPretrainDataConfig, FinetuneDataConfig],
     batch_size: int,
     device: str,
+    inference: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Run extract_fn over plain PyG Data graphs and return embeddings + spectrum_ids."""
-    if not graphs:
+    """Run extract_fn over a chromatogram (or any per-spectrum DataFrame) and
+    return embeddings + spectrum_ids.
+
+    Builds token batches via :func:`get_tokens_batch` (the same path used
+    during inference), converts each to a :class:`TokenBatch`, and runs
+    ``extract_fn`` on it. This is the token analogue of the previous
+    ``embed_graphs`` helper.
+    """
+    n = data.height
+    if n == 0:
         return np.array([], dtype=np.float32), np.array([], dtype=np.int64)
 
-    loader = PyGDataLoader(graphs, batch_size=batch_size, shuffle=False, num_workers=0)
-    all_emb, all_ids = [], []
+    all_emb: List[np.ndarray] = []
+    all_ids: List[np.ndarray] = []
     with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            emb = extract_fn(batch)
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            indices = list(range(start, end))
+            batch_np = get_tokens_batch(indices, data, data_config, inference=inference)
+            batch_tb = _numpy_batch_to_token_batch(batch_np, torch.device(device))
+            emb = extract_fn(batch_tb)
             all_emb.append(emb.cpu().numpy())
-            all_ids.append(batch.spectrum_id.cpu().numpy())
+            all_ids.append(batch_tb.spectrum_id.cpu().numpy())
 
-    emb = np.concatenate(all_emb).astype(np.float32)
-    ids = np.concatenate(all_ids).astype(np.int64)
-    return emb, ids
+    emb_arr = np.concatenate(all_emb).astype(np.float32)
+    ids_arr = np.concatenate(all_ids).astype(np.int64)
+    return emb_arr, ids_arr
+
+
+# Backwards-compatibility alias: ``embed_graphs`` was the PyG-flavoured
+# helper. New callers should use ``embed_tokens``; the alias exists so any
+# straggler import sites (or tests) keep working.
+def embed_graphs(  # pragma: no cover - backwards-compat shim
+    extract_fn: Callable,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    raise NotImplementedError(
+        "embed_graphs is deprecated; use embed_tokens(extract_fn, data, "
+        "data_config, batch_size, device) instead. The token dataloader no "
+        "longer carries PyG Data objects."
+    )
 
 
 def build_balanced_context(
@@ -1788,8 +1938,8 @@ def fit_tab_classifiers(
             f"Please ensure the data preparation step has been run."
         )
 
-    lmdb_graph_dir = _resolve_graphs_dir(lmdb_dir)
-    split_dir = _resolve_split_dir(lmdb_graph_dir, data_config_dict)
+    lmdb_tokens_dir = _resolve_tokens_dir(lmdb_dir)
+    split_dir = _resolve_split_dir(lmdb_tokens_dir, data_config_dict)
 
     ckpt_configs = load_configs_from_checkpoint(checkpoint_path)
     training_kwargs = ckpt_configs.get("training_config", {})
@@ -1813,7 +1963,7 @@ def fit_tab_classifiers(
         target_annotation=target_annotation,
         targets_dir_override=targets_dir_override,
     )
-    logger.info(f"Using LMDB graphs: {lmdb_graph_dir}")
+    logger.info(f"Using LMDB tokens: {lmdb_tokens_dir}")
     logger.info(f"Using split dir: {split_dir}")
     logger.info(f"Using annotations: {annotation_dir}")
 
@@ -1856,8 +2006,13 @@ def fit_tab_classifiers(
 
     logger.info(f"Target classes ({len(target_names)}): {target_names}")
 
+    # Reconstruct the token data config (FinetuneDataConfig for finetuned
+    # checkpoints, EncoderPretrainDataConfig for pretrain checkpoints) so we
+    # can pass it to LMDBTokenDataset / get_tokens_batch downstream.
+    token_data_config = _build_data_config_for_lmdb(ckpt_configs["data_config"])
+
     # Resolve split directory (contains LMDBs)
-    split_dir = _resolve_split_dir(lmdb_graph_dir, ckpt_configs["data_config"])
+    split_dir = _resolve_split_dir(lmdb_tokens_dir, ckpt_configs["data_config"])
     logger.info(f"Using split directory: {split_dir}")
 
     logger.info("Extracting embeddings...")
@@ -1873,6 +2028,7 @@ def fit_tab_classifiers(
             batch_size,
             device,
             annotation_type=target_annotation,
+            data_config=token_data_config,
         )
         embeddings[split] = (X, y, pt)
         logger.info(f"  {split}: X={X.shape}, y={y.shape}, pt={pt.shape}, ids={ids.shape}")

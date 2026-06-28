@@ -24,7 +24,6 @@ python-platform = "linux"
 replace-imports-with-any = [
     "rdkit.*",
     "torch.*",
-    "torch_geometric.*",
     "lightning.*",
     "polars.*",
     "numpy.*",

@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 
 import torch
 
@@ -8,7 +9,9 @@ logger = logging.getLogger(__name__)
 # Enable Tensor Core mixed-precision matmul for better throughput.
 # Choose "medium" (safer) or "high" (faster, less precise).
 try:
-    torch.set_float32_matmul_precision("medium")  # or "high"
+    # Use "high" (TF32) for the compiled transformer encoder; FlexAttention / SDPA
+    # attention kernels benefit from the reduced precision matmul path.
+    torch.set_float32_matmul_precision("high")
 except Exception as e:
     # older PyTorch / unsupported backends will raise
     logger.warning(f"Failed to set float32 matmul precision: {e}")
@@ -60,13 +63,77 @@ from ..model.classifier_backends import (
     ClassifierBackend,
     create_classifier_backend,
 )
+from ..data.token_dataloader import TokenBatch
 from ..model.head_pretrain_mlp import HeadPretrainMLP
 from ..model.mlp_heads import create_mlp_head
-from ..model.simple_gnn import SimpleGNNClassifier
-from ..model.stage1_model import SpectralFingerprintRegressor
+from ..model.simple_token_classifier import SimpleTokenClassifier
+from ..model.stage1_model import SpectralTokenRegressor
 from .head_pretrain_module import HeadPretrainLitModule
 from .losses import AsymmetricLoss
 from .stage1_module import Stage1LitModule
+
+try:
+    from torch._inductor.exc import InductorError
+except Exception:
+    InductorError = Exception  # type: ignore[misc,assignment]
+
+
+def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
+    """Compile the encoder submodule for faster training/inference.
+
+    Compiling the whole LightningModule fights the Trainer's orchestration,
+    so we compile only the encoder. The cache size limit is bumped to reduce
+    recompilation storms from dropout masks, train/eval modes, and SSL views.
+
+    Compilation is skipped when ``DISABLE_TORCH_COMPILE`` is set in the
+    environment, or when the active environment cannot compile the encoder
+    (e.g. missing CUDA development headers for the Triton backend). In the
+    latter case a warning is logged and the uncompiled encoder is returned.
+    """
+    if os.environ.get("DISABLE_TORCH_COMPILE", "").lower() in ("1", "true", "yes"):
+        print("[train_from_configs] DISABLE_TORCH_COMPILE is set; using uncompiled encoder.")
+        return encoder
+
+    try:
+        import torch._dynamo
+
+        torch._dynamo.config.cache_size_limit = 64
+        compiled = torch.compile(encoder, mode="default")
+
+        # Probe-compile the encoder on a tiny dummy batch. This catches
+        # environment issues (e.g. missing cuda.h for Triton) before training
+        # starts, so we can fall back cleanly.
+        device = next(encoder.parameters()).device
+        if device.type == "cpu" and torch.cuda.is_available():
+            device = torch.device("cuda")
+
+        B, L, F = 2, encoder.max_peaks, encoder.formula_length
+        dummy = TokenBatch(
+            formula=torch.zeros(B, L, F, dtype=torch.int32, device=device),
+            cont=torch.zeros(B, L, 3, dtype=torch.float32, device=device),
+            cls_formula=torch.zeros(B, F, dtype=torch.int32, device=device),
+            cls_cont=torch.zeros(B, 4, dtype=torch.float32, device=device),
+            padding_mask=torch.ones(B, L, dtype=torch.bool, device=device),
+            lengths=torch.full((B,), L, dtype=torch.int64, device=device),
+            spectrum_id=torch.arange(B, dtype=torch.int64, device=device),
+            y=None,
+            possible_targets=None,
+        )
+        compiled.train()
+        _ = compiled(dummy)
+        print("[train_from_configs] torch.compile probe passed; encoder is compiled.")
+        return compiled
+    except InductorError as exc:
+        logger.warning(
+            f"torch.compile probe failed (likely missing CUDA dev headers); "
+            f"using uncompiled encoder. Error: {exc}"
+        )
+        return encoder
+    except Exception as exc:
+        logger.warning(
+            f"Failed to torch.compile encoder; proceeding with uncompiled encoder. Error: {exc}"
+        )
+        return encoder
 
 
 class FocalLoss(nn.Module):
@@ -1283,7 +1350,7 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     # Adjust state_dict keys (remove 'model.' prefix if it exists, as we are loading into the model directly, not LitModule)
     # Actually, GNNLitModule has self.model, Stage1LitModule has self.model.
     # If checkpoint comes from GNNLitModule/Stage1LitModule, keys start with "model.".
-    # We are loading into the inner model (SimpleGNNClassifier or SpectralFingerprintRegressor).
+    # We are loading into the inner model (SimpleTokenClassifier or SpectralTokenRegressor).
 
     new_state_dict = {}
     is_lightning = any(k.startswith("model.") for k in state_dict.keys())
@@ -1300,7 +1367,7 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
 
     elif mode == "encoder_only":
         # Load only encoder weights from a pretraining checkpoint
-        # Assumption: both source and target models have an 'encoder' attribute (SpectralEncoder)
+        # Assumption: both source and target models have an 'encoder' attribute (SpectralTokenEncoder)
         encoder_dict = {
             k: v for k, v in new_state_dict.items() if k.startswith("encoder.")
         }
@@ -1474,22 +1541,22 @@ def _load_pretraining_head_from_checkpoint(
     checkpoint_path: str,
     norm_vec: torch.Tensor,
     max_dbe: torch.Tensor,
-    node_feature_dim: Optional[int],
-    edge_feature_dim: Optional[int],
+    max_peaks: int,
+    mask_logic: str,
     device: str = "cpu",
 ) -> nn.Module:
     """Load a pretraining head (fingerprint_head) from a Stage 1 checkpoint.
 
-    The checkpoint can be either a Stage 1 ``SpectralFingerprintRegressor``
-    or a Stage 3 ``SimpleGNNClassifier``.  In the latter case the function
+    The checkpoint can be either a Stage 1 ``SpectralTokenRegressor``
+    or a Stage 3 ``SimpleTokenClassifier``.  In the latter case the function
     returns ``None`` because there is no pretraining head to extract.
 
     Args:
         checkpoint_path: Path to a ``best_model.ckpt`` or ``head_checkpoint.pt``.
         norm_vec: Normalisation vector for formula elements.
         max_dbe: Maximum DBE value.
-        node_feature_dim: Node feature dimension override.
-        edge_feature_dim: Edge feature dimension override.
+        max_peaks: Maximum fragment tokens per spectrum.
+        mask_logic: Attention mask logic name.
         device: Device to load the head onto.
 
     Returns:
@@ -1590,16 +1657,16 @@ def _load_pretraining_head_from_checkpoint(
             f"the pretraining head. Expected one of: configs_used.json, config.json, encoder_config.yaml"
         )
 
-    # Build a temporary SpectralFingerprintRegressor to extract the head
-    regressor = SpectralFingerprintRegressor(
+    # Build a temporary SpectralTokenRegressor to extract the head
+    regressor = SpectralTokenRegressor(
         config=enc_cfg,
         norm_vec_formula_elements=norm_vec,
         max_dbe_val=max_dbe,
+        max_peaks=max_peaks,
+        mask_logic=mask_logic,
         target_dim=enc_cfg.fingerprint_dim,
         projection_dim=enc_cfg.projection_dim,
         use_projection_head=False,
-        node_feature_dim=node_feature_dim,
-        edge_feature_dim=edge_feature_dim,
     )
 
     # Load only fingerprint_head weights
@@ -1625,13 +1692,13 @@ def _load_pretraining_head_from_checkpoint(
     for param in regressor.fingerprint_head.parameters():
         param.requires_grad = False
 
-    # Tag the module with its output dimension so SimpleGNNClassifier can read it
+    # Tag the module with its output dimension so SimpleTokenClassifier can read it
     regressor.fingerprint_head.output_dim = enc_cfg.fingerprint_dim
     return regressor.fingerprint_head
 
 
 def _extract_embeddings_for_classifier(
-    model: SimpleGNNClassifier,
+    model: SimpleTokenClassifier,
     datamodule: SpectralLightningDataModule,
     training_cfg: FinetuneTrainingConfig,
     device: str,
@@ -1781,7 +1848,7 @@ def _extract_embeddings_for_classifier(
     # ------------------------------------------------------------------
     # Fallback: live extraction through the dataloader
     # ------------------------------------------------------------------
-    from torch_geometric.loader import DataLoader as PyGDataLoader
+    from torch.utils.data import DataLoader
 
     model.eval()
     model.to(device)
@@ -1801,8 +1868,12 @@ def _extract_embeddings_for_classifier(
             )
             continue
 
-        loader = PyGDataLoader(
-            split_dataset, batch_size=datamodule.batch_size, shuffle=False, num_workers=0
+        loader = DataLoader(
+            split_dataset,
+            batch_size=datamodule.batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=split_dataset.collate,
         )
 
         all_X, all_y, all_pt, all_ids = [], [], [], []
@@ -1817,16 +1888,21 @@ def _extract_embeddings_for_classifier(
                     y = y.squeeze(1)
                 all_y.append(y)
 
-                pt = batch.possible_targets.cpu().numpy()
-                if pt.ndim == 2 and pt.shape[1] == 1:
-                    pt = pt.squeeze(1)
-                all_pt.append(pt)
+                if batch.possible_targets is not None:
+                    pt = batch.possible_targets.cpu().numpy()
+                    if pt.ndim == 2 and pt.shape[1] == 1:
+                        pt = pt.squeeze(1)
+                    all_pt.append(pt)
 
                 all_ids.append(batch.spectrum_id.cpu().numpy())
 
         X = np.concatenate(all_X).astype(np.float32)
         y = np.concatenate(all_y).astype(np.float32)
-        pt = np.concatenate(all_pt).astype(np.float32)
+        pt = (
+            np.concatenate(all_pt).astype(np.float32)
+            if all_pt
+            else np.ones_like(y)
+        )
         ids = np.concatenate(all_ids).astype(np.int64)
         results[split_name] = (X, y, pt, ids)
         logger.info(
@@ -1838,7 +1914,7 @@ def _extract_embeddings_for_classifier(
 
 
 def _train_non_mlp_classifier(
-    model: SimpleGNNClassifier,
+    model: SimpleTokenClassifier,
     datamodule: SpectralLightningDataModule,
     training_cfg: FinetuneTrainingConfig,
     target_names: List[str],
@@ -2787,8 +2863,19 @@ def train_from_configs(
     meta = dm.featurizer_meta
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
-    node_feature_dim = meta.get("node_feature_dim")
-    edge_feature_dim = meta.get("edge_feature_dim")
+    token_feature_dim = meta.get("token_feature_dim")
+    cls_feature_dim = meta.get("cls_feature_dim")
+    max_peaks = meta.get("max_peaks")
+    mask_logic = meta.get("mask_logic")
+
+    if max_peaks is None:
+        raise ValueError(
+            f"featurizer_meta is missing 'max_peaks'. Available keys: {list(meta.keys())}"
+        )
+    if mask_logic is None:
+        raise ValueError(
+            f"featurizer_meta is missing 'mask_logic'. Available keys: {list(meta.keys())}"
+        )
 
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{stage}'")
@@ -2819,14 +2906,14 @@ def train_from_configs(
             target_dim = 2  # placeholder, actual dims handled by head architecture if needed
             print(f"[train_from_configs] Non-fingerprint target: {train_annotation}, dim={target_dim}")
 
-        model = SpectralFingerprintRegressor(
+        model = SpectralTokenRegressor(
             config=pretrain_model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
+            max_peaks=max_peaks,
+            mask_logic=mask_logic,
             target_dim=target_dim,
             projection_dim=pretrain_model_cfg.projection_dim,
-            node_feature_dim=node_feature_dim,
-            edge_feature_dim=edge_feature_dim,
         )
 
         # Load weights if requested (for Stage 1 pretraining)
@@ -2850,6 +2937,8 @@ def train_from_configs(
                     f"Stage 1 only supports: 'from_scratch', 'resume', 'encoder_only', 'strict'. "
                     f"Use 'encoder_only' to load encoder weights from a previous pretraining checkpoint."
                 )
+
+        model.encoder = _compile_encoder(model.encoder)
 
         lit = Stage1LitModule(
             model_config=pretrain_model_cfg,
@@ -2940,8 +3029,8 @@ def train_from_configs(
                 checkpoint_path=training_cfg.checkpoint_path,
                 norm_vec=norm_vec,
                 max_dbe=max_dbe,
-                node_feature_dim=node_feature_dim,
-                edge_feature_dim=edge_feature_dim,
+                max_peaks=max_peaks,
+                mask_logic=mask_logic,
                 device="cuda" if torch.cuda.is_available() else "cpu",
             )
             print(
@@ -2949,13 +3038,13 @@ def train_from_configs(
                 f"for embedding_source='head'."
             )
 
-        model = SimpleGNNClassifier(
+        model = SimpleTokenClassifier(
             model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             num_classes=num_classes,
-            node_feature_dim=node_feature_dim,
-            edge_feature_dim=edge_feature_dim,
+            max_peaks=max_peaks,
+            mask_logic=mask_logic,
             pretraining_head=pretraining_head,
         )
 
@@ -2991,6 +3080,8 @@ def train_from_configs(
                     f"load_mode='{training_cfg.load_mode}' is not supported for Stage 2 (finetune). "
                     f"Stage 2 supports: {valid_stage2_modes}."
                 )
+
+        model.encoder = _compile_encoder(model.encoder)
 
         # ------------------------------------------------------------------
         # Branch: non-MLP backends (XGBoost, RF, TabPFN, TabICL)

@@ -18,6 +18,7 @@ import yaml
 from sklearn.metrics import f1_score
 
 from src.common_tabpfn import (
+    _build_data_config_for_lmdb,
     _compute_metrics_at_threshold,
     _compute_split_metrics,
     _get_safe_cname,
@@ -188,6 +189,7 @@ def main():
         raise ValueError(f"data_config '{args.data_config}' is empty.")
 
     data_config_dict = raw_config.get("data_config", raw_config)
+    token_data_config = _build_data_config_for_lmdb(data_config_dict)
 
     lmdb_dir_str = data_config_dict.get("lmdb_dir")
     if lmdb_dir_str:
@@ -239,6 +241,7 @@ def main():
             args.batch_size,
             args.device,
             annotation_type=target_annotation,
+            data_config=token_data_config,
         )
         ft_data[split] = {
             "logits": X,

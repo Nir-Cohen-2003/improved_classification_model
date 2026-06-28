@@ -6,7 +6,6 @@ import lightning as L
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.data import Data
 
 from ..configs import (
     EncoderPretrainDataConfig,
@@ -14,12 +13,13 @@ from ..configs import (
     PretrainEncoderTrainingConfig,
 )
 from ..data.mol_annotation import EMBEDDING_DIMS
+from ..data.token_dataloader import TokenBatch
 from .losses import AsymmetricLoss
 from .muon import build_muon_optimizer
 
 logger = logging.getLogger(__name__)
 from ..data.augmentation import SpectralAugmenter
-from ..model.stage1_model import SpectralFingerprintRegressor
+from ..model.stage1_model import SpectralTokenRegressor
 
 
 class CosineLoss(nn.Module):
@@ -267,7 +267,7 @@ class Stage1LitModule(L.LightningModule):
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         target_dim: int = 2048,
-        model: Optional[SpectralFingerprintRegressor] = None,
+        model: Optional[SpectralTokenRegressor] = None,
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["norm_vec_formula_elements", "max_dbe_val"])
@@ -293,11 +293,24 @@ class Stage1LitModule(L.LightningModule):
                 "[Stage1LitModule] Barlow Twins SSL method detected - molecule-exclusive batches will be used"
             )
 
+        if data_config.max_peaks is None:
+            raise ValueError(
+                f"EncoderPretrainDataConfig.max_peaks is required for Stage1LitModule. "
+                f"Got None in config: {data_config}"
+            )
+        if data_config.mask_logic is None:
+            raise ValueError(
+                f"EncoderPretrainDataConfig.mask_logic is required for Stage1LitModule. "
+                f"Got None in config: {data_config}"
+            )
+
         if model is None:
-            self.model = SpectralFingerprintRegressor(
+            self.model = SpectralTokenRegressor(
                 config=model_config,
                 norm_vec_formula_elements=norm_vec_formula_elements,
                 max_dbe_val=max_dbe_val,
+                max_peaks=data_config.max_peaks,
+                mask_logic=data_config.mask_logic,
                 target_dim=target_dim,
                 projection_dim=model_config.projection_dim,
                 use_projection_head=self.use_ssl,
@@ -310,8 +323,6 @@ class Stage1LitModule(L.LightningModule):
             self.augmenter = SpectralAugmenter(
                 prob=training_config.aug_prob,
                 noise_std=training_config.aug_noise_std,
-                intensity_idx=data_config.formula_length
-                + 1,  # Assuming dbe is after formula
             )
 
             # Only create SSL criterion if SSL is enabled
@@ -418,28 +429,18 @@ class Stage1LitModule(L.LightningModule):
 
         return optimizer
 
-    def training_step(self, batch, batch_idx):
+    def training_step(self, batch: TokenBatch, batch_idx: int) -> torch.Tensor:
         total_loss = torch.tensor(0.0, device=self.device)
+        batch_size = len(batch)
 
         if self.use_ssl:
-            # 1. Augmentation View
-            # Clone batch for augmentation
-            # We need to deep copy the Data object to avoid modifying the original in place if we want it for View 1?
-            # Data object structure: x, edge_index, etc.
-            # We only modify x.
-
-            # View 1: Original
-            # View 2: Augmented
-
-            batch_aug = batch.clone()
+            # View 1: original; View 2: augmented
             if self.augmenter is None:
                 raise RuntimeError(
                     "Augmenter is required for SSL but was not initialized. "
                     f"use_ssl={self.use_ssl}, ssl_method={self.ssl_method}"
                 )
-            batch_aug.x = self.augmenter(
-                batch_aug.x, formula_length=self.data_config.formula_length
-            )
+            batch_aug = self.augmenter(batch)
 
             # Forward View 1
             fp_pred_1, proj_1 = self.model(batch)
@@ -460,14 +461,12 @@ class Stage1LitModule(L.LightningModule):
                 if self.ssl_method == "barlow_twins":
                     loss_ssl = self.ssl_criterion(proj_1, proj_2)
                 else:  # contrastive
-                    # Use mol_label for SupCon if available
-                    mol_labels = batch.mol_label
-                    loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=mol_labels)
+                    loss_ssl = self.ssl_criterion(proj_1, proj_2, mol_labels=None)
 
                 self.log(
                     "train/loss_ssl",
                     loss_ssl,
-                    batch_size=batch.num_graphs,
+                    batch_size=batch_size,
                     on_step=True,
                     on_epoch=True,
                     prog_bar=True,
@@ -496,7 +495,7 @@ class Stage1LitModule(L.LightningModule):
         self.log(
             "train/loss_fp",
             loss_fp,
-            batch_size=batch.num_graphs,
+            batch_size=batch_size,
             on_step=True,
             on_epoch=True,
             prog_bar=True,
@@ -524,14 +523,15 @@ class Stage1LitModule(L.LightningModule):
         self.log(
             "train/loss",
             total_loss,
-            batch_size=batch.num_graphs,
+            batch_size=batch_size,
             on_step=True,
             on_epoch=True,
         )
         return total_loss
 
-    def _log_fp_metrics(self, batch, prefix: str):
+    def _log_fp_metrics(self, batch: TokenBatch, prefix: str):
         targets = batch.y
+        batch_size = len(batch)
 
         if targets is None:
             return
@@ -551,7 +551,7 @@ class Stage1LitModule(L.LightningModule):
             self.log(
                 f"{prefix}/mse",
                 mse,
-                batch_size=batch.num_graphs,
+                batch_size=batch_size,
                 on_epoch=True,
                 prog_bar=True,
             )
@@ -561,14 +561,14 @@ class Stage1LitModule(L.LightningModule):
             self.log(
                 f"{prefix}/cosine_sim",
                 cos_sim,
-                batch_size=batch.num_graphs,
+                batch_size=batch_size,
                 on_epoch=True,
             )
 
             # Loss (same as training)
             loss_fp = self.fp_criterion(fp_pred, targets.float())
             self.log(
-                f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True
+                f"{prefix}/loss_fp", loss_fp, batch_size=batch_size, on_epoch=True
             )
         else:
             # Fingerprint targets: sigmoid + bit-based metrics
@@ -585,7 +585,7 @@ class Stage1LitModule(L.LightningModule):
             self.log(
                 f"{prefix}/cosine_sim",
                 cos_sim,
-                batch_size=batch.num_graphs,
+                batch_size=batch_size,
                 on_epoch=True,
             )
 
@@ -601,7 +601,7 @@ class Stage1LitModule(L.LightningModule):
             self.log(
                 f"{prefix}/tanimoto_sim",
                 tanimoto.mean(),
-                batch_size=batch.num_graphs,
+                batch_size=batch_size,
                 on_epoch=True,
                 prog_bar=True,
             )
@@ -610,7 +610,7 @@ class Stage1LitModule(L.LightningModule):
             fp_logits, _ = self.model(batch)
             loss_fp = self.fp_criterion(fp_logits, targets.float())
             self.log(
-                f"{prefix}/loss_fp", loss_fp, batch_size=batch.num_graphs, on_epoch=True
+                f"{prefix}/loss_fp", loss_fp, batch_size=batch_size, on_epoch=True
             )
 
     def validation_step(self, batch, batch_idx):

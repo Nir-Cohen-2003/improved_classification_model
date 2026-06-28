@@ -22,14 +22,13 @@ from src.common_tabpfn import (
     _filter_kwargs,
     _get_safe_cname,
     _predict_proba_with_fallback,
-    embed_graphs,
+    embed_tokens,
     fit_tab_classifiers,
     load_classifier,
     load_configs_from_checkpoint,
     load_model,
 )
 from src.configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
-from src.data.graph_building.graph_builder import get_graphs
 from src.data.mol_annotation import FLAT_CLASSES
 from src.inference.main import _prepare_chromatogram
 
@@ -382,25 +381,25 @@ def main():
         )
 
         # ------------------------------------------------------------------
-        # 4. Build graphs
+        # 4. Extract embeddings from tokenized chromatogram rows
         # ------------------------------------------------------------------
-        logger.info("Building graphs...")
-        graphs = get_graphs(chromatogram_ready, data_cfg, inference=True)
-        if not graphs:
-            logger.warning("No graphs constructed from the ready chromatogram.")
-
-        # ------------------------------------------------------------------
-        # 5. Extract embeddings
-        # ------------------------------------------------------------------
-        if graphs:
-            logger.info("Extracting embeddings...")
-            embeddings, spectrum_ids = embed_graphs(
-                extract_fn, graphs, args.batch_size, args.device
+        if chromatogram_ready.height > 0:
+            logger.info(
+                f"Extracting embeddings for {chromatogram_ready.height} tokenized spectra..."
+            )
+            embeddings, spectrum_ids = embed_tokens(
+                extract_fn,
+                chromatogram_ready,
+                data_cfg,
+                args.batch_size,
+                args.device,
+                inference=True,
             )
             logger.info(
                 f"Embeddings shape: {embeddings.shape}, spectrum_ids: {spectrum_ids.shape}"
             )
         else:
+            logger.warning("No tokenized spectra in the ready chromatogram.")
             embeddings = np.empty((0, embed_dim), dtype=np.float32)
             spectrum_ids = np.empty(0, dtype=np.int64)
 

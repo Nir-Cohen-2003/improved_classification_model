@@ -41,20 +41,27 @@ class BaseFeaturizer(nn.Module):
         raise NotImplementedError
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        if features.ndim != 2:
-            raise ValueError(f"Expected 2D tensor, got {features.shape}")
+        if features.ndim not in (2, 3):
+            raise ValueError(
+                f"Expected 2D or 3D tensor, got shape {features.shape} with ndim={features.ndim}. "
+                f"2D input is (N, formula_length[+1]) for graph nodes; "
+                f"3D input is (B, L, formula_length[+1]) for token batches."
+            )
         expected_cols = self.formula_length + (1 if self.include_dbe else 0)
-        if features.shape[1] != expected_cols:
-            raise ValueError(f"Featurizer expected {expected_cols} columns (formula_length={self.formula_length}, include_dbe={self.include_dbe}) but got {features.shape[1]}")
+        if features.shape[-1] != expected_cols:
+            raise ValueError(
+                f"Featurizer expected {expected_cols} columns (formula_length={self.formula_length}, "
+                f"include_dbe={self.include_dbe}) but got {features.shape[-1]} in shape {features.shape}"
+            )
         embedded = []
         # Formula components
         for i in range(self.formula_length):
-            col = features[:, i:i+1]
+            col = features[..., i:i+1]
             max_val = int(self.norm_vec_formula_elements[i].item())
             embedded.append(self.embed_formula_component(col, i, max_val))
         # DBE
         if self.include_dbe:
-            dbe_col = features[:, self.formula_length:self.formula_length+1]
+            dbe_col = features[..., self.formula_length:self.formula_length+1]
             embedded.append(self.embed_dbe_component(dbe_col, float(self.max_dbe_val.item())))
         return torch.cat(embedded, dim=-1)
 
@@ -218,7 +225,70 @@ class RBFFeaturizer(BaseFeaturizer):
         return base + (self.num_kernels if self.include_dbe else 0)
 
 
-def get_graph_featurizer(
+def _build_featurizer(
+    featurizer_type: Literal[
+        "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos", "none"
+    ],
+    formula_length: int,
+    norm_vec_formula_elements: torch.Tensor,
+    max_dbe_val: torch.Tensor,
+    include_dbe: bool,
+    component_embedding_dim: int = 32,
+    num_fourier_frequencies: int = 4,
+    num_rbf_kernels: int = 16,
+) -> BaseFeaturizer:
+    """Shared implementation for the featurizer factories."""
+    if norm_vec_formula_elements.shape[0] != formula_length:
+        raise ValueError(
+            f"norm_vec_formula_elements length mismatch: expected {formula_length}, "
+            f"got {norm_vec_formula_elements.shape[0]}."
+        )
+    cls_map: dict[str, type[BaseFeaturizer]] = {
+        "onehot": OneHotFeaturizer,
+        "learned": LearnedFeaturizer,
+        "fourier": FourierConcatCosSinFeaturizer,
+        "rbf": RBFFeaturizer,
+        "fourier-sines": FourierSinOnlyFeaturizer,
+        "fourier-cos": FourierCosOnlyFeaturizer,
+        "abs-sines": FourierAbsSinFeaturizer,
+        "pos-cos": FourierPosCosFeaturizer,
+        "none": NoOpFeaturizer,
+    }
+    if featurizer_type not in cls_map:
+        raise ValueError(
+            f"Unknown featurizer_type {featurizer_type!r}. "
+            f"Available: {sorted(cls_map.keys())}."
+        )
+
+    cls = cls_map[featurizer_type]
+    if cls is LearnedFeaturizer:
+        if component_embedding_dim is None:
+            raise ValueError(
+                f"component_embedding_dim must be provided for LearnedFeaturizer, "
+                f"but got None. Please specify a valid integer value."
+            )
+        return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, component_embedding_dim)
+    if issubclass(cls, _BaseFourierVariantFeaturizer):
+        return cls(
+            formula_length,
+            norm_vec_formula_elements,
+            max_dbe_val,
+            include_dbe,
+            num_frequencies_per_component=num_fourier_frequencies,
+        )
+    if cls is RBFFeaturizer:
+        if num_rbf_kernels is None:
+            raise ValueError(
+                f"num_rbf_kernels must be provided for RBFFeaturizer, "
+                f"but got None. Please specify a valid integer value."
+            )
+        return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, num_rbf_kernels)
+    # Runtime narrowing has excluded all special-cased subclasses; cast to Any so
+    # pyrefly does not narrow the remaining union to Never.
+    return cast(Any, cls)(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe)
+
+
+def get_formula_featurizer(
     featurizer_type: Literal[
         "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos", "none"
     ],
@@ -232,41 +302,48 @@ def get_graph_featurizer(
 ) -> BaseFeaturizer:
     """
     Factory returning a featurizer over (formula [+ DBE]).
-    """
-    if norm_vec_formula_elements.shape[0] != formula_length:
-        raise ValueError("norm_vec_formula_elements length mismatch")
-    cls_map: dict[str, type[BaseFeaturizer]] = {
-        "onehot": OneHotFeaturizer,
-        "learned": LearnedFeaturizer,
-        "fourier": FourierConcatCosSinFeaturizer,
-        "rbf": RBFFeaturizer,
-        "fourier-sines": FourierSinOnlyFeaturizer,
-        "fourier-cos": FourierCosOnlyFeaturizer,
-        "abs-sines": FourierAbsSinFeaturizer,
-        "pos-cos": FourierPosCosFeaturizer,
-        "none": NoOpFeaturizer,
-    }
-    if featurizer_type not in cls_map:
-        raise ValueError(f"Unknown featurizer_type {featurizer_type}")
 
-    cls = cls_map[featurizer_type]
-    if cls is LearnedFeaturizer:
-        if component_embedding_dim is None:
-            raise ValueError(
-                f"component_embedding_dim must be provided for LearnedFeaturizer, "
-                f"but got None. Please specify a valid integer value."
-            )
-        return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, component_embedding_dim)
-    if issubclass(cls, _BaseFourierVariantFeaturizer):
-        return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, num_frequencies_per_component=num_fourier_frequencies)
-    if cls is RBFFeaturizer:
-        if num_rbf_kernels is None:
-            raise ValueError(
-                f"num_rbf_kernels must be provided for RBFFeaturizer, "
-                f"but got None. Please specify a valid integer value."
-            )
-        return cls(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe, num_rbf_kernels)
-    # Runtime narrowing has excluded all special-cased subclasses; cast to Any so
-    # pyrefly does not narrow the remaining union to Never.
-    return cast(Any, cls)(formula_length, norm_vec_formula_elements, max_dbe_val, include_dbe)
+    Accepts both 2D node features (N, formula_length[+1]) and 3D token
+    batches (B, L, formula_length[+1]).
+    """
+    return _build_featurizer(
+        featurizer_type=featurizer_type,
+        formula_length=formula_length,
+        norm_vec_formula_elements=norm_vec_formula_elements,
+        max_dbe_val=max_dbe_val,
+        include_dbe=include_dbe,
+        component_embedding_dim=component_embedding_dim,
+        num_fourier_frequencies=num_fourier_frequencies,
+        num_rbf_kernels=num_rbf_kernels,
+    )
+
+
+def get_graph_featurizer(
+    featurizer_type: Literal[
+        "onehot", "learned", "fourier", "rbf", "fourier-sines", "fourier-cos", "abs-sines", "pos-cos", "none"
+    ],
+    formula_length: int,
+    norm_vec_formula_elements: torch.Tensor,
+    max_dbe_val: torch.Tensor,
+    include_dbe: bool,
+    component_embedding_dim: int = 32,
+    num_fourier_frequencies: int = 4,
+    num_rbf_kernels: int = 16,
+) -> BaseFeaturizer:
+    """
+    Deprecated alias for :func:`get_formula_featurizer`.
+
+    Kept for backward compatibility with old graph-based call sites; new
+    code should call :func:`get_formula_featurizer`.
+    """
+    return _build_featurizer(
+        featurizer_type=featurizer_type,
+        formula_length=formula_length,
+        norm_vec_formula_elements=norm_vec_formula_elements,
+        max_dbe_val=max_dbe_val,
+        include_dbe=include_dbe,
+        component_embedding_dim=component_embedding_dim,
+        num_fourier_frequencies=num_fourier_frequencies,
+        num_rbf_kernels=num_rbf_kernels,
+    )
 

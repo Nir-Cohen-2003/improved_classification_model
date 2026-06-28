@@ -359,7 +359,6 @@ python-lmdb = "*"
 
 pytorch-gpu = ">=2.7.0"
 cuda-version = "12.8.*"
-pytorch_geometric = ">=2.6.1"
 chemprop = ">=2.2.0,<3"
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"

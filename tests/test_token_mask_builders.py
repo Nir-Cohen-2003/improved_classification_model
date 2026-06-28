@@ -1,9 +1,9 @@
 """
 Tests for the attention-mask builder registry.
 
-These tests verify that the new token-pipeline mask builders produce masks
-consistent with the existing graph edge rules (``undirected_tree`` /
-``all_to_all`` / ``none``) implemented in
+These tests verify that the token-pipeline mask builders produce the expected
+attention masks. The ``formula_dominance`` test uses a local reference
+implementation of the undirected-tree dominance rule previously provided by
 ``src.data.graph_building.edge_generation``.
 """
 
@@ -13,9 +13,6 @@ import numpy as np
 import pytest
 import torch
 
-from src.data.graph_building.edge_generation import (
-    _get_edges_undirected_tree_numba,
-)
 from src.data.token_building.mask_builders import (
     MASK_BUILDERS,
     all_to_all_mask,
@@ -31,37 +28,25 @@ from src.data.token_building.mask_builders import (
 # ---------------------------------------------------------------------------
 
 
-def edges_to_adjacency(
-    num_nodes: int,
-    edges_flat: np.ndarray,
-    formula_length: int,
-) -> np.ndarray:
+def _reference_undirected_tree_adjacency(formula: np.ndarray) -> np.ndarray:
     """
-    Reconstruct a boolean (num_nodes, num_nodes) adjacency matrix from the
-    flattened COO edge array produced by ``_get_edges_undirected_tree_numba``.
+    Reference adjacency for the undirected-tree / formula-dominance rule.
 
-    The flat edge array stores ``[src, dst, formula_diff...]`` for each
-    directed edge, so ``per_edge_len = 2 + formula_length``.
+    An edge exists between fragments ``i`` and ``j`` (in both directions) iff
+    ``formula[i] >= formula[j]`` element-wise or ``formula[j] >= formula[i]``
+    element-wise. This mirrors the old Numba implementation in the deleted
+    ``src.data.graph_building.edge_generation`` module.
     """
-    adj = np.zeros((num_nodes, num_nodes), dtype=bool)
-    if edges_flat.size == 0:
+    n = formula.shape[0]
+    adj = np.zeros((n, n), dtype=bool)
+    if n < 2:
         return adj
-    per_edge_len = 2 + formula_length
-    if edges_flat.size % per_edge_len != 0:
-        raise ValueError(
-            f"Edge array size {edges_flat.size} is not divisible by "
-            f"per_edge_len={per_edge_len} (num_nodes={num_nodes}, "
-            f"formula_length={formula_length})."
-        )
-    edges = edges_flat.reshape(-1, per_edge_len)
-    src = edges[:, 0].astype(np.int64)
-    dst = edges[:, 1].astype(np.int64)
-    if src.max(initial=-1) >= num_nodes or dst.max(initial=-1) >= num_nodes:
-        raise ValueError(
-            f"Edge src/dst index out of range for num_nodes={num_nodes}: "
-            f"src.max={src.max()}, dst.max={dst.max()}."
-        )
-    adj[src, dst] = True
+    for i in range(n):
+        for j in range(i + 1, n):
+            diff = formula[i] - formula[j]
+            if np.all(diff >= 0) or np.all(diff <= 0):
+                adj[i, j] = True
+                adj[j, i] = True
     return adj
 
 
@@ -96,9 +81,8 @@ def test_formula_dominance_matches_undirected_tree_edges(seed: int):
         n_nodes = int(rng.integers(low=2, high=16))  # 2..15
         formula = _make_random_formulas(n_nodes, formula_length, rng)
 
-        # Reference: undirected-tree edges from the existing Numba code.
-        edges_flat = _get_edges_undirected_tree_numba(formula, formula_length)
-        expected = edges_to_adjacency(n_nodes, edges_flat, formula_length)
+        # Reference: undirected-tree dominance rule.
+        expected = _reference_undirected_tree_adjacency(formula)
 
         # The attention mask includes self-attention (diagonal True) while
         # the edge array does not. Compare only off-diagonal entries.

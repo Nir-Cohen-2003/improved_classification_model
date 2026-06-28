@@ -10,7 +10,8 @@ handles annotation injection and DataLoader wiring.
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import numpy as np
 import polars as pl
@@ -19,6 +20,49 @@ from torch.utils.data import Dataset
 
 from .mol_annotation import FLAT_CLASSES, annotation_column_name
 from .token_building.rust_loader import RustTokenReader
+
+
+@dataclass
+class TokenBatch:
+    """Batched token sample produced by :meth:`AnnotatedLMDBTokenDataset.collate`.
+
+    All tensor fields are torch tensors. ``padding_mask`` uses ``True`` to mean
+    "valid fragment token" (consistent with the Rust reader and mask builders).
+    """
+
+    formula: torch.Tensor          # [B, max_peaks, F]
+    cont: torch.Tensor             # [B, max_peaks, 3]
+    cls_formula: torch.Tensor      # [B, F]
+    cls_cont: torch.Tensor         # [B, 4]
+    padding_mask: torch.Tensor     # [B, max_peaks]  True = valid fragment
+    lengths: torch.Tensor          # [B]
+    spectrum_id: torch.Tensor      # [B]
+    y: Optional[torch.Tensor] = None
+    possible_targets: Optional[torch.Tensor] = None
+
+    def to(self, device: torch.device | str) -> "TokenBatch":
+        """Move all tensor fields to ``device``."""
+        kwargs: dict[str, Any] = {}
+        for field_name in (
+            "formula",
+            "cont",
+            "cls_formula",
+            "cls_cont",
+            "padding_mask",
+            "lengths",
+            "spectrum_id",
+            "y",
+            "possible_targets",
+        ):
+            value = getattr(self, field_name)
+            if value is not None:
+                kwargs[field_name] = value.to(device)
+            else:
+                kwargs[field_name] = value
+        return TokenBatch(**kwargs)
+
+    def __len__(self) -> int:
+        return int(self.formula.shape[0])
 
 
 def _read_len(lmdb_path: str) -> int:
@@ -73,11 +117,16 @@ class LMDBTokenDataset(Dataset):
     def __getitem__(self, idx: int) -> int:
         return int(idx)
 
-    def collate(self, indices: list[int]) -> dict[str, np.ndarray]:
-        """Read and pad a batch of token records."""
+    def _read_batch_raw(self, indices: list[int]) -> dict[str, np.ndarray]:
+        """Read and pad a batch of token records as raw numpy arrays."""
         if not indices:
             raise ValueError("collate received an empty list of indices.")
         return self.reader.read_batch(indices)
+
+    def collate(self, indices: list[int]) -> TokenBatch:
+        """Read and pad a batch of token records."""
+        batch = self._read_batch_raw(indices)
+        return _numpy_dict_to_token_batch(batch, with_labels=False)
 
 
 class AnnotatedLMDBTokenDataset(Dataset):
@@ -139,9 +188,9 @@ class AnnotatedLMDBTokenDataset(Dataset):
     def __getitem__(self, idx: int) -> int:
         return int(idx)
 
-    def collate(self, indices: list[int]) -> dict[str, np.ndarray]:
+    def collate(self, indices: list[int]) -> TokenBatch:
         """Read a feature batch and merge annotations."""
-        batch = self.lmdb_dataset.collate(indices)
+        batch = self.lmdb_dataset._read_batch_raw(indices)
         sids = batch["spectrum_id"]
 
         y_list: list[np.ndarray] = []
@@ -175,4 +224,27 @@ class AnnotatedLMDBTokenDataset(Dataset):
                 pt_list.append(pt)
             batch["possible_targets"] = np.stack(pt_list, axis=0)
 
-        return batch
+        return _numpy_dict_to_token_batch(batch, with_labels=True)
+
+
+def _numpy_dict_to_token_batch(batch: dict[str, np.ndarray], with_labels: bool) -> TokenBatch:
+    """Convert a numpy dict from the Rust reader into a :class:`TokenBatch`."""
+    y: torch.Tensor | None = None
+    possible_targets: torch.Tensor | None = None
+    if with_labels:
+        if "y" in batch:
+            y = torch.from_numpy(batch["y"])
+        if "possible_targets" in batch:
+            possible_targets = torch.from_numpy(batch["possible_targets"])
+
+    return TokenBatch(
+        formula=torch.from_numpy(batch["formula"]),
+        cont=torch.from_numpy(batch["cont"]),
+        cls_formula=torch.from_numpy(batch["cls_formula"]),
+        cls_cont=torch.from_numpy(batch["cls_cont"]),
+        padding_mask=torch.from_numpy(batch["padding_mask"]),
+        lengths=torch.from_numpy(batch["lengths"]),
+        spectrum_id=torch.from_numpy(batch["spectrum_id"]),
+        y=y,
+        possible_targets=possible_targets,
+    )

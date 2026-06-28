@@ -1,0 +1,27 @@
+[build-system]
+build-backend = "maturin"
+requires = ["maturin>=1.7,<2.0"]
+
+[project]
+name = "token_loader"
+version = "0.1.0"
+description = "Rust-backed LMDB token loader for graph_to_tokens"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+
+[tool.pixi.package.build.backend]
+channels = ["https://prefix.dev/conda-forge"]
+name = "pixi-build-python"
+version = "*"
+
+[tool.pixi.package.host-dependencies]
+maturin = ">=1.7,<2.0"
+python = "3.12.*"
+uv = "*"
+
+[tool.pixi.package.run-dependencies]
+python = "3.12.*"
+numpy = "2.1.*"

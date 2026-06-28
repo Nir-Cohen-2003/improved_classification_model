@@ -27,6 +27,10 @@ import yaml
 from tqdm import tqdm
 
 from src.common_tabpfn import (
+    _build_data_config_for_lmdb,
+    _resolve_graphs_dir,
+    _resolve_split_dir,
+    _resolve_targets_dir,
     compute_aggregate_metrics,
     extract_embeddings,
     fit_and_evaluate_hard_negative_ensemble,
@@ -34,9 +38,6 @@ from src.common_tabpfn import (
     load_ground_truth_vectors,
     load_model,
     save_predictions,
-    _resolve_graphs_dir,
-    _resolve_split_dir,
-    _resolve_targets_dir,
 )
 from src.data.mol_annotation import FLAT_CLASSES, annotation_column_name
 
@@ -302,6 +303,7 @@ def main():
         raise ValueError(f"data_config '{args.data_config}' is empty.")
 
     data_config_dict = raw_config.get("data_config", raw_config)
+    token_data_config = _build_data_config_for_lmdb(data_config_dict)
 
     lmdb_dir_str = data_config_dict.get("lmdb_dir")
     if lmdb_dir_str:
@@ -432,6 +434,7 @@ def main():
             args.batch_size,
             args.device,
             annotation_type=target_annotation,
+            data_config=token_data_config,
         )
         embeddings[split] = (X, y, pt)
         ids_per_split[split] = ids

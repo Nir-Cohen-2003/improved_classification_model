@@ -11,13 +11,14 @@ from hrms_utils import (
     hrms_core,  # do not remove- registers the spectral information_score function in polars
 )
 from scipy.stats import pearsonr, spearmanr
-from torch_geometric.loader import DataLoader as PyGDataLoader
+from torch.utils.data import DataLoader
 
 from src.common_tabpfn import (
+    _build_data_config_for_lmdb,
     _filter_kwargs,
-    _resolve_graphs_dir,
     _resolve_split_dir,
     _resolve_targets_dir,
+    _resolve_tokens_dir,
     load_configs_from_checkpoint,
 )
 
@@ -29,9 +30,13 @@ from src.configs.definitions import (
     PretrainEncoderConfig,
     PretrainEncoderTrainingConfig,
 )
-from src.data.graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
 from src.data.mol_annotation import EMBEDDING_DIMS, annotation_column_name
-from src.model.stage1_model import SpectralFingerprintRegressor
+from src.data.token_dataloader import (
+    AnnotatedLMDBTokenDataset,
+    LMDBTokenDataset,
+    TokenBatch,
+)
+from src.model.stage1_model import SpectralTokenRegressor
 from src.training.trainer import load_weights
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -50,9 +55,25 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
 
     norm_vec = configs["norm_vec"]
     max_dbe = configs["max_dbe"]
+    max_peaks = configs.get("max_peaks")
+    mask_logic = configs.get("mask_logic")
+    if max_peaks is None:
+        raise ValueError(
+            f"featurizer_meta.json in {checkpoint_dir} is missing 'max_peaks'. "
+            f"This field is required to instantiate token-based models. "
+            f"Available keys: {list(configs.keys())}"
+        )
+    if mask_logic is None:
+        raise ValueError(
+            f"featurizer_meta.json in {checkpoint_dir} is missing 'mask_logic'. "
+            f"This field is required to instantiate token-based models. "
+            f"Available keys: {list(configs.keys())}"
+        )
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
+    max_peaks_int = int(max_peaks)
+    mask_logic_str = str(mask_logic)
 
     if "architecture" in model_kwargs and isinstance(
         model_kwargs["architecture"], dict
@@ -99,11 +120,13 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
     else:
         target_dim = model_cfg.fingerprint_dim
 
-    model = SpectralFingerprintRegressor(
+    model = SpectralTokenRegressor(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         target_dim=target_dim,
+        max_peaks=max_peaks_int,
+        mask_logic=mask_logic_str,
     )
     load_weights(model, str(ckpt_path), mode="strict")
     model.requires_grad_(False)
@@ -236,8 +259,8 @@ def main():
 
     lmdb_dir_str = data_config_dict.get("lmdb_dir")
     lmdb_dir = Path(lmdb_dir_str) if lmdb_dir_str else Path("data/lmdb_splits")
-    graphs_dir = _resolve_graphs_dir(lmdb_dir)
-    split_dir = _resolve_split_dir(graphs_dir, data_config_dict)
+    tokens_dir = _resolve_tokens_dir(lmdb_dir)
+    split_dir = _resolve_split_dir(tokens_dir, data_config_dict)
 
     ckpt_configs = load_configs_from_checkpoint(args.checkpoint_dir)
     training_kwargs = ckpt_configs.get("training_config", {})
@@ -261,7 +284,7 @@ def main():
         targets_dir_override=None,
     )
 
-    logger.info(f"Resolved graphs dir: {graphs_dir}")
+    logger.info(f"Resolved tokens dir: {tokens_dir}")
     logger.info(f"Resolved split dir: {split_dir}")
     logger.info(f"Resolved targets dir: {targets_dir}")
 
@@ -305,10 +328,25 @@ def main():
         ]
     )
 
+    # The token LMDB does not embed ``mol_label``; we read it from the
+    # base_dataset.parquet next to the tokens dir so we can preserve
+    # per-molecule grouping (used for the per-molecule correlation analysis).
     base_dataset = pl.read_parquet(
-        graphs_dir / "base_dataset.parquet", columns=["spectrum_id", "msp_index"]
+        tokens_dir / "base_dataset.parquet",
+        columns=["spectrum_id", "msp_index", "mol_label"],
     )
     df_scores = base_dataset.join(df_scores, on="msp_index", how="inner")
+    sid_to_mol_label: dict[int, int] = {
+        int(sid): int(ml)
+        for sid, ml in zip(
+            df_scores["spectrum_id"].to_numpy(),
+            df_scores["mol_label"].to_numpy(),
+        )
+    }
+
+    # Reconstruct the token data config (EncoderPretrainDataConfig) so we
+    # can construct LMDBTokenDataset / AnnotatedLMDBTokenDataset.
+    token_data_config = _build_data_config_for_lmdb(ckpt_configs["data_config"])
 
     results_all = []
     targets_all = []
@@ -328,17 +366,18 @@ def main():
         # For pretraining it's usually "fingerprint"
         ann_type = training_cfg.train_annotation
 
-        lmdb_ds = LMDBGraphDataset(str(lmdb_path), readonly=True)
-        annotated_ds = AnnotatedLMDBGraphDataset(
+        lmdb_ds = LMDBTokenDataset(str(lmdb_path), token_data_config)
+        annotated_ds = AnnotatedLMDBTokenDataset(
             lmdb_dataset=lmdb_ds,
             annotation_df=annotation_df,
             annotation_type=ann_type,
         )
-        loader = PyGDataLoader(
+        loader = DataLoader(
             annotated_ds,
             batch_size=args.batch_size,
             shuffle=True,
             num_workers=0,  # avoid fork issues and extra memory from workers
+            collate_fn=annotated_ds.collate,
         )
 
         all_ids = []
@@ -352,22 +391,26 @@ def main():
                     break
 
                 try:
+                    assert isinstance(batch, TokenBatch)
                     batch = batch.to(device)
                     preds, _ = model(batch)
+                    if batch.y is None:
+                        raise RuntimeError(
+                            f"TokenBatch for split '{split}' is missing 'y' (annotation_type="
+                            f"{ann_type}). The LMDB / annotation pair is inconsistent."
+                        )
                     error = compute_per_sample_error(
                         preds, batch.y, loss_type, train_annotation
                     )
 
-                    all_ids.extend(batch.spectrum_id.cpu().numpy().tolist())
+                    sids = batch.spectrum_id.cpu().numpy().tolist()
+                    all_ids.extend(sids)
                     all_errors.extend(error.tolist())
-                    if batch.mol_label is not None:
-                        ml = batch.mol_label.cpu().numpy()
-                        if ml.ndim == 0:
-                            all_mols.append(int(ml))
-                        else:
-                            all_mols.extend(ml.tolist())
-                    else:
-                        all_mols.extend([-1] * len(error))
+                    # ``mol_label`` is not stored in the token LMDB, so we
+                    # look it up from base_dataset via spectrum_id. Fall back
+                    # to -1 when the spectrum_id is not in the base dataset.
+                    for sid in sids:
+                        all_mols.append(sid_to_mol_label.get(int(sid), -1))
 
                     # Collect targets for UMAP analysis
                     y_targets = batch.y.cpu().numpy()

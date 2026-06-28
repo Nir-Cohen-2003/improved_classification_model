@@ -33,7 +33,7 @@ import tempfile
 import threading
 from dataclasses import fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from src.embedding_cache import (
     get_cache_dir,
@@ -45,20 +45,28 @@ from src.embedding_cache import (
 import numpy as np
 import polars as pl
 import torch
-from torch_geometric.loader import DataLoader as PyGDataLoader
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
 
-from src.common_tabpfn import load_configs_from_checkpoint, load_model
+from src.common_tabpfn import (
+    _build_data_config_for_lmdb,
+    load_configs_from_checkpoint,
+    load_model,
+)
 from src.configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
-from src.data.graph_dataloader import AnnotatedLMDBGraphDataset, LMDBGraphDataset
 from src.data.mol_annotation import (
     EMBEDDING_DIMS,
     FLAT_CLASSES,
     annotation_column_name,
 )
 from src.data.run_dir_manager import select_or_create_run_dir
+from src.data.token_dataloader import (
+    AnnotatedLMDBTokenDataset,
+    LMDBTokenDataset,
+    TokenBatch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -200,9 +208,16 @@ def run_inference(
     target_names: Optional[List[str]],
     batch_size: int,
     device: str,
+    data_config: Optional[Union[EncoderPretrainDataConfig, FinetuneDataConfig]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run model inference on a split and return (pred_embeddings, spectrum_ids)."""
-    lmdb_ds = LMDBGraphDataset(str(lmdb_path), readonly=True)
+    if data_config is None:
+        raise ValueError(
+            "run_inference requires a token data_config (FinetuneDataConfig or "
+            "EncoderPretrainDataConfig) to open the token LMDB. Pass it via the "
+            "data_config kwarg."
+        )
+    lmdb_ds = LMDBTokenDataset(str(lmdb_path), data_config)
     annotation_df = pl.read_parquet(annotation_path)
 
     ann_col = annotation_column_name(train_annotation)
@@ -212,7 +227,7 @@ def run_inference(
             f"Available columns: {annotation_df.columns}"
         )
 
-    annotated = AnnotatedLMDBGraphDataset(
+    annotated = AnnotatedLMDBTokenDataset(
         lmdb_dataset=lmdb_ds,
         annotation_df=annotation_df,
         annotation_type=train_annotation,
@@ -223,14 +238,19 @@ def run_inference(
     if len(annotated) == 0:
         raise ValueError(f"Dataset at {lmdb_path} has 0 samples.")
 
-    loader = PyGDataLoader(
-        annotated, batch_size=batch_size, shuffle=False, num_workers=0
+    loader = DataLoader(
+        annotated,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        collate_fn=annotated.collate,
     )
 
     all_preds, all_ids = [], []
     model.eval()
     with torch.no_grad():
         for batch in tqdm(loader, desc="Predicting spectra"):
+            assert isinstance(batch, TokenBatch)
             batch = batch.to(device)
             pred = extract_fn(batch)
             all_preds.append(pred.cpu().numpy())
@@ -1328,6 +1348,13 @@ def main() -> None:
             f"Using {len(pred_embeddings)} precomputed embeddings for {args.split}."
         )
     else:
+        # Reconstruct the token data config (FinetuneDataConfig /
+        # EncoderPretrainDataConfig) from the checkpoint so we can pass it
+        # to LMDBTokenDataset / AnnotatedLMDBTokenDataset.
+        ckpt_configs_for_dc = load_configs_from_checkpoint(args.checkpoint_dir)
+        token_data_config = _build_data_config_for_lmdb(
+            ckpt_configs_for_dc["data_config"]
+        )
         pred_embeddings, spectrum_ids = run_inference(
             model,
             extract_fn,
@@ -1337,6 +1364,7 @@ def main() -> None:
             target_names,
             args.batch_size,
             args.device,
+            data_config=token_data_config,
         )
         logger.info(f"Predicted {len(pred_embeddings)} spectra.")
 

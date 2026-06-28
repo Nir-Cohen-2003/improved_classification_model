@@ -10,16 +10,14 @@ import numpy as np
 import polars as pl
 import torch
 from hrms_utils.formats import annotate_chromatogram_with_formulas, get_chromatogram
-from torch_geometric.data import Data
-from torch_geometric.loader import DataLoader as PyGDataLoader
 
 from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig
 from ..configs.definitions import ClassifierConfig, EncoderArchitectureConfig, MLPHeadConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
-from ..data.graph_building.graph_builder import get_graphs
-from ..data.graph_dataloader import _numpy_dicts_to_data_list
 from ..data.mol_annotation import FLAT_CLASSES
-from ..model.simple_gnn import SimpleGNNClassifier
+from ..data.token_building.token_builder import get_tokens_batch
+from ..data.token_dataloader import TokenBatch
+from ..model.simple_token_classifier import SimpleTokenClassifier
 from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
 
 
@@ -140,7 +138,7 @@ def _validate_ensemble_configs(checkpoint_dirs: List[Path]):
         with open(ckpt_dir / "featurizer_meta.json", "r") as fh:
             meta = json.load(fh)
 
-        # Validate everything that must match for graph building & dimensions
+        # Validate everything that must match for token building & dimensions
         if data_cfg.formula_length != data_cfg0.formula_length:
             raise ValueError(f"Mismatch in formula_length: {first_dir} vs {ckpt_dir}")
         if data_cfg.mask_logic != data_cfg0.mask_logic:
@@ -163,7 +161,7 @@ def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
     """
     Load the Lightning checkpoint and extract only the underlying model.* parameters.
 
-    We strip the 'model.' prefix so they match SimpleGNNClassifier's state_dict.
+    We strip the 'model.' prefix so they match SimpleTokenClassifier's state_dict.
     We fail fast if no model.* keys are present because that implies an incompatible checkpoint.
     """
     raw = torch.load(ckpt_path, map_location="cpu")
@@ -192,7 +190,7 @@ def _prepare_chromatogram(
     Returns:
         chromatogram_all: all spectra (before filtering), written to _all_peaks output
         chromatogram_filtered: spectra that passed bounds filtering, written to _filtered_peaks output
-        chromatogram: spectra ready for graph building (>=3 clean peaks, bounds-filtered)
+        chromatogram: spectra ready for token building (>=3 clean peaks, bounds-filtered)
     """
     chromatogram = get_chromatogram(chromatogram_path).filter(
         pl.col("msms_m/z").is_not_null()
@@ -233,9 +231,9 @@ def _build_model(
     ckpt_path: Path,
     model_cfg: FinetuneModelConfig,
     num_classes: int,
-) -> tuple[SimpleGNNClassifier, torch.device]:
+) -> tuple[SimpleTokenClassifier, torch.device]:
     """
-    Load featurizer metadata, instantiate SimpleGNNClassifier, and load weights.
+    Load featurizer metadata, instantiate SimpleTokenClassifier, and load weights.
     """
     featurizer_meta_path = checkpoint_dir / "featurizer_meta.json"
     if not featurizer_meta_path.exists():
@@ -250,23 +248,31 @@ def _build_model(
 
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
+    max_peaks = meta.get("max_peaks")
+    mask_logic = meta.get("mask_logic")
 
     if not norm_vec or max_dbe is None:
         raise ValueError(
             f"featurizer_meta.json in {checkpoint_dir} is malformed or missing keys."
         )
+    if max_peaks is None:
+        raise ValueError("featurizer_meta.json is missing 'max_peaks'.")
+    if mask_logic is None:
+        raise ValueError("featurizer_meta.json is missing 'mask_logic'.")
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
 
     print(
-        f"[inference] Instantiating SimpleGNNClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val})"
+        f"[inference] Instantiating SimpleTokenClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val}, max_peaks={max_peaks}, mask_logic={mask_logic})"
     )
-    model = SimpleGNNClassifier(
+    model = SimpleTokenClassifier(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         num_classes=num_classes,
+        max_peaks=max_peaks,
+        mask_logic=mask_logic,
     )
 
     print(f"[inference] Loading trained weights from {ckpt_path.name}")
@@ -279,12 +285,26 @@ def _build_model(
     return model, device
 
 
+def _numpy_batch_to_token_batch(batch: dict, device: torch.device) -> TokenBatch:
+    """Convert a numpy token batch from :func:`get_tokens_batch` to a TokenBatch."""
+    padding_mask = torch.as_tensor(batch["padding_mask"], dtype=torch.bool, device=device)
+    return TokenBatch(
+        formula=torch.as_tensor(batch["formula"], dtype=torch.long, device=device),
+        cont=torch.as_tensor(batch["cont"], dtype=torch.float32, device=device),
+        cls_formula=torch.as_tensor(batch["cls_formula"], dtype=torch.long, device=device),
+        cls_cont=torch.as_tensor(batch["cls_cont"], dtype=torch.float32, device=device),
+        padding_mask=padding_mask,
+        lengths=padding_mask.sum(dim=1),
+        spectrum_id=torch.as_tensor(batch["spectrum_id"], dtype=torch.long, device=device),
+        y=None,
+    )
+
+
 def _run_prediction(
-    graphs: List[Data],
     chromatogram: pl.DataFrame,
     chromatogram_all: pl.DataFrame,
     chromatogram_filtered: pl.DataFrame,
-    model: SimpleGNNClassifier,
+    model: SimpleTokenClassifier,
     device: torch.device,
     data_cfg: FinetuneDataConfig,
     training_cfg: FinetuneTrainingConfig,
@@ -295,28 +315,31 @@ def _run_prediction(
     batch_size: int,
 ) -> pl.DataFrame:
     """
-    Run model prediction on pre-built graphs and construct results DataFrames.
+    Run model prediction on chromatogram rows and construct results DataFrames.
     """
-    if not graphs:
-        print("[warning] No graphs constructed. Returning empty results.")
+    num_spectra = chromatogram.height
+    if num_spectra == 0:
+        print("[warning] Empty chromatogram. Returning empty results.")
         res_cols = {"spectrum_id": []}
         for cname in active_targets:
             res_cols[f"score_{cname}"] = []
         return pl.DataFrame(res_cols)
 
-    loader = PyGDataLoader(graphs, batch_size=batch_size, shuffle=False, num_workers=0)
-
+    num_batches = (num_spectra + batch_size - 1) // batch_size
     spectrum_ids = []
     all_probs = []
-    num_batches = len(loader)
     print(
-        f"[inference] Starting prediction loop ({len(graphs)} graphs over {num_batches} batches)"
+        f"[inference] Starting prediction loop ({num_spectra} spectra over {num_batches} batches)"
     )
     with torch.no_grad():
-        for i, batch in enumerate(loader):
+        for i in range(num_batches):
             if (i + 1) % max(1, num_batches // 10) == 0 or (i + 1) == num_batches:
                 print(f"[inference]   Processed batch {i + 1}/{num_batches}...")
-            batch = batch.to(device)
+            start = i * batch_size
+            end = min(start + batch_size, num_spectra)
+            indices = list(range(start, end))
+            batch_np = get_tokens_batch(indices, chromatogram, data_cfg, inference=True)
+            batch = _numpy_batch_to_token_batch(batch_np, device)
             logits = model(batch)
             if logits.shape[1] == 1:
                 probs = torch.sigmoid(logits).cpu().numpy()
@@ -328,7 +351,7 @@ def _run_prediction(
             else:
                 probs = torch.softmax(logits, dim=1).cpu().numpy()
 
-            spectrum_ids.extend(batch.spectrum_id.cpu().numpy())
+            spectrum_ids.extend(batch.spectrum_id.cpu().numpy().tolist())
             all_probs.append(probs)
 
     probs_np = np.concatenate(all_probs, axis=0)
@@ -338,9 +361,9 @@ def _run_prediction(
         if focus_class and cname != focus_class:
             continue
         if probs_np.shape[1] == 2 and len(target_names) == 1:
-            res_cols[f"score_{cname}"] = probs_np[:, 0]
+            res_cols[f"score_{cname}"] = probs_np[:, 0].tolist()
         else:
-            res_cols[f"score_{cname}"] = probs_np[:, i]
+            res_cols[f"score_{cname}"] = probs_np[:, i].tolist()
 
     results = pl.DataFrame(res_cols)
     results = results.join(other=chromatogram, on="spectrum_id", how="left")
@@ -419,8 +442,6 @@ def run_inference(
     chromatogram_all, chromatogram_filtered, chromatogram = _prepare_chromatogram(
         chromatogram_path, bounds
     )
-    graph_dicts = get_graphs(chromatogram, data_cfg, inference=True)
-    graphs = _numpy_dicts_to_data_list(graph_dicts)
 
     all_results = []
 
@@ -431,7 +452,6 @@ def run_inference(
         model, device = _build_model(ckpt_dir, ckpt_path, model_cfg, num_classes)
         
         res = _run_prediction(
-            graphs=graphs,
             chromatogram=chromatogram,
             chromatogram_all=chromatogram_all,
             chromatogram_filtered=chromatogram_filtered,
@@ -564,8 +584,6 @@ if __name__ == "__main__":
         chromatogram_all, chromatogram_filtered, chromatogram = _prepare_chromatogram(
             args.input, bounds
         )
-        graph_dicts = get_graphs(chromatogram, data_cfg, inference=True)
-        graphs = _numpy_dicts_to_data_list(graph_dicts)
 
         class_results_list = []
         heuristic_list = []
@@ -593,7 +611,6 @@ if __name__ == "__main__":
 
                 print(f"[inference] Inferring using checkpoint from {ckpt_dir.name}...")
                 res = _run_prediction(
-                    graphs=graphs,
                     chromatogram=chromatogram,
                     chromatogram_all=chromatogram_all,
                     chromatogram_filtered=chromatogram_filtered,

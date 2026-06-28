@@ -1,46 +1,48 @@
-import torch
-import torch.nn as nn
-from torch_geometric.data import Data
+"""
+Token-based classifier for Stage 3 fine-tuning.
+
+This is the token analogue of ``SimpleGNNClassifier``: it wraps a
+:class:`SpectralTokenEncoder`, an optional pretraining head, and a classifier
+backend, consuming :class:`~src.data.token_dataloader.TokenBatch` inputs.
+"""
+
 from typing import Optional
 
-from .spectral_encoder import SpectralEncoder
-from .mlp_heads import create_mlp_head
-from .classifier_backends import MLPClassifierBackend
+import torch
+import torch.nn as nn
+
 from ..configs import FinetuneModelConfig, MLPHeadConfig
+from .mlp_heads import create_mlp_head
+from .spectral_token_encoder import SpectralTokenEncoder
 
 
-class SimpleGNNClassifier(nn.Module):
-    """GNN encoder + optional pretraining head + classifier backend.
+class SimpleTokenClassifier(nn.Module):
+    """Token encoder + optional pretraining head + classifier backend.
 
-    This model supports multiple classifier backends (MLP, XGBoost, RF,
-    TabPFN, TabICL, Macau) and can optionally insert a pretraining head
-    (e.g. fingerprint predictor) between the encoder and the classifier.
+    Mirrors the architecture modes of ``SimpleGNNClassifier``:
 
-    Architecture modes:
-    1. **Encoder → MLP** (default, backward compatible):
-       ``batch → encoder → classifier_mlp → logits``
+    1. **Encoder → MLP** (default):
+       ``TokenBatch → encoder → classifier_mlp → logits``
     2. **Encoder → Pretraining Head → MLP**:
-       ``batch → encoder → pretraining_head → classifier_mlp → logits``
+       ``TokenBatch → encoder → pretraining_head → classifier_mlp → logits``
     3. **Encoder → (Pretraining Head) → Extract embeddings**:
-       For non-MLP backends, ``forward()`` returns the embedding vector
-       that the backend will classify on.
+       For non-MLP backends, ``forward()`` returns the embedding vector.
 
     Args:
-        config: Finetune model configuration.
+        config: Fine-tune model configuration.
         norm_vec_formula_elements: Normalisation vector for formula elements.
         max_dbe_val: Maximum DBE value.
         num_classes: Number of output classes.
-        node_feature_dim: Optional override for node feature dimension.
-        edge_feature_dim: Optional override for edge feature dimension.
+        max_peaks: Maximum fragment tokens per spectrum.
+        mask_logic: Attention mask logic name.
         pretraining_head: Optional pretraining head (e.g. fingerprint_head
-            from ``SpectralFingerprintRegressor``). When provided and
+            from ``SpectralTokenRegressor``). When provided and
             ``config.classifier.embedding_source == "head"``, the classifier
             receives the pretraining head's output instead of the encoder's
             pooled output.
         classifier_backend: Optional pre-built classifier backend. If ``None``
             and ``config.classifier.classifier_type == "mlp"``, an MLP head
-            is created automatically from ``config.head`` (legacy) or
-            ``config.classifier.mlp_head``.
+            is created automatically from ``config.classifier.mlp_head``.
     """
 
     def __init__(
@@ -49,19 +51,19 @@ class SimpleGNNClassifier(nn.Module):
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         num_classes: int = 2,
-        node_feature_dim: Optional[int] = None,
-        edge_feature_dim: Optional[int] = None,
+        max_peaks: int = 128,
+        mask_logic: str = "formula_dominance",
         pretraining_head: Optional[nn.Module] = None,
         classifier_backend: Optional[nn.Module] = None,
     ):
         super().__init__()
         self.config = config
-        self.encoder = SpectralEncoder(
+        self.encoder = SpectralTokenEncoder(
             config,
             norm_vec_formula_elements,
             max_dbe_val,
-            node_feature_dim=node_feature_dim,
-            edge_feature_dim=edge_feature_dim,
+            max_peaks=max_peaks,
+            mask_logic=mask_logic,
         )
 
         # Optional pretraining head (e.g. fingerprint predictor from Stage 1)
@@ -72,8 +74,6 @@ class SimpleGNNClassifier(nn.Module):
             self.config.classifier.embedding_source == "head"
             and self.pretraining_head is not None
         ):
-            # We need to know the output dimension of the pretraining head.
-            # This is typically set externally when the head is built.
             self._classifier_input_dim = self.pretraining_head.output_dim
         else:
             self._classifier_input_dim = self.encoder.output_dim
@@ -82,9 +82,9 @@ class SimpleGNNClassifier(nn.Module):
         if classifier_backend is not None:
             self.classifier = classifier_backend
         elif config.classifier.classifier_type == "mlp":
+            mlp_cfg = config.classifier.mlp_head
             # Backward compatibility: if classifier config is default,
             # fall back to the legacy ``head`` field.
-            mlp_cfg = config.classifier.mlp_head
             if (
                 mlp_cfg.num_layers == MLPHeadConfig().num_layers
                 and mlp_cfg.use_layer_norm == MLPHeadConfig().use_layer_norm
@@ -100,10 +100,10 @@ class SimpleGNNClassifier(nn.Module):
             )
         else:
             # Non-MLP backends are not nn.Modules; they live outside the model
-            # and are applied after embedding extraction.  We store None here.
+            # and are applied after embedding extraction.
             self.classifier = None
 
-    def forward(self, batch: Data) -> torch.Tensor:
+    def forward(self, batch) -> torch.Tensor:
         """Forward pass.
 
         Returns encoder embeddings when a non-MLP backend is configured,
@@ -118,18 +118,13 @@ class SimpleGNNClassifier(nn.Module):
             x = self.pretraining_head(x)
 
         if self.classifier is not None:
-            logits = self.classifier(x)
-            return logits
+            return self.classifier(x)
 
         # For non-MLP backends, return the embedding vector
         return x
 
-    def get_embedding(self, batch: Data) -> torch.Tensor:
-        """Extract the embedding vector that classifiers consume.
-
-        This is useful for non-MLP backends (XGBoost, RF, TabPFN, TabICL,
-        Macau) that need a frozen embedding matrix.
-        """
+    def get_embedding(self, batch) -> torch.Tensor:
+        """Extract the embedding vector that classifiers consume."""
         x = self.encoder(batch)
         if (
             self.pretraining_head is not None

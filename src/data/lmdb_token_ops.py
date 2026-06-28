@@ -2,8 +2,7 @@
 LMDB flat-binary writer for the token representation (Phase 3 of the
 graph → tokens migration).
 
-This module mirrors the public surface of ``src/data/lmdb_graph_ops.py`` but
-emits a flat-binary (no-pickle) record format defined in
+Emits a flat-binary (no-pickle) record format defined in
 ``SPECS/rust_token_loader_spec.md``. Each LMDB value is a self-describing
 byte string — a small fixed header followed by raw contiguous arrays — that
 can be decoded zero-copy via ``np.frombuffer`` in Python or by the
@@ -366,8 +365,7 @@ def build_full_tokens(
 ) -> None:
     """Stream all per-spectrum tokens to ``full_tokens.lmdb``.
 
-    Mirrors :func:`src.data.lmdb_graph_ops.build_full_graphs`: token
-    samples are produced by :func:`iter_tokens` and serialized via
+    Token samples are produced by :func:`iter_tokens` and serialized via
     :func:`encode_token_sample`. Encoded records are committed to LMDB
     in incremental write transactions of ``write_batch_size`` records
     so peak memory is bounded to roughly one batch of encoded bytes.
@@ -515,20 +513,19 @@ def split_tokens_to_lmdb(
 ) -> dict[int, int]:
     """Project the full token LMDB to a per-split LMDB in ``split_df`` order.
 
-    Mirrors :func:`src.data.lmdb_graph_ops.split_graphs_to_lmdb`: for each
-    row in ``split_df`` the corresponding full record is copied from the
-    read-only full LMDB into the split LMDB at the next available index
-    (``0``, ``1``, ``2``, ...). The ``__len__`` key is set to the number of
-    records written (which may be less than ``len(split_df)`` if some
-    spectrum_ids are missing from the full LMDB).
+    For each row in ``split_df`` the corresponding full record is copied
+    from the read-only full LMDB into the split LMDB at the next available
+    index (``0``, ``1``, ``2``, ...). The ``__len__`` key is set to the
+    number of records written (which may be less than ``len(split_df)`` if
+    some spectrum_ids are missing from the full LMDB).
 
     The split LMDB is reused (no rebuild) when its existing entry count
-    matches the number of valid sids, just like the graph version.
+    matches the number of valid sids.
 
     If any spectrum_ids are dropped (not present in the full LMDB), the
     split parquet is rewritten to exactly match the valid records, and
     ``save_meta=True`` (default) writes ``{split_name}_meta.json`` via
-    :func:`src.data.lmdb_graph_ops.compute_split_metadata`.
+    :func:`compute_split_metadata`.
 
     Args:
         split_name: e.g. ``"train"``, ``"val"``, ``"test"``.
@@ -846,21 +843,77 @@ def compute_featurizer_meta_tokens(
 
 
 # ---------------------------------------------------------------------------
-# Re-exported helper used by ``split_tokens_to_lmdb``
+# Split metadata computation used by ``split_tokens_to_lmdb``
 # ---------------------------------------------------------------------------
-# Imported lazily to avoid a circular import between
-# ``src.data.lmdb_graph_ops`` and ``src.data.lmdb_token_ops``. The graph
-# module imports nothing from this module, so a normal ``from .lmdb_graph_ops
-# import compute_split_metadata`` would be safe, but using a function-local
-# import keeps the dependency surface explicit and makes the call easy to
-# mock in tests.
+@log_function
 def compute_split_metadata(
     split_df: pl.DataFrame, train_annotation: str, total: int
 ) -> dict:
-    """Re-export of :func:`src.data.lmdb_graph_ops.compute_split_metadata`."""
-    from .lmdb_graph_ops import compute_split_metadata as _csm
+    """
+    Compute metadata dict for a split based on its annotation column.
 
-    return _csm(split_df, train_annotation, total)
+    Args:
+        split_df: DataFrame containing the annotation column.
+        train_annotation: The annotation type (e.g. "all_classes", "class", "fingerprint").
+        total: The total number of samples. May differ from len(split_df) when
+            records have been filtered (e.g. spectrum_ids missing from the
+            full LMDB).
+
+    Returns:
+        Metadata dict with counts, total, is_multilabel, and pos/neg info.
+    """
+    is_multilabel = train_annotation == "all_classes"
+    ann_col = annotation_column_name(train_annotation)
+
+    if total > 0 and ann_col in split_df.columns:
+        if is_multilabel:
+            ann_list = split_df[ann_col].to_list()
+            counts = np.sum([np.array(a) for a in ann_list], axis=0).astype(
+                np.int64
+            )
+            meta = {
+                "counts": counts.tolist(),
+                "total": total,
+                "is_multilabel": True,
+                "num_classes": len(counts),
+            }
+        else:
+            ann_list = split_df[ann_col].to_list()
+            counts = {}
+            for ann in ann_list:
+                ann_arr = np.array(ann)
+                if ann_arr.ndim == 1 and len(ann_arr) == 2:
+                    class_idx = 0 if ann_arr[0] == 1.0 else 1
+                else:
+                    class_idx = (
+                        int(ann_arr.item())
+                        if ann_arr.ndim == 0
+                        else int(np.argmax(ann_arr))
+                    )
+                counts[class_idx] = counts.get(class_idx, 0) + 1
+
+            max_idx = max(counts.keys()) if counts else 0
+            num_classes = max_idx + 1
+            neg_idx = num_classes - 1
+            neg_count = counts.get(neg_idx, 0)
+            pos_count = total - neg_count
+            meta = {
+                "counts": counts,
+                "total": total,
+                "is_multilabel": False,
+                "num_classes": num_classes,
+                "neg_idx": neg_idx,
+                "neg_count": neg_count,
+                "pos_count": pos_count,
+            }
+    else:
+        meta = {
+            "counts": {},
+            "total": total,
+            "is_multilabel": is_multilabel,
+        }
+
+    return meta
 
 
 __all__ = [
@@ -868,6 +921,7 @@ __all__ = [
     "build_full_tokens",
     "split_tokens_to_lmdb",
     "compute_featurizer_meta_tokens",
+    "compute_split_metadata",
     "HEADER_SIZE",
     "MAGIC",
     "VERSION",
