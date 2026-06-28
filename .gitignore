@@ -24,6 +24,13 @@ notebooks/__marimo__/
 tuning_results.json
 configs/temp/
 .slim/deepwork/
+# Rust extension build artifacts
+rust/**/target/
+Cargo.lock
+*.so
+*.dylib
+*.dll
+*.pyd
 tabpfn_results/
 **.npy
 **.pkl

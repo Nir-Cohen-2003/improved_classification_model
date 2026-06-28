@@ -1,6 +1,10 @@
 [workspace]
 authors = ["Nir Cohen"]
-channels = ["https://prefix.dev/conda-forge","https://prefix.dev/nir-cohen"]
+channels = [
+  "https://prefix.dev/pixi-build-backends",
+  "https://prefix.dev/conda-forge",
+  "https://prefix.dev/nir-cohen",
+]
 name = "tidy_amphetamines"
 platforms = ["linux-64"]
 version = "0.1.0"
@@ -371,6 +375,14 @@ mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}
 tabpfn = ">=8.0.0,<9"
 mces_splitting = "*"
+token_loader = { path = "rust/token_loader" }
+
+[tasks.build-token-loader]
+cmd = "maturin develop --release -m rust/token_loader/Cargo.toml"
+
+[tasks.test-rust-loader]
+cmd = "python -m pytest tests/test_rust_token_loader.py -v"
+
 [pypi-dependencies]
 cddd-onnx = ">=0.1.0"
 onnxruntime-gpu = ">=1.24.3, <2"

@@ -1,0 +1,1112 @@
+"""
+Token-aware data engine for the graph-to-tokens migration (Phase 5).
+
+This module contains the ``TokenDataSpec`` dataclass and the
+``TokenDataEngine`` plain-Python class that drives the token-based data
+preparation pipeline. The engine is **not** a :class:`LightningDataModule`;
+``SpectralLightningDataModule`` is a thin wrapper that delegates to it.
+
+The engine mirrors the public surface previously exposed by
+``SpectralLightningDataModule`` (now removed) but swaps the graph LMDB
+ops for the flat-binary token LMDB ops in :mod:`src.data.lmdb_token_ops`
+and the graph datasets for the token datasets in
+:mod:`src.data.token_dataloader`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from time import perf_counter
+from typing import Optional
+
+import polars as pl
+from torch.utils.data import DataLoader
+
+from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
+from .batch_utils import MoleculeExclusiveSampler
+from .cache_validation import validate_existing_token_data
+from .data_preprocessing import prepare_spectral_library
+from .dataset_splitting import (
+    split_by_given_column_balanced_positives,
+    split_by_given_column_multilabel_stratified,
+    split_by_mces,
+    split_by_mces_stratified,
+)
+from .lmdb_token_ops import (
+    build_full_tokens,
+    compute_featurizer_meta_tokens,
+    compute_split_metadata,
+    split_tokens_to_lmdb,
+)
+from .logging_utils import log_call, log_function
+from .mol_annotation import (
+    FLAT_CLASSES,
+    annotation_column_name,
+    is_all_classes_polars,
+)
+from .run_dir_manager import select_or_create_run_dir
+from .target_generation import (
+    add_annotation,
+    calculate_and_save_bounds,
+    restrict_negatives_to_positive_bounds,
+)
+from .token_dataloader import AnnotatedLMDBTokenDataset, LMDBTokenDataset
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# TokenDataSpec
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TokenDataSpec:
+    """Configuration for the token-based data engine.
+
+    The fields under "populated by the engine" are intentionally set inside
+    :class:`TokenDataEngine.__init__` (via :func:`select_or_create_run_dir`)
+    so the engine is the single source of truth for run-directory layout.
+    """
+
+    spectral_library_path: Path
+    data_config: EncoderPretrainDataConfig | FinetuneDataConfig
+    train_annotation: str
+    pubchem_path: Optional[Path] = None
+    target_classes: Optional[list[str]] = None
+    split_column: str = "base_inchikey"
+    test_fraction: float = 0.1
+    val_fraction: float = 0.1
+    batch_size: int = 32
+    barlow_exclusive_batches: bool = False
+    lmdb_base_dir: Path = Path("data/lmdb_splits")
+
+    # populated by the engine
+    graph_dir: Optional[Path] = field(init=False, default=None)
+    split_dir: Optional[Path] = field(init=False, default=None)
+    lmdb_dir: Optional[Path] = field(init=False, default=None)
+    lmdb_paths: dict[str, Path] = field(init=False, default_factory=dict)
+    full_tokens_path: Optional[Path] = field(init=False, default=None)
+
+
+# ---------------------------------------------------------------------------
+# TokenDataEngine
+# ---------------------------------------------------------------------------
+
+
+class TokenDataEngine:
+    """Plain-Python data engine for the token LMDB pipeline.
+
+    Mirrors the data preparation behaviour of the legacy
+    :class:`SpectralLightningDataModule` but uses the flat-binary token LMDB
+    format. A ``TokenDataEngine`` is **not** a ``LightningDataModule`` — it
+    is wrapped by ``SpectralLightningDataModule`` for PyTorch Lightning
+    integration.
+    """
+
+    def __init__(self, spec: TokenDataSpec):
+        self.spec = spec
+        self.data_config = spec.data_config
+        self.train_annotation = spec.train_annotation
+        self.target_classes = spec.target_classes
+        self.split_column = spec.split_column
+        self.test_fraction = spec.test_fraction
+        self.val_fraction = spec.val_fraction
+        self.batch_size = spec.batch_size
+        self.barlow_exclusive_batches = spec.barlow_exclusive_batches
+
+        # Choose or create run directory (uuid'd) based on args fingerprint.
+        with log_call(
+            "select_or_create_run_dir",
+            base_lmdb_dir=str(spec.lmdb_base_dir),
+            spectral_library_path=str(spec.spectral_library_path),
+            train_annotation=spec.train_annotation,
+        ):
+            run_dirs = select_or_create_run_dir(
+                spec.lmdb_base_dir,
+                self.data_config,
+                spec.spectral_library_path,
+                spec.train_annotation,
+            )
+        spec.graph_dir = run_dirs["graph_dir"]
+        spec.split_dir = run_dirs["split_dir"]
+        spec.lmdb_dir = run_dirs["lmdb_dir"]
+
+        self.graph_dir = spec.graph_dir
+        self.split_dir = spec.split_dir
+        self.lmdb_dir = spec.lmdb_dir
+
+        self.lmdb_paths = {
+            "train": self.split_dir / "train.lmdb",
+            "val": self.split_dir / "val.lmdb",
+            "test": self.split_dir / "test.lmdb",
+        }
+        self.full_tokens_path = self.graph_dir / "full_tokens.lmdb"
+
+        # Keep the spec in sync so consumers that read spec fields (e.g. for
+        # diagnostics) see the same populated values.
+        spec.lmdb_paths = dict(self.lmdb_paths)
+        spec.full_tokens_path = self.full_tokens_path
+
+        # populated lazily by prepare_data / setup
+        self.datasets: dict = {}
+        self._featurizer_meta: dict = {}
+        self._split_meta: dict = {}
+        self._bounds: dict = {}
+        self._prepare_data_done = False
+
+        print(
+            f"[TokenDataEngine] __init__ completed — split_column={self.split_column}, "
+            f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}"
+        )
+
+    # ---------------------------------------------------------------------
+    # prepare_data
+    # ---------------------------------------------------------------------
+
+    @log_function
+    def prepare_data(self) -> None:
+        if self._prepare_data_done:
+            print(
+                "[TokenDataEngine] prepare_data: Already prepared, skipping."
+            )
+            return
+
+        t0 = perf_counter()
+        print("[TokenDataEngine] prepare_data: START")
+        self.lmdb_dir.mkdir(exist_ok=True, parents=True)
+
+        bounds_path = self.lmdb_dir / "bounds_meta.json"
+        featurizer_meta_path = self.graph_dir / "featurizer_meta.json"
+
+        # Validate existing data
+        print("[TokenDataEngine] prepare_data: Validating existing data...")
+        with log_call("validate_existing_token_data", lmdb_dir=str(self.lmdb_dir)):
+            validation = validate_existing_token_data(
+                self.lmdb_dir,
+                self.lmdb_paths,
+                self.full_tokens_path,
+                self.data_config,
+                self.train_annotation,
+            )
+        all_valid = all(validation["valid"].values())
+
+        if all_valid:
+            needs_bounds = self.train_annotation in ("class", "all_classes")
+            metadata_ready = (
+                featurizer_meta_path.exists()
+                and (not needs_bounds or bounds_path.exists())
+            )
+            if metadata_ready:
+                # Check if all required annotations are present in existing files
+                required_annotations = (
+                    self.data_config.annotations_to_generate
+                    or [self.train_annotation]
+                )
+                if self.train_annotation not in required_annotations:
+                    required_annotations.append(self.train_annotation)
+
+                train_path = self.lmdb_dir / "train.parquet"
+                missing_annotations: list[str] = []
+                if train_path.exists():
+                    with log_call("pl.read_parquet", path=str(train_path)):
+                        existing_train = pl.read_parquet(train_path)
+                    for ann in required_annotations:
+                        ann_col = annotation_column_name(ann)
+                        if ann_col not in existing_train.columns:
+                            missing_annotations.append(ann)
+
+                if not missing_annotations:
+                    print(
+                        "[TokenDataEngine] prepare_data: All data files valid with all required annotations. Skipping generation."
+                    )
+                    elapsed = perf_counter() - t0
+                    print(
+                        f"[TokenDataEngine] prepare_data: END (skipped) — took {elapsed:.3f}s"
+                    )
+                    self._prepare_data_done = True
+                    return
+                else:
+                    print(
+                        f"[TokenDataEngine] prepare_data: Data files valid but missing annotations: {missing_annotations}. Will regenerate."
+                    )
+                    # Fall through to full regeneration
+            else:
+                # Metadata-only regeneration for existing splits
+                print(
+                    f"[TokenDataEngine] prepare_data: Data files valid but metadata files missing. "
+                    f"bounds_exists={bounds_path.exists()}, featurizer_meta_exists={featurizer_meta_path.exists()}, "
+                    f"needs_bounds={needs_bounds}"
+                )
+                if not featurizer_meta_path.exists():
+                    print(
+                        "[TokenDataEngine] prepare_data: Regenerating featurizer metadata..."
+                    )
+                    base_dataset_path = self.graph_dir / "base_dataset.parquet"
+                    with log_call("pl.read_parquet", path=str(base_dataset_path)):
+                        df = pl.read_parquet(base_dataset_path)
+                    featurizer_meta = compute_featurizer_meta_tokens(
+                        df,
+                        self.data_config.formula_length,
+                        self.data_config.max_peaks,
+                        self.data_config.mask_logic,
+                        self.data_config.token_feature_spec,
+                    )
+                    with open(featurizer_meta_path, "w") as fh:
+                        json.dump(featurizer_meta, fh)
+                    print(
+                        f"[TokenDataEngine] prepare_data: Wrote featurizer metadata to {featurizer_meta_path}"
+                    )
+                if needs_bounds and not bounds_path.exists():
+                    print(
+                        "[TokenDataEngine] prepare_data: Regenerating bounds metadata..."
+                    )
+                    train_path = self.lmdb_dir / "train.parquet"
+                    with log_call("pl.read_parquet", path=str(train_path)):
+                        train_df = pl.read_parquet(train_path)
+                    bounds = calculate_and_save_bounds(
+                        train_df,
+                        self.train_annotation,
+                        self.data_config,
+                        bounds_path,
+                    )
+                    self.bounds = bounds
+                    print(
+                        f"[TokenDataEngine] prepare_data: Wrote bounds metadata to {bounds_path}"
+                    )
+                elapsed = perf_counter() - t0
+                print(
+                    f"[TokenDataEngine] prepare_data: END (metadata only) — took {elapsed:.3f}s"
+                )
+                self._prepare_data_done = True
+                return
+
+        if validation["invalid_reasons"]:
+            print("[TokenDataEngine] prepare_data: Validation issues found:")
+            for file_path, errors in validation["invalid_reasons"].items():
+                for error in errors:
+                    print(f"  - {file_path}: {error}")
+
+        if validation["needs_full_regeneration"]:
+            print(
+                "[TokenDataEngine] prepare_data: Core data files invalid. Performing full target regeneration."
+            )
+        else:
+            # Per spec: any failure path falls through to a full regen.
+            print(
+                "[TokenDataEngine] prepare_data: Performing full target regeneration."
+            )
+
+        # Phase 1: Base token preparation & base split loading
+        self._prepare_base_tokens(t0)
+
+        # Determine all required annotations (data_config might have annotations_to_generate)
+        required_annotations = (
+            self.data_config.annotations_to_generate or [self.train_annotation]
+        )
+        if self.train_annotation not in required_annotations:
+            required_annotations.append(self.train_annotation)
+
+        # Load splits: prefer checkpoint, then existing target parquet, then base.
+        # Checkpoints preserve all base columns + annotations computed so far,
+        # allowing crash recovery without recomputing from scratch.
+        print("[TokenDataEngine] prepare_data: Loading splits...")
+        splits: dict[str, Optional[pl.DataFrame]] = {}
+        for split_name in ["train", "val", "test"]:
+            checkpoint_path = self.lmdb_dir / f"{split_name}_annotated.parquet"
+            target_path = self.lmdb_dir / f"{split_name}.parquet"
+            base_path = self.split_dir / f"{split_name}_base.parquet"
+
+            if checkpoint_path.exists():
+                with log_call("pl.read_parquet", path=str(checkpoint_path)):
+                    splits[split_name] = pl.read_parquet(checkpoint_path)
+                print(
+                    f"[TokenDataEngine] prepare_data: Loaded checkpoint for {split_name} "
+                    f"({splits[split_name].height} rows, columns={splits[split_name].columns})"
+                )
+            elif target_path.exists():
+                # Target parquet may be missing smiles (dropped for space), which we need
+                # to add new annotations. If smiles is missing, fall back to base.
+                with log_call("pl.read_parquet", path=str(target_path)):
+                    existing_df = pl.read_parquet(target_path)
+                if "smiles" in existing_df.columns:
+                    splits[split_name] = existing_df
+                    print(
+                        f"[TokenDataEngine] prepare_data: Loaded existing target for {split_name} "
+                        f"({splits[split_name].height} rows)"
+                    )
+                else:
+                    print(
+                        f"[TokenDataEngine] prepare_data: Existing target for {split_name} missing 'smiles', "
+                        f"falling back to base."
+                    )
+                    if base_path.exists():
+                        with log_call("pl.read_parquet", path=str(base_path)):
+                            splits[split_name] = pl.read_parquet(base_path)
+                    else:
+                        splits[split_name] = None
+            elif base_path.exists():
+                with log_call("pl.read_parquet", path=str(base_path)):
+                    splits[split_name] = pl.read_parquet(base_path)
+                print(
+                    f"[TokenDataEngine] prepare_data: Loaded base split for {split_name} "
+                    f"({splits[split_name].height} rows)"
+                )
+            else:
+                splits[split_name] = None
+
+        train_df = splits["train"]
+        val_df = splits["val"]
+        test_df = splits["test"]
+
+        print(
+            f"[TokenDataEngine] prepare_data: Generating annotations: {required_annotations}"
+        )
+        for ann in required_annotations:
+            ann_col = annotation_column_name(ann)
+            needs_computation = False
+            for split_name, split_df in splits.items():
+                if split_df is not None and ann_col not in split_df.columns:
+                    needs_computation = True
+                    print(
+                        f"[TokenDataEngine] prepare_data: Computing '{ann}' for {split_name}..."
+                    )
+                    splits[split_name] = add_annotation(split_df, ann, self.data_config)
+                elif split_df is not None:
+                    print(
+                        f"[TokenDataEngine] prepare_data: '{ann}' already present in {split_name}, skipping."
+                    )
+
+            if needs_computation:
+                # Save checkpoint after each annotation so crashes don't lose progress
+                for split_name, split_df in splits.items():
+                    if split_df is not None:
+                        checkpoint_path = self.lmdb_dir / f"{split_name}_annotated.parquet"
+                        with log_call(
+                            "df.write_parquet",
+                            path=str(checkpoint_path),
+                            shape=(split_df.height, split_df.width),
+                        ):
+                            split_df.write_parquet(checkpoint_path)
+                print(
+                    f"[TokenDataEngine] prepare_data: Checkpoint saved after '{ann}'."
+                )
+
+        train_df = splits["train"]
+        val_df = splits["val"]
+        test_df = splits["test"]
+
+        # Compute bounds on TRAIN split only (if required)
+        if self.train_annotation in ("class", "all_classes"):
+            if train_df is not None:
+                bounds = calculate_and_save_bounds(
+                    train_df,
+                    self.train_annotation,
+                    self.data_config,
+                    bounds_path,
+                )
+                self.bounds = bounds
+            else:
+                self.bounds = {}
+                bounds = {}
+
+            for split_name, split_df in splits.items():
+                if split_df is not None:
+                    splits[split_name] = restrict_negatives_to_positive_bounds(
+                        split_df, self.train_annotation, bounds
+                    )
+            print(
+                f"[TokenDataEngine] prepare_data: Applied bounds mask to splits."
+            )
+        else:
+            print(
+                f"[TokenDataEngine] prepare_data: train_annotation='{self.train_annotation}', skipping bounds filtering."
+            )
+            self.bounds = {}
+
+        # Update references after mask
+        train_df = splits["train"]
+        val_df = splits["val"]
+        test_df = splits["test"]
+
+        # Drop large unnecessary columns, keep only spectrum_id, smiles, mol_label,
+        # possible_targets, and requested annotations.
+        cols_to_keep = ["spectrum_id", "smiles", "mol_label"]
+        has_pt = any(
+            "possible_targets" in split_df.columns
+            for split_df in splits.values()
+            if split_df is not None
+        )
+        if has_pt:
+            cols_to_keep.append("possible_targets")
+        for ann in required_annotations:
+            cols_to_keep.append(annotation_column_name(ann))
+
+        for split_name, split_df in splits.items():
+            if split_df is not None:
+                splits[split_name] = split_df.select(
+                    [c for c in cols_to_keep if c in split_df.columns]
+                )
+
+        train_df = splits["train"]
+        val_df = splits["val"]
+        test_df = splits["test"]
+
+        # Write target parquets and compute metadata
+        for split_name, split_df in [
+            ("train", train_df),
+            ("val", val_df),
+            ("test", test_df),
+        ]:
+            if split_df is not None:
+                split_path = self.lmdb_dir / f"{split_name}.parquet"
+                with log_call(
+                    "df.write_parquet",
+                    path=str(split_path),
+                    shape=(split_df.height, split_df.width),
+                ):
+                    split_df.write_parquet(split_path)
+                print(f"[TokenDataEngine] prepare_data: Wrote {split_path}")
+
+                # Compute metadata using the shared helper (re-exported from lmdb_token_ops).
+                total = len(split_df)
+                meta = compute_split_metadata(split_df, self.train_annotation, total)
+
+                meta_path = self.lmdb_dir / f"{split_name}_meta.json"
+                with open(meta_path, "w") as fh:
+                    json.dump(meta, fh)
+                print(
+                    f"[TokenDataEngine] prepare_data: Wrote metadata for split='{split_name}' to {meta_path}"
+                )
+
+        # Clean up checkpoint files after successful completion to save disk space
+        for split_name in ["train", "val", "test"]:
+            checkpoint_path = self.lmdb_dir / f"{split_name}_annotated.parquet"
+            if checkpoint_path.exists():
+                checkpoint_path.unlink()
+                print(
+                    f"[TokenDataEngine] prepare_data: Cleaned up checkpoint {checkpoint_path}"
+                )
+
+        elapsed = perf_counter() - t0
+        print(f"[TokenDataEngine] prepare_data: END — took {elapsed:.3f}s")
+        self._prepare_data_done = True
+
+    # ---------------------------------------------------------------------
+    # _prepare_base_tokens
+    # ---------------------------------------------------------------------
+
+    def _prepare_base_tokens(self, t0: float) -> pl.DataFrame:
+        """Build the base token LMDB and per-split base parquets.
+
+        This is the token-aware analog of the legacy
+        ``SpectralLightningDataModule._prepare_base_graphs_if_needed``.
+        """
+        base_parquet_path = self.graph_dir / "base_dataset.parquet"
+        featurizer_meta_path = self.graph_dir / "featurizer_meta.json"
+        train_base_path = self.split_dir / "train_base.parquet"
+        test_base_path = self.split_dir / "test_base.parquet"
+
+        base_tokens_exist = (
+            base_parquet_path.exists()
+            and self.full_tokens_path.exists()
+            and featurizer_meta_path.exists()
+        )
+        splits_exist = train_base_path.exists() and test_base_path.exists()
+
+        if base_tokens_exist and splits_exist:
+            print(
+                "[TokenDataEngine] _prepare_base_tokens: Base tokens and splits already exist. Loading base dataset..."
+            )
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                return pl.read_parquet(base_parquet_path)
+
+        t_prep = perf_counter()
+
+        if base_tokens_exist and not splits_exist:
+            print(
+                "[TokenDataEngine] _prepare_base_tokens: Base tokens exist but base splits are missing. Computing splits..."
+            )
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                df = pl.read_parquet(base_parquet_path)
+
+            # Compute universal_all_classes if not present
+            if "universal_all_classes" not in df.columns:
+                print(
+                    "[TokenDataEngine] _prepare_base_tokens: Computing universal class annotations for stratification."
+                )
+                df = df.with_columns(
+                    is_all_classes_polars(df["smiles"]).alias("universal_all_classes")
+                )
+                with log_call(
+                    "df.write_parquet",
+                    path=str(base_parquet_path),
+                    shape=(df.height, df.width),
+                ):
+                    df.write_parquet(base_parquet_path)
+        else:
+            print(
+                "[TokenDataEngine] _prepare_base_tokens: Building base tokens and dataset..."
+            )
+
+            with log_call("pl.read_parquet", path=str(self.spec.spectral_library_path)):
+                df = pl.read_parquet(self.spec.spectral_library_path)
+
+            # Validate canonical spectral-library schema; no format detection or renames.
+            required_cols = [
+                "precursor_formula_array",
+                "precursor_mz",
+                "cleaned_normalized_intensity",
+                "cleaned_fragment_formulas",
+                "collision_energy_NCE",
+                "ion_mode",
+                "instrument_type",
+                "precursor_type",
+                "base_inchikey",
+            ]
+            missing_cols = [col for col in required_cols if col not in df.columns]
+            if missing_cols:
+                raise ValueError(
+                    f"Input dataframe missing required columns: {missing_cols}. "
+                    f"Present columns: {df.columns}"
+                )
+
+            if "mol_label" not in df.columns:
+                print(
+                    "[TokenDataEngine] _prepare_base_tokens: generating mol_label from base_inchikey using rle_id()"
+                )
+                df = df.with_columns(
+                    pl.col("base_inchikey").rle_id().alias("mol_label")
+                )
+
+            if "num_clean_peaks" not in df.columns:
+                df = df.with_columns(
+                    pl.col("cleaned_normalized_intensity")
+                    .list.len()
+                    .alias("num_clean_peaks")
+                )
+
+            if "spectrum_id" not in df.columns:
+                df = df.with_row_index("spectrum_id")
+
+            target_mode = self.data_config.ion_mode
+            print(
+                f"[TokenDataEngine] _prepare_base_tokens: Filtering for ion_mode='{target_mode}'"
+            )
+            initial_count = df.height
+            df = df.filter(pl.col("ion_mode") == target_mode)
+            print(
+                f"[TokenDataEngine] _prepare_base_tokens: Filtered from {initial_count} to {df.height} rows based on ion_mode."
+            )
+
+            if "FEATURE_ID" in df.columns:  # MSnLib
+                raise NotImplementedError(
+                    "MSnLib support not implemented yet- need to find a spectrum key to use there"
+                )
+
+            df = prepare_spectral_library(spectral_library=df)
+
+            print(
+                "[TokenDataEngine] _prepare_base_tokens: Computing universal class annotations for stratification."
+            )
+            df = df.with_columns(
+                is_all_classes_polars(df["smiles"]).alias("universal_all_classes")
+            )
+
+            # Save base dataset
+            print("[TokenDataEngine] _prepare_base_tokens: Saving base dataset...")
+            with log_call(
+                "df.write_parquet",
+                path=str(base_parquet_path),
+                shape=(df.height, df.width),
+            ):
+                df.write_parquet(base_parquet_path)
+
+            # Compute featurizer meta (token format)
+            print(
+                "[TokenDataEngine] _prepare_base_tokens: Computing featurizer metadata..."
+            )
+            featurizer_meta = compute_featurizer_meta_tokens(
+                df,
+                self.data_config.formula_length,
+                self.data_config.max_peaks,
+                self.data_config.mask_logic,
+                self.data_config.token_feature_spec,
+            )
+            with open(featurizer_meta_path, "w") as fh:
+                json.dump(featurizer_meta, fh)
+
+            # Build full token LMDB
+            print(
+                "[TokenDataEngine] _prepare_base_tokens: Building full_tokens.lmdb..."
+            )
+            with log_call(
+                "build_full_tokens",
+                n_rows=len(df),
+                path=str(self.full_tokens_path),
+            ):
+                build_full_tokens(df, self.data_config, self.full_tokens_path)
+
+        print("[TokenDataEngine] _prepare_base_tokens: Splitting dataset...")
+        if self.data_config.existing_split_dir:
+            existing_dir = Path(self.data_config.existing_split_dir)
+            print(
+                f"[TokenDataEngine] _prepare_base_tokens: Using existing splits from {existing_dir}"
+            )
+
+            def get_split_from_existing(split_name: str):
+                split_path = existing_dir / f"{split_name}_base.parquet"
+                if not split_path.exists():
+                    if split_name == "val":
+                        return None
+                    raise FileNotFoundError(f"Existing split {split_path} not found.")
+                with log_call("pl.read_parquet", path=str(split_path)):
+                    existing_split_df = pl.read_parquet(split_path)
+                keys = existing_split_df[self.split_column].unique()
+                return df.filter(pl.col(self.split_column).is_in(keys))
+
+            train_df = get_split_from_existing("train")
+            val_df = get_split_from_existing("val")
+            test_df = get_split_from_existing("test")
+        elif self.data_config.splitting_method == "multilabel_stratified":
+            train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
+                df,
+                column=self.split_column,
+                test_fraction=self.test_fraction,
+                validate_fraction=self.val_fraction,
+                positive_column="universal_all_classes",
+                random_seed=self.data_config.splitting_seed,
+            )
+        elif self.data_config.splitting_method == "mces":
+            train_df, val_df, test_df = split_by_mces(
+                df,
+                column=self.split_column,
+                test_fraction=self.test_fraction,
+                validate_fraction=self.val_fraction,
+                initial_distinction_threshold=self.data_config.mces_initial_threshold,
+                min_distinction_threshold=self.data_config.mces_min_threshold,
+                min_ratio=self.data_config.mces_min_ratio,
+            )
+        elif self.data_config.splitting_method == "mces_stratified":
+            train_df, val_df, test_df = split_by_mces_stratified(
+                df,
+                column=self.split_column,
+                test_fraction=self.test_fraction,
+                validate_fraction=self.val_fraction,
+                positive_column="universal_all_classes",
+                random_seed=self.data_config.splitting_seed,
+                initial_distinction_threshold=self.data_config.mces_initial_threshold,
+                min_distinction_threshold=self.data_config.mces_min_threshold,
+                min_ratio=self.data_config.mces_min_ratio,
+            )
+        else:
+            train_df, val_df, test_df = split_by_given_column_balanced_positives(
+                df,
+                column=self.split_column,
+                test_fraction=self.test_fraction,
+                validate_fraction=self.val_fraction,
+                positive_column="universal_all_classes",
+                random_seed=self.data_config.splitting_seed,
+            )
+
+        if not self.data_config.existing_split_dir:
+            print("[TokenDataEngine] _prepare_base_tokens: Saving base splits...")
+            if train_df is not None:
+                with log_call(
+                    "df.write_parquet",
+                    path=str(self.split_dir / "train_base.parquet"),
+                    shape=(train_df.height, train_df.width),
+                ):
+                    train_df.write_parquet(self.split_dir / "train_base.parquet")
+            if val_df is not None:
+                with log_call(
+                    "df.write_parquet",
+                    path=str(self.split_dir / "val_base.parquet"),
+                    shape=(val_df.height, val_df.width),
+                ):
+                    val_df.write_parquet(self.split_dir / "val_base.parquet")
+            if test_df is not None:
+                with log_call(
+                    "df.write_parquet",
+                    path=str(self.split_dir / "test_base.parquet"),
+                    shape=(test_df.height, test_df.width),
+                ):
+                    test_df.write_parquet(self.split_dir / "test_base.parquet")
+        else:
+            print(
+                "[TokenDataEngine] _prepare_base_tokens: Using existing split, skipping base split save."
+            )
+
+        print(
+            "[TokenDataEngine] _prepare_base_tokens: Splitting tokens to train/val/test.lmdb from base full_tokens.lmdb..."
+        )
+        # Reuse sid_to_idx across splits — split_tokens_to_lmdb returns the
+        # mapping it just built so the next call can skip the full LMDB scan.
+        sid_to_idx: Optional[dict[int, int]] = None
+        for split_name, split_df in [
+            ("train", train_df),
+            ("val", val_df),
+            ("test", test_df),
+        ]:
+            if split_df is not None and len(split_df) > 0:
+                with log_call(
+                    "split_tokens_to_lmdb",
+                    split=split_name,
+                    n_rows=len(split_df),
+                    lmdb_path=str(self.lmdb_paths[split_name]),
+                ):
+                    sid_to_idx = split_tokens_to_lmdb(
+                        split_name,
+                        split_df,
+                        self.full_tokens_path,
+                        self.lmdb_paths[split_name],
+                        self.train_annotation,
+                        self.lmdb_dir,
+                        save_meta=False,
+                        sid_to_idx=sid_to_idx,
+                    )
+
+        prep_elapsed = perf_counter() - t_prep
+        print(
+            f"[TokenDataEngine] _prepare_base_tokens: Base preparation complete — took {prep_elapsed:.3f}s"
+        )
+        return df
+
+    # ---------------------------------------------------------------------
+    # setup
+    # ---------------------------------------------------------------------
+
+    def _close_datasets(self) -> None:
+        """Close any open LMDB environments and clear the dataset map.
+
+        The token ``LMDBTokenDataset`` lazily opens the env per-process inside
+        the Rust reader (or opens/closes it per batch in the Python fallback),
+        so there is no persistent env to close at the Python level. We still
+        clear ``self.datasets`` to drop references and free memory.
+        """
+        self.datasets.clear()
+
+    @log_function
+    def setup(self, stage: Optional[str] = None) -> None:
+        # Prevent accumulation when setup is called multiple times.
+        self._close_datasets()
+
+        t0 = perf_counter()
+        print(f"[TokenDataEngine] setup: START (stage={stage})")
+
+        # Load featurizer metadata
+        meta_path = self.graph_dir / "featurizer_meta.json"
+        with open(meta_path, "r") as fh:
+            self.featurizer_meta = json.load(fh)
+        print(
+            f"[TokenDataEngine] setup: Loaded featurizer metadata from {meta_path}"
+        )
+
+        for split in ["train", "val", "test"]:
+            print(
+                f"[TokenDataEngine] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}"
+            )
+            base_dataset = LMDBTokenDataset(self.lmdb_paths[split], self.data_config)
+
+            # Load annotation dataframe for this split
+            split_parquet_path = self.lmdb_dir / f"{split}.parquet"
+            if not split_parquet_path.exists():
+                raise FileNotFoundError(
+                    f"Split parquet not found: {split_parquet_path}. "
+                    "Run prepare_data() first."
+                )
+
+            print(
+                f"[TokenDataEngine] setup: Loading annotations for split='{split}' "
+                f"with train_annotation='{self.train_annotation}'"
+            )
+            with log_call("pl.read_parquet", path=str(split_parquet_path)):
+                annotation_df = pl.read_parquet(split_parquet_path)
+
+            # Get annotation column name
+            ann_col = annotation_column_name(self.train_annotation)
+
+            if ann_col not in annotation_df.columns:
+                available_cols = [
+                    c for c in annotation_df.columns if "annotation" in c.lower()
+                ]
+                raise ValueError(
+                    f"Annotation column '{ann_col}' not found in split data. "
+                    f"This column should have been computed during prepare_data(). "
+                    f"Available annotation-like columns: {available_cols}. "
+                    f"Please run prepare_data() first or check your data configuration."
+                )
+
+            # Load possible_targets if available for this split
+            possible_targets_df = None
+            if self.train_annotation in ("class", "all_classes"):
+                if "possible_targets" in annotation_df.columns:
+                    possible_targets_df = annotation_df.select(
+                        ["spectrum_id", "possible_targets"]
+                    )
+                else:
+                    # Compute possible_targets from bounds if available
+                    bounds_path = self.lmdb_dir / "bounds_meta.json"
+                    if bounds_path.exists():
+                        with open(bounds_path, "r") as fh:
+                            bounds = json.load(fh)
+                        annotation_df = restrict_negatives_to_positive_bounds(
+                            annotation_df, self.train_annotation, bounds
+                        )
+                        if "possible_targets" in annotation_df.columns:
+                            possible_targets_df = annotation_df.select(
+                                ["spectrum_id", "possible_targets"]
+                            )
+
+            # Create annotated dataset that injects y (+ possible_targets) at collate time.
+            dataset = AnnotatedLMDBTokenDataset(
+                lmdb_dataset=base_dataset,
+                annotation_df=annotation_df.select(["spectrum_id", ann_col]),
+                annotation_type=self.train_annotation,
+                possible_targets_df=possible_targets_df,
+                target_classes=self.target_classes,
+                flat_classes=FLAT_CLASSES
+                if self.train_annotation == "all_classes"
+                else None,
+            )
+
+            self.datasets[split] = dataset
+            print(
+                f"[TokenDataEngine] setup: Created AnnotatedLMDBTokenDataset for split='{split}'"
+            )
+
+            # try to load precomputed metadata (written during prepare_data) to
+            # avoid scanning the LMDB.
+            meta_path = self.lmdb_dir / f"{split}_meta.json"
+            with open(meta_path, "r") as fh:
+                meta = json.load(fh)
+            total = meta.get("total", 0)
+            pos = meta.get("pos_count")
+            neg = meta.get("neg_count")
+            is_multilabel = meta.get("is_multilabel", False)
+
+            if not is_multilabel and (pos is None or neg is None):
+                counts = meta.get("counts", {})
+                if isinstance(counts, dict) and counts:
+                    try:
+                        max_idx = max(int(k) for k in counts.keys())
+                        num_classes = max_idx + 1
+                        neg_idx = num_classes - 1
+                        neg = counts.get(str(neg_idx), counts.get(neg_idx, 0))
+                        pos = total - neg
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to calculate pos/neg counts from metadata: {e}"
+                        )
+
+            if is_multilabel:
+                pos = "N/A (multilabel)"
+                neg = "N/A (multilabel)"
+
+            if total == 0:
+                print(
+                    f"[TokenDataEngine] setup: split='{split}' - no labeled examples found (metadata)."
+                )
+            else:
+                print(
+                    f"[TokenDataEngine] setup: split='{split}' total={total} positives={pos} negatives={neg} (loaded from metadata)"
+                )
+            self.split_meta[split] = meta
+
+        # load bounds only for class-based training
+        if self.train_annotation in ("class", "all_classes"):
+            bounds_path = self.lmdb_dir / "bounds_meta.json"
+            if bounds_path.exists():
+                with open(bounds_path, "r") as fh:
+                    self.bounds = json.load(fh)
+                print(
+                    f"[TokenDataEngine] setup: Loaded bounds from {bounds_path}"
+                )
+            else:
+                self.bounds = {}
+                print(
+                    f"[TokenDataEngine] setup: No bounds file at {bounds_path}, using empty bounds."
+                )
+        else:
+            self.bounds = {}
+
+        elapsed = perf_counter() - t0
+        print(f"[TokenDataEngine] setup: END — took {elapsed:.3f}s")
+
+    # ---------------------------------------------------------------------
+    # teardown
+    # ---------------------------------------------------------------------
+
+    def teardown(self, stage: Optional[str] = None) -> None:
+        print(f"[TokenDataEngine] teardown: START (stage={stage})")
+        self._close_datasets()
+        print("[TokenDataEngine] teardown: END")
+
+    # ---------------------------------------------------------------------
+    # dataset / metadata properties
+    # ---------------------------------------------------------------------
+
+    @property
+    def train_dataset(self):
+        return self.datasets.get("train")
+
+    @property
+    def val_dataset(self):
+        return self.datasets.get("val")
+
+    @property
+    def test_dataset(self):
+        return self.datasets.get("test")
+
+    @property
+    def featurizer_meta(self) -> dict:
+        return self._featurizer_meta
+
+    @featurizer_meta.setter
+    def featurizer_meta(self, value: dict) -> None:
+        self._featurizer_meta = value
+
+    @property
+    def split_meta(self) -> dict:
+        return self._split_meta
+
+    @split_meta.setter
+    def split_meta(self, value: dict) -> None:
+        self._split_meta = value
+
+    @property
+    def bounds(self) -> dict:
+        return self._bounds
+
+    @bounds.setter
+    def bounds(self, value: dict) -> None:
+        self._bounds = value
+
+    # ---------------------------------------------------------------------
+    # dataloaders (plain torch.utils.data.DataLoader, NOT PyGDataLoader)
+    # ---------------------------------------------------------------------
+
+    def _ensure_datasets_loaded(self) -> None:
+        if not self.datasets:
+            print(
+                "[TokenDataEngine] Datasets not loaded; calling setup()"
+            )
+            self.setup()
+
+    @log_function
+    def train_dataloader(self, batch_size: Optional[int] = None) -> DataLoader:
+        self._ensure_datasets_loaded()
+        t0 = perf_counter()
+        effective_batch_size = batch_size or self.batch_size
+        print(
+            f"[TokenDataEngine] train_dataloader: requested batch_size={effective_batch_size}"
+        )
+
+        # Use molecule-exclusive sampler for Barlow Twins if requested
+        if self.barlow_exclusive_batches:
+            print(
+                "[TokenDataEngine] train_dataloader: Using MoleculeExclusiveSampler for Barlow Twins"
+            )
+            train_parquet_path = self.lmdb_dir / "train.parquet"
+            if train_parquet_path.exists():
+                with log_call("pl.read_parquet", path=str(train_parquet_path)):
+                    train_df = pl.read_parquet(train_parquet_path)
+                mol_labels = train_df["mol_label"].to_list()
+            else:
+                mol_labels = None
+
+            sampler = MoleculeExclusiveSampler(
+                self.datasets["train"],
+                batch_size=effective_batch_size,
+                shuffle=True,
+                drop_last=False,
+                mol_labels=mol_labels,
+            )
+
+            if sampler.num_unique_molecules < effective_batch_size:
+                print(
+                    f"[TokenDataEngine] train_dataloader: Warning: batch_size ({effective_batch_size}) > unique molecules ({sampler.num_unique_molecules}). "
+                    f"Effective batch size will be {sampler.num_unique_molecules}."
+                )
+
+            dl = DataLoader(
+                self.datasets["train"],
+                batch_sampler=sampler,
+                collate_fn=self.datasets["train"].collate,
+                num_workers=4,
+                prefetch_factor=4,
+                persistent_workers=True,
+                pin_memory=True,
+                multiprocessing_context="forkserver",
+            )
+        else:
+            shuffle = True
+            if self.data_config.sort_by_mass:
+                print(
+                    "[TokenDataEngine] train_dataloader: Disabling shuffle because sort_by_mass is True"
+                )
+                shuffle = False
+
+            dl = DataLoader(
+                self.datasets["train"],
+                batch_size=effective_batch_size,
+                shuffle=shuffle,
+                collate_fn=self.datasets["train"].collate,
+                num_workers=4,
+                prefetch_factor=4,
+                persistent_workers=True,
+                pin_memory=True,
+                multiprocessing_context="forkserver",
+            )
+        elapsed = perf_counter() - t0
+        print(
+            f"[TokenDataEngine] train_dataloader: returning dataloader — took {elapsed:.3f}s"
+        )
+        return dl
+
+    @log_function
+    def val_dataloader(self, batch_size: Optional[int] = None) -> DataLoader:
+        self._ensure_datasets_loaded()
+        t0 = perf_counter()
+        effective_batch_size = batch_size or self.batch_size
+        print(
+            f"[TokenDataEngine] val_dataloader: requested batch_size={effective_batch_size}"
+        )
+        dl = DataLoader(
+            self.datasets["val"],
+            batch_size=effective_batch_size,
+            shuffle=False,
+            collate_fn=self.datasets["val"].collate,
+            num_workers=0,
+            persistent_workers=False,
+        )
+        elapsed = perf_counter() - t0
+        print(
+            f"[TokenDataEngine] val_dataloader: returning dataloader — took {elapsed:.3f}s"
+        )
+        return dl
+
+    @log_function
+    def test_dataloader(self, batch_size: Optional[int] = None) -> DataLoader:
+        self._ensure_datasets_loaded()
+        t0 = perf_counter()
+        effective_batch_size = batch_size or self.batch_size
+        print(
+            f"[TokenDataEngine] test_dataloader: requested batch_size={effective_batch_size}"
+        )
+        dl = DataLoader(
+            self.datasets["test"],
+            batch_size=effective_batch_size,
+            shuffle=False,
+            collate_fn=self.datasets["test"].collate,
+            num_workers=0,
+            persistent_workers=False,
+        )
+        elapsed = perf_counter() - t0
+        print(
+            f"[TokenDataEngine] test_dataloader: returning dataloader — took {elapsed:.3f}s"
+        )
+        return dl
