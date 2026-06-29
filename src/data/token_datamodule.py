@@ -608,12 +608,17 @@ class TokenDataEngine:
 
             df = prepare_spectral_library(spectral_library=df)
 
-            print(
-                "[TokenDataEngine] _prepare_base_tokens: Computing universal class annotations for stratification."
-            )
-            df = df.with_columns(
-                is_all_classes_polars(df["smiles"]).alias("universal_all_classes")
-            )
+            if "universal_all_classes" not in df.columns:
+                print(
+                    "[TokenDataEngine] _prepare_base_tokens: Computing universal class annotations for stratification."
+                )
+                df = df.with_columns(
+                    is_all_classes_polars(df["smiles"]).alias("universal_all_classes")
+                )
+            else:
+                print(
+                    "[TokenDataEngine] _prepare_base_tokens: Reusing existing universal_all_classes column."
+                )
 
             # Save base dataset
             print("[TokenDataEngine] _prepare_base_tokens: Saving base dataset...")
