@@ -344,7 +344,7 @@ cuda-nvcc = "*"
 pytorch-gpu = ">=2.12.0"
 flash-attn = "*"
 lightning = "*"
-
+nvmolkit = ">=0.4.0"
 hrms_utils = "==0.9.0"
 mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}

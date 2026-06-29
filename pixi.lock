@@ -272,6 +272,7 @@ environments:
       - conda: https://prefix.dev/conda-forge/linux-64/nss-3.118-h445c969_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/numba-0.65.1-py312hd1dde6f_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/numpy-2.1.3-py312h58c1407_0.conda
+      - conda: https://prefix.dev/conda-forge/linux-64/nvmolkit-0.5.0-py312hbb6d49c_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/ocl-icd-2.3.4-hb03c661_1.conda
       - conda: https://prefix.dev/conda-forge/linux-64/onednn-3.12-omp_h83de36e_0.conda
       - conda: https://prefix.dev/conda-forge/linux-64/onemkl-license-2026.0.0-ha770c72_915.conda
@@ -523,7 +524,7 @@ environments:
       - conda: https://prefix.dev/nir-cohen/linux-64/hrms_utils-0.9.0-hb0f4dca_0.conda
       - conda: https://prefix.dev/nir-cohen/noarch/mces_splitting-0.4.0-pyh4616a5c_0.conda
       - conda_source: mol-embed-service[0c6d63bb] @ ../mol_embed_service
-      - conda_source: parallel_rdkit[26c58b13] @ ../parallel_rdkit
+      - conda_source: parallel_rdkit[10999b1c] @ ../parallel_rdkit
       - conda_source: token_loader[5c6b210c] @ rust/token_loader
       - pypi: https://files.pythonhosted.org/packages/20/7a/1c6e3562dfd8950adbb11ffbc65d21e7c89d01a6e4f137fa981056de25c5/gitpython-3.1.50-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/23/9b/2f31fa1d95dbe4e16522d76ec4d6db7f05ae7fb2c59f40bac414203aa0f8/onnxruntime_gpu-1.27.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -5101,6 +5102,35 @@ packages:
     - numpy >=1.25,<3
   size: 8911732
   timestamp: 1782112536981
+- conda: https://prefix.dev/conda-forge/linux-64/nvmolkit-0.5.0-py312hbb6d49c_0.conda
+  sha256: 7c78d0a5a97435719797d5a30acd9dcc3069c95a3933a4b048c32cfd3522096c
+  md5: 36a5a052b747f8c8434585ed45417903
+  depends:
+  - numpy
+  - python
+  - pytorch
+  - rdkit ==2025.9.5
+  - triton
+  - libstdcxx >=14
+  - libgcc >=14
+  - cuda-version >=13.0,<14
+  - __glibc >=2.28,<3.0.a0
+  - _openmp_mutex >=4.5
+  - python_abi 3.12.* *_cp312
+  - libcublas >=13.1.1.3,<14.0a0
+  - libcurand >=10.4.0.35,<11.0a0
+  - libboost-python >=1.86.0,<1.87.0a0
+  - libboost >=1.86.0,<1.87.0a0
+  - libcusolver >=12.0.4.66,<13.0a0
+  - cuda-nvtx >=13.0.85,<14.0a0
+  - cuda-cudart >=13.0.96,<14.0a0
+  license: Apache-2.0
+  license_family: APACHE
+  purls:
+  - pkg:pypi/nvmolkit?source=hash-mapping
+  run_exports: {}
+  size: 21486020
+  timestamp: 1778786532000
 - conda: https://prefix.dev/conda-forge/linux-64/ocl-icd-2.3.4-hb03c661_1.conda
   sha256: 75f3bf733523a338f73d6c276c4a26634877cd970edb558f2769d9fa52b100a9
   md5: c2871ba95727fd1382c05db66048b64c
@@ -9344,7 +9374,7 @@ packages:
   - conda: https://prefix.dev/conda-forge/noarch/setuptools-82.0.1-pyh332efcf_0.conda
   - conda: https://prefix.dev/conda-forge/noarch/tzdata-2025c-hc9c84f9_1.conda
   - conda: https://prefix.dev/conda-forge/noarch/wheel-0.47.0-pyhd8ed1ab_0.conda
-- conda_source: parallel_rdkit[26c58b13] @ ../parallel_rdkit
+- conda_source: parallel_rdkit[10999b1c] @ ../parallel_rdkit
   variants:
     python: '3.12'
     rdkit: '2025.03'

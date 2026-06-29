@@ -89,7 +89,11 @@ def test_mol_annotation_has_no_process_pool_executor():
 
 
 def test_mol_annotation_uses_parallel_rdkit_apis():
-    """mol_annotation.py must import and use parallel_rdkit APIs."""
+    """mol_annotation.py must import and use the expected mol-processing APIs.
+
+    SMARTS screening uses nvmolkit.substructure.hasSubstructMatch; fingerprint
+    generation and SMILES sanitization still use parallel_rdkit.
+    """
     mol_annotation_path = (
         Path(__file__).parent.parent / "src" / "data" / "mol_annotation.py"
     )
@@ -101,14 +105,20 @@ def test_mol_annotation_uses_parallel_rdkit_apis():
         "mol_annotation.py must import from parallel_rdkit.fingerprint",
     )
     _assert_in(
-        "from parallel_rdkit.screen_smarts import",
+        "from nvmolkit.substructure import",
         source,
-        "mol_annotation.py must import from parallel_rdkit.screen_smarts",
+        "mol_annotation.py must import from nvmolkit.substructure for SMARTS screening",
     )
     _assert_in(
         "from parallel_rdkit.mol import",
         source,
         "mol_annotation.py must import from parallel_rdkit.mol",
+    )
+    _assert_not_in(
+        "from parallel_rdkit.screen_smarts import",
+        source,
+        "mol_annotation.py must no longer import parallel_rdkit.screen_smarts "
+        "(replaced by nvmolkit.substructure.hasSubstructMatch)",
     )
     print("  PASS: mol_annotation_uses_parallel_rdkit_apis")
 

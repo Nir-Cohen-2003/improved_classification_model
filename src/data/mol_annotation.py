@@ -2,16 +2,14 @@
 
 import hashlib
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any, List, Optional
 
 import numpy as np
 import polars as pl
+from nvmolkit.substructure import hasSubstructMatch
 from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
 from parallel_rdkit.mol import sanitize_smiles_parallel
-from parallel_rdkit.screen_smarts import screen_smarts
 from rdkit import Chem, RDLogger
 
 from .logging_utils import log_call, log_function
@@ -153,13 +151,15 @@ def _screen_smarts_aligned(
     smiles_list: List[str], smarts_list: List[str]
 ) -> np.ndarray:
     """
-    Run parallel_rdkit.screen_smarts while preserving 1:1 row alignment.
+    Run nvmolkit.substructure.hasSubstructMatch while preserving 1:1 row alignment.
 
-    screen_smarts drops invalid/empty SMILES, so we:
+    hasSubstructMatch raises ValueError on None target molecules, so we:
       1. sanitize to identify invalid entries (preserves length),
-      2. replace invalid/empty/None entries with a dummy valid SMILES,
-      3. call screen_smarts on the safe list,
-      4. zero out rows that were originally invalid.
+      2. parse sanitized SMILES into RDKit Mol objects,
+      3. replace invalid entries with a dummy valid Mol,
+      4. parse SMARTS into query Mol objects (fail fast on invalid SMARTS),
+      5. call hasSubstructMatch,
+      6. zero out rows that were originally invalid.
 
     Returns an N x M float32 array (N = len(smiles_list), M = len(smarts_list)).
     """
@@ -176,34 +176,44 @@ def _screen_smarts_aligned(
         sanitized = sanitize_smiles_parallel(cleaned)
     valid_mask = np.array([s != "" for s in sanitized], dtype=bool)
 
-    # Replace invalid entries with a dummy valid SMILES so screen_smarts doesn't drop rows
-    safe_smiles = [s if valid else "C" for s, valid in zip(sanitized, valid_mask)]
+    # Dummy valid Mol for invalid entries (hasSubstructMatch raises on None)
+    dummy_mol = Chem.MolFromSmiles("C")
 
-    # Write safe SMILES to a temp file (one per line)
-    fd, tmp_path = tempfile.mkstemp(suffix=".smi")
-    out_fd, out_path = tempfile.mkstemp(suffix=".npy")
-    os.close(out_fd)
-    try:
-        with os.fdopen(fd, "w") as fh:
-            for s in safe_smiles:
-                fh.write(s + "\n")
+    # Parse sanitized SMILES into Mol objects; replace invalid with dummy.
+    # hasSubstructMatch raises ValueError on None targets, so invalid entries
+    # must be replaced with a valid dummy Mol before the call.
+    targets = []
+    for i, (s, valid) in enumerate(zip(sanitized, valid_mask)):
+        if not valid:
+            targets.append(dummy_mol)
+            continue
+        mol = Chem.MolFromSmiles(s)
+        if mol is None:
+            # Sanitized non-empty SMILES should always parse; if not, treat as invalid
+            valid_mask[i] = False
+            targets.append(dummy_mol)
+        else:
+            targets.append(mol)
 
-        with log_call(
-            "parallel_rdkit.screen_smarts.screen_smarts", n_patterns=len(smarts_list)
-        ):
-            screen_smarts(
-                smarts_list,
-                tmp_path,
-                mode="streaming",
-                output_path=out_path,
+    # Parse SMARTS into query Mol objects; fail fast on invalid patterns
+    queries = []
+    for smarts in smarts_list:
+        q = Chem.MolFromSmarts(smarts)
+        if q is None:
+            raise ValueError(
+                f"Invalid SMARTS pattern failed to parse: {smarts!r}. "
+                f"All SMARTS patterns in NESTED_PATTERNS must be valid."
             )
+        queries.append(q)
 
-        result = np.load(out_path)
-    finally:
-        os.unlink(tmp_path)
-        os.unlink(out_path)
+    with log_call(
+        "nvmolkit.substructure.hasSubstructMatch",
+        n_targets=len(targets),
+        n_queries=len(queries),
+    ):
+        result = hasSubstructMatch(targets, queries)
 
-    # screen_smarts returns bool array of shape (N, M)
+    # result is uint8 array of shape (N, M)
     result = result.astype(np.float32)
     result[~valid_mask, :] = 0.0
     return result
