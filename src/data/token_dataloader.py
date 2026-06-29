@@ -3,9 +3,9 @@ Token LMDB datasets and collate helpers for the graph-to-tokens pipeline.
 
 This module mirrors the public surface of ``src/data/graph_dataloader.py`` but
 operates on the flat-binary token LMDB records produced by
-``src/data/lmdb_token_ops.py``. The heavy lifting of reading and padding a
-batch is performed by the Rust-backed ``RustTokenReader``; the Python side only
-handles annotation injection and DataLoader wiring.
+``src/data/lmdb_token_ops.py``. The Rust-backed ``RustTokenReader`` returns
+variable-length per-sample records; the Python side packs them into a single
+contiguous tensor and the attention boundaries required by Flex Attention.
 """
 
 from __future__ import annotations
@@ -19,23 +19,27 @@ import torch
 from torch.utils.data import Dataset
 
 from .mol_annotation import FLAT_CLASSES, annotation_column_name
-from .token_building.rust_loader import RustTokenReader
+from .token_building.rust_loader import RustTokenReader, _read_len
 
 
 @dataclass
 class TokenBatch:
-    """Batched token sample produced by :meth:`AnnotatedLMDBTokenDataset.collate`.
+    """Packed token batch for variable-length spectra.
 
-    All tensor fields are torch tensors. ``padding_mask`` uses ``True`` to mean
-    "valid fragment token" (consistent with the Rust reader and mask builders).
+    All tensor fields are torch tensors. ``formula`` concatenates every
+    sample's raw formulas (CLS + fragments) into one 1-D sequence of length
+    ``T``. ``cont`` holds only fragment continuous features of length
+    ``T - B``. ``cls_cont`` holds the per-sample CLS continuous features.
+    ``offsets`` marks the start of each sample in the packed sequence.
+    ``position_ids`` resets to 0 at each sample's CLS token.
     """
 
-    formula: torch.Tensor          # [B, max_peaks, F]
-    cont: torch.Tensor             # [B, max_peaks, 3]
-    cls_formula: torch.Tensor      # [B, F]
-    cls_cont: torch.Tensor         # [B, 4]
-    padding_mask: torch.Tensor     # [B, max_peaks]  True = valid fragment
-    lengths: torch.Tensor          # [B]
+    formula: torch.Tensor          # [T, F]        raw formulas: CLS + fragments
+    cont: torch.Tensor             # [T - B, 3]    fragment continuous features
+    cls_cont: torch.Tensor         # [B, 4]        CLS continuous features
+    offsets: torch.Tensor          # [B+1]
+    position_ids: torch.Tensor     # [T]
+    lengths: torch.Tensor          # [B]  fragment counts (no CLS)
     spectrum_id: torch.Tensor      # [B]
     y: Optional[torch.Tensor] = None
     possible_targets: Optional[torch.Tensor] = None
@@ -46,9 +50,9 @@ class TokenBatch:
         for field_name in (
             "formula",
             "cont",
-            "cls_formula",
             "cls_cont",
-            "padding_mask",
+            "offsets",
+            "position_ids",
             "lengths",
             "spectrum_id",
             "y",
@@ -62,29 +66,7 @@ class TokenBatch:
         return TokenBatch(**kwargs)
 
     def __len__(self) -> int:
-        return int(self.formula.shape[0])
-
-
-def _read_len(lmdb_path: str) -> int:
-    """Read the __len__ key from a token LMDB as a little-endian int64."""
-    import lmdb
-    import struct
-
-    env = lmdb.open(
-        lmdb_path,
-        map_size=2**40,
-        subdir=False,
-        readonly=True,
-        lock=False,
-    )
-    try:
-        with env.begin() as txn:
-            raw = txn.get(b"__len__")
-        if raw is None:
-            raise ValueError(f"LMDB at '{lmdb_path}' is missing the __len__ key.")
-        return int(struct.unpack("<q", raw)[0])
-    finally:
-        env.close()
+        return int(self.offsets.shape[0]) - 1
 
 
 def _to_float_array(value: Any) -> np.ndarray:
@@ -100,10 +82,9 @@ class LMDBTokenDataset(Dataset):
     """
     Index-only dataset over a flat-binary token LMDB.
 
-    ``__getitem__`` simply returns the integer index; the actual batch read and
-    padding happens in ``collate`` via ``RustTokenReader``. This keeps per-sample
-    Python overhead negligible and lets the Rust reader amortize LMDB reads over
-    an entire batch.
+    ``__getitem__`` returns the integer index; the actual batch read happens
+    in ``collate`` via ``RustTokenReader``. The Rust reader returns ragged
+    per-sample records; ``collate`` packs them for Flex Attention.
     """
 
     def __init__(self, lmdb_path: str | Any, data_config: Any):
@@ -117,16 +98,16 @@ class LMDBTokenDataset(Dataset):
     def __getitem__(self, idx: int) -> int:
         return int(idx)
 
-    def _read_batch_raw(self, indices: list[int]) -> dict[str, np.ndarray]:
-        """Read and pad a batch of token records as raw numpy arrays."""
+    def _read_batch_raw(self, indices: list[int]) -> list[dict[str, Any]]:
+        """Read a batch of token records as raw per-sample numpy dicts."""
         if not indices:
             raise ValueError("collate received an empty list of indices.")
         return self.reader.read_batch(indices)
 
     def collate(self, indices: list[int]) -> TokenBatch:
-        """Read and pad a batch of token records."""
-        batch = self._read_batch_raw(indices)
-        return _numpy_dict_to_token_batch(batch, with_labels=False)
+        """Read and pack a batch of token records."""
+        samples = self._read_batch_raw(indices)
+        return _pack_samples(samples, with_labels=False)
 
 
 class AnnotatedLMDBTokenDataset(Dataset):
@@ -189,31 +170,22 @@ class AnnotatedLMDBTokenDataset(Dataset):
         return int(idx)
 
     def collate(self, indices: list[int]) -> TokenBatch:
-        """Read a feature batch and merge annotations."""
-        batch = self.lmdb_dataset._read_batch_raw(indices)
-        sids = batch["spectrum_id"]
+        """Read a feature batch, merge annotations, and pack."""
+        samples = self.lmdb_dataset._read_batch_raw(indices)
 
-        y_list: list[np.ndarray] = []
-        for sid in sids:
-            sid_int = int(sid)
+        for sample in samples:
+            sid_int = int(sample["spectrum_id"])
             if sid_int not in self._lookup:
                 raise KeyError(
                     f"Spectrum ID {sid_int} not found in annotation lookup "
                     f"for annotation_type={self.annotation_type!r}."
                 )
             y = self._lookup[sid_int]
-            # Mirror AnnotatedLMDBGraphDataset: only filter if the index list
-            # is non-empty, otherwise keep the full annotation vector.
             if self._target_indices is not None and self._target_indices:
                 y = y[self._target_indices]
-            y_list.append(y)
+            sample["y"] = y
 
-        batch["y"] = np.stack(y_list, axis=0)
-
-        if self._possible_targets_lookup is not None:
-            pt_list: list[np.ndarray] = []
-            for sid in sids:
-                sid_int = int(sid)
+            if self._possible_targets_lookup is not None:
                 if sid_int not in self._possible_targets_lookup:
                     raise KeyError(
                         f"Spectrum ID {sid_int} not found in possible_targets lookup."
@@ -221,30 +193,134 @@ class AnnotatedLMDBTokenDataset(Dataset):
                 pt = self._possible_targets_lookup[sid_int]
                 if self._target_indices is not None and self._target_indices:
                     pt = pt[self._target_indices]
-                pt_list.append(pt)
-            batch["possible_targets"] = np.stack(pt_list, axis=0)
+                sample["possible_targets"] = pt
 
-        return _numpy_dict_to_token_batch(batch, with_labels=True)
+        return _pack_samples(samples, with_labels=True)
 
 
-def _numpy_dict_to_token_batch(batch: dict[str, np.ndarray], with_labels: bool) -> TokenBatch:
-    """Convert a numpy dict from the Rust reader into a :class:`TokenBatch`."""
+def _pack_samples(samples: list[dict[str, Any]], with_labels: bool) -> TokenBatch:
+    """Pack a list of per-sample numpy dicts into a :class:`TokenBatch`."""
+    if not samples:
+        raise ValueError("_pack_samples received an empty sample list.")
+
+    formulas: list[np.ndarray] = []
+    conts: list[np.ndarray] = []
+    cls_conts: list[np.ndarray] = []
+    lengths_list: list[int] = []
+    spectrum_ids: list[int] = []
+    ys: list[np.ndarray] = []
+    possible_targets_list: list[np.ndarray] = []
+
+    for sample in samples:
+        formula = sample["formula"]           # (L, F)
+        cont = sample["cont"]                 # (L, 3)
+        cls_formula = sample["cls_formula"]   # (F,)
+        cls_cont = sample["cls_cont"]         # (4,)
+        l = int(formula.shape[0])
+
+        # Prepend CLS formula to the fragment sequence; cont stays fragment-only.
+        full_formula = np.concatenate([cls_formula[np.newaxis, :], formula], axis=0)
+
+        formulas.append(full_formula)
+        conts.append(cont)
+        cls_conts.append(cls_cont)
+        lengths_list.append(l)
+        spectrum_ids.append(int(sample["spectrum_id"]))
+
+        if with_labels:
+            ys.append(sample["y"])
+            if "possible_targets" in sample:
+                possible_targets_list.append(sample["possible_targets"])
+
+    all_formula = np.concatenate(formulas, axis=0)
+    all_cont = np.concatenate(conts, axis=0)
+    all_cls_cont = np.stack(cls_conts, axis=0)
+    offsets_arr = np.zeros(len(samples) + 1, dtype=np.int64)
+    offsets_arr[1:] = np.cumsum([f.shape[0] for f in formulas], dtype=np.int64)
+    position_ids = np.concatenate(
+        [np.arange(f.shape[0], dtype=np.int64) for f in formulas]
+    )
+
     y: torch.Tensor | None = None
     possible_targets: torch.Tensor | None = None
     if with_labels:
-        if "y" in batch:
-            y = torch.from_numpy(batch["y"])
-        if "possible_targets" in batch:
-            possible_targets = torch.from_numpy(batch["possible_targets"])
+        y = torch.from_numpy(np.stack(ys, axis=0))
+        if possible_targets_list:
+            possible_targets = torch.from_numpy(np.stack(possible_targets_list, axis=0))
 
     return TokenBatch(
-        formula=torch.from_numpy(batch["formula"]),
-        cont=torch.from_numpy(batch["cont"]),
-        cls_formula=torch.from_numpy(batch["cls_formula"]),
-        cls_cont=torch.from_numpy(batch["cls_cont"]),
-        padding_mask=torch.from_numpy(batch["padding_mask"]),
-        lengths=torch.from_numpy(batch["lengths"]),
-        spectrum_id=torch.from_numpy(batch["spectrum_id"]),
+        formula=torch.from_numpy(all_formula),
+        cont=torch.from_numpy(all_cont),
+        cls_cont=torch.from_numpy(all_cls_cont),
+        offsets=torch.from_numpy(offsets_arr),
+        position_ids=torch.from_numpy(position_ids),
+        lengths=torch.from_numpy(np.array(lengths_list, dtype=np.int64)),
+        spectrum_id=torch.from_numpy(np.array(spectrum_ids, dtype=np.int64)),
+        y=y,
+        possible_targets=possible_targets,
+    )
+
+
+def pack_padded_numpy_batch(batch: dict[str, np.ndarray]) -> TokenBatch:
+    """Convert a padded numpy batch dict into the packed :class:`TokenBatch`.
+
+    This is a compatibility shim for callers that still produce padded arrays
+    (e.g. ``get_tokens_batch``). It trims each sample to its real length and
+    builds the packed representation the Flex Attention encoder expects.
+    """
+    formula = batch["formula"]              # [B, L, F]
+    cont = batch["cont"]                    # [B, L, 3]
+    cls_formula = batch["cls_formula"]      # [B, F]
+    cls_cont = batch["cls_cont"]            # [B, 4]
+    spectrum_id = batch["spectrum_id"]      # [B]
+
+    lengths = batch.get("lengths")
+    if lengths is None:
+        padding_mask = batch["padding_mask"]  # [B, L]
+        lengths = padding_mask.sum(axis=1).astype(np.int64)
+    else:
+        lengths = lengths.astype(np.int64)
+
+    B = formula.shape[0]
+    formulas: list[np.ndarray] = []
+    conts: list[np.ndarray] = []
+    cls_conts: list[np.ndarray] = []
+
+    for i in range(B):
+        Li = int(lengths[i])
+        formulas.append(
+            np.concatenate([cls_formula[i : i + 1], formula[i, :Li]], axis=0)
+        )
+        conts.append(cont[i, :Li])
+        cls_conts.append(cls_cont[i])
+
+    all_formula = np.concatenate(formulas, axis=0)
+    all_cont = np.concatenate(conts, axis=0)
+    all_cls_cont = np.stack(cls_conts, axis=0)
+    offsets_arr = np.zeros(B + 1, dtype=np.int64)
+    offsets_arr[1:] = np.cumsum([f.shape[0] for f in formulas], dtype=np.int64)
+    position_ids = np.concatenate(
+        [np.arange(f.shape[0], dtype=np.int64) for f in formulas]
+    )
+
+    y: torch.Tensor | None = None
+    if "y" in batch:
+        y = torch.from_numpy(batch["y"])
+    if "mol_label" in batch:
+        y = torch.from_numpy(batch["mol_label"])
+
+    possible_targets: torch.Tensor | None = None
+    if "possible_targets" in batch:
+        possible_targets = torch.from_numpy(batch["possible_targets"])
+
+    return TokenBatch(
+        formula=torch.from_numpy(all_formula),
+        cont=torch.from_numpy(all_cont),
+        cls_cont=torch.from_numpy(all_cls_cont),
+        offsets=torch.from_numpy(offsets_arr),
+        position_ids=torch.from_numpy(position_ids),
+        lengths=torch.from_numpy(lengths),
+        spectrum_id=torch.from_numpy(spectrum_id.astype(np.int64)),
         y=y,
         possible_targets=possible_targets,
     )

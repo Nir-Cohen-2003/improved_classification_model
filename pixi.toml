@@ -6,13 +6,11 @@ channels = [
   "https://prefix.dev/nir-cohen",
 ]
 name = "tidy_amphetamines"
-platforms = ["linux-64"]
+platforms = [{platform="linux-64", cuda="13.0"}]
 version = "0.1.0"
 preview = ["pixi-build"]
 
 
-[system-requirements]
-cuda = "12.8"
 
 [tasks]
 test_drug_classes = { cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input ",  }
@@ -20,15 +18,15 @@ check = { cmd = "pyrefly check",  }
 test-graphs = { cmd = "PYTHONPATH=. python tests/test_graph_correctness.py",  }
 test-token-masks = { cmd = "python -m pytest tests/test_token_mask_builders.py -v",  }
 test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py",  }
-# Fast end-to-end smoke test using a 25k-row subset of the spectral library.
+# Fast end-to-end smoke test using a 50k-row subset of the spectral library.
 create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
 
 # Migrate legacy parquet column names to canonical lowercase names.
 migrate-parquet-columns = { cmd = "python scripts/migrate_parquet_columns.py" }
 
 # Stage 1 (encoder) smoke test.
-test-pretrain-encoder = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
-test-pipeline = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
+test-pretrain-encoder = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
+test-pipeline = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
 
 # Stage 2 (head) smoke test. Requires a SMILES dataset; override --source-file as needed.
 test-pretrain-head = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/test/pretrain_head_training.yaml" }
@@ -356,9 +354,9 @@ py-xgboost ="*"
 optuna = "*"
 lightning = "*"
 python-lmdb = "*"
+maturin = "*"
 
-pytorch-gpu = ">=2.7.0"
-cuda-version = "12.8.*"
+pytorch-gpu = ">=2.12.0"
 chemprop = ">=2.2.0,<3"
 scikit-learn = ">=1.7.2,<2"
 tensorboard = ">=2.20.0,<3"

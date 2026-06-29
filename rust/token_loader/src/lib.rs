@@ -2,11 +2,11 @@ use std::io::Cursor;
 use std::path::Path;
 
 use byteorder::{LittleEndian, ReadBytesExt};
-use ndarray::{s, Array1, Array2, Array3};
+use ndarray::{Array1, Array2};
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyIOError, PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 use heed::types::Bytes;
 use heed::{Database, Env, EnvFlags, EnvOpenOptions};
@@ -27,22 +27,14 @@ const HEADER_SIZE: usize = 26;
 #[derive(Clone, Debug)]
 pub struct TokenConfig {
     #[pyo3(get)]
-    pub max_peaks: u16,
-    #[pyo3(get)]
     pub formula_length: u8,
-    #[pyo3(get)]
-    pub with_mask: bool,
 }
 
 #[pymethods]
 impl TokenConfig {
     #[new]
-    fn new(max_peaks: u16, formula_length: u8, with_mask: bool) -> Self {
-        Self {
-            max_peaks,
-            formula_length,
-            with_mask,
-        }
+    fn new(formula_length: u8) -> Self {
+        Self { formula_length }
     }
 }
 
@@ -221,7 +213,7 @@ impl TokenReader {
         &self,
         py: Python<'py>,
         indices: Vec<usize>,
-    ) -> PyResult<Bound<'py, PyDict>> {
+    ) -> PyResult<Bound<'py, PyList>> {
         let path = self.lmdb_path.clone();
 
         if indices.is_empty() {
@@ -232,11 +224,9 @@ impl TokenReader {
 
         let cfg = self.config.borrow(py);
         let expected_f = cfg.formula_length;
-        let with_mask = cfg.with_mask;
-        let max_peaks = cfg.max_peaks;
         drop(cfg);
 
-        let (records, headers, l_max) = py.allow_threads(|| -> PyResult<_> {
+        let (records, headers) = py.allow_threads(|| -> PyResult<_> {
             let (env, db) = open_env_and_db(&path)?;
             let db_len = read_len(&db, &env, &path)?;
 
@@ -248,7 +238,6 @@ impl TokenReader {
 
             let mut records: Vec<Vec<u8>> = Vec::with_capacity(indices.len());
             let mut headers: Vec<RecordHeader> = Vec::with_capacity(indices.len());
-            let mut l_max: u16 = 0;
 
             for &idx in &indices {
                 if idx as i64 >= db_len {
@@ -280,15 +269,6 @@ impl TokenReader {
                     )));
                 }
 
-                if header.l > max_peaks {
-                    return Err(PyValueError::new_err(format!(
-                        "Record at index {idx} (spectrum_id={sid}) in '{path}' has L={record_l} fragment tokens, which exceeds config max_peaks={max_peaks}.",
-                        sid = header.spectrum_id,
-                        record_l = header.l,
-                        max_peaks = max_peaks
-                    )));
-                }
-
                 let body_start = HEADER_SIZE;
                 let expected = expected_body_size(&header);
                 if record.len() < body_start + expected {
@@ -303,80 +283,48 @@ impl TokenReader {
                     )));
                 }
 
-                if with_mask && header.has_mask == 0 && header.l > 0 {
-                    return Err(PyValueError::new_err(format!(
-                        "Mask requested (with_mask=true) but record at index {idx} (spectrum_id={sid}) in '{path}' has has_mask=0 and L={l} > 0. The LMDB was likely written with store_mask=false or mask_logic='none'.",
-                        sid = header.spectrum_id,
-                        l = header.l
-                    )));
-                }
-
-                l_max = l_max.max(header.l);
                 records.push(record);
                 headers.push(header);
             }
 
-            Ok((records, headers, l_max))
+            Ok((records, headers))
         })?;
 
-        let b = records.len();
-        let l_max = l_max as usize;
         let f = expected_f as usize;
-
-        let mut formula = Array3::<i32>::zeros((b, l_max, f));
-        let mut cont = Array3::<f32>::zeros((b, l_max, 3));
-        let mut cls_formula = Array2::<i32>::zeros((b, f));
-        let mut cls_cont = Array2::<f32>::zeros((b, 4));
-        let mut padding_mask = Array2::<bool>::default((b, l_max));
-        let mut lengths = Array1::<i64>::zeros(b);
-        let mut spectrum_id = Array1::<i64>::zeros(b);
-        let mut mask = if with_mask {
-            Some(Array3::<bool>::default((b, l_max, l_max)))
-        } else {
-            None
-        };
+        let result_list = PyList::empty(py);
 
         for (i, (record, header)) in records.iter().zip(headers.iter()).enumerate() {
             let l = header.l as usize;
             let body = &record[HEADER_SIZE..];
             let mut cursor = Cursor::new(body);
 
-            for cf in cls_formula.slice_mut(s![i, ..]).iter_mut() {
+            let mut cls_formula = Array1::<i32>::zeros(f);
+            for cf in cls_formula.iter_mut() {
                 *cf = cursor.read_i32::<LittleEndian>().map_err(|e| decode_err(i, header, &path, e))?;
             }
 
+            let mut formula = Array2::<i32>::zeros((l, f));
+            let mut cont = Array2::<f32>::zeros((l, 3));
             if l > 0 {
-                for val in formula.slice_mut(s![i, ..l, ..]).iter_mut() {
+                for val in formula.iter_mut() {
                     *val = cursor.read_i32::<LittleEndian>().map_err(|e| decode_err(i, header, &path, e))?;
                 }
-
-                for val in cont.slice_mut(s![i, ..l, ..]).iter_mut() {
+                for val in cont.iter_mut() {
                     *val = cursor.read_f32::<LittleEndian>().map_err(|e| decode_err(i, header, &path, e))?;
                 }
-
-                for pm in padding_mask.slice_mut(s![i, ..l]).iter_mut() {
-                    *pm = true;
-                }
             }
 
-            if with_mask && header.has_mask == 1 && l > 0 {
-                if let Some(ref mut mask_arr) = mask {
-                    for val in mask_arr.slice_mut(s![i, ..l, ..l]).iter_mut() {
-                        *val = cursor.read_u8().map_err(|e| decode_err(i, header, &path, e))? != 0;
-                    }
-                }
-            }
-
-            cls_cont[[i, 0]] = header.precursor_mz;
-            cls_cont[[i, 1]] = header.energy;
+            let mut cls_cont = Array1::<f32>::zeros(4);
+            cls_cont[[0]] = header.precursor_mz;
+            cls_cont[[1]] = header.energy;
             match header.ion_mode {
                 0 => {
-                    cls_cont[[i, 2]] = 1.0;
-                    cls_cont[[i, 3]] = 0.0;
+                    cls_cont[[2]] = 1.0;
+                    cls_cont[[3]] = 0.0;
                 }
                 1 => {
-                    cls_cont[[i, 2]] = 0.0;
-                    cls_cont[[i, 3]] = 1.0;
+                    cls_cont[[2]] = 0.0;
+                    cls_cont[[3]] = 1.0;
                 }
                 other => {
                     return Err(PyValueError::new_err(format!(
@@ -386,25 +334,17 @@ impl TokenReader {
                 }
             }
 
-            lengths[i] = l as i64;
-            spectrum_id[i] = header.spectrum_id;
+            let sample = PyDict::new(py);
+            sample.set_item("formula", formula.into_pyarray(py))?;
+            sample.set_item("cont", cont.into_pyarray(py))?;
+            sample.set_item("cls_formula", cls_formula.into_pyarray(py))?;
+            sample.set_item("cls_cont", cls_cont.into_pyarray(py))?;
+            sample.set_item("lengths", l as i64)?;
+            sample.set_item("spectrum_id", header.spectrum_id)?;
+            result_list.append(&sample)?;
         }
 
-        let dict = PyDict::new(py);
-        dict.set_item("formula", formula.into_pyarray(py))?;
-        dict.set_item("cont", cont.into_pyarray(py))?;
-        dict.set_item("cls_formula", cls_formula.into_pyarray(py))?;
-        dict.set_item("cls_cont", cls_cont.into_pyarray(py))?;
-        dict.set_item("padding_mask", padding_mask.into_pyarray(py))?;
-        dict.set_item("lengths", lengths.into_pyarray(py))?;
-        dict.set_item("spectrum_id", spectrum_id.into_pyarray(py))?;
-        if with_mask {
-            if let Some(mask_arr) = mask {
-                dict.set_item("mask", mask_arr.into_pyarray(py))?;
-            }
-        }
-
-        Ok(dict)
+        Ok(result_list)
     }
 }
 

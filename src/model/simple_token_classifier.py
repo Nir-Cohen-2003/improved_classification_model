@@ -33,7 +33,6 @@ class SimpleTokenClassifier(nn.Module):
         norm_vec_formula_elements: Normalisation vector for formula elements.
         max_dbe_val: Maximum DBE value.
         num_classes: Number of output classes.
-        max_peaks: Maximum fragment tokens per spectrum.
         mask_logic: Attention mask logic name.
         pretraining_head: Optional pretraining head (e.g. fingerprint_head
             from ``SpectralTokenRegressor``). When provided and
@@ -51,7 +50,6 @@ class SimpleTokenClassifier(nn.Module):
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         num_classes: int = 2,
-        max_peaks: int = 128,
         mask_logic: str = "formula_dominance",
         pretraining_head: Optional[nn.Module] = None,
         classifier_backend: Optional[nn.Module] = None,
@@ -62,7 +60,6 @@ class SimpleTokenClassifier(nn.Module):
             config,
             norm_vec_formula_elements,
             max_dbe_val,
-            max_peaks=max_peaks,
             mask_logic=mask_logic,
         )
 

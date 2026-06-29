@@ -2,13 +2,12 @@
 Integration tests for the Rust-backed token loader.
 
 These tests write a small token LMDB with the Python writer and verify that the
-Rust reader (and its Python fallback) return exactly the same padded arrays as
-the reference ``get_tokens_batch`` implementation.
+Rust reader returns the same per-sample variable-length records as the
+reference ``get_tokens_batch`` implementation.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import numpy as np
@@ -73,7 +72,6 @@ def _make_df() -> pl.DataFrame:
 def _data_config(store_mask: bool, mask_logic: str) -> EncoderPretrainDataConfig:
     return EncoderPretrainDataConfig(
         formula_length=FORMULA_LENGTH,
-        max_peaks=4,
         mask_logic=mask_logic,  # type: ignore[arg-type]
         store_mask=store_mask,
     )
@@ -87,25 +85,34 @@ def _build_lmdb(tmp_path: Path, store_mask: bool, mask_logic: str) -> Path:
     return lmdb_path
 
 
-def _assert_batch_equal(
-    rust_batch: dict[str, np.ndarray],
+def _assert_samples_equal(
+    rust_samples: list[dict],
     py_batch: dict[str, np.ndarray],
-    has_mask: bool,
+    indices: list[int],
 ) -> None:
-    for key in ["formula", "cont", "cls_formula", "cls_cont", "padding_mask", "lengths", "spectrum_id"]:
-        assert key in rust_batch, f"Missing key {key} in Rust batch"
-        assert key in py_batch, f"Missing key {key} in Python batch"
-        if key == "cont" or key == "cls_cont":
-            np.testing.assert_allclose(rust_batch[key], py_batch[key], rtol=1e-6)
-        else:
-            np.testing.assert_array_equal(rust_batch[key], py_batch[key])
+    """Compare ragged Rust samples against a padded Python batch.
 
-    if has_mask:
-        assert "mask" in rust_batch
-        assert "mask" in py_batch
-        np.testing.assert_array_equal(rust_batch["mask"], py_batch["mask"])
-    else:
-        assert "mask" not in rust_batch
+    ``py_batch`` is positional (same order as ``indices``), so we index it by
+    ``sample_pos``, not by the original spectrum index.
+    """
+    for sample_pos, idx in enumerate(indices):
+        sample = rust_samples[sample_pos]
+        l = int(py_batch["lengths"][sample_pos])
+
+        np.testing.assert_array_equal(
+            sample["formula"], py_batch["formula"][sample_pos, :l]
+        )
+        np.testing.assert_allclose(
+            sample["cont"], py_batch["cont"][sample_pos, :l], rtol=1e-6
+        )
+        np.testing.assert_array_equal(
+            sample["cls_formula"], py_batch["cls_formula"][sample_pos]
+        )
+        np.testing.assert_allclose(
+            sample["cls_cont"], py_batch["cls_cont"][sample_pos], rtol=1e-6
+        )
+        assert sample["lengths"] == l
+        assert sample["spectrum_id"] == py_batch["spectrum_id"][sample_pos]
 
 
 @pytest.mark.parametrize("mask_logic", ["formula_dominance", "anti_directed_tree", "all_to_all"])
@@ -116,14 +123,16 @@ def test_round_trip_with_mask(tmp_path: Path, mask_logic: str) -> None:
 
     reader = RustTokenReader(str(lmdb_path), cfg)
     indices = [0, 2, 1, 3]
-    rust_batch = reader.read_batch(indices)
+    rust_samples = reader.read_batch(indices)
     py_batch = get_tokens_batch(indices, df, cfg, inference=False)
 
-    _assert_batch_equal(rust_batch, py_batch, has_mask=True)
+    _assert_samples_equal(rust_samples, py_batch, indices)
 
-    # L=0 record (index 2) should have length 0 and an empty mask.
-    assert rust_batch["lengths"][1] == 0
-    assert rust_batch["mask"].shape == (4, 4, 4)
+    # L=0 record (index 2) should have length 0 and empty formula/cont.
+    l0_sample = rust_samples[1]
+    assert l0_sample["lengths"] == 0
+    assert l0_sample["formula"].shape == (0, FORMULA_LENGTH)
+    assert l0_sample["cont"].shape == (0, 3)
 
 
 def test_round_trip_no_mask(tmp_path: Path) -> None:
@@ -132,35 +141,17 @@ def test_round_trip_no_mask(tmp_path: Path) -> None:
     cfg = _data_config(store_mask=False, mask_logic="none")
 
     reader = RustTokenReader(str(lmdb_path), cfg)
-    rust_batch = reader.read_batch([0, 1, 3])
-    py_batch = get_tokens_batch([0, 1, 3], df, cfg, inference=False)
+    indices = [0, 1, 3]
+    rust_samples = reader.read_batch(indices)
+    py_batch = get_tokens_batch(indices, df, cfg, inference=False)
 
-    _assert_batch_equal(rust_batch, py_batch, has_mask=False)
-
-
-def test_python_fallback_matches_rust(tmp_path: Path) -> None:
-    lmdb_path = _build_lmdb(tmp_path, store_mask=True, mask_logic="formula_dominance")
-    cfg = _data_config(store_mask=True, mask_logic="formula_dominance")
-
-    rust_reader = RustTokenReader(str(lmdb_path), cfg)
-    os.environ["TOKEN_LOADER_BACKEND"] = "python"
-    try:
-        py_reader = RustTokenReader(str(lmdb_path), cfg)
-        assert py_reader.backend == "python"
-
-        indices = [0, 1, 3]
-        rust_batch = rust_reader.read_batch(indices)
-        py_batch = py_reader.read_batch(indices)
-        _assert_batch_equal(rust_batch, py_batch, has_mask=True)
-    finally:
-        del os.environ["TOKEN_LOADER_BACKEND"]
+    _assert_samples_equal(rust_samples, py_batch, indices)
 
 
 def test_formula_length_mismatch_raises(tmp_path: Path) -> None:
     lmdb_path = _build_lmdb(tmp_path, store_mask=False, mask_logic="none")
     bad_cfg = EncoderPretrainDataConfig(
         formula_length=FORMULA_LENGTH + 1,
-        max_peaks=4,
         mask_logic="none",  # type: ignore[arg-type]
         store_mask=False,
     )

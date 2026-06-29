@@ -95,7 +95,6 @@ def select_or_create_run_dir(
     token_payload = {
         "spectral_library_path": str(spectral_library_path.resolve()),
         "formula_length": data_config.formula_length,
-        "max_peaks": data_config.max_peaks,
         "mask_logic": data_config.mask_logic,
         "token_feature_spec": data_config.token_feature_spec,
         "ion_mode": data_config.ion_mode,

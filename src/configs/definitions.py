@@ -176,7 +176,6 @@ class EncoderPretrainDataConfig:
     formula_length: int = 7
 
     # Token representation parameters (no defaults for critical fields — fail fast)
-    max_peaks: Optional[int] = None
     mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
     store_mask: bool = False
     mask_build_device: Literal["cpu", "gpu"] = "cpu"
@@ -270,12 +269,6 @@ class EncoderPretrainDataConfig:
             raise ValueError(
                 "EncoderPretrainDataConfig.dataprep_batch_size must be a positive "
                 f"integer, got {self.dataprep_batch_size}."
-            )
-        if self.max_peaks is None:
-            raise ValueError(
-                "EncoderPretrainDataConfig.max_peaks is required (no default — "
-                "set it explicitly per dataset, e.g. max_peaks: 128). "
-                f"Config: {self}"
             )
         if self.mask_logic is None:
             raise ValueError(
@@ -619,7 +612,6 @@ class FinetuneDataConfig:
     formula_length: int = 7
 
     # Token representation parameters (no defaults for critical fields — fail fast)
-    max_peaks: Optional[int] = None
     mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
     store_mask: bool = False
     mask_build_device: Literal["cpu", "gpu"] = "cpu"
@@ -684,12 +676,6 @@ class FinetuneDataConfig:
             raise ValueError(
                 "FinetuneDataConfig.dataprep_batch_size must be a positive integer, "
                 f"got {self.dataprep_batch_size}."
-            )
-        if self.max_peaks is None:
-            raise ValueError(
-                "FinetuneDataConfig.max_peaks is required (no default — "
-                "set it explicitly per dataset, e.g. max_peaks: 128). "
-                f"Config: {self}"
             )
         if self.mask_logic is None:
             raise ValueError(

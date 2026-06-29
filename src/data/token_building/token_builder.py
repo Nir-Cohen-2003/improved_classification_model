@@ -42,7 +42,7 @@ TOKEN_FEATURE_SPEC: dict = DEFAULT_TOKEN_FEATURE_SPEC
 
 # Note: ``HeadPretrainDataConfig`` is intentionally not included — Stage 2
 # uses SMILES, not spectra, and that config does not carry the token-relevant
-# fields (``formula_length``, ``max_peaks``, ``mask_logic`` ...).
+# fields (``formula_length``, ``mask_logic`` ...).
 DataConfigType = Union[EncoderPretrainDataConfig, FinetuneDataConfig]
 
 # ---------------------------------------------------------------------------
@@ -73,34 +73,33 @@ def _required_columns(inference: bool) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def _truncate_top_peaks(
+def _sort_fragments_by_intensity(
     formulas: np.ndarray,
     dbe: np.ndarray,
     intensity: np.ndarray,
-    max_peaks: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Keep the top-``max_peaks`` fragments by intensity (descending).
+    Sort fragments by descending intensity (stable on ties).
 
-    If the spectrum has fewer than ``max_peaks`` fragments, the inputs are
-    returned unchanged. Otherwise the fragments are reordered by descending
-    intensity and truncated to ``max_peaks``.
+    The full list of fragments is preserved — there is no truncation. The
+    ``intensity`` array is expected to be non-negative (normalized); a
+    stable sort keeps the relative input order when intensities tie.
 
     Args:
         formulas: (L, F) int array of fragment formulas.
         dbe: (L,) float array of DBE values per fragment.
         intensity: (L,) float array of (normalized) intensity per fragment.
-        max_peaks: Maximum number of fragments to keep.
 
     Returns:
-        (formulas_top, dbe_top, intensity_top) — each truncated / reordered.
+        (formulas_sorted, dbe_sorted, intensity_sorted) — re-ordered by
+        descending intensity.
     """
     L = int(formulas.shape[0])
-    if L <= max_peaks:
+    if L <= 1:
         return formulas, dbe, intensity
-    # ``stable`` sort preserves relative order of equal-intensity fragments,
-    # which is the natural fallback when intensities tie.
-    idx = np.argsort(-intensity, kind="stable")[:max_peaks]
+    # ``stable`` sort preserves the relative order of equal-intensity
+    # fragments, which is the natural fallback when intensities tie.
+    idx = np.argsort(-intensity, kind="stable")
     return formulas[idx], dbe[idx], intensity[idx]
 
 
@@ -152,7 +151,6 @@ def _build_single_sample(
     ion_mode: str,
     mol_label: int | None,
     formula_length: int,
-    max_peaks: int,
     store_mask: bool,
     mask_logic: str,
 ) -> dict:
@@ -160,8 +158,8 @@ def _build_single_sample(
     Build a single per-spectrum token sample.
 
     All inputs are per-spectrum scalars / lists. Shared per-batch configuration
-    (``formula_length``, ``max_peaks``, ``store_mask``, ``mask_logic``) is
-    passed in by the caller to keep this helper free of DataFrame access.
+    (``formula_length``, ``store_mask``, ``mask_logic``) is passed in by the
+    caller to keep this helper free of DataFrame access.
 
     Returns a dict with the same shape as one yield of :func:`iter_tokens`:
 
@@ -214,12 +212,11 @@ def _build_single_sample(
             f"same length."
         )
 
-    # --- Truncate to top-max_peaks by intensity (descending) ---
-    formulas, dbe, intensity = _truncate_top_peaks(
+    # --- Sort fragments by descending intensity (no truncation) ---
+    formulas, dbe, intensity = _sort_fragments_by_intensity(
         formulas=formulas,
         dbe=dbe,
         intensity=intensity,
-        max_peaks=max_peaks,
     )
     L = int(formulas.shape[0])
 
@@ -340,7 +337,6 @@ def _build_samples_from_extracted(
     extracted: dict,
     *,
     formula_length: int,
-    max_peaks: int,
     store_mask: bool,
     mask_logic: str,
 ) -> List[dict]:
@@ -360,7 +356,6 @@ def _build_samples_from_extracted(
                 ion_mode=extracted["ion_modes"][i],
                 mol_label=extracted["mol_labels"][i],
                 formula_length=formula_length,
-                max_peaks=max_peaks,
                 store_mask=store_mask,
                 mask_logic=mask_logic,
             )
@@ -370,13 +365,12 @@ def _build_samples_from_extracted(
 
 def _resolve_token_config(data_config: DataConfigType) -> dict:
     """Pull the token-relevant fields off the data config (with non-None guards)."""
-    # ``formula_length`` / ``max_peaks`` / ``mask_logic`` are validated as
-    # non-None by the data config ``__post_init__``; we use ``cast`` here only
-    # to satisfy the static type checker (these fields are ``Optional[...]``
-    # in the dataclass declaration).
+    # ``formula_length`` / ``mask_logic`` are validated as non-None by the
+    # data config ``__post_init__``; we use ``cast`` here only to satisfy
+    # the static type checker (these fields are ``Optional[...]`` in the
+    # dataclass declaration).
     return {
         "formula_length": int(cast(int, data_config.formula_length)),
-        "max_peaks": int(cast(int, data_config.max_peaks)),
         "store_mask": bool(cast(bool, data_config.store_mask)),
         "mask_logic": cast(str, data_config.mask_logic),
     }
@@ -517,8 +511,8 @@ def get_tokens_batch(
           (only when ``data_config.store_mask is True`` and
           ``data_config.mask_logic != "none"``)
 
-        ``L_max`` is the maximum of the per-sample ``lengths`` after
-        truncation to ``max_peaks``.
+        ``L_max`` is the maximum of the per-sample ``lengths`` (no
+        per-spectrum truncation is applied — every fragment is kept).
     """
     if len(indices) == 0:
         raise ValueError(
@@ -528,7 +522,6 @@ def get_tokens_batch(
 
     cfg = _resolve_token_config(data_config)
     formula_length: int = cfg["formula_length"]
-    max_peaks: int = cfg["max_peaks"]
     store_mask: bool = cfg["store_mask"]
     mask_logic: str = cfg["mask_logic"]
 
@@ -552,7 +545,6 @@ def get_tokens_batch(
     samples = _build_samples_from_extracted(
         extracted,
         formula_length=formula_length,
-        max_peaks=max_peaks,
         store_mask=store_mask,
         mask_logic=mask_logic,
     )

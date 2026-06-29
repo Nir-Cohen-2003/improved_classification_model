@@ -98,7 +98,12 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
         import torch._dynamo
 
         torch._dynamo.config.cache_size_limit = 64
-        compiled = torch.compile(encoder, mode="default")
+        # Use ``max-autotune-no-cudagraphs`` to maximise fusion for the
+        # FlexAttention block-mask path while skipping CUDA graph capture
+        # (which is incompatible with the dynamic sequence lengths we use).
+        # ``flash_attn`` is not installed, so the ``AUTO`` backend in
+        # ``flex_attention`` will fall back to the Triton Flex kernel.
+        compiled = torch.compile(encoder, dynamic=True, mode="max-autotune-no-cudagraphs")
 
         # Probe-compile the encoder on a tiny dummy batch. This catches
         # environment issues (e.g. missing cuda.h for Triton) before training
@@ -107,14 +112,29 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
         if device.type == "cpu" and torch.cuda.is_available():
             device = torch.device("cuda")
 
-        B, L, F = 2, encoder.max_peaks, encoder.formula_length
+        B, F = 2, encoder.formula_length
+        lengths = torch.tensor([3, 5], dtype=torch.int64, device=device)
+        offsets = torch.cat([
+            torch.zeros(1, dtype=torch.int64, device=device),
+            torch.cumsum(1 + lengths, dim=0),
+        ])
+        T = int(offsets[-1].item())
+        T_frag = int(lengths.sum().item())
+        position_ids = torch.zeros(T, dtype=torch.int64, device=device)
+        for i in range(B):
+            position_ids[offsets[i] : offsets[i + 1]] = torch.arange(
+                offsets[i + 1].item() - offsets[i].item(),
+                dtype=torch.int64,
+                device=device,
+            )
+
         dummy = TokenBatch(
-            formula=torch.zeros(B, L, F, dtype=torch.int32, device=device),
-            cont=torch.zeros(B, L, 3, dtype=torch.float32, device=device),
-            cls_formula=torch.zeros(B, F, dtype=torch.int32, device=device),
+            formula=torch.zeros(T, F, dtype=torch.int32, device=device),
+            cont=torch.zeros(T_frag, 3, dtype=torch.float32, device=device),
             cls_cont=torch.zeros(B, 4, dtype=torch.float32, device=device),
-            padding_mask=torch.ones(B, L, dtype=torch.bool, device=device),
-            lengths=torch.full((B,), L, dtype=torch.int64, device=device),
+            offsets=offsets,
+            position_ids=position_ids,
+            lengths=lengths,
             spectrum_id=torch.arange(B, dtype=torch.int64, device=device),
             y=None,
             possible_targets=None,
@@ -1541,7 +1561,6 @@ def _load_pretraining_head_from_checkpoint(
     checkpoint_path: str,
     norm_vec: torch.Tensor,
     max_dbe: torch.Tensor,
-    max_peaks: int,
     mask_logic: str,
     device: str = "cpu",
 ) -> nn.Module:
@@ -1555,7 +1574,6 @@ def _load_pretraining_head_from_checkpoint(
         checkpoint_path: Path to a ``best_model.ckpt`` or ``head_checkpoint.pt``.
         norm_vec: Normalisation vector for formula elements.
         max_dbe: Maximum DBE value.
-        max_peaks: Maximum fragment tokens per spectrum.
         mask_logic: Attention mask logic name.
         device: Device to load the head onto.
 
@@ -1662,7 +1680,6 @@ def _load_pretraining_head_from_checkpoint(
         config=enc_cfg,
         norm_vec_formula_elements=norm_vec,
         max_dbe_val=max_dbe,
-        max_peaks=max_peaks,
         mask_logic=mask_logic,
         target_dim=enc_cfg.fingerprint_dim,
         projection_dim=enc_cfg.projection_dim,
@@ -2865,13 +2882,8 @@ def train_from_configs(
     max_dbe = meta.get("max_dbe_val")
     token_feature_dim = meta.get("token_feature_dim")
     cls_feature_dim = meta.get("cls_feature_dim")
-    max_peaks = meta.get("max_peaks")
     mask_logic = meta.get("mask_logic")
 
-    if max_peaks is None:
-        raise ValueError(
-            f"featurizer_meta is missing 'max_peaks'. Available keys: {list(meta.keys())}"
-        )
     if mask_logic is None:
         raise ValueError(
             f"featurizer_meta is missing 'mask_logic'. Available keys: {list(meta.keys())}"
@@ -2910,7 +2922,6 @@ def train_from_configs(
             config=pretrain_model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            max_peaks=max_peaks,
             mask_logic=mask_logic,
             target_dim=target_dim,
             projection_dim=pretrain_model_cfg.projection_dim,
@@ -3029,7 +3040,6 @@ def train_from_configs(
                 checkpoint_path=training_cfg.checkpoint_path,
                 norm_vec=norm_vec,
                 max_dbe=max_dbe,
-                max_peaks=max_peaks,
                 mask_logic=mask_logic,
                 device="cuda" if torch.cuda.is_available() else "cpu",
             )
@@ -3043,7 +3053,6 @@ def train_from_configs(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             num_classes=num_classes,
-            max_peaks=max_peaks,
             mask_logic=mask_logic,
             pretraining_head=pretraining_head,
         )

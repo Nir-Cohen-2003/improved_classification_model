@@ -251,7 +251,6 @@ class TokenDataEngine:
                     featurizer_meta = compute_featurizer_meta_tokens(
                         df,
                         self.data_config.formula_length,
-                        self.data_config.max_peaks,
                         self.data_config.mask_logic,
                         self.data_config.token_feature_spec,
                     )
@@ -632,7 +631,6 @@ class TokenDataEngine:
             featurizer_meta = compute_featurizer_meta_tokens(
                 df,
                 self.data_config.formula_length,
-                self.data_config.max_peaks,
                 self.data_config.mask_logic,
                 self.data_config.token_feature_spec,
             )

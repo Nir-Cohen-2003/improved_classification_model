@@ -17,7 +17,6 @@ class SpectralTokenRegressor(nn.Module):
         config: PretrainEncoderConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
-        max_peaks: int,
         mask_logic: str,
         target_dim: int = 2048,
         projection_dim: int = 128,
@@ -28,7 +27,6 @@ class SpectralTokenRegressor(nn.Module):
             config,
             norm_vec_formula_elements,
             max_dbe_val,
-            max_peaks=max_peaks,
             mask_logic=mask_logic,
         )
 

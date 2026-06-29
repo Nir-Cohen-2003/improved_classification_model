@@ -289,10 +289,7 @@ def build_objective(
 
         norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
         max_dbe = dm.featurizer_meta["max_dbe_val"]
-        max_peaks = dm.featurizer_meta["max_peaks"]
         mask_logic = dm.featurizer_meta["mask_logic"]
-        if max_peaks is None:
-            raise ValueError("featurizer_meta missing 'max_peaks'")
         if mask_logic is None:
             raise ValueError("featurizer_meta missing 'mask_logic'")
         model = SimpleTokenClassifier(
@@ -300,7 +297,6 @@ def build_objective(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             num_classes=num_classes,
-            max_peaks=max_peaks,
             mask_logic=mask_logic,
         )
 
@@ -586,13 +582,8 @@ def build_pretrain_objective(
         meta = dm.featurizer_meta
         norm_vec = meta.get("norm_vec_formula_elements")
         max_dbe = meta.get("max_dbe_val")
-        max_peaks = meta.get("max_peaks")
         mask_logic = meta.get("mask_logic")
 
-        if max_peaks is None:
-            raise ValueError(
-                f"featurizer_meta is missing 'max_peaks'. Available keys: {list(meta.keys())}"
-            )
         if mask_logic is None:
             raise ValueError(
                 f"featurizer_meta is missing 'mask_logic'. Available keys: {list(meta.keys())}"
@@ -602,7 +593,6 @@ def build_pretrain_objective(
             config=model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            max_peaks=max_peaks,
             mask_logic=mask_logic,
             target_dim=target_dim,
             projection_dim=model_cfg.projection_dim,
@@ -831,10 +821,7 @@ def run_test_evaluation(
 
     norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
     max_dbe = dm.featurizer_meta["max_dbe_val"]
-    max_peaks = dm.featurizer_meta["max_peaks"]
     mask_logic = dm.featurizer_meta["mask_logic"]
-    if max_peaks is None:
-        raise ValueError("featurizer_meta missing 'max_peaks'")
     if mask_logic is None:
         raise ValueError("featurizer_meta missing 'mask_logic'")
     model = SimpleTokenClassifier(
@@ -842,7 +829,6 @@ def run_test_evaluation(
         norm_vec_formula_elements=norm_vec,
         max_dbe_val=max_dbe,
         num_classes=num_classes,
-        max_peaks=max_peaks,
         mask_logic=mask_logic,
     )
 

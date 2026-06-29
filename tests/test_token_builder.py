@@ -25,7 +25,6 @@ from src.data.token_building.token_builder import _build_pairwise_mask
 # ---------------------------------------------------------------------------
 
 FORMULA_LENGTH = 7
-MAX_PEAKS = 4
 
 
 def make_df() -> pl.DataFrame:
@@ -75,7 +74,6 @@ def make_cfg(
 ) -> EncoderPretrainDataConfig:
     return EncoderPretrainDataConfig(
         formula_length=FORMULA_LENGTH,
-        max_peaks=MAX_PEAKS,
         mask_logic=mask_logic,
         store_mask=store_mask,
     )
@@ -181,7 +179,7 @@ def test_batched_mask_matches_per_sample_pairwise_mask():
     B, L_max, _ = batch["mask"].shape
 
     # Also build the streaming list of samples for the same indices, so we
-    # can compare the un-truncated and un-padded data in the same order.
+    # can compare the unpadded data in the same order.
     samples = get_tokens(df, cfg, inference=False)
 
     for i in range(B):

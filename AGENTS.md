@@ -54,14 +54,14 @@ When modifying the data pipeline (especially graph building, LMDB operations, or
    ```bash
    pixi run create-test-dataset
    ```
-   This writes `test.parquet` (25,000 rows) to the project root by subsetting the spectral library configured in `configs/pretrain_encoder/data.yaml`.
+   This writes `test.parquet` (50,000 rows) to the project root by subsetting the spectral library configured in `configs/pretrain_encoder/data.yaml`.
 
 2. **Run the smoke-test pipeline.** This runs data preparation + one training epoch + final test on the small dataset:
    ```bash
    pixi run test-pipeline       # alias for test-pretrain-encoder
    pixi run test-pretrain-encoder
    ```
-   The command uses `configs/test/training.yaml` (single epoch) and writes LMDBs to `data/lmdb_splits_test` so production data is not touched.
+   The command uses `configs/test/data.yaml` and `configs/test/training.yaml` (single epoch) and writes LMDBs to `data/lmdb_splits_test` so production data is not touched.
 
    Additional stage-specific smoke-test tasks are available for quick verification:
    ```bash

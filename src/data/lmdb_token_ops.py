@@ -175,8 +175,9 @@ def encode_token_sample(
     if L > 0xFFFF:
         raise ValueError(
             f"sample['formula'] has L={L} for spectrum_id={sid}, which "
-            f"exceeds the uint16 maximum (65535). Truncate the sample "
-            f"upstream (see data_config.max_peaks)."
+            f"exceeds the on-disk uint16 fragment-count limit (65535). "
+            f"This record cannot be encoded; the spectrum must be filtered "
+            f"or split upstream."
         )
 
     # --- cont (continuous features) ---
@@ -782,7 +783,6 @@ def _write_split_records(
 def compute_featurizer_meta_tokens(
     df: pl.DataFrame,
     formula_length: int,
-    max_peaks: int,
     mask_logic: str,
     token_feature_spec: dict,
 ) -> dict[str, Any]:
@@ -792,7 +792,6 @@ def compute_featurizer_meta_tokens(
         - ``formula_length``                  (int)
         - ``token_feature_dim`` = F + 3       (int)
         - ``cls_feature_dim``   = 4           (int)
-        - ``max_peaks``                      (int)
         - ``mask_logic``                     (str)
         - ``ion_mode_categories``            (list[str]) = ["P", "N"]
         - ``token_feature_spec``             (dict, the versioned layout descriptor)
@@ -805,18 +804,19 @@ def compute_featurizer_meta_tokens(
     already is after ``prepare_spectral_library()`` reduction). The
     resulting ``norm_vec_formula_elements`` is the per-element maximum —
     same convention as the graph-version ``compute_featurizer_meta``.
+
+    Note:
+        The on-disk fragment count ``L`` is encoded as ``uint16`` in each
+        LMDB record, so any spectrum with more than 65535 fragments will
+        fail at :func:`encode_token_sample`. There is no ``max_peaks``
+        plumbed through the data config anymore — fragment counts are
+        determined by the upstream spectral library.
     """
     if formula_length <= 0 or formula_length > 0xFF:
         raise ValueError(
             f"compute_featurizer_meta_tokens: formula_length must be in "
             f"[1, 255] to fit in the on-disk uint8 header field; "
             f"got {formula_length}."
-        )
-    if max_peaks <= 0 or max_peaks > 0xFFFF:
-        raise ValueError(
-            f"compute_featurizer_meta_tokens: max_peaks must be in "
-            f"[1, 65535] to fit in the on-disk uint16 L field; "
-            f"got {max_peaks}."
         )
 
     required_cols = [
@@ -863,7 +863,6 @@ def compute_featurizer_meta_tokens(
         "formula_length": int(formula_length),
         "token_feature_dim": int(formula_length) + 3,
         "cls_feature_dim": 4,
-        "max_peaks": int(max_peaks),
         "mask_logic": str(mask_logic),
         "ion_mode_categories": ["P", "N"],
         "token_feature_spec": dict(token_feature_spec),

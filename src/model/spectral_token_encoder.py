@@ -1,27 +1,42 @@
 """
 Spectral token encoder.
 
-Replaces the graph-based ``SpectralEncoder`` with a transformer operating on
+Replaces the graph-based ``SpectralEncoder`` with a transformer operating on a
 sequence-of-tokens representation. Inputs are :class:`~src.data.token_dataloader.TokenBatch`
-dataclasses; output is one pooled vector per spectrum.
+dataclasses with packed variable-length sequences; output is one pooled vector
+per spectrum.
+
+The encoder uses PyTorch Flex Attention on a packed 1-D sequence so there is no
+padding and no padded positions participate in attention.
 """
 
 from __future__ import annotations
 
-from typing import Optional, Union
+import copy
+from typing import Any, Optional, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
 from ..configs import FinetuneModelConfig, PretrainEncoderConfig
-from ..data.token_building.mask_builders import get_mask_builder
 from ..data.token_dataloader import TokenBatch
 from .featurizers import get_formula_featurizer
 
 
+# Maximum positional-encoding length for the packed token sequence.
+# 65536 = 1 + 65535, where 65535 is the largest unsigned 16-bit integer
+# (the on-disk LMDB record stores the per-spectrum fragment count ``L``
+# as ``uint16``, so the per-spectrum hard upper bound is 65535 fragments).
+# The ``+ 1`` reserves a position slot for the CLS token, giving
+# ``[CLS; fragment_0; ...; fragment_{L-1}]`` with ``L <= 65535``.
+MAX_POSITIONS: int = 65536
+
+
 class PositionalEncoding(nn.Module):
-    """Optional positional encoding for the transformer token sequence."""
+    """Positional encoding for packed token sequences."""
 
     def __init__(
         self,
@@ -64,26 +79,133 @@ class PositionalEncoding(nn.Module):
             pe[:, 1::2] = torch.cos(position * div_term)
         return pe
 
-    def forward(self, seq_len: int) -> torch.Tensor:
+    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
+        """Return positional encodings for the given packed ``position_ids``."""
         if self.encoding_type is None or self.encoding_type == "none":
-            return torch.zeros(1, 1)
+            return torch.zeros(position_ids.shape[0], self.hidden_dim, device=position_ids.device)
 
         if self.encoding_type == "sinusoidal":
-            enc = self._pe[:seq_len]
+            enc = self._pe[position_ids]
         else:  # learned
-            enc = self._embedding(torch.arange(seq_len, device=self._embedding.weight.device))
+            enc = self._embedding(position_ids)
 
         if self.pe is not None:
             enc = self.pe(enc)
         return enc
 
 
+class FlexTransformerEncoderLayer(nn.Module):
+    """Transformer encoder layer using PyTorch Flex Attention."""
+
+    def __init__(
+        self,
+        d_model: int,
+        nhead: int,
+        dim_feedforward: int,
+        dropout: float = 0.1,
+        activation: Union[str, Any] = F.relu,
+        layer_norm_eps: float = 1e-5,
+        norm_first: bool = False,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.nhead = nhead
+        self.head_dim = d_model // nhead
+        self.norm_first = norm_first
+
+        if d_model % nhead != 0:
+            raise ValueError(
+                f"d_model ({d_model}) must be divisible by nhead ({nhead})."
+            )
+
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
+
+        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps)
+        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps)
+
+        self.linear1 = nn.Linear(d_model, dim_feedforward)
+        self.linear2 = nn.Linear(dim_feedforward, d_model)
+
+        if isinstance(activation, str):
+            self.activation = getattr(F, activation)
+        else:
+            self.activation = activation
+
+    def _sa_block(
+        self,
+        x: torch.Tensor,
+        block_mask: Any,
+    ) -> torch.Tensor:
+        """Self-attention block using flex_attention."""
+        T = x.shape[0]
+        # Project and reshape to (1, nhead, T, head_dim)
+        q = self.q_proj(x).view(T, self.nhead, self.head_dim).transpose(0, 1).unsqueeze(0)
+        k = self.k_proj(x).view(T, self.nhead, self.head_dim).transpose(0, 1).unsqueeze(0)
+        v = self.v_proj(x).view(T, self.nhead, self.head_dim).transpose(0, 1).unsqueeze(0)
+
+        q, k, v = (t.contiguous() for t in (q, k, v))
+
+        # ``flex_attention`` is configured with ``kernel_options={"BACKEND": "AUTO"}``
+        # so the dispatcher can pick a FlashAttention-4 backend when
+        # ``flash_attn`` is installed, or fall back to the Triton Flex
+        # kernel otherwise. In this project ``flash_attn`` is not installed,
+        # so the Triton Flex kernel is the active backend.
+        out = flex_attention(
+            q,
+            k,
+            v,
+            block_mask=block_mask,
+            kernel_options={"BACKEND": "AUTO"},
+        )  # (1, nhead, T, head_dim)
+        out = out.squeeze(0).transpose(0, 1).reshape(T, self.d_model)
+        return self.dropout3(self.out_proj(out))
+
+    def _ff_block(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear2(self.dropout2(self.activation(self.linear1(x))))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        block_mask: Any,
+    ) -> torch.Tensor:
+        if self.norm_first:
+            x = x + self._sa_block(self.norm1(x), block_mask)
+            x = x + self._ff_block(self.norm2(x))
+        else:
+            x = self.norm1(x + self._sa_block(x, block_mask))
+            x = self.norm2(x + self._ff_block(x))
+        return x
+
+
+class FlexTransformerEncoder(nn.Module):
+    """Stack of Flex Attention transformer encoder layers."""
+
+    def __init__(self, encoder_layer: FlexTransformerEncoderLayer, num_layers: int):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [copy.deepcopy(encoder_layer) for _ in range(num_layers)]
+        ) if num_layers > 0 else nn.ModuleList()
+        self.num_layers = num_layers
+
+    def forward(self, x: torch.Tensor, block_mask: Any) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x, block_mask)
+        return x
+
+
 class SpectralTokenEncoder(nn.Module):
     """
-    Transformer encoder over spectral token sequences.
+    Transformer encoder over packed spectral token sequences.
 
-    Forward input is a :class:`TokenBatch` with fields ``formula``,
-    ``cont``, ``cls_formula``, ``cls_cont``, ``padding_mask``.
+    Forward input is a :class:`TokenBatch` with packed fields ``formula``,
+    ``cont``, ``cls_cont``, ``offsets``, ``position_ids``, ``lengths``.
     Output shape is ``[B, hidden_dim]`` where ``B = len(TokenBatch)``.
     """
 
@@ -92,14 +214,11 @@ class SpectralTokenEncoder(nn.Module):
         config: Union[PretrainEncoderConfig, FinetuneModelConfig],
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
-        max_peaks: int,
         mask_logic: str,
         include_dbe: bool = False,
     ):
         super().__init__()
-        self.max_peaks = max_peaks
         self.mask_logic = mask_logic
-        self.seq_len = 1 + max_peaks
 
         if isinstance(config, PretrainEncoderConfig):
             arch = config.architecture
@@ -116,12 +235,6 @@ class SpectralTokenEncoder(nn.Module):
         self.heads = arch.heads
         self.dropout = arch.dropout
         self.pooling = arch.pooling
-
-        if self.hidden_dim % self.heads != 0:
-            raise ValueError(
-                f"hidden_dim ({self.hidden_dim}) must be divisible by heads ({self.heads}) "
-                f"for nn.MultiheadAttention."
-            )
 
         # JSON-loaded metadata may provide lists instead of tensors
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
@@ -150,143 +263,126 @@ class SpectralTokenEncoder(nn.Module):
         self.frag_proj = nn.Linear(formula_feat_dim + self.hidden_dim, self.hidden_dim)
         self.cls_proj = nn.Linear(formula_feat_dim + self.hidden_dim, self.hidden_dim)
 
-        # Positional encoding for the full sequence [CLS; fragments]
+        # Positional encoding for the full packed sequence [CLS; fragments].
+        # ``max_len`` is set to ``MAX_POSITIONS`` (see the module-level
+        # constant for the exact derivation) so the encoder can attend to
+        # any spectrum with up to the uint16-maximum fragment count.
         self.positional_encoding = PositionalEncoding(
-            max_len=self.seq_len,
+            max_len=MAX_POSITIONS,
             hidden_dim=self.hidden_dim,
             encoding_type=arch.positional_encoding_type,
             encoding_dim=arch.positional_encoding_dim,
         )
 
-        # Transformer encoder (standard, compile-friendly)
-        encoder_layer = nn.TransformerEncoderLayer(
+        # Transformer encoder using Flex Attention
+        encoder_layer = FlexTransformerEncoderLayer(
             d_model=self.hidden_dim,
             nhead=self.heads,
             dim_feedforward=self.hidden_dim * 4,
             dropout=self.dropout,
-            batch_first=True,
+            activation=F.relu,
             norm_first=False,
         )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=self.depth)
-
-        # Mask builder callable
-        self.mask_builder = get_mask_builder(mask_logic)
+        self.transformer = FlexTransformerEncoder(encoder_layer, num_layers=self.depth)
 
         self.output_dim = self.hidden_dim
 
-    def _build_attention_mask(
+    def _build_block_mask(
         self,
         formula: torch.Tensor,
-        padding_mask: torch.Tensor,
-    ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
-        """
-        Build attention mask and key-padding mask for ``nn.TransformerEncoder``.
-
-        Args:
-            formula: ``[B, max_peaks, F]`` fragment formula counts.
-            padding_mask: ``[B, max_peaks]`` bool, ``True`` = valid fragment.
-
-        Returns:
-            ``(attn_mask, key_padding_mask)`` where ``attn_mask`` has shape
-            ``[B * heads, seq_len, seq_len]`` (``True`` = masked out) or ``None``,
-            and ``key_padding_mask`` has shape ``[B, seq_len]`` (``True`` = masked out).
-        """
-        B, L, _ = formula.shape
+        offsets: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> Any:
+        """Build a Flex Attention BlockMask for the packed sequence."""
+        T = formula.shape[0]
         device = formula.device
-        seq_len = self.seq_len
+        B = int(offsets.shape[0]) - 1
+        mask_logic = self.mask_logic
 
-        # key_padding_mask: CLS always valid; fragments masked where padding_mask is False
-        cls_padding = torch.zeros(B, 1, dtype=torch.bool, device=device)
-        frag_padding = ~padding_mask  # True = pad
-        key_padding_mask = torch.cat([cls_padding, frag_padding], dim=1)  # [B, seq_len]
+        # document_id[i] = sample index for token i.
+        lengths_with_cls = offsets[1:] - offsets[:-1]
+        document_id = torch.repeat_interleave(
+            torch.arange(B, device=device, dtype=torch.int64),
+            lengths_with_cls.long(),
+        )
 
-        # Pairwise mask among fragments
-        pairwise = self.mask_builder(formula, padding_mask)  # (B, L, L) bool, True = allowed, or None
+        def mask_mod(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
+            same_doc = document_id[q_idx] == document_id[kv_idx]
 
-        if pairwise is None:
-            return None, key_padding_mask
+            # CLS attends to all tokens in its sample; all tokens attend to CLS.
+            q_is_cls = position_ids[q_idx] == 0
+            kv_is_cls = position_ids[kv_idx] == 0
+            cls_allowed = q_is_cls | kv_is_cls
 
-        # Build full (B, seq_len, seq_len) allowed mask
-        allowed = torch.zeros(B, seq_len, seq_len, dtype=torch.bool, device=device)
+            # Fragment-fragment pairwise rule using raw formula counts.
+            f_q = formula[q_idx]
+            f_kv = formula[kv_idx]
+            if mask_logic == "formula_dominance":
+                pairwise = ((f_q >= f_kv).all() | (f_kv >= f_q).all())
+            elif mask_logic == "anti_directed_tree":
+                pairwise = (f_q >= f_kv).all()
+            elif mask_logic in ("all_to_all", "none"):
+                pairwise = torch.tensor(True, device=device, dtype=torch.bool)
+            else:
+                raise ValueError(f"Unsupported mask_logic in flex mask_mod: {mask_logic}")
 
-        # CLS attends to itself and all valid fragments
-        allowed[:, 0, 0] = True
-        allowed[:, 0, 1:] = padding_mask  # CLS -> valid fragments
+            return same_doc & (cls_allowed | pairwise)
 
-        # All valid fragments attend to CLS
-        allowed[:, 1:, 0] = padding_mask  # valid fragments -> CLS
-
-        # Fragment-to-fragment pairwise rule
-        allowed[:, 1:, 1:] = pairwise
-
-        # Invert: nn.TransformerEncoder uses True = masked out
-        attn_mask = ~allowed  # [B, seq_len, seq_len]
-
-        # Repeat for each attention head: [B * heads, seq_len, seq_len]
-        attn_mask = attn_mask.unsqueeze(1).expand(-1, self.heads, -1, -1).reshape(B * self.heads, seq_len, seq_len)
-
-        return attn_mask, key_padding_mask
+        return create_block_mask(
+            mask_mod,
+            B=1,
+            H=None,
+            Q_LEN=T,
+            KV_LEN=T,
+            device=device,
+        )
 
     def forward(self, batch: TokenBatch) -> torch.Tensor:
-        formula = batch.formula
-        cont = batch.cont
-        cls_formula = batch.cls_formula
-        cls_cont = batch.cls_cont
-        padding_mask = batch.padding_mask
+        formula = batch.formula           # [T, F]
+        cont = batch.cont                 # [T - B, 3]
+        cls_cont = batch.cls_cont         # [B, 4]
+        offsets = batch.offsets           # [B + 1]
+        position_ids = batch.position_ids # [T]
+        lengths = batch.lengths           # [B]
 
-        if formula.shape[1] != self.max_peaks:
-            raise ValueError(
-                f"SpectralTokenEncoder expected max_peaks={self.max_peaks}, "
-                f"got formula sequence length {formula.shape[1]}."
-            )
+        T = formula.shape[0]
+        B = int(offsets.shape[0]) - 1
+        device = formula.device
 
-        # Embed formula features for fragments and CLS
-        frag_formula_emb = self.formula_featurizer(formula)  # [B, L, formula_feat_dim]
-        cls_formula_emb = self.formula_featurizer(cls_formula)  # [B, formula_feat_dim]
+        # Embed raw formulas for all tokens (CLS + fragments) in one call.
+        formula_emb = self.formula_featurizer(formula)  # [T, formula_feat_dim]
 
-        # Project continuous features
-        frag_cont_emb = self.cont_proj(cont)  # [B, L, hidden_dim]
+        # Fragment-only continuous features.
+        frag_cont_emb = self.cont_proj(cont)  # [T - B, hidden_dim]
+        frag_formula_emb = formula_emb[position_ids > 0]  # [T - B, formula_feat_dim]
+        frag_emb = self.frag_proj(torch.cat([frag_formula_emb, frag_cont_emb], dim=-1))
+
+        # CLS continuous features.
+        cls_indices = offsets[:-1]  # [B]
+        cls_formula_emb = formula_emb[cls_indices]  # [B, formula_feat_dim]
         cls_cont_emb = self.cls_cont_proj(cls_cont)  # [B, hidden_dim]
+        cls_emb = self.cls_proj(torch.cat([cls_formula_emb, cls_cont_emb], dim=-1))
 
-        # Combine and project to hidden_dim
-        frag_emb = self.frag_proj(torch.cat([frag_formula_emb, frag_cont_emb], dim=-1))  # [B, L, hidden_dim]
-        cls_emb = self.cls_proj(torch.cat([cls_formula_emb, cls_cont_emb], dim=-1))  # [B, hidden_dim]
+        # Pack CLS and fragment embeddings into a single sequence.
+        x = torch.empty(T, self.hidden_dim, device=device, dtype=frag_emb.dtype)
+        x[cls_indices] = cls_emb
+        fragment_positions = (position_ids > 0).nonzero(as_tuple=True)[0]
+        x[fragment_positions] = frag_emb
 
-        # Stack sequence: [CLS; fragments]
-        x = torch.cat([cls_emb.unsqueeze(1), frag_emb], dim=1)  # [B, seq_len, hidden_dim]
+        # Add positional encoding.
+        pe = self.positional_encoding(position_ids).to(x.device)
+        if pe.numel() > 0:
+            x = x + pe
 
-        # Add positional encoding
-        pe = self.positional_encoding(self.seq_len).to(x.device)
-        if pe.numel() > 1 or self.positional_encoding.encoding_type not in (None, "none"):
-            x = x + pe.unsqueeze(0)
+        # Build block mask once and reuse across all transformer layers.
+        block_mask = self._build_block_mask(formula, offsets, position_ids)
 
-        # Attention masks
-        attn_mask, key_padding_mask = self._build_attention_mask(formula, padding_mask)
+        # Transformer.
+        x = self.transformer(x, block_mask)  # [T, hidden_dim]
 
-        # Transformer
-        x = self.transformer(
-            x,
-            mask=attn_mask,
-            src_key_padding_mask=key_padding_mask,
-        )  # [B, seq_len, hidden_dim]
-
-        # Pooling
-        if self.pooling == "cls":
-            pooled = x[:, 0]
-        elif self.pooling == "mean":
-            # Mean over valid fragment tokens (exclude CLS at index 0)
-            frag_tokens = x[:, 1:]  # [B, max_peaks, hidden_dim]
-            valid = padding_mask.unsqueeze(-1).float()  # [B, max_peaks, 1]
-            pooled = (frag_tokens * valid).sum(dim=1) / (valid.sum(dim=1).clamp(min=1.0))
-        elif self.pooling == "max":
-            frag_tokens = x[:, 1:]
-            # Set padding tokens to large negative so max ignores them
-            valid = padding_mask.unsqueeze(-1)  # [B, max_peaks, 1]
-            frag_tokens = torch.where(valid, frag_tokens, torch.full_like(frag_tokens, -1e9))
-            pooled = frag_tokens.max(dim=1).values
-        else:
+        # Pooling: the CLS token represents the whole spectrum.
+        if self.pooling != "cls":
             raise ValueError(
-                f"Unknown pooling '{self.pooling}'. Available: 'cls', 'mean', 'max'."
+                f"SpectralTokenEncoder only supports 'cls' pooling, got {self.pooling!r}."
             )
-
-        return pooled
+        return x[cls_indices]

@@ -10,8 +10,7 @@ training_config:
   early_stop_patience: 1
   min_delta: 0
 
-  train_annotation: chemeleon
-  embedding_loss_type: mse_cosine
+  train_annotation: fingerprint
 
   fingerprint_loss_type: cosine
   asl_gamma_neg: 4.0

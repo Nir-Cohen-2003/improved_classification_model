@@ -97,7 +97,6 @@ def load_configs_from_checkpoint(checkpoint_dir: Path) -> dict:
         "training_config": payload.get("training_config", {}),
         "norm_vec": featurizer_meta.get("norm_vec_formula_elements"),
         "max_dbe": featurizer_meta.get("max_dbe_val"),
-        "max_peaks": featurizer_meta.get("max_peaks"),
         "mask_logic": featurizer_meta.get("mask_logic"),
         "bounds": bounds,
     }
@@ -118,18 +117,11 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
 
     norm_vec = configs["norm_vec"]
     max_dbe = configs["max_dbe"]
-    max_peaks = configs["max_peaks"]
     mask_logic = configs["mask_logic"]
     if norm_vec is None or max_dbe is None:
         raise ValueError(
             f"featurizer_meta.json in {checkpoint_dir} is malformed. "
             f"Missing 'norm_vec_formula_elements' or 'max_dbe_val'. "
-            f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
-        )
-    if max_peaks is None:
-        raise ValueError(
-            f"featurizer_meta.json in {checkpoint_dir} is missing 'max_peaks'. "
-            f"This field is required to instantiate token-based models. "
             f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
         )
     if mask_logic is None:
@@ -141,7 +133,6 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
-    max_peaks_int = int(max_peaks)
     mask_logic_str = str(mask_logic)
 
     is_finetuned = "encoder_architecture" in model_kwargs
@@ -189,7 +180,6 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             norm_vec_formula_elements=max_formula_vec,
             max_dbe_val=max_dbe_val,
             num_classes=num_classes,
-            max_peaks=max_peaks_int,
             mask_logic=mask_logic_str,
         )
         load_weights(model, str(ckpt_path), mode="finetuned_full")
@@ -260,7 +250,6 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             norm_vec_formula_elements=max_formula_vec,
             max_dbe_val=max_dbe_val,
             target_dim=target_dim,
-            max_peaks=max_peaks_int,
             mask_logic=mask_logic_str,
         )
         load_weights(model, str(ckpt_path), mode="strict")
@@ -491,8 +480,8 @@ def _build_data_config_for_lmdb(
 ) -> Union[EncoderPretrainDataConfig, FinetuneDataConfig]:
     """Reconstruct a token data config from the raw checkpoint dict.
 
-    The token LMDB reader needs ``formula_length``, ``max_peaks``,
-    ``store_mask`` and ``mask_logic``. We pick ``FinetuneDataConfig`` when
+    The token LMDB reader needs ``formula_length``, ``store_mask`` and
+    ``mask_logic``. We pick ``FinetuneDataConfig`` when
     ``encoder_architecture`` is present in the model config (Stage 3
     finetuned checkpoint) and ``EncoderPretrainDataConfig`` otherwise (Stage 1
     pretrain checkpoint). Fail fast if a critical field is missing rather
@@ -503,11 +492,6 @@ def _build_data_config_for_lmdb(
     else:
         cls = EncoderPretrainDataConfig
     cfg = cls(**_filter_kwargs(cls, data_cfg_dict))
-    if cfg.max_peaks is None:
-        raise ValueError(
-            f"Cannot reconstruct {cls.__name__}: 'max_peaks' missing from data_config. "
-            f"data_config keys: {list(data_cfg_dict.keys())}"
-        )
     if cfg.mask_logic is None:
         raise ValueError(
             f"Cannot reconstruct {cls.__name__}: 'mask_logic' missing from data_config. "
@@ -646,21 +630,12 @@ def _numpy_batch_to_token_batch(
     batch: Dict[str, np.ndarray], device: torch.device
 ) -> TokenBatch:
     """Convert a numpy batch from :func:`get_tokens_batch` into a :class:`TokenBatch`."""
-    padding_mask = torch.as_tensor(batch["padding_mask"], dtype=torch.bool, device=device)
-    y = None
+    from .data.token_dataloader import pack_padded_numpy_batch
+
+    tb = pack_padded_numpy_batch(batch)
     if "mol_label" in batch:
-        y = torch.as_tensor(batch["mol_label"], dtype=torch.long, device=device)
-    return TokenBatch(
-        formula=torch.as_tensor(batch["formula"], dtype=torch.long, device=device),
-        cont=torch.as_tensor(batch["cont"], dtype=torch.float32, device=device),
-        cls_formula=torch.as_tensor(batch["cls_formula"], dtype=torch.long, device=device),
-        cls_cont=torch.as_tensor(batch["cls_cont"], dtype=torch.float32, device=device),
-        padding_mask=padding_mask,
-        lengths=padding_mask.sum(dim=1),
-        spectrum_id=torch.as_tensor(batch["spectrum_id"], dtype=torch.long, device=device),
-        y=y,
-        possible_targets=None,
-    )
+        tb.y = torch.as_tensor(batch["mol_label"], dtype=torch.long, device=device)
+    return tb.to(device)
 
 
 def embed_tokens(

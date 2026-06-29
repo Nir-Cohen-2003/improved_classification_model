@@ -248,15 +248,12 @@ def _build_model(
 
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
-    max_peaks = meta.get("max_peaks")
     mask_logic = meta.get("mask_logic")
 
     if not norm_vec or max_dbe is None:
         raise ValueError(
             f"featurizer_meta.json in {checkpoint_dir} is malformed or missing keys."
         )
-    if max_peaks is None:
-        raise ValueError("featurizer_meta.json is missing 'max_peaks'.")
     if mask_logic is None:
         raise ValueError("featurizer_meta.json is missing 'mask_logic'.")
 
@@ -264,14 +261,13 @@ def _build_model(
     max_dbe_val = float(max_dbe)
 
     print(
-        f"[inference] Instantiating SimpleTokenClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val}, max_peaks={max_peaks}, mask_logic={mask_logic})"
+        f"[inference] Instantiating SimpleTokenClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val}, mask_logic={mask_logic})"
     )
     model = SimpleTokenClassifier(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         num_classes=num_classes,
-        max_peaks=max_peaks,
         mask_logic=mask_logic,
     )
 
@@ -287,17 +283,9 @@ def _build_model(
 
 def _numpy_batch_to_token_batch(batch: dict, device: torch.device) -> TokenBatch:
     """Convert a numpy token batch from :func:`get_tokens_batch` to a TokenBatch."""
-    padding_mask = torch.as_tensor(batch["padding_mask"], dtype=torch.bool, device=device)
-    return TokenBatch(
-        formula=torch.as_tensor(batch["formula"], dtype=torch.long, device=device),
-        cont=torch.as_tensor(batch["cont"], dtype=torch.float32, device=device),
-        cls_formula=torch.as_tensor(batch["cls_formula"], dtype=torch.long, device=device),
-        cls_cont=torch.as_tensor(batch["cls_cont"], dtype=torch.float32, device=device),
-        padding_mask=padding_mask,
-        lengths=padding_mask.sum(dim=1),
-        spectrum_id=torch.as_tensor(batch["spectrum_id"], dtype=torch.long, device=device),
-        y=None,
-    )
+    from ..data.token_dataloader import pack_padded_numpy_batch
+
+    return pack_padded_numpy_batch(batch).to(device)
 
 
 def _run_prediction(

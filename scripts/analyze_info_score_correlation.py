@@ -55,14 +55,7 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
 
     norm_vec = configs["norm_vec"]
     max_dbe = configs["max_dbe"]
-    max_peaks = configs.get("max_peaks")
     mask_logic = configs.get("mask_logic")
-    if max_peaks is None:
-        raise ValueError(
-            f"featurizer_meta.json in {checkpoint_dir} is missing 'max_peaks'. "
-            f"This field is required to instantiate token-based models. "
-            f"Available keys: {list(configs.keys())}"
-        )
     if mask_logic is None:
         raise ValueError(
             f"featurizer_meta.json in {checkpoint_dir} is missing 'mask_logic'. "
@@ -72,7 +65,6 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
-    max_peaks_int = int(max_peaks)
     mask_logic_str = str(mask_logic)
 
     if "architecture" in model_kwargs and isinstance(
@@ -125,7 +117,6 @@ def load_pretrained_model(checkpoint_dir: Path, device: str):
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         target_dim=target_dim,
-        max_peaks=max_peaks_int,
         mask_logic=mask_logic_str,
     )
     load_weights(model, str(ckpt_path), mode="strict")

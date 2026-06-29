@@ -3,7 +3,6 @@
 
 data_config:
   formula_length: 7
-  max_peaks: 128
   mask_logic: formula_dominance
   per_class_max_mass:
     aminodaine: 300
