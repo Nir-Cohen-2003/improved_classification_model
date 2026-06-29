@@ -391,6 +391,7 @@ def main():
                 extract_fn,
                 chromatogram_ready,
                 data_cfg,
+                model.encoder.mask_logic,
                 args.batch_size,
                 args.device,
                 inference=True,

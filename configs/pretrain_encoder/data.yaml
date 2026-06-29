@@ -3,7 +3,6 @@
 
 data_config:
   formula_length: 7
-  mask_logic: formula_dominance
   per_class_max_mass:
     aminodaine: 300
     piprazine_phenyl: 300
@@ -13,25 +12,24 @@ data_config:
     amphetamine: 400
   # What annotations to generate during data preparation
   annotations_to_generate:
-    - all_classes
-    - fingerprint
-    - chemberta-v3
+    # - all_classes
+    # - fingerprint
+    # - chemberta-v3
     # - chemberta-v2
     # - chemberta-v1
     # - molformer
     # - cddd
     - chemeleon
     # - mist-1.8B
-    - mist-28M
+    # - mist-28M
 
   # Fingerprint parameters for molecular representation
-  fingerprint_params:
-    fpSize: 2048
-    fp_type: morgan
+  # fingerprint_params:
+  #   fpSize: 2048
+  #   fp_type: morgan
 
   # Data loading settings
-  ion_mode: P
-  sort_by_mass: false
+  filter_ion_mode: P
 
   # Data splitting
   splitting_method: multilabel_stratified
@@ -43,4 +41,4 @@ data_config:
   # Optional: Use existing split from another stage (strongly recommended for zero-leakage workflows)
   # existing_split_dir: data/lmdb_splits/tokens_c1f3f78da977/mces_0.1_0.1_42
 
-  spectral_library_path: data/processed_data/nist_and_open_260625.parquet
+  spectral_library_path: data/processed_data/nist_and_open_260629.parquet

@@ -106,12 +106,14 @@ class FlexTransformerEncoderLayer(nn.Module):
         activation: Union[str, Any] = F.relu,
         layer_norm_eps: float = 1e-5,
         norm_first: bool = False,
+        flex_attention_backend: str = "AUTO",
     ):
         super().__init__()
         self.d_model = d_model
         self.nhead = nhead
         self.head_dim = d_model // nhead
         self.norm_first = norm_first
+        self.flex_attention_backend = flex_attention_backend
 
         if d_model % nhead != 0:
             raise ValueError(
@@ -152,17 +154,17 @@ class FlexTransformerEncoderLayer(nn.Module):
 
         q, k, v = (t.contiguous() for t in (q, k, v))
 
-        # ``flex_attention`` is configured with ``kernel_options={"BACKEND": "AUTO"}``
-        # so the dispatcher can pick a FlashAttention-4 backend when
-        # ``flash_attn`` is installed, or fall back to the Triton Flex
-        # kernel otherwise. In this project ``flash_attn`` is not installed,
-        # so the Triton Flex kernel is the active backend.
+        # ``flex_attention`` is configured with the backend chosen in the
+        # architecture config (``AUTO`` by default). ``AUTO`` lets PyTorch
+        # dispatch to a FlashAttention kernel when ``flash_attn`` is installed
+        # and the mask pattern is supported, otherwise it falls back to the
+        # Triton Flex kernel.
         out = flex_attention(
             q,
             k,
             v,
             block_mask=block_mask,
-            kernel_options={"BACKEND": "AUTO"},
+            kernel_options={"BACKEND": self.flex_attention_backend},
         )  # (1, nhead, T, head_dim)
         out = out.squeeze(0).transpose(0, 1).reshape(T, self.d_model)
         return self.dropout3(self.out_proj(out))
@@ -235,6 +237,7 @@ class SpectralTokenEncoder(nn.Module):
         self.heads = arch.heads
         self.dropout = arch.dropout
         self.pooling = arch.pooling
+        self.flex_attention_backend = arch.flex_attention_backend
 
         # JSON-loaded metadata may provide lists instead of tensors
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
@@ -282,6 +285,7 @@ class SpectralTokenEncoder(nn.Module):
             dropout=self.dropout,
             activation=F.relu,
             norm_first=False,
+            flex_attention_backend=self.flex_attention_backend,
         )
         self.transformer = FlexTransformerEncoder(encoder_layer, num_layers=self.depth)
 

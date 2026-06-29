@@ -142,7 +142,9 @@ def main():
     tab_data_cfg = tab_configs.get("data_config", {})
     if ft_data_cfg.get("formula_length") != tab_data_cfg.get("formula_length"):
         _mismatch_items.append("formula_length")
-    if ft_data_cfg.get("mask_logic") != tab_data_cfg.get("mask_logic"):
+    if ft_configs.get("model_config", {}).get("mask_logic") != tab_configs.get(
+        "model_config", {}
+    ).get("mask_logic"):
         _mismatch_items.append("mask_logic")
 
     if _mismatch_items:

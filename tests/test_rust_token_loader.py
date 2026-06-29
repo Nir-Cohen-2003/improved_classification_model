@@ -69,19 +69,18 @@ def _make_df() -> pl.DataFrame:
     )
 
 
-def _data_config(store_mask: bool, mask_logic: str) -> EncoderPretrainDataConfig:
+def _data_config(store_mask: bool) -> EncoderPretrainDataConfig:
     return EncoderPretrainDataConfig(
         formula_length=FORMULA_LENGTH,
-        mask_logic=mask_logic,  # type: ignore[arg-type]
         store_mask=store_mask,
     )
 
 
 def _build_lmdb(tmp_path: Path, store_mask: bool, mask_logic: str) -> Path:
     df = _make_df()
-    cfg = _data_config(store_mask, mask_logic)
+    cfg = _data_config(store_mask)
     lmdb_path = tmp_path / "tokens.lmdb"
-    build_full_tokens(df, cfg, lmdb_path, write_batch_size=2)
+    build_full_tokens(df, cfg, lmdb_path, mask_logic=mask_logic, write_batch_size=2)
     return lmdb_path
 
 
@@ -119,12 +118,12 @@ def _assert_samples_equal(
 def test_round_trip_with_mask(tmp_path: Path, mask_logic: str) -> None:
     lmdb_path = _build_lmdb(tmp_path, store_mask=True, mask_logic=mask_logic)
     df = _make_df()
-    cfg = _data_config(store_mask=True, mask_logic=mask_logic)
+    cfg = _data_config(store_mask=True)
 
     reader = RustTokenReader(str(lmdb_path), cfg)
     indices = [0, 2, 1, 3]
     rust_samples = reader.read_batch(indices)
-    py_batch = get_tokens_batch(indices, df, cfg, inference=False)
+    py_batch = get_tokens_batch(indices, df, cfg, inference=False, mask_logic=mask_logic)
 
     _assert_samples_equal(rust_samples, py_batch, indices)
 
@@ -138,12 +137,12 @@ def test_round_trip_with_mask(tmp_path: Path, mask_logic: str) -> None:
 def test_round_trip_no_mask(tmp_path: Path) -> None:
     lmdb_path = _build_lmdb(tmp_path, store_mask=False, mask_logic="none")
     df = _make_df()
-    cfg = _data_config(store_mask=False, mask_logic="none")
+    cfg = _data_config(store_mask=False)
 
     reader = RustTokenReader(str(lmdb_path), cfg)
     indices = [0, 1, 3]
     rust_samples = reader.read_batch(indices)
-    py_batch = get_tokens_batch(indices, df, cfg, inference=False)
+    py_batch = get_tokens_batch(indices, df, cfg, inference=False, mask_logic="none")
 
     _assert_samples_equal(rust_samples, py_batch, indices)
 
@@ -152,7 +151,6 @@ def test_formula_length_mismatch_raises(tmp_path: Path) -> None:
     lmdb_path = _build_lmdb(tmp_path, store_mask=False, mask_logic="none")
     bad_cfg = EncoderPretrainDataConfig(
         formula_length=FORMULA_LENGTH + 1,
-        mask_logic="none",  # type: ignore[arg-type]
         store_mask=False,
     )
     reader = RustTokenReader(str(lmdb_path), bad_cfg)
@@ -162,7 +160,7 @@ def test_formula_length_mismatch_raises(tmp_path: Path) -> None:
 
 def test_out_of_bounds_raises(tmp_path: Path) -> None:
     lmdb_path = _build_lmdb(tmp_path, store_mask=False, mask_logic="none")
-    cfg = _data_config(store_mask=False, mask_logic="none")
+    cfg = _data_config(store_mask=False)
     reader = RustTokenReader(str(lmdb_path), cfg)
     with pytest.raises(IndexError, match="out of range"):
         reader.read_batch([99])
@@ -170,7 +168,7 @@ def test_out_of_bounds_raises(tmp_path: Path) -> None:
 
 def test_wrong_magic_raises(tmp_path: Path) -> None:
     lmdb_path = _build_lmdb(tmp_path, store_mask=False, mask_logic="none")
-    cfg = _data_config(store_mask=False, mask_logic="none")
+    cfg = _data_config(store_mask=False)
 
     # Corrupt the magic bytes of the first record.
     import lmdb
@@ -191,7 +189,7 @@ def test_wrong_magic_raises(tmp_path: Path) -> None:
 
 def test_empty_indices_raises(tmp_path: Path) -> None:
     lmdb_path = _build_lmdb(tmp_path, store_mask=False, mask_logic="none")
-    cfg = _data_config(store_mask=False, mask_logic="none")
+    cfg = _data_config(store_mask=False)
     reader = RustTokenReader(str(lmdb_path), cfg)
     with pytest.raises(ValueError, match="non-empty"):
         reader.read_batch([])

@@ -42,7 +42,8 @@ TOKEN_FEATURE_SPEC: dict = DEFAULT_TOKEN_FEATURE_SPEC
 
 # Note: ``HeadPretrainDataConfig`` is intentionally not included — Stage 2
 # uses SMILES, not spectra, and that config does not carry the token-relevant
-# fields (``formula_length``, ``mask_logic`` ...).
+# fields (``formula_length`` ...). ``mask_logic`` is supplied externally from
+# the model config and is no longer a field of the data config.
 DataConfigType = Union[EncoderPretrainDataConfig, FinetuneDataConfig]
 
 # ---------------------------------------------------------------------------
@@ -363,16 +364,21 @@ def _build_samples_from_extracted(
     return samples
 
 
-def _resolve_token_config(data_config: DataConfigType) -> dict:
-    """Pull the token-relevant fields off the data config (with non-None guards)."""
-    # ``formula_length`` / ``mask_logic`` are validated as non-None by the
-    # data config ``__post_init__``; we use ``cast`` here only to satisfy
-    # the static type checker (these fields are ``Optional[...]`` in the
-    # dataclass declaration).
+def _resolve_token_config(data_config: DataConfigType, mask_logic: str) -> dict:
+    """Pull the token-relevant fields off the data config (with non-None guards).
+
+    ``mask_logic`` is supplied externally (from the model config) and is
+    threaded through here so token build / mask construction does not have
+    to reach into ``data_config.mask_logic``.
+    """
+    # ``formula_length`` is validated as non-None by the data config
+    # ``__post_init__``; we use ``cast`` here only to satisfy the static
+    # type checker (these fields are ``Optional[...]`` in the dataclass
+    # declaration).
     return {
         "formula_length": int(cast(int, data_config.formula_length)),
         "store_mask": bool(cast(bool, data_config.store_mask)),
-        "mask_logic": cast(str, data_config.mask_logic),
+        "mask_logic": str(mask_logic),
     }
 
 
@@ -384,6 +390,7 @@ def _resolve_token_config(data_config: DataConfigType) -> dict:
 def iter_tokens(
     data: pl.DataFrame | pl.LazyFrame,
     data_config: DataConfigType,
+    mask_logic: str,
     inference: bool = False,
 ) -> Iterator[dict]:
     """
@@ -412,13 +419,16 @@ def iter_tokens(
     Args:
         data: Polars ``DataFrame`` or ``LazyFrame`` with the required columns.
         data_config: ``EncoderPretrainDataConfig`` or ``FinetuneDataConfig``.
+        mask_logic: attention-mask construction mode (``"formula_dominance"``,
+            ``"anti_directed_tree"``, ``"all_to_all"``, or ``"none"``). Supplied
+            externally (from the model config) — not read off ``data_config``.
         inference: If ``True``, the ``mol_label`` column is not required and
             is set to ``None`` in each yielded sample.
 
     Yields:
         Per-spectrum token dicts (see above).
     """
-    cfg = _resolve_token_config(data_config)
+    cfg = _resolve_token_config(data_config, mask_logic)
     required = _required_columns(inference)
 
     # ------------------------------------------------------------------
@@ -450,6 +460,7 @@ def iter_tokens(
 def get_tokens(
     data: pl.DataFrame | pl.LazyFrame,
     data_config: DataConfigType,
+    mask_logic: str,
     inference: bool = False,
 ) -> List[dict]:
     """
@@ -460,7 +471,7 @@ def get_tokens(
     paths that write tokens to LMDB in batches, prefer the streaming
     :func:`iter_tokens` to bound peak memory.
     """
-    return list(iter_tokens(data, data_config, inference=inference))
+    return list(iter_tokens(data, data_config, mask_logic, inference=inference))
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +483,7 @@ def get_tokens_batch(
     indices: Sequence[int],
     data: pl.DataFrame | pl.LazyFrame,
     data_config: DataConfigType,
+    mask_logic: str,
     inference: bool = False,
 ) -> dict:
     """
@@ -509,7 +521,7 @@ def get_tokens_batch(
         - ``mol_label``    : ``np.int64[B]``  (only when ``inference=False``)
         - ``mask``         : ``np.bool_[B, L_max, L_max]``
           (only when ``data_config.store_mask is True`` and
-          ``data_config.mask_logic != "none"``)
+          ``mask_logic != "none"``)
 
         ``L_max`` is the maximum of the per-sample ``lengths`` (no
         per-spectrum truncation is applied — every fragment is kept).
@@ -520,10 +532,9 @@ def get_tokens_batch(
             f"Got indices={list(indices)} (length=0)."
         )
 
-    cfg = _resolve_token_config(data_config)
+    cfg = _resolve_token_config(data_config, mask_logic)
     formula_length: int = cfg["formula_length"]
     store_mask: bool = cfg["store_mask"]
-    mask_logic: str = cfg["mask_logic"]
 
     required = _required_columns(inference)
     _validate_required_columns(data, required)

@@ -480,8 +480,9 @@ def _build_data_config_for_lmdb(
 ) -> Union[EncoderPretrainDataConfig, FinetuneDataConfig]:
     """Reconstruct a token data config from the raw checkpoint dict.
 
-    The token LMDB reader needs ``formula_length``, ``store_mask`` and
-    ``mask_logic``. We pick ``FinetuneDataConfig`` when
+    The token LMDB reader needs ``formula_length`` and ``store_mask``;
+    ``mask_logic`` now lives on the model config and is no longer a
+    field of the data config. We pick ``FinetuneDataConfig`` when
     ``encoder_architecture`` is present in the model config (Stage 3
     finetuned checkpoint) and ``EncoderPretrainDataConfig`` otherwise (Stage 1
     pretrain checkpoint). Fail fast if a critical field is missing rather
@@ -492,11 +493,6 @@ def _build_data_config_for_lmdb(
     else:
         cls = EncoderPretrainDataConfig
     cfg = cls(**_filter_kwargs(cls, data_cfg_dict))
-    if cfg.mask_logic is None:
-        raise ValueError(
-            f"Cannot reconstruct {cls.__name__}: 'mask_logic' missing from data_config. "
-            f"data_config keys: {list(data_cfg_dict.keys())}"
-        )
     return cfg
 
 
@@ -642,6 +638,7 @@ def embed_tokens(
     extract_fn: Callable,
     data: pl.DataFrame,
     data_config: Union[EncoderPretrainDataConfig, FinetuneDataConfig],
+    mask_logic: str,
     batch_size: int,
     device: str,
     inference: bool = True,
@@ -653,6 +650,9 @@ def embed_tokens(
     during inference), converts each to a :class:`TokenBatch`, and runs
     ``extract_fn`` on it. This is the token analogue of the previous
     ``embed_graphs`` helper.
+
+    ``mask_logic`` is supplied externally (from the model config) and is
+    forwarded to :func:`get_tokens_batch` for attention-mask construction.
     """
     n = data.height
     if n == 0:
@@ -664,7 +664,9 @@ def embed_tokens(
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
             indices = list(range(start, end))
-            batch_np = get_tokens_batch(indices, data, data_config, inference=inference)
+            batch_np = get_tokens_batch(
+                indices, data, data_config, mask_logic, inference=inference
+            )
             batch_tb = _numpy_batch_to_token_batch(batch_np, torch.device(device))
             emb = extract_fn(batch_tb)
             all_emb.append(emb.cpu().numpy())

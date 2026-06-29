@@ -5,7 +5,6 @@
 
 data_config:
   formula_length: 7
-  mask_logic: formula_dominance
   store_mask: false
   mask_build_device: cpu
   token_feature_spec:
@@ -22,8 +21,7 @@ data_config:
     fpSize: 2048
     fp_type: morgan
 
-  ion_mode: P
-  sort_by_mass: false
+  filter_ion_mode: P
 
   splitting_method: multilabel_stratified
   splitting_seed: 42

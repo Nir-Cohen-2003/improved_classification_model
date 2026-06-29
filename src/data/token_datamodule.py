@@ -75,6 +75,7 @@ class TokenDataSpec:
     spectral_library_path: Path
     data_config: EncoderPretrainDataConfig | FinetuneDataConfig
     train_annotation: str
+    mask_logic: str
     pubchem_path: Optional[Path] = None
     target_classes: Optional[list[str]] = None
     split_column: str = "base_inchikey"
@@ -111,6 +112,7 @@ class TokenDataEngine:
         self.spec = spec
         self.data_config = spec.data_config
         self.train_annotation = spec.train_annotation
+        self.mask_logic = spec.mask_logic
         self.target_classes = spec.target_classes
         self.split_column = spec.split_column
         self.test_fraction = spec.test_fraction
@@ -124,12 +126,14 @@ class TokenDataEngine:
             base_lmdb_dir=str(spec.lmdb_base_dir),
             spectral_library_path=str(spec.spectral_library_path),
             train_annotation=spec.train_annotation,
+            mask_logic=self.mask_logic,
         ):
             run_dirs = select_or_create_run_dir(
                 spec.lmdb_base_dir,
                 self.data_config,
                 spec.spectral_library_path,
                 spec.train_annotation,
+                self.mask_logic,
             )
         spec.graph_dir = run_dirs["graph_dir"]
         spec.split_dir = run_dirs["split_dir"]
@@ -251,7 +255,7 @@ class TokenDataEngine:
                     featurizer_meta = compute_featurizer_meta_tokens(
                         df,
                         self.data_config.formula_length,
-                        self.data_config.mask_logic,
+                        self.mask_logic,
                         self.data_config.token_feature_spec,
                     )
                     with open(featurizer_meta_path, "w") as fh:
@@ -591,15 +595,20 @@ class TokenDataEngine:
             if "spectrum_id" not in df.columns:
                 df = df.with_row_index("spectrum_id")
 
-            target_mode = self.data_config.ion_mode
-            print(
-                f"[TokenDataEngine] _prepare_base_tokens: Filtering for ion_mode='{target_mode}'"
-            )
-            initial_count = df.height
-            df = df.filter(pl.col("ion_mode") == target_mode)
-            print(
-                f"[TokenDataEngine] _prepare_base_tokens: Filtered from {initial_count} to {df.height} rows based on ion_mode."
-            )
+            target_mode = self.data_config.filter_ion_mode
+            if target_mode is not None:
+                print(
+                    f"[TokenDataEngine] _prepare_base_tokens: Filtering for ion_mode='{target_mode}'"
+                )
+                initial_count = df.height
+                df = df.filter(pl.col("ion_mode") == target_mode)
+                print(
+                    f"[TokenDataEngine] _prepare_base_tokens: Filtered from {initial_count} to {df.height} rows based on ion_mode."
+                )
+            else:
+                print(
+                    "[TokenDataEngine] _prepare_base_tokens: filter_ion_mode is None; using all spectra."
+                )
 
             if "FEATURE_ID" in df.columns:  # MSnLib
                 raise NotImplementedError(
@@ -636,7 +645,7 @@ class TokenDataEngine:
             featurizer_meta = compute_featurizer_meta_tokens(
                 df,
                 self.data_config.formula_length,
-                self.data_config.mask_logic,
+                self.mask_logic,
                 self.data_config.token_feature_spec,
             )
             with open(featurizer_meta_path, "w") as fh:
@@ -656,6 +665,7 @@ class TokenDataEngine:
                     df,
                     self.data_config,
                     self.full_tokens_path,
+                    mask_logic=self.mask_logic,
                     dataprep_batch_size=self.data_config.dataprep_batch_size,
                 )
 
@@ -1053,11 +1063,6 @@ class TokenDataEngine:
             )
         else:
             shuffle = True
-            if self.data_config.sort_by_mass:
-                print(
-                    "[TokenDataEngine] train_dataloader: Disabling shuffle because sort_by_mass is True"
-                )
-                shuffle = False
 
             dl = DataLoader(
                 self.datasets["train"],

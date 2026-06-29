@@ -126,14 +126,14 @@ def _validate_ensemble_configs(checkpoint_dirs: List[Path]):
         return
 
     first_dir = checkpoint_dirs[0]
-    data_cfg0, _, _, target_names0, num_classes0 = _load_configs(first_dir)
+    data_cfg0, model_cfg0, _, target_names0, num_classes0 = _load_configs(first_dir)
     bounds0 = _load_bounds(first_dir)
     
     with open(first_dir / "featurizer_meta.json", "r") as fh:
         meta0 = json.load(fh)
 
     for ckpt_dir in checkpoint_dirs[1:]:
-        data_cfg, _, _, target_names, num_classes = _load_configs(ckpt_dir)
+        data_cfg, model_cfg, _, target_names, num_classes = _load_configs(ckpt_dir)
         bounds = _load_bounds(ckpt_dir)
         with open(ckpt_dir / "featurizer_meta.json", "r") as fh:
             meta = json.load(fh)
@@ -141,7 +141,7 @@ def _validate_ensemble_configs(checkpoint_dirs: List[Path]):
         # Validate everything that must match for token building & dimensions
         if data_cfg.formula_length != data_cfg0.formula_length:
             raise ValueError(f"Mismatch in formula_length: {first_dir} vs {ckpt_dir}")
-        if data_cfg.mask_logic != data_cfg0.mask_logic:
+        if model_cfg.mask_logic != model_cfg0.mask_logic:
             raise ValueError(f"Mismatch in mask_logic: {first_dir} vs {ckpt_dir}")
         if set(target_names) != set(target_names0):
             raise ValueError(f"Mismatch in target_names: {first_dir} vs {ckpt_dir}")
@@ -326,7 +326,9 @@ def _run_prediction(
             start = i * batch_size
             end = min(start + batch_size, num_spectra)
             indices = list(range(start, end))
-            batch_np = get_tokens_batch(indices, chromatogram, data_cfg, inference=True)
+            batch_np = get_tokens_batch(
+                indices, chromatogram, data_cfg, model.encoder.mask_logic, inference=True
+            )
             batch = _numpy_batch_to_token_batch(batch_np, device)
             logits = model(batch)
             if logits.shape[1] == 1:

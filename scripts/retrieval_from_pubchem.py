@@ -120,8 +120,19 @@ def resolve_data_paths(
             **_filter_kwargs(FinetuneDataConfig, data_cfg_dict)
         )
 
+    # ``mask_logic`` now lives on the model config and is no longer a
+    # field of the data config; ``select_or_create_run_dir`` requires it
+    # for the token-LMDB cache fingerprint.
+    mask_logic = configs.get("model_config", {}).get("mask_logic")
+    if mask_logic is None:
+        raise ValueError(
+            f"mask_logic not found in {checkpoint_dir}/configs_used.json "
+            f"under 'model_config'. The new token pipeline requires "
+            f"mask_logic to be present on the model config."
+        )
+
     run_dirs = select_or_create_run_dir(
-        base_lmdb_dir, data_cfg, spectral_library_path, train_annotation
+        base_lmdb_dir, data_cfg, spectral_library_path, train_annotation, mask_logic
     )
     graph_dir = run_dirs["graph_dir"]
     split_dir = run_dirs["split_dir"]

@@ -293,10 +293,10 @@ class Stage1LitModule(L.LightningModule):
                 "[Stage1LitModule] Barlow Twins SSL method detected - molecule-exclusive batches will be used"
             )
 
-        if data_config.mask_logic is None:
+        if model_config.mask_logic is None:
             raise ValueError(
-                f"EncoderPretrainDataConfig.mask_logic is required for Stage1LitModule. "
-                f"Got None in config: {data_config}"
+                f"PretrainEncoderConfig.mask_logic is required for Stage1LitModule. "
+                f"Got None in config: {model_config}"
             )
 
         if model is None:
@@ -304,7 +304,7 @@ class Stage1LitModule(L.LightningModule):
                 config=model_config,
                 norm_vec_formula_elements=norm_vec_formula_elements,
                 max_dbe_val=max_dbe_val,
-                mask_logic=data_config.mask_logic,
+                mask_logic=model_config.mask_logic,
                 target_dim=target_dim,
                 projection_dim=model_config.projection_dim,
                 use_projection_head=self.use_ssl,

@@ -16,6 +16,7 @@ def main():
         spectral_library_path=spectral_path,
         pubchem_path="/home/analytit_admin/Data/pubchem/pubchem_reduced.parquet",
         data_config=data_config,
+        mask_logic="formula_dominance",
         test_fraction=data_config.test_fraction,
         val_fraction=data_config.val_fraction,
         batch_size=64,

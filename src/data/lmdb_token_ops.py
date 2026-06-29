@@ -362,6 +362,7 @@ def build_full_tokens(
     df: pl.DataFrame,
     data_config,
     full_tokens_path: Path,
+    mask_logic: str,
     write_batch_size: int = 1000,
     dataprep_batch_size: int = 500_000,
 ) -> None:
@@ -379,6 +380,9 @@ def build_full_tokens(
 
     The ``__len__`` key is updated atomically in the same write
     transaction as the records it counts.
+
+    ``mask_logic`` is supplied externally (from the model config) and is
+    forwarded to :func:`iter_tokens` for each dataprep chunk.
     """
     num_rows = len(df)
     if num_rows == 0:
@@ -401,7 +405,6 @@ def build_full_tokens(
 
     formula_length = int(data_config.formula_length)
     store_mask = bool(data_config.store_mask)
-    mask_logic = data_config.mask_logic
 
     print(
         f"[lmdb_token_ops] build_full_tokens: Building {num_rows} tokens "
@@ -468,7 +471,9 @@ def build_full_tokens(
                 f"Processing dataprep batch {chunk_idx + 1}/{num_chunks} "
                 f"(rows {chunk_start}..{chunk_end})"
             )
-            for sample in iter_tokens(chunk_df, data_config, inference=False):
+            for sample in iter_tokens(
+                chunk_df, data_config, mask_logic=mask_logic, inference=False
+            ):
                 record = encode_token_sample(
                     sample,
                     formula_length=formula_length,

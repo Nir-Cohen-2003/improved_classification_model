@@ -2857,6 +2857,7 @@ def train_from_configs(
         spectral_library_path=spectral_library,
         pubchem_path=pubchem,
         data_config=data_cfg,
+        mask_logic=model_cfg.mask_logic,
         test_fraction=data_cfg.test_fraction,
         val_fraction=data_cfg.val_fraction,
         batch_size=training_cfg.batch_size,
@@ -2882,12 +2883,6 @@ def train_from_configs(
     max_dbe = meta.get("max_dbe_val")
     token_feature_dim = meta.get("token_feature_dim")
     cls_feature_dim = meta.get("cls_feature_dim")
-    mask_logic = meta.get("mask_logic")
-
-    if mask_logic is None:
-        raise ValueError(
-            f"featurizer_meta is missing 'mask_logic'. Available keys: {list(meta.keys())}"
-        )
 
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{stage}'")
@@ -2922,7 +2917,7 @@ def train_from_configs(
             config=pretrain_model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            mask_logic=mask_logic,
+            mask_logic=model_cfg.mask_logic,
             target_dim=target_dim,
             projection_dim=pretrain_model_cfg.projection_dim,
         )
@@ -3040,7 +3035,7 @@ def train_from_configs(
                 checkpoint_path=training_cfg.checkpoint_path,
                 norm_vec=norm_vec,
                 max_dbe=max_dbe,
-                mask_logic=mask_logic,
+                mask_logic=model_cfg.mask_logic,
                 device="cuda" if torch.cuda.is_available() else "cpu",
             )
             print(
@@ -3053,7 +3048,7 @@ def train_from_configs(
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             num_classes=num_classes,
-            mask_logic=mask_logic,
+            mask_logic=model_cfg.mask_logic,
             pretraining_head=pretraining_head,
         )
 

@@ -100,6 +100,19 @@ class EncoderArchitectureConfig:
     positional_encoding_type: Optional[Literal["sinusoidal", "learned", "none"]] = None
     positional_encoding_dim: Optional[int] = None
 
+    # Flex Attention kernel backend. "AUTO" lets PyTorch pick the best available
+    # backend (FLASH when flash-attn is installed, otherwise TRITON). Set to
+    # "FLASH" to force the flash-attn kernel, "TRITON" for the Triton kernel.
+    flex_attention_backend: Literal["AUTO", "TRITON", "FLASH", "TRITON_DECODE"] = "AUTO"
+
+    def __post_init__(self):
+        valid = {"AUTO", "TRITON", "FLASH", "TRITON_DECODE"}
+        if self.flex_attention_backend not in valid:
+            raise ValueError(
+                f"EncoderArchitectureConfig.flex_attention_backend must be one of "
+                f"{sorted(valid)}, got {self.flex_attention_backend!r}."
+            )
+
 
 @dataclass
 class MLPHeadConfig:
@@ -176,7 +189,6 @@ class EncoderPretrainDataConfig:
     formula_length: int = 7
 
     # Token representation parameters (no defaults for critical fields — fail fast)
-    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
     store_mask: bool = False
     mask_build_device: Literal["cpu", "gpu"] = "cpu"
     token_feature_spec: Optional[Dict[str, Any]] = field(
@@ -230,8 +242,7 @@ class EncoderPretrainDataConfig:
     embedding_device: str = "cuda"
 
     # Data loading and splitting
-    sort_by_mass: bool = False
-    ion_mode: Literal["P", "N"] = "P"
+    filter_ion_mode: Optional[Literal["P", "N"]] = None
     splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
@@ -270,11 +281,10 @@ class EncoderPretrainDataConfig:
                 "EncoderPretrainDataConfig.dataprep_batch_size must be a positive "
                 f"integer, got {self.dataprep_batch_size}."
             )
-        if self.mask_logic is None:
+        if self.filter_ion_mode is not None and self.filter_ion_mode not in ("P", "N"):
             raise ValueError(
-                "EncoderPretrainDataConfig.mask_logic is required (no default — "
-                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
-                f"Config: {self}"
+                "EncoderPretrainDataConfig.filter_ion_mode must be None, 'P', or 'N' "
+                f"(got {self.filter_ion_mode!r})."
             )
 
 
@@ -284,6 +294,9 @@ class PretrainEncoderConfig:
 
     architecture: EncoderArchitectureConfig = field(default_factory=EncoderArchitectureConfig)
 
+    # Token masking strategy (moved from EncoderPretrainDataConfig — model-level concern)
+    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
+
     # Projection head for SSL
     projection_dim: int = 128
     projection_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
@@ -291,6 +304,14 @@ class PretrainEncoderConfig:
     # Fingerprint prediction head
     fingerprint_dim: int = 2048
     fingerprint_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+
+    def __post_init__(self):
+        if self.mask_logic is None:
+            raise ValueError(
+                "PretrainEncoderConfig.mask_logic is required (no default — "
+                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
+                f"Config: {self}"
+            )
 
     def get_encoder_signature(self) -> str:
         """Generate a unique signature for this encoder configuration."""
@@ -612,7 +633,6 @@ class FinetuneDataConfig:
     formula_length: int = 7
 
     # Token representation parameters (no defaults for critical fields — fail fast)
-    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
     store_mask: bool = False
     mask_build_device: Literal["cpu", "gpu"] = "cpu"
     token_feature_spec: Optional[Dict[str, Any]] = field(
@@ -640,8 +660,7 @@ class FinetuneDataConfig:
     fingerprint_params: Optional[FingerprintParams] = None
 
     # Data loading
-    sort_by_mass: bool = False
-    ion_mode: Literal["P", "N"] = "P"
+    filter_ion_mode: Optional[Literal["P", "N"]] = None
     splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
@@ -677,11 +696,10 @@ class FinetuneDataConfig:
                 "FinetuneDataConfig.dataprep_batch_size must be a positive integer, "
                 f"got {self.dataprep_batch_size}."
             )
-        if self.mask_logic is None:
+        if self.filter_ion_mode is not None and self.filter_ion_mode not in ("P", "N"):
             raise ValueError(
-                "FinetuneDataConfig.mask_logic is required (no default — "
-                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
-                f"Config: {self}"
+                "FinetuneDataConfig.filter_ion_mode must be None, 'P', or 'N' "
+                f"(got {self.filter_ion_mode!r})."
             )
 
 
@@ -694,6 +712,9 @@ class FinetuneModelConfig:
         default_factory=EncoderArchitectureConfig
     )
 
+    # Token masking strategy (moved from FinetuneDataConfig — model-level concern)
+    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
+
     # Classification head (legacy field – kept for backward compatibility.
     # When ``classifier`` is default-initialised and ``classifier_type == "mlp"``,
     # the pipeline falls back to ``head`` so existing configs continue to work.)
@@ -705,6 +726,14 @@ class FinetuneModelConfig:
     # Checkpoint loading
     encoder_checkpoint_dir: Optional[str] = None
     head_checkpoint_dir: Optional[str] = None
+
+    def __post_init__(self):
+        if self.mask_logic is None:
+            raise ValueError(
+                "FinetuneModelConfig.mask_logic is required (no default — "
+                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
+                f"Config: {self}"
+            )
 
     def validate_against_encoder_config(
         self, encoder_config: PretrainEncoderConfig

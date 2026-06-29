@@ -2,6 +2,9 @@
 # This config defines the GNN architecture and projection heads
 
 model_config:
+  # Token masking strategy (moved from data config)
+  mask_logic: formula_dominance
+
   # Token Encoder Architecture
   architecture:
     formula_featurizer_type: learned
@@ -10,6 +13,9 @@ model_config:
     pooling: cls
     dropout: 0.1
     heads: 16
+    # Flex Attention backend: AUTO (pick best), TRITON, FLASH (flash-attn),
+    # or TRITON_DECODE. Set to FLASH to force flash-attn when installed.
+    flex_attention_backend: AUTO
 
   # Projection head for SSL (contrastive learning)
   projection_dim: 128

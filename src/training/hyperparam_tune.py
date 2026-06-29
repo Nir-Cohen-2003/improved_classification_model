@@ -289,15 +289,12 @@ def build_objective(
 
         norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
         max_dbe = dm.featurizer_meta["max_dbe_val"]
-        mask_logic = dm.featurizer_meta["mask_logic"]
-        if mask_logic is None:
-            raise ValueError("featurizer_meta missing 'mask_logic'")
         model = SimpleTokenClassifier(
             model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             num_classes=num_classes,
-            mask_logic=mask_logic,
+            mask_logic=model_cfg.mask_logic,
         )
 
         # Load weights from checkpoint if specified
@@ -582,18 +579,12 @@ def build_pretrain_objective(
         meta = dm.featurizer_meta
         norm_vec = meta.get("norm_vec_formula_elements")
         max_dbe = meta.get("max_dbe_val")
-        mask_logic = meta.get("mask_logic")
-
-        if mask_logic is None:
-            raise ValueError(
-                f"featurizer_meta is missing 'mask_logic'. Available keys: {list(meta.keys())}"
-            )
 
         model = SpectralTokenRegressor(
             config=model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
-            mask_logic=mask_logic,
+            mask_logic=model_cfg.mask_logic,
             target_dim=target_dim,
             projection_dim=model_cfg.projection_dim,
         )
@@ -821,15 +812,12 @@ def run_test_evaluation(
 
     norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
     max_dbe = dm.featurizer_meta["max_dbe_val"]
-    mask_logic = dm.featurizer_meta["mask_logic"]
-    if mask_logic is None:
-        raise ValueError("featurizer_meta missing 'mask_logic'")
     model = SimpleTokenClassifier(
         model_cfg,
         norm_vec_formula_elements=norm_vec,
         max_dbe_val=max_dbe,
         num_classes=num_classes,
-        mask_logic=mask_logic,
+        mask_logic=model_cfg.mask_logic,
     )
 
     # Load checkpoint
@@ -999,6 +987,7 @@ def main():
             spectral_library_path=spectral_library,
             pubchem_path=args.pubchem,
             data_config=pretrain_data_cfg,
+            mask_logic=model_cfg.mask_logic,
             test_fraction=pretrain_data_cfg.test_fraction,
             val_fraction=pretrain_data_cfg.val_fraction,
             batch_size=pretrain_training_cfg.batch_size,
@@ -1014,6 +1003,7 @@ def main():
             spectral_library_path=spectral_library,
             pubchem_path=args.pubchem,
             data_config=finetune_data_cfg,
+            mask_logic=model_cfg.mask_logic,
             test_fraction=finetune_data_cfg.test_fraction,
             val_fraction=finetune_data_cfg.val_fraction,
             batch_size=finetune_training_cfg.batch_size,

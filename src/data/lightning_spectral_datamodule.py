@@ -7,6 +7,11 @@ keeps the public surface of ``SpectralLightningDataModule`` compatible with
 the existing trainer code (``dm.train_dataset``, ``dm.featurizer_meta``,
 ``dm.split_meta``, ``dm.bounds``, ``dm.batch_size``, ``dm.lmdb_dir``,
 etc.) by delegating to the engine and mirroring the relevant attributes.
+
+The ``mask_logic`` argument is supplied externally (from the model config)
+because the data pipeline no longer owns that field — it is an attribute
+of the model, not the data config. It is forwarded to the engine so it
+participates in token-LMDB cache hashing and is used during token build.
 """
 
 import json
@@ -28,6 +33,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         spectral_library_path: str | Path,
         pubchem_path: str | Path | None,
         data_config: EncoderPretrainDataConfig | FinetuneDataConfig,
+        mask_logic: str,
         test_fraction: float = 0.1,
         val_fraction: float = 0.1,
         batch_size: int = 32,
@@ -57,6 +63,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             pubchem_path=Path(pubchem_path) if pubchem_path is not None else None,
             data_config=data_config,
             train_annotation=resolved_annotation,
+            mask_logic=mask_logic,
             target_classes=target_classes,
             split_column="base_inchikey",
             test_fraction=test_fraction,
@@ -73,6 +80,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.pubchem_path = spec.pubchem_path
         self.data_config = data_config
         self.train_annotation = self.engine.train_annotation
+        self.mask_logic = self.engine.mask_logic
         self.target_classes = target_classes
         self.split_column = self.engine.split_column
         self.test_fraction = test_fraction

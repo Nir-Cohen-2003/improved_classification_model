@@ -9,8 +9,6 @@ numpy per-sample storage mask) to validate the batched ``mask`` output.
 
 from __future__ import annotations
 
-from typing import Literal
-
 import numpy as np
 import polars as pl
 import pytest
@@ -25,6 +23,7 @@ from src.data.token_building.token_builder import _build_pairwise_mask
 # ---------------------------------------------------------------------------
 
 FORMULA_LENGTH = 7
+MASK_LOGIC = "formula_dominance"
 
 
 def make_df() -> pl.DataFrame:
@@ -66,15 +65,9 @@ def make_df() -> pl.DataFrame:
     )
 
 
-def make_cfg(
-    store_mask: bool = False,
-    mask_logic: Literal[
-        "formula_dominance", "anti_directed_tree", "all_to_all", "none"
-    ] = "formula_dominance",
-) -> EncoderPretrainDataConfig:
+def make_cfg(store_mask: bool = False) -> EncoderPretrainDataConfig:
     return EncoderPretrainDataConfig(
         formula_length=FORMULA_LENGTH,
-        mask_logic=mask_logic,
         store_mask=store_mask,
     )
 
@@ -86,9 +79,9 @@ def make_cfg(
 
 def test_batch_returns_expected_keys_and_shapes():
     df = make_df()
-    cfg = make_cfg(store_mask=False, mask_logic="formula_dominance")
+    cfg = make_cfg(store_mask=False)
     indices = [0, 2, 1]  # different order; tests ordering preservation
-    batch = get_tokens_batch(indices, df, cfg, inference=False)
+    batch = get_tokens_batch(indices, df, cfg, inference=False, mask_logic=MASK_LOGIC)
 
     B = 3
     L_max = 3  # spectrum_id=20 has 3 fragments (the max)
@@ -119,8 +112,8 @@ def test_batch_returns_expected_keys_and_shapes():
     assert "mask" not in batch
 
     # store_mask=False with mask_logic="none" -> no mask
-    cfg2 = make_cfg(store_mask=False, mask_logic="none")
-    batch_no_mask = get_tokens_batch(indices, df, cfg2, inference=False)
+    cfg2 = make_cfg(store_mask=False)
+    batch_no_mask = get_tokens_batch(indices, df, cfg2, inference=False, mask_logic="none")
     assert "mask" not in batch_no_mask
 
 
@@ -132,7 +125,7 @@ def test_batch_returns_expected_keys_and_shapes():
 def test_padding_is_zero_and_padding_mask_is_correct():
     df = make_df()
     cfg = make_cfg()
-    batch = get_tokens_batch([0, 2, 1], df, cfg, inference=False)
+    batch = get_tokens_batch([0, 2, 1], df, cfg, inference=False, mask_logic=MASK_LOGIC)
     L_max = int(batch["lengths"].max())
     lengths = batch["lengths"]
 
@@ -171,8 +164,8 @@ def test_padding_is_zero_and_padding_mask_is_correct():
 
 def test_batched_mask_matches_per_sample_pairwise_mask():
     df = make_df()
-    cfg = make_cfg(store_mask=True, mask_logic="formula_dominance")
-    batch = get_tokens_batch([0, 1, 2], df, cfg, inference=False)
+    cfg = make_cfg(store_mask=True)
+    batch = get_tokens_batch([0, 1, 2], df, cfg, inference=False, mask_logic=MASK_LOGIC)
     assert "mask" in batch, "mask must be present when store_mask=True"
 
     assert batch["mask"].dtype == bool
@@ -180,7 +173,7 @@ def test_batched_mask_matches_per_sample_pairwise_mask():
 
     # Also build the streaming list of samples for the same indices, so we
     # can compare the unpadded data in the same order.
-    samples = get_tokens(df, cfg, inference=False)
+    samples = get_tokens(df, cfg, inference=False, mask_logic=MASK_LOGIC)
 
     for i in range(B):
         L = int(batch["lengths"][i])
@@ -223,10 +216,10 @@ def test_batched_mask_matches_per_sample_pairwise_mask():
 
 def test_batch_matches_get_tokens_for_same_indices():
     df = make_df()
-    cfg = make_cfg(store_mask=True, mask_logic="formula_dominance")
+    cfg = make_cfg(store_mask=True)
     indices = [2, 0]  # out-of-order, dropped the middle sample
-    batch = get_tokens_batch(indices, df, cfg, inference=False)
-    samples = get_tokens(df, cfg, inference=False)
+    batch = get_tokens_batch(indices, df, cfg, inference=False, mask_logic=MASK_LOGIC)
+    samples = get_tokens(df, cfg, inference=False, mask_logic=MASK_LOGIC)
 
     L_max = int(batch["lengths"].max())
     for slot_i, sample_i in enumerate(indices):
@@ -266,7 +259,7 @@ def test_batch_matches_get_tokens_for_same_indices():
 def test_inference_true_does_not_require_or_return_mol_label():
     df = make_df().drop("mol_label")
     cfg = make_cfg()
-    batch = get_tokens_batch([0, 1, 2], df, cfg, inference=True)
+    batch = get_tokens_batch([0, 1, 2], df, cfg, inference=True, mask_logic=MASK_LOGIC)
 
     # mol_label must not be a key
     assert "mol_label" not in batch, (
@@ -291,7 +284,7 @@ def test_empty_indices_raises_value_error():
     df = make_df()
     cfg = make_cfg()
     with pytest.raises(ValueError) as excinfo:
-        get_tokens_batch([], df, cfg, inference=False)
+        get_tokens_batch([], df, cfg, inference=False, mask_logic=MASK_LOGIC)
     msg = str(excinfo.value)
     assert "non-empty" in msg or "empty" in msg, (
         f"Error message should mention non-empty/empty; got: {msg}"

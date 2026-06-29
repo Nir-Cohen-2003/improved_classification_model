@@ -3,7 +3,6 @@
 
 data_config:
   formula_length: 7
-  mask_logic: formula_dominance
 
   # What annotations to generate during data preparation
   annotations_to_generate:
@@ -19,8 +18,7 @@ data_config:
     amphetamine: 400
 
   # Data loading settings
-  ion_mode: P
-  sort_by_mass: false
+  filter_ion_mode: P
 
   # # Data splitting
   splitting_method: multilabel_stratified
