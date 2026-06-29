@@ -181,6 +181,8 @@ def _screen_smarts_aligned(
 
     # Write safe SMILES to a temp file (one per line)
     fd, tmp_path = tempfile.mkstemp(suffix=".smi")
+    out_fd, out_path = tempfile.mkstemp(suffix=".npy")
+    os.close(out_fd)
     try:
         with os.fdopen(fd, "w") as fh:
             for s in safe_smiles:
@@ -189,9 +191,17 @@ def _screen_smarts_aligned(
         with log_call(
             "parallel_rdkit.screen_smarts.screen_smarts", n_patterns=len(smarts_list)
         ):
-            result = screen_smarts(smarts_list, tmp_path, mode="direct")
+            screen_smarts(
+                smarts_list,
+                tmp_path,
+                mode="streaming",
+                output_path=out_path,
+            )
+
+        result = np.load(out_path)
     finally:
         os.unlink(tmp_path)
+        os.unlink(out_path)
 
     # screen_smarts returns bool array of shape (N, M)
     result = result.astype(np.float32)

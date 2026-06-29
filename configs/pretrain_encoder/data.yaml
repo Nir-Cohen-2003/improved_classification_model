@@ -29,7 +29,7 @@ data_config:
   #   fp_type: morgan
 
   # Data loading settings
-  filter_ion_mode: P
+  # filter_ion_mode: P
 
   # Data splitting
   splitting_method: multilabel_stratified

@@ -8,6 +8,21 @@ from .logging_utils import log_function
 ####################################### Data preprocessing for training purposes ############################
 
 
+def _make_mol_label_from_base_inchikey(spectral_library: pl.DataFrame) -> pl.DataFrame:
+    """Assign one stable integer ``mol_label`` per unique ``base_inchikey``.
+
+    ``base_inchikey`` is the canonical molecule identifier, so every spectrum
+    sharing the same key must share the same label. Using ``rle_id()`` would
+    give different labels whenever a key reappears in a non-contiguous block.
+    """
+    unique_keys = (
+        spectral_library.select("base_inchikey")
+        .unique(maintain_order=True)
+        .with_row_index("mol_label")
+    )
+    return spectral_library.join(unique_keys, on="base_inchikey", how="left")
+
+
 @log_function
 def prepare_spectral_library(spectral_library: pl.DataFrame) -> pl.DataFrame:
     """formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens"""
@@ -46,11 +61,11 @@ def prepare_spectral_library(spectral_library: pl.DataFrame) -> pl.DataFrame:
     # we make our own labels!
     if "mol_label" in spectral_library.columns:
         spectral_library = spectral_library.drop("mol_label")
-    spectral_library = spectral_library.with_columns(
-        pl.col("base_inchikey").rle_id().alias("mol_label")
-    )
+    spectral_library = _make_mol_label_from_base_inchikey(spectral_library)
+    n_unique_labels = spectral_library["mol_label"].n_unique()
+    n_unique_keys = spectral_library["base_inchikey"].n_unique()
     print(
-        f'generated mol_label from base_inchikey, {spectral_library.unique(subset=["mol_label"]).height=} unique labels'
+        f"generated mol_label from base_inchikey: {n_unique_labels=} {n_unique_keys=}"
     )
     # else:
     #     print(f'mol_label already present, {spectral_library.unique(subset=["mol_label"]).height=} unique labels')

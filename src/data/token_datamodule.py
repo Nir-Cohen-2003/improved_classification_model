@@ -28,7 +28,10 @@ from torch.utils.data import DataLoader
 from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
 from .batch_utils import MoleculeExclusiveSampler
 from .cache_validation import validate_existing_token_data
-from .data_preprocessing import prepare_spectral_library
+from .data_preprocessing import (
+    _make_mol_label_from_base_inchikey,
+    prepare_spectral_library,
+)
 from .dataset_splitting import (
     split_by_given_column_balanced_positives,
     split_by_given_column_multilabel_stratified,
@@ -579,11 +582,9 @@ class TokenDataEngine:
 
             if "mol_label" not in df.columns:
                 print(
-                    "[TokenDataEngine] _prepare_base_tokens: generating mol_label from base_inchikey using rle_id()"
+                    "[TokenDataEngine] _prepare_base_tokens: generating mol_label from base_inchikey"
                 )
-                df = df.with_columns(
-                    pl.col("base_inchikey").rle_id().alias("mol_label")
-                )
+                df = _make_mol_label_from_base_inchikey(df)
 
             if "num_clean_peaks" not in df.columns:
                 df = df.with_columns(
