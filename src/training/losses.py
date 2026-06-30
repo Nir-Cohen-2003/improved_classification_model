@@ -34,55 +34,60 @@ class AsymmetricLoss(nn.Module):
         self.prediction_clip = prediction_clip
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        # Calculate probabilities
-        xs_pos = torch.sigmoid(logits)
-        xs_neg = 1.0 - xs_pos
-
-        # Universal prediction clip: treat very low positive probabilities as 0
-        if self.prediction_clip > 0:
-            xs_pos = torch.where(
-                xs_pos < self.prediction_clip,
-                torch.zeros_like(xs_pos),
-                xs_pos,
-            )
+        # Force fp32 for the whole loss: log/exp/pow near eps=1e-8 and
+        # gamma powers are numerically unstable under bf16 autocast.
+        with torch.autocast(device_type=logits.device.type, enabled=False):
+            logits = logits.float()
+            targets = targets.float()
+            # Calculate probabilities
+            xs_pos = torch.sigmoid(logits)
             xs_neg = 1.0 - xs_pos
 
-        # Basic BCE computation
-        los_pos = targets * torch.log(xs_pos.clamp(min=self.eps)) * self.pos_penalty
-        los_neg = (1 - targets) * torch.log(xs_neg.clamp(min=self.eps))
-        loss = los_pos + los_neg
+            # Universal prediction clip: treat very low positive probabilities as 0
+            if self.prediction_clip > 0:
+                xs_pos = torch.where(
+                    xs_pos < self.prediction_clip,
+                    torch.zeros_like(xs_pos),
+                    xs_pos,
+                )
+                xs_neg = 1.0 - xs_pos
 
-        # Asymmetric Focusing with margin for negative classes
-        if self.clip is not None and self.clip > 0:
-            xs_neg = (xs_neg + self.clip).clamp(max=1.0)
+            # Basic BCE computation
+            los_pos = targets * torch.log(xs_pos.clamp(min=self.eps)) * self.pos_penalty
+            los_neg = (1 - targets) * torch.log(xs_neg.clamp(min=self.eps))
+            loss = los_pos + los_neg
 
-        # PT represents the probability of correct prediction
-        pt0 = xs_pos * targets
-        pt1 = xs_neg * (1 - targets)
-        pt = pt0 + pt1
+            # Asymmetric Focusing with margin for negative classes
+            if self.clip is not None and self.clip > 0:
+                xs_neg = (xs_neg + self.clip).clamp(max=1.0)
 
-        # Apply decoupled gammas
-        one_sided_gamma = self.gamma_pos * targets + self.gamma_neg * (1 - targets)
-        one_sided_w = torch.pow(1.0 - pt, one_sided_gamma)
+            # PT represents the probability of correct prediction
+            pt0 = xs_pos * targets
+            pt1 = xs_neg * (1 - targets)
+            pt = pt0 + pt1
 
-        loss *= one_sided_w
-        asl_loss = -loss.mean()
+            # Apply decoupled gammas
+            one_sided_gamma = self.gamma_pos * targets + self.gamma_neg * (1 - targets)
+            one_sided_w = torch.pow(1.0 - pt, one_sided_gamma)
 
-        if self.fbeta_alpha > 0:
-            beta_sq = self.beta**2
-            # Compute True Positives, False Positives, False Negatives continuously
-            tp = (xs_pos * targets).sum(dim=0)
-            fp = (xs_pos * (1 - targets)).sum(dim=0)
-            fn = ((1 - xs_pos) * targets).sum(dim=0)
+            loss *= one_sided_w
+            asl_loss = -loss.mean()
 
-            # Calculate continuous F-beta
-            fbeta_score = ((1 + beta_sq) * tp) / (
-                (1 + beta_sq) * tp + beta_sq * fn + fp + self.eps
-            )
+            if self.fbeta_alpha > 0:
+                beta_sq = self.beta**2
+                # Compute True Positives, False Positives, False Negatives continuously
+                tp = (xs_pos * targets).sum(dim=0)
+                fp = (xs_pos * (1 - targets)).sum(dim=0)
+                fn = ((1 - xs_pos) * targets).sum(dim=0)
 
-            # Loss is 1 - F-beta (macro averaged across classes)
-            soft_fbeta_loss = 1.0 - fbeta_score.mean()
+                # Calculate continuous F-beta
+                fbeta_score = ((1 + beta_sq) * tp) / (
+                    (1 + beta_sq) * tp + beta_sq * fn + fp + self.eps
+                )
 
-            return asl_loss + (self.fbeta_alpha * soft_fbeta_loss)
+                # Loss is 1 - F-beta (macro averaged across classes)
+                soft_fbeta_loss = 1.0 - fbeta_score.mean()
 
-        return asl_loss
+                return asl_loss + (self.fbeta_alpha * soft_fbeta_loss)
+
+            return asl_loss

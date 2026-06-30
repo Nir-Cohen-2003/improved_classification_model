@@ -7,7 +7,7 @@ This document outlines the strict protocols for AI agents and contributors worki
 * **No Suppression:** Do not use broad `try/except` blocks to suppress errors unless strictly necessary for control flow. Never catch an exception just to print "something went wrong" and continue.
 
 ## II. Environment Management (Pixi)
-* **Strict No-Exec Policy:** **Do NOT** execute shell commands, install pip packages, or modify the environment state directly. The user manages the environment exclusively via `pixi`.
+* **Strict No-Exec Policy:** **Do NOT** install pip packages, or modify the environment state directly. The user manages the environment exclusively via `pixi`. shell commands not related to package management (e.g., "py_compile" or "pyrefly check") are allowed when running via pixi- 'pixi run <command>'.
 * **Pixi Tasks:** If a new script or entry point is created, you must add a corresponding task to `pixi.toml`.
     * *Example:*
         ```toml

@@ -25,7 +25,7 @@ model_config:
   
   # Head architecture
   head:
-    num_layers: 2
+    num_hidden_layers: 2
     use_layer_norm: true
     dropout: 0.1
   

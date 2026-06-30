@@ -23,11 +23,11 @@ class HeadPretrainMLP(nn.Module):
     
     Architecture:
     - Input: embedding vector (dimension depends on embedding type)
-    - Hidden layers: num_layers-1 layers with configurable width
+    - Hidden layers: ``num_hidden_layers`` layers with configurable width
     - Output: logits for each class (no activation, for use with BCEWithLogitsLoss)
     
     Example:
-        >>> config = MLPHeadConfig(num_layers=2, use_layer_norm=True, dropout=0.1)
+        >>> config = MLPHeadConfig(num_hidden_layers=2, use_layer_norm=True, dropout=0.1)
         >>> model = HeadPretrainMLP(input_dim=2048, num_classes=25, head_config=config)
         >>> output = model(embeddings)  # Shape: (batch_size, num_classes)
     """
@@ -55,24 +55,27 @@ class HeadPretrainMLP(nn.Module):
             raise ValueError(f"input_dim must be positive, got {input_dim}")
         if num_classes <= 0:
             raise ValueError(f"num_classes must be positive, got {num_classes}")
-        if head_config.num_layers < 1:
-            raise ValueError(f"num_layers must be >= 1, got {head_config.num_layers}")
+        if head_config.num_hidden_layers < 0:
+            raise ValueError(
+                f"num_hidden_layers must be non-negative, got {head_config.num_hidden_layers}"
+            )
         
         self.input_dim = input_dim
         self.num_classes = num_classes
-        self.num_layers = head_config.num_layers
+        self.num_hidden_layers = head_config.num_hidden_layers
         
         # Determine hidden dimensions
         if hidden_dims is not None:
-            if len(hidden_dims) != head_config.num_layers - 1:
+            if len(hidden_dims) != head_config.num_hidden_layers:
                 raise ValueError(
-                    f"hidden_dims length ({len(hidden_dims)}) must match num_layers - 1 ({head_config.num_layers - 1})"
+                    f"hidden_dims length ({len(hidden_dims)}) must match num_hidden_layers "
+                    f"({head_config.num_hidden_layers})"
                 )
             self.hidden_dims = hidden_dims
         else:
             # Default: maintain input dimension through all hidden layers
             # This preserves the embedding space structure
-            self.hidden_dims = [input_dim] * (head_config.num_layers - 1)
+            self.hidden_dims = [input_dim] * head_config.num_hidden_layers
         
         # Build layers
         layers: List[nn.Module] = []

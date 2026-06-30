@@ -83,7 +83,7 @@ class SimpleTokenClassifier(nn.Module):
             # Backward compatibility: if classifier config is default,
             # fall back to the legacy ``head`` field.
             if (
-                mlp_cfg.num_layers == MLPHeadConfig().num_layers
+                mlp_cfg.num_hidden_layers == MLPHeadConfig().num_hidden_layers
                 and mlp_cfg.use_layer_norm == MLPHeadConfig().use_layer_norm
                 and mlp_cfg.dropout == MLPHeadConfig().dropout
             ):
@@ -91,7 +91,7 @@ class SimpleTokenClassifier(nn.Module):
             self.classifier = create_mlp_head(
                 input_dim=self._classifier_input_dim,
                 output_dim=num_classes,
-                num_layers=mlp_cfg.num_layers,
+                num_hidden_layers=mlp_cfg.num_hidden_layers,
                 dropout_rate=mlp_cfg.dropout,
                 use_layer_norm=mlp_cfg.use_layer_norm,
             )

@@ -340,6 +340,7 @@ def build_objective(
             max_epochs=training_cfg.epochs,
             accelerator="auto",
             devices="auto",
+            precision=training_cfg.precision,
             enable_progress_bar=False,
             logger=False,
             callbacks=[trial_ckpt_cb],
@@ -615,6 +616,7 @@ def build_pretrain_objective(
             max_epochs=training_cfg.epochs,
             accelerator="auto",
             devices="auto",
+            precision=training_cfg.precision,
             enable_progress_bar=False,
             logger=False,
             callbacks=[trial_ckpt_cb],
@@ -866,6 +868,7 @@ def run_test_evaluation(
     test_trainer = pl.Trainer(
         accelerator="auto",
         devices="auto",
+        precision=training_cfg.precision,
         enable_progress_bar=False,
         logger=False,
     )

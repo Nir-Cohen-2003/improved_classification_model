@@ -4,6 +4,7 @@ training_config:
   epochs: 1
   lr: 0.001
   batch_size: 256
+  precision: bf16-mixed
   optimizer: adam
 
   head_pretrain_epochs: 1

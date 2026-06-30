@@ -105,6 +105,18 @@ class EncoderArchitectureConfig:
     # "FLASH" to force the flash-attn kernel, "TRITON" for the Triton kernel.
     flex_attention_backend: Literal["AUTO", "TRITON", "FLASH", "TRITON_DECODE"] = "AUTO"
 
+    # CLS layer concatenation: when True, the encoder collects the CLS token
+    # from every transformer layer output (and optionally the pre-transformer
+    # input) and concatenates them into a single pooled vector of size
+    # ``hidden_dim * num_concat_layers``.  This multiplies the information
+    # available to downstream heads without widening the residual stream.
+    cls_layer_concat: bool = False
+
+    # When ``cls_layer_concat`` is True, also include the pre-transformer input
+    # CLS (the raw embedding before any attention processing).  This adds one
+    # extra ``hidden_dim`` to the concatenated output.
+    cls_concat_include_input: bool = False
+
     def __post_init__(self):
         valid = {"AUTO", "TRITON", "FLASH", "TRITON_DECODE"}
         if self.flex_attention_backend not in valid:
@@ -116,9 +128,19 @@ class EncoderArchitectureConfig:
 
 @dataclass
 class MLPHeadConfig:
-    """MLP head architecture configuration."""
+    """MLP head architecture configuration.
 
-    num_layers: int = 2
+    ``num_hidden_layers`` counts the hidden layers (layers with
+    activation / norm / dropout).  The total number of ``nn.Linear``
+    layers is ``num_hidden_layers + 1``, and the ``layer_sizes`` list
+    has ``num_hidden_layers + 2`` entries::
+
+        num_hidden_layers=0  →  [input, output]              → 1 Linear  (pure linear)
+        num_hidden_layers=1  →  [input, h1, output]          → 2 Linears (1 hidden)
+        num_hidden_layers=2  →  [input, h1, h2, output]      → 3 Linears (2 hidden)
+    """
+
+    num_hidden_layers: int = 0
     use_layer_norm: bool = True
     dropout: float = 0.1
 
@@ -323,6 +345,10 @@ class PretrainEncoderConfig:
             f"formula_feat={arch.formula_featurizer_type}",
             f"heads={arch.heads}",
         ]
+        if arch.cls_layer_concat:
+            sig_parts.append(
+                f"cls_concat={arch.depth + (1 if arch.cls_concat_include_input else 0)}"
+            )
         return "|".join(sig_parts)
 
 
@@ -338,6 +364,12 @@ class PretrainEncoderTrainingConfig:
     weight_decay: float = 0.0
     scheduler: Optional[str] = None
     batch_size: int = 64
+
+    # Mixed-precision training mode (passed to Lightning `Trainer(precision=...)`).
+    # bf16-mixed runs the forward pass in bfloat16 while keeping fp32 master
+    # weights, gradients, and optimizer state — the primary VRAM lever alongside
+    # batch_size. Use 32-true to disable mixed precision entirely.
+    precision: Literal["32-true", "16-mixed", "bf16-mixed"] = "bf16-mixed"
 
     # Early stopping
     early_stop_patience: int = 10
@@ -580,6 +612,12 @@ class PretrainHeadTrainingConfig:
     momentum: float = 0.9
     weight_decay: float = 0.0
 
+    # Mixed-precision training mode (passed to Lightning `Trainer(precision=...)`).
+    # bf16-mixed runs the forward pass in bfloat16 while keeping fp32 master
+    # weights, gradients, and optimizer state — the primary VRAM lever alongside
+    # batch_size. Use 32-true to disable mixed precision entirely.
+    precision: Literal["32-true", "16-mixed", "bf16-mixed"] = "bf16-mixed"
+
     # NEW: Target classes for multi-label (from Stage 3)
     target_classes: Optional[List[str]] = None
 
@@ -760,6 +798,16 @@ class FinetuneModelConfig:
             mismatches.append(
                 f"heads: encoder={enc_arch.heads}, finetune={ft_arch.heads}"
             )
+        if enc_arch.cls_layer_concat != ft_arch.cls_layer_concat:
+            mismatches.append(
+                f"cls_layer_concat: encoder={enc_arch.cls_layer_concat}, "
+                f"finetune={ft_arch.cls_layer_concat}"
+            )
+        if enc_arch.cls_concat_include_input != ft_arch.cls_concat_include_input:
+            mismatches.append(
+                f"cls_concat_include_input: encoder={enc_arch.cls_concat_include_input}, "
+                f"finetune={ft_arch.cls_concat_include_input}"
+            )
 
         if mismatches:
             raise ValueError(
@@ -780,6 +828,12 @@ class FinetuneTrainingConfig:
     weight_decay: float = 0.0
     scheduler: Optional[str] = None
     batch_size: int = 256
+
+    # Mixed-precision training mode (passed to Lightning `Trainer(precision=...)`).
+    # bf16-mixed runs the forward pass in bfloat16 while keeping fp32 master
+    # weights, gradients, and optimizer state — the primary VRAM lever alongside
+    # batch_size. Use 32-true to disable mixed precision entirely.
+    precision: Literal["32-true", "16-mixed", "bf16-mixed"] = "bf16-mixed"
 
     # Early stopping
     early_stop_patience: int = 20

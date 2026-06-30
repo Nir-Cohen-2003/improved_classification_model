@@ -22,7 +22,7 @@ data_config:
     - chemeleon
     # - mist-1.8B
     # - mist-28M
-
+  embedding_batch_size: 64
   # Fingerprint parameters for molecular representation
   # fingerprint_params:
   #   fpSize: 2048

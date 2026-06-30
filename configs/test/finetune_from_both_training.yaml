@@ -5,6 +5,7 @@ training_config:
   lr: 0.001
   optimizer: adam
   batch_size: 256
+  precision: bf16-mixed
 
   early_stop_patience: 1
   min_delta: 0

@@ -121,20 +121,24 @@ class BarlowTwinsLoss(nn.Module):
 
     def forward(self, z1: torch.Tensor, z2: torch.Tensor) -> torch.Tensor:
         # z1, z2: [batch_size, feature_dim]
-        # Normalize representations along the batch dimension
-        z1_norm = (z1 - z1.mean(0)) / (z1.std(0) + 1e-6)
-        z2_norm = (z2 - z2.mean(0)) / (z2.std(0) + 1e-6)
+        # Force fp32: std()/mean() normalization with eps=1e-6 is unstable under bf16.
+        with torch.autocast(device_type=z1.device.type, enabled=False):
+            z1 = z1.float()
+            z2 = z2.float()
+            # Normalize representations along the batch dimension
+            z1_norm = (z1 - z1.mean(0)) / (z1.std(0) + 1e-6)
+            z2_norm = (z2 - z2.mean(0)) / (z2.std(0) + 1e-6)
 
-        # Cross-correlation matrix
-        c = torch.mm(z1_norm.T, z2_norm)
-        c = c / z1.size(0)
+            # Cross-correlation matrix
+            c = torch.mm(z1_norm.T, z2_norm)
+            c = c / z1.size(0)
 
-        # Loss
-        on_diag = torch.diagonal(c).add_(-1).pow_(2).sum()
-        off_diag = off_diagonal(c).pow_(2).sum()
+            # Loss
+            on_diag = torch.diagonal(c).add_(-1).pow_(2).sum()
+            off_diag = off_diagonal(c).pow_(2).sum()
 
-        loss = on_diag + self.lambda_coeff * off_diag
-        return loss
+            loss = on_diag + self.lambda_coeff * off_diag
+            return loss
 
 
 def off_diagonal(x):
@@ -188,66 +192,71 @@ class NTXentLoss(nn.Module):
         z2: representations of view 2 (augmented)
         mol_labels: [batch_size] - if provided, use supervised contrastive loss (isomers/same molecule)
         """
-        batch_size = z1.size(0)
-        device = z1.device
+        # Force fp32: the [2B,2B] similarity matrix is masked with -9e15 then
+        # passed through exp/log (log-sum-exp); bf16's range/precision breaks this.
+        with torch.autocast(device_type=z1.device.type, enabled=False):
+            z1 = z1.float()
+            z2 = z2.float()
+            batch_size = z1.size(0)
+            device = z1.device
 
-        # Normalize features
-        z1 = F.normalize(z1, dim=1)
-        z2 = F.normalize(z2, dim=1)
+            # Normalize features
+            z1 = F.normalize(z1, dim=1)
+            z2 = F.normalize(z2, dim=1)
 
-        # Concatenate features: [2*B, D]
-        features = torch.cat([z1, z2], dim=0)
+            # Concatenate features: [2*B, D]
+            features = torch.cat([z1, z2], dim=0)
 
-        # Similarity matrix: [2*B, 2*B]
-        logits = torch.matmul(features, features.T) / self.temperature
+            # Similarity matrix: [2*B, 2*B]
+            logits = torch.matmul(features, features.T) / self.temperature
 
-        # Mask self-similarity
-        mask = torch.eye(2 * batch_size, dtype=torch.bool, device=device)
-        logits = logits.masked_fill(mask, -9e15)
+            # Mask self-similarity
+            mask = torch.eye(2 * batch_size, dtype=torch.bool, device=device)
+            logits = logits.masked_fill(mask, -9e15)
 
-        # Create positive pairs mask based on mode
-        if self.positive_mode == "augmentation":
-            # Only (i, i+B) pairs are positive
-            pos_mask = self._create_augmentation_pairs(batch_size, device)
-        elif self.positive_mode == "same_molecule":
-            if mol_labels is None:
-                raise ValueError(
-                    "mol_labels required for 'same_molecule' positive_mode"
-                )
-            pos_mask = self._create_same_molecule_pairs(mol_labels, batch_size, device)
-        elif self.positive_mode == "both":
-            if mol_labels is None:
-                # Fall back to augmentation-only if no mol_labels
+            # Create positive pairs mask based on mode
+            if self.positive_mode == "augmentation":
+                # Only (i, i+B) pairs are positive
                 pos_mask = self._create_augmentation_pairs(batch_size, device)
+            elif self.positive_mode == "same_molecule":
+                if mol_labels is None:
+                    raise ValueError(
+                        "mol_labels required for 'same_molecule' positive_mode"
+                    )
+                pos_mask = self._create_same_molecule_pairs(mol_labels, batch_size, device)
+            elif self.positive_mode == "both":
+                if mol_labels is None:
+                    # Fall back to augmentation-only if no mol_labels
+                    pos_mask = self._create_augmentation_pairs(batch_size, device)
+                else:
+                    pos_mask = self._create_both_pairs(mol_labels, batch_size, device)
             else:
-                pos_mask = self._create_both_pairs(mol_labels, batch_size, device)
-        else:
-            raise ValueError(f"Unknown positive_mode: {self.positive_mode}")
+                raise ValueError(f"Unknown positive_mode: {self.positive_mode}")
 
-        # Log-sum-exp trick for numerical stability
-        exp_logits = torch.exp(logits)
+            # Log-sum-exp trick for numerical stability
+            exp_logits = torch.exp(logits)
 
-        # Sum of all exp_logits (denominator)
-        denom = exp_logits.sum(dim=1, keepdim=True)
+            # Sum of all exp_logits (denominator)
+            denom = exp_logits.sum(dim=1, keepdim=True)
 
-        # Log prob
-        log_prob = logits - torch.log(denom + 1e-6)
+            # Log prob
+            log_prob = logits - torch.log(denom + 1e-6)
 
-        # Compute mean log-likelihood over positive pairs
-        mask_pos_pairs_sum = pos_mask.sum(dim=1)
+            # Compute mean log-likelihood over positive pairs
+            mask_pos_pairs_sum = pos_mask.sum(dim=1)
 
-        # Avoid division by zero
-        mask_pos_pairs_sum = torch.where(
-            mask_pos_pairs_sum > 0,
-            mask_pos_pairs_sum,
-            torch.ones_like(mask_pos_pairs_sum),
-        )
+            # Avoid division by zero
+            mask_pos_pairs_sum = torch.where(
+                mask_pos_pairs_sum > 0,
+                mask_pos_pairs_sum,
+                torch.ones_like(mask_pos_pairs_sum),
+            )
 
-        mean_log_prob_pos = (pos_mask * log_prob).sum(dim=1) / mask_pos_pairs_sum
+            mean_log_prob_pos = (pos_mask * log_prob).sum(dim=1) / mask_pos_pairs_sum
 
-        # Loss
-        loss = -mean_log_prob_pos.mean()
-        return loss
+            # Loss
+            loss = -mean_log_prob_pos.mean()
+            return loss
 
 
 class Stage1LitModule(L.LightningModule):

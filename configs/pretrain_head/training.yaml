@@ -6,6 +6,7 @@ training_config:
   epochs: 50
   lr: 0.001
   batch_size: 256
+  precision: bf16-mixed
   optimizer: adam
   
   # Legacy names (for compatibility, mirrors above)

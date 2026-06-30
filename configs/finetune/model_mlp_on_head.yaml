@@ -17,12 +17,12 @@ model_config:
     classifier_type: mlp
     embedding_source: head
     mlp_head:
-      num_layers: 2
+      num_hidden_layers: 2
       use_layer_norm: true
       dropout: 0.1
 
   # Legacy head field (used as fallback when classifier.mlp_head is default)
   head:
-    num_layers: 2
+    num_hidden_layers: 2
     use_layer_norm: true
     dropout: 0.1

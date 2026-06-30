@@ -238,6 +238,8 @@ class SpectralTokenEncoder(nn.Module):
         self.dropout = arch.dropout
         self.pooling = arch.pooling
         self.flex_attention_backend = arch.flex_attention_backend
+        self.cls_layer_concat = arch.cls_layer_concat
+        self.cls_concat_include_input = arch.cls_concat_include_input
 
         # JSON-loaded metadata may provide lists instead of tensors
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
@@ -289,7 +291,15 @@ class SpectralTokenEncoder(nn.Module):
         )
         self.transformer = FlexTransformerEncoder(encoder_layer, num_layers=self.depth)
 
-        self.output_dim = self.hidden_dim
+        # Output dimension: when cls_layer_concat is enabled, the pooled vector
+        # is the concatenation of CLS tokens from multiple transformer layers
+        # (and optionally the pre-transformer input), so output_dim grows
+        # proportionally.  Otherwise it is just hidden_dim.
+        if self.cls_layer_concat:
+            num_concat = self.depth + (1 if self.cls_concat_include_input else 0)
+            self.output_dim = self.hidden_dim * num_concat
+        else:
+            self.output_dim = self.hidden_dim
 
     def _build_block_mask(
         self,
@@ -381,12 +391,25 @@ class SpectralTokenEncoder(nn.Module):
         # Build block mask once and reuse across all transformer layers.
         block_mask = self._build_block_mask(formula, offsets, position_ids)
 
-        # Transformer.
-        x = self.transformer(x, block_mask)  # [T, hidden_dim]
-
         # Pooling: the CLS token represents the whole spectrum.
         if self.pooling != "cls":
             raise ValueError(
                 f"SpectralTokenEncoder only supports 'cls' pooling, got {self.pooling!r}."
             )
-        return x[cls_indices]
+
+        if self.cls_layer_concat:
+            # Run transformer layers one-by-one and collect the CLS token
+            # from each layer's output (and optionally the pre-transformer
+            # input).  The concatenated vector has dimension
+            # ``hidden_dim * num_concat`` (see ``self.output_dim``).
+            cls_outputs: list[torch.Tensor] = []
+            if self.cls_concat_include_input:
+                cls_outputs.append(x[cls_indices])
+            for layer in self.transformer.layers:
+                x = layer(x, block_mask)
+                cls_outputs.append(x[cls_indices])
+            return torch.cat(cls_outputs, dim=-1)
+        else:
+            # Standard path: run all layers, return final CLS.
+            x = self.transformer(x, block_mask)  # [T, hidden_dim]
+            return x[cls_indices]

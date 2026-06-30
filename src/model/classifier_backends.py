@@ -154,7 +154,7 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
             "input_dim": self.input_dim,
             "num_classes": self.num_classes,
             "head_config": {
-                "num_layers": self.head_config.num_layers,
+                "num_hidden_layers": self.head_config.num_hidden_layers,
                 "use_layer_norm": self.head_config.use_layer_norm,
                 "dropout": self.head_config.dropout,
             },
@@ -180,7 +180,7 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
             "input_dim": self.input_dim,
             "num_classes": self.num_classes,
             "head_config": {
-                "num_layers": self.head_config.num_layers,
+                "num_hidden_layers": self.head_config.num_hidden_layers,
                 "use_layer_norm": self.head_config.use_layer_norm,
                 "dropout": self.head_config.dropout,
             },

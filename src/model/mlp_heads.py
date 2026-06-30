@@ -14,14 +14,22 @@ class UnfoldingMLP(nn.Module):
     Uses a controlled expansion/reduction strategy with layer normalization.
 
     The architecture progressively expands or reduces hidden dimensions based on the specified
-    number of layers, calculating appropriate growth factors automatically.
+    number of hidden layers, calculating appropriate growth factors automatically.
+
+    ``num_hidden_layers`` counts the hidden layers (layers with activation /
+    norm / dropout).  The total number of ``nn.Linear`` layers is
+    ``num_hidden_layers + 1``::
+
+        num_hidden_layers=0  →  [input, output]              → 1 Linear  (pure linear)
+        num_hidden_layers=1  →  [input, h1, output]          → 2 Linears (1 hidden)
+        num_hidden_layers=2  →  [input, h1, h2, output]      → 3 Linears (2 hidden)
     """
 
     def __init__(
         self,
         input_dim: int,
         output_dim: int,
-        num_layers: int,
+        num_hidden_layers: int,
         dropout_rate: float = 0.1,
         use_layer_norm: bool = True,
     ):
@@ -31,10 +39,12 @@ class UnfoldingMLP(nn.Module):
             raise ValueError(f"input_dim must be positive, got {input_dim}")
         if output_dim <= 0:
             raise ValueError(f"output_dim must be positive, got {output_dim}")
-        if num_layers <= 0:
-            raise ValueError(f"num_layers must be positive, got {num_layers}")
+        if num_hidden_layers < 0:
+            raise ValueError(
+                f"num_hidden_layers must be non-negative, got {num_hidden_layers}"
+            )
 
-        layer_sizes = self._compute_layer_sizes(input_dim, output_dim, num_layers)
+        layer_sizes = self._compute_layer_sizes(input_dim, output_dim, num_hidden_layers)
 
         self.output_dim = output_dim
         self.mlp = self._build_mlp(layer_sizes, dropout_rate, use_layer_norm)
@@ -43,25 +53,30 @@ class UnfoldingMLP(nn.Module):
         self,
         input_dim: int,
         output_dim: int,
-        num_layers: int,
+        num_hidden_layers: int,
     ) -> List[int]:
-        """Compute the intermediate layer sizes for the unfolding MLP."""
-        layer_sizes = [input_dim]
+        """Compute the intermediate layer sizes for the unfolding MLP.
 
-        if num_layers == 1:
+        Returns a list of ``num_hidden_layers + 2`` entries:
+        ``[input, h_1, ..., h_{num_hidden_layers}, output]``.
+        """
+        layer_sizes = [input_dim]
+        total_linears = num_hidden_layers + 1  # number of nn.Linear layers
+
+        if num_hidden_layers == 0:
             layer_sizes.append(output_dim)
         elif output_dim <= input_dim:
             # Linear interpolation for reduction
-            step = (output_dim - input_dim) / (num_layers - 1)
-            for i in range(1, num_layers):
+            step = (output_dim - input_dim) / total_linears
+            for i in range(1, total_linears):
                 next_size = int(input_dim + i * step)
                 layer_sizes.append(max(1, next_size))
             layer_sizes[-1] = output_dim
         else:
             # Exponential growth for expansion
-            growth_factor = (output_dim / input_dim) ** (1.0 / (num_layers - 1))
+            growth_factor = (output_dim / input_dim) ** (1.0 / total_linears)
             current_size = input_dim
-            for i in range(1, num_layers - 1):
+            for _ in range(total_linears - 1):
                 current_size = int(current_size * growth_factor)
                 layer_sizes.append(current_size)
             layer_sizes.append(output_dim)
@@ -93,7 +108,7 @@ class UnfoldingMLP(nn.Module):
 def create_mlp_head(
     input_dim: int,
     output_dim: int,
-    num_layers: int,
+    num_hidden_layers: int,
     dropout_rate: float = 0.1,
     use_layer_norm: bool = True,
 ) -> nn.Module:
@@ -103,7 +118,7 @@ def create_mlp_head(
     Args:
         input_dim: Input dimension
         output_dim: Output dimension
-        num_layers: Number of layers
+        num_hidden_layers: Number of hidden layers (0 = pure linear)
         dropout_rate: Dropout probability
         use_layer_norm: Whether to use layer normalization
 
@@ -113,7 +128,7 @@ def create_mlp_head(
     return UnfoldingMLP(
         input_dim=input_dim,
         output_dim=output_dim,
-        num_layers=num_layers,
+        num_hidden_layers=num_hidden_layers,
         dropout_rate=dropout_rate,
         use_layer_norm=use_layer_norm,
     )
