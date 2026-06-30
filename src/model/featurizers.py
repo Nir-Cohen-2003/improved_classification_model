@@ -31,8 +31,20 @@ class BaseFeaturizer(nn.Module):
             raise ValueError("norm_vec_formula_elements length mismatch")
         self.formula_length = formula_length
         self.include_dbe = include_dbe
-        self.norm_vec_formula_elements = norm_vec_formula_elements.float()
-        self.max_dbe_val = max_dbe_val.reshape(-1)[0].float()
+        # Register as non-persistent buffers so they follow the module's
+        # device (``.to``/``.cuda``) without polluting the state dict — they
+        # are deterministic constants reconstructed from config at init time.
+        self.register_buffer(
+            "norm_vec_formula_elements",
+            norm_vec_formula_elements.float(),
+            persistent=False,
+        )
+        max_dbe_scalar = max_dbe_val.reshape(-1)[0]
+        self.register_buffer("max_dbe_val", max_dbe_scalar.float(), persistent=False)
+        # Precompute Python scalars once so the forward path is free of
+        # ``.item()`` calls (which cause torch.compile graph breaks).
+        self._max_vals: list[int] = [int(v) for v in norm_vec_formula_elements.tolist()]
+        self._max_dbe: float = float(max_dbe_scalar.item())
 
     # Component embedding hooks implemented by subclasses
     def embed_formula_component(self, x: torch.Tensor, component_idx: int, max_val: int) -> torch.Tensor:
@@ -57,12 +69,11 @@ class BaseFeaturizer(nn.Module):
         # Formula components
         for i in range(self.formula_length):
             col = features[..., i:i+1]
-            max_val = int(self.norm_vec_formula_elements[i].item())
-            embedded.append(self.embed_formula_component(col, i, max_val))
+            embedded.append(self.embed_formula_component(col, i, self._max_vals[i]))
         # DBE
         if self.include_dbe:
             dbe_col = features[..., self.formula_length:self.formula_length+1]
-            embedded.append(self.embed_dbe_component(dbe_col, float(self.max_dbe_val.item())))
+            embedded.append(self.embed_dbe_component(dbe_col, self._max_dbe))
         return torch.cat(embedded, dim=-1)
 
     def get_output_dim(self) -> int:
@@ -100,10 +111,9 @@ class OneHotFeaturizer(BaseFeaturizer):
         dummy_formula = torch.zeros(1, 1, device=device)
         total = 0
         for i in range(self.formula_length):
-            max_val = int(self.norm_vec_formula_elements[i].item())
-            total += self.embed_formula_component(dummy_formula, i, max_val).shape[-1]
+            total += self.embed_formula_component(dummy_formula, i, self._max_vals[i]).shape[-1]
         if self.include_dbe:
-            total += self.embed_dbe_component(dummy_formula, float(self.max_dbe_val.item())).shape[-1]
+            total += self.embed_dbe_component(dummy_formula, self._max_dbe).shape[-1]
         return total
 
 
@@ -118,10 +128,9 @@ class LearnedFeaturizer(BaseFeaturizer):
         self.component_embedding_dim = component_embedding_dim
         self.formula_embedders = nn.ModuleList()
         for i in range(formula_length):
-            max_val = int(self.norm_vec_formula_elements[i].item())
-            self.formula_embedders.append(nn.Embedding(max_val + 1, component_embedding_dim))
+            self.formula_embedders.append(nn.Embedding(self._max_vals[i] + 1, component_embedding_dim))
         if include_dbe:
-            dbe_classes = int(self.max_dbe_val.item() * 2) + 1
+            dbe_classes = int(self._max_dbe * 2) + 1
             self.dbe_embedder: Optional[nn.Embedding] = nn.Embedding(dbe_classes, component_embedding_dim)
         else:
             self.dbe_embedder: Optional[nn.Embedding] = None

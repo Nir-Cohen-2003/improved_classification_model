@@ -98,6 +98,18 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
         import torch._dynamo
 
         torch._dynamo.config.cache_size_limit = 64
+
+        # The encoder is typically still on CPU here (Lightning moves it to
+        # the accelerator later during ``Trainer.fit``). Move it to the probe
+        # device now so the compiled encoder and the dummy batch below share a
+        # device; otherwise nn.Embedding sees cuda:0 indices but cpu weights
+        # and the compile probe aborts with a fake-tensor device-propagation
+        # error.
+        device = next(encoder.parameters()).device
+        if device.type == "cpu" and torch.cuda.is_available():
+            device = torch.device("cuda")
+        encoder = encoder.to(device)
+
         # Use ``max-autotune-no-cudagraphs`` to maximise fusion for the
         # FlexAttention block-mask path while skipping CUDA graph capture
         # (which is incompatible with the dynamic sequence lengths we use).
@@ -108,9 +120,6 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
         # Probe-compile the encoder on a tiny dummy batch. This catches
         # environment issues (e.g. missing cuda.h for Triton) before training
         # starts, so we can fall back cleanly.
-        device = next(encoder.parameters()).device
-        if device.type == "cpu" and torch.cuda.is_available():
-            device = torch.device("cuda")
 
         B, F = 2, encoder.formula_length
         lengths = torch.tensor([3, 5], dtype=torch.int64, device=device)

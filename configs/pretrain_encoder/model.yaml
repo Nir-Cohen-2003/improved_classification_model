@@ -12,7 +12,7 @@ model_config:
     depth: 2
     pooling: cls
     dropout: 0.1
-    heads: 16
+    heads: 4
     # Flex Attention backend: AUTO (pick best), TRITON, FLASH (flash-attn),
     # or TRITON_DECODE. Set to FLASH to force flash-attn when installed.
     flex_attention_backend: AUTO
