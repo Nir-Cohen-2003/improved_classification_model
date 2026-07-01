@@ -2,7 +2,7 @@
 name = "token_loader"
 version = "0.1.0"
 edition = "2024"
-description = "LMDB-backed token loader with NumPy interop"
+description = "LMDB-backed token loader with NumPy and Polars interop"
 license = "MIT"
 rust-version = "1.95"
 
@@ -11,8 +11,10 @@ name = "token_loader"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.23", features = ["extension-module"] }
-numpy = "0.23"
+pyo3 = { version = "0.28", features = ["extension-module"] }
+pyo3-polars = { version = "0.27", features = ["dtype-array"] }
+polars = { version = "0.54.4", features = ["dtype-array"] }
+numpy = "0.28"
 heed = { version = "0.20", default-features = false, features = ["read-txn-no-tls"] }
 byteorder = "1.5"
 ndarray = "0.16"

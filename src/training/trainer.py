@@ -7,12 +7,11 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# Enable Tensor Core mixed-precision matmul for better throughput.
-# Choose "medium" (safer) or "high" (faster, less precise).
+# Enable full fp32 matmul precision for numerical stability.
+# "highest" avoids TF32 precision loss in the flex_attention softmax backward
+# pass, which can produce Inf/NaN gradients with the Triton Flex kernel.
 try:
-    # Use "high" (TF32) for the compiled transformer encoder; FlexAttention / SDPA
-    # attention kernels benefit from the reduced precision matmul path.
-    torch.set_float32_matmul_precision("high")
+    torch.set_float32_matmul_precision("highest")
 except Exception as e:
     # older PyTorch / unsupported backends will raise
     logger.warning(f"Failed to set float32 matmul precision: {e}")

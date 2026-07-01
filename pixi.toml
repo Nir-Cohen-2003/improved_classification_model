@@ -28,6 +28,10 @@ migrate-parquet-columns = { cmd = "python scripts/migrate_parquet_columns.py" }
 test-pretrain-encoder = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
 test-pipeline = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
 
+# Stage 1 (encoder) chemeleon smoke test — exercises the mse_cosine embedding loss
+# path that reproduced the Inf gradient issue.
+test-pretrain-encoder-chemeleon = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test_chemeleon/data.yaml --model-config configs/pretrain_encoder/model_big.yaml --training-config configs/test_chemeleon/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_chemeleon" }
+
 # Stage 2 (head) smoke test. Requires a SMILES dataset; override --source-file as needed.
 test-pretrain-head = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/test/pretrain_head_training.yaml" }
 
@@ -38,6 +42,14 @@ data = { cmd = "python -m src.data.main",  }
 train = { cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json",  }
 ensemble_test = "python scripts/evaluate_ensemble.py"
 compare-finetuned = "python scripts/compare_finetuned_models.py"
+# =============================================================================
+# Build the Rust token_loader extension (prerequisite for all token-based
+# pipelines).
+# =============================================================================
+[tasks.build-token-loader]
+cmd = "cd rust/token_loader && PYO3_PYTHON=/data/nirc/dev/improved_classification_model/.pixi/envs/default/bin/python cargo build --release"
+
+
 # =============================================================================
 # Stage 1: Pretrain Encoder (was train-stage1)
 # =============================================================================

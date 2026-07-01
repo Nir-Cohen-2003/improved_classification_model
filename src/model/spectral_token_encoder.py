@@ -21,6 +21,26 @@ import torch.nn.functional as F
 
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+
+# PyTorch #158212: compiled flex_attention can corrupt v_proj/k_proj gradients
+# in the backward pass. Force a graph break around the flex_attention call so
+# the rest of the encoder can still be compiled, but attention runs eagerly.
+if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+    _flex_disable = torch.compiler.disable
+else:
+    _flex_disable = torch._dynamo.disable
+
+
+@_flex_disable
+def _eager_flex_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_mask: Any,
+    kernel_options: dict,
+) -> torch.Tensor:
+    return flex_attention(q, k, v, block_mask=block_mask, kernel_options=kernel_options)
+
 from ..configs import FinetuneModelConfig, PretrainEncoderConfig
 from ..data.token_dataloader import TokenBatch
 from .featurizers import get_formula_featurizer
@@ -165,7 +185,7 @@ class FlexTransformerEncoderLayer(nn.Module):
         # dispatch to a FlashAttention kernel when ``flash_attn`` is installed
         # and the mask pattern is supported, otherwise it falls back to the
         # Triton Flex kernel.
-        out = flex_attention(
+        out = _eager_flex_attention(
             q,
             k,
             v,
@@ -285,6 +305,13 @@ class SpectralTokenEncoder(nn.Module):
             encoding_dim=arch.positional_encoding_dim,
         )
 
+        # Input LayerNorm before the transformer stack normalises the combined
+        # token + positional embeddings so the first self-attention layer sees
+        # unit-variance inputs.  This works in tandem with pre-LayerNorm inside
+        # each FlexTransformerEncoderLayer (norm_first=True) to keep activations
+        # well-conditioned throughout the forward pass.
+        self.input_norm = nn.LayerNorm(self.hidden_dim)
+
         # Transformer encoder using Flex Attention
         encoder_layer = FlexTransformerEncoderLayer(
             d_model=self.hidden_dim,
@@ -292,7 +319,7 @@ class SpectralTokenEncoder(nn.Module):
             dim_feedforward=self.hidden_dim * 4,
             dropout=self.dropout,
             activation=F.relu,
-            norm_first=False,
+            norm_first=True,
             flex_attention_backend=self.flex_attention_backend,
         )
         self.transformer = FlexTransformerEncoder(encoder_layer, num_layers=self.depth)
@@ -306,6 +333,30 @@ class SpectralTokenEncoder(nn.Module):
             self.output_dim = self.hidden_dim * num_concat
         else:
             self.output_dim = self.hidden_dim
+
+        # Initialise all parameters for numerical stability at start of training.
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Careful weight initialisation for the encoder's Linear layers.
+
+        Output projections (``out_proj``, ``linear2``) are zero-initialised so
+        every transformer residual branch starts as the identity, preventing
+        activation spikes in early training steps.  All other Linear layers use
+        a small Xavier uniform init with gain 0.8.  Non-Linear parameters
+        (LayerNorm gains/biases, embeddings, formula featurizer internals) are
+        left at their default initialisation.
+        """
+        for name, module in self.named_modules():
+            if isinstance(module, nn.Linear):
+                if "out_proj" in name or "linear2" in name:
+                    nn.init.zeros_(module.weight)
+                    if module.bias is not None:
+                        nn.init.zeros_(module.bias)
+                else:
+                    nn.init.xavier_uniform_(module.weight, gain=0.8)
+                    if module.bias is not None:
+                        nn.init.zeros_(module.bias)
 
     def _build_block_mask(
         self,
@@ -420,6 +471,13 @@ class SpectralTokenEncoder(nn.Module):
         if pe.numel() > 0:
             x = x + pe
         self._check_finite(x, "x (after positional encoding)")
+
+        # Input LayerNorm: normalise the combined token + positional encoding
+        # before the first transformer layer.  This is separate from the per-layer
+        # pre-LayerNorm inside FlexTransformerEncoderLayer and provides a clean
+        # initial conditioning for the entire residual stream.
+        x = self.input_norm(x)
+        self._check_finite(x, "x (after input_norm)")
 
         # Build block mask once and reuse across all transformer layers.
         block_mask = self._build_block_mask(formula, offsets, position_ids)

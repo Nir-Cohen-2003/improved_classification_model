@@ -100,10 +100,12 @@ class EncoderArchitectureConfig:
     positional_encoding_type: Optional[Literal["sinusoidal", "learned", "none"]] = None
     positional_encoding_dim: Optional[int] = None
 
-    # Flex Attention kernel backend. "AUTO" lets PyTorch pick the best available
-    # backend (FLASH when flash-attn is installed, otherwise TRITON). Set to
-    # "FLASH" to force the flash-attn kernel, "TRITON" for the Triton kernel.
-    flex_attention_backend: Literal["AUTO", "TRITON", "FLASH", "TRITON_DECODE"] = "AUTO"
+    # Flex Attention kernel backend. "TRITON" is the default because the "AUTO"
+    # backend can select the experimental FLASH path which is currently less
+    # stable than the Triton Flex kernel for this use case.  Set to "AUTO" to
+    # let PyTorch pick, "FLASH" to force the flash-attn kernel, or
+    # "TRITON_DECODE" for the Triton decode kernel.
+    flex_attention_backend: Literal["AUTO", "TRITON", "FLASH", "TRITON_DECODE"] = "TRITON"
 
     # CLS layer concatenation: when True, the encoder collects the CLS token
     # from every transformer layer output (and optionally the pre-transformer

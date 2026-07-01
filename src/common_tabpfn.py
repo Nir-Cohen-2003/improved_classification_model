@@ -12,6 +12,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+import token_loader
 import numpy as np
 import polars as pl
 import torch
@@ -28,11 +29,11 @@ from src.configs.definitions import (
     PretrainEncoderConfig,
 )
 from src.data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES, annotation_column_name
-from src.data.token_building.token_builder import get_tokens_batch
 from src.data.token_dataloader import (
     AnnotatedLMDBTokenDataset,
     LMDBTokenDataset,
     TokenBatch,
+    pack_samples,
 )
 from src.model.simple_token_classifier import SimpleTokenClassifier
 from src.model.stage1_model import SpectralTokenRegressor
@@ -622,18 +623,6 @@ def extract_embeddings(
     return X, y, pt, ids
 
 
-def _numpy_batch_to_token_batch(
-    batch: Dict[str, np.ndarray], device: torch.device
-) -> TokenBatch:
-    """Convert a numpy batch from :func:`get_tokens_batch` into a :class:`TokenBatch`."""
-    from .data.token_dataloader import pack_padded_numpy_batch
-
-    tb = pack_padded_numpy_batch(batch)
-    if "mol_label" in batch:
-        tb.y = torch.as_tensor(batch["mol_label"], dtype=torch.long, device=device)
-    return tb.to(device)
-
-
 def embed_tokens(
     extract_fn: Callable,
     data: pl.DataFrame,
@@ -646,13 +635,10 @@ def embed_tokens(
     """Run extract_fn over a chromatogram (or any per-spectrum DataFrame) and
     return embeddings + spectrum_ids.
 
-    Builds token batches via :func:`get_tokens_batch` (the same path used
-    during inference), converts each to a :class:`TokenBatch`, and runs
-    ``extract_fn`` on it. This is the token analogue of the previous
+    Builds token batches via the Rust ``token_loader.build_samples_from_dataframe``
+    (the same path used during inference), packs each into a :class:`TokenBatch`,
+    and runs ``extract_fn`` on it. This is the token analogue of the previous
     ``embed_graphs`` helper.
-
-    ``mask_logic`` is supplied externally (from the model config) and is
-    forwarded to :func:`get_tokens_batch` for attention-mask construction.
     """
     n = data.height
     if n == 0:
@@ -663,11 +649,11 @@ def embed_tokens(
     with torch.no_grad():
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
-            indices = list(range(start, end))
-            batch_np = get_tokens_batch(
-                indices, data, data_config, mask_logic, inference=inference
+            batch_df = data[start:end]
+            samples = token_loader.build_samples_from_dataframe(
+                batch_df, data_config.formula_length, mask_logic, store_mask=False, inference=inference
             )
-            batch_tb = _numpy_batch_to_token_batch(batch_np, torch.device(device))
+            batch_tb = pack_samples(samples, with_labels=False).to(torch.device(device))
             emb = extract_fn(batch_tb)
             all_emb.append(emb.cpu().numpy())
             all_ids.append(batch_tb.spectrum_id.cpu().numpy())

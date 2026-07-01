@@ -13,9 +13,10 @@ model_config:
     pooling: cls
     dropout: 0.1
     heads: 4
-    # Flex Attention backend: AUTO (pick best), TRITON, FLASH (flash-attn),
-    # or TRITON_DECODE. Set to FLASH to force flash-attn when installed.
-    flex_attention_backend: AUTO
+    # Flex Attention backend: TRITON is the stable Triton Flex kernel. AUTO can
+    # select the experimental FLASH path, which is currently less stable for this
+    # use case. Set to FLASH only if you want to force flash-attn explicitly.
+    flex_attention_backend: TRITON
     cls_layer_concat: true
 
   # Projection head for SSL (contrastive learning)

@@ -38,8 +38,7 @@ The ``__len__`` key holds the record count as a packed int64
 Public functions
 ================
 
-- :func:`encode_token_sample`            : serialize one token sample to bytes
-- :func:`build_full_tokens`              : stream the full token LMDB
+- :func:`build_full_tokens`              : stream the full token LMDB (via Rust TokenWriter)
 - :func:`split_tokens_to_lmdb`           : project the full LMDB to per-split LMDBs
 - :func:`compute_featurizer_meta_tokens` : compute ``featurizer_meta.json`` payload
 """
@@ -52,16 +51,16 @@ import logging
 import shutil
 import struct
 from pathlib import Path
-from time import perf_counter
 from typing import Any
 
 import lmdb
 import numpy as np
 import polars as pl
 
+import token_loader
+
 from .logging_utils import log_call, log_function
 from .mol_annotation import annotation_column_name
-from .token_building.token_builder import iter_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -77,200 +76,6 @@ VERSION: int = 1
 #     magic ver F  L  msk im  sid mz energy
 _HEADER_FMT = struct.Struct("<4sBBHBBqff")
 HEADER_SIZE: int = _HEADER_FMT.size  # 26
-
-# Sentinel for "no LMDB value" reads (LMDB returns ``None``).
-_NO_RECORD = object()
-
-
-# ---------------------------------------------------------------------------
-# Serialization
-# ---------------------------------------------------------------------------
-
-
-def _check_cls_cont(cls_cont: np.ndarray, spectrum_id: int) -> int:
-    """Validate ``cls_cont`` and derive the int8 ``ion_mode`` index (0=P, 1=N).
-
-    Raises a verbose ``ValueError`` if the one-hot is malformed; this
-    catches upstream bugs where ``ion_mode`` is not exactly ``[1,0]`` (P)
-    or ``[0,1]`` (N).
-    """
-    if not isinstance(cls_cont, np.ndarray):
-        raise TypeError(
-            f"sample['cls_cont'] must be a numpy.ndarray for "
-            f"spectrum_id={spectrum_id}; got {type(cls_cont).__name__}."
-        )
-    if cls_cont.shape != (4,):
-        raise ValueError(
-            f"sample['cls_cont'] shape mismatch for spectrum_id={spectrum_id}: "
-            f"expected (4,) but got {cls_cont.shape}."
-        )
-    if cls_cont.dtype != np.float32:
-        raise ValueError(
-            f"sample['cls_cont'] dtype mismatch for spectrum_id={spectrum_id}: "
-            f"expected float32 but got {cls_cont.dtype}; shape={cls_cont.shape}."
-        )
-
-    p = float(cls_cont[2])
-    n = float(cls_cont[3])
-    if p == 1.0 and n == 0.0:
-        return 0
-    if p == 0.0 and n == 1.0:
-        return 1
-    raise ValueError(
-        f"Invalid ion_mode one-hot for spectrum_id={spectrum_id}: "
-        f"cls_cont[2:4]={cls_cont[2:4].tolist()}. "
-        f"Expected exactly [1,0] (P) or [0,1] (N)."
-    )
-
-
-def encode_token_sample(
-    sample: dict,
-    formula_length: int,
-    store_mask: bool,
-) -> bytes:
-    """Serialize a single per-spectrum token sample to flat bytes.
-
-    See module docstring for the on-disk layout.
-
-    Args:
-        sample: a dict produced by :func:`iter_tokens` (or compatible
-            builders). Required keys: ``formula`` (int32 ``[L, F]``),
-            ``cont`` (float32 ``[L, 3]``), ``cls_formula`` (int32 ``[F]``),
-            ``cls_cont`` (float32 ``[4]``), ``spectrum_id`` (int),
-            ``mol_label`` (int | None), ``mask`` (uint8 ``[L, L]`` or None).
-        formula_length: ``F`` — the number of element slots in the reduced
-            formula. Must match ``cls_formula.shape[0]`` and the second dim
-            of ``formula``.
-        store_mask: whether mask storage is enabled in the config. The mask
-            is actually written only when this is ``True`` AND
-            ``sample["mask"]`` is not ``None`` AND ``L > 0``.
-
-    Returns:
-        ``bytes`` ready to be put into LMDB.
-
-    Raises:
-        ValueError: on shape, dtype, ion-mode, or ``L > 65535`` violations.
-        TypeError: if any expected array is not a numpy array.
-    """
-    sid = sample.get("spectrum_id", -1)
-
-    # --- formula (fragment formulas) ---
-    formula = sample["formula"]
-    if not isinstance(formula, np.ndarray):
-        raise TypeError(
-            f"sample['formula'] must be a numpy.ndarray for "
-            f"spectrum_id={sid}; got {type(formula).__name__}."
-        )
-    if formula.dtype != np.int32:
-        raise ValueError(
-            f"sample['formula'] dtype mismatch for spectrum_id={sid}: "
-            f"expected int32 but got {formula.dtype}; shape={formula.shape}."
-        )
-    if formula.ndim != 2 or formula.shape[1] != formula_length:
-        raise ValueError(
-            f"sample['formula'] shape mismatch for spectrum_id={sid}: "
-            f"expected (L, {formula_length}) but got {formula.shape}."
-        )
-    L = int(formula.shape[0])
-    if L > 0xFFFF:
-        raise ValueError(
-            f"sample['formula'] has L={L} for spectrum_id={sid}, which "
-            f"exceeds the on-disk uint16 fragment-count limit (65535). "
-            f"This record cannot be encoded; the spectrum must be filtered "
-            f"or split upstream."
-        )
-
-    # --- cont (continuous features) ---
-    cont = sample["cont"]
-    if not isinstance(cont, np.ndarray):
-        raise TypeError(
-            f"sample['cont'] must be a numpy.ndarray for "
-            f"spectrum_id={sid}; got {type(cont).__name__}."
-        )
-    if cont.dtype != np.float32:
-        raise ValueError(
-            f"sample['cont'] dtype mismatch for spectrum_id={sid}: "
-            f"expected float32 but got {cont.dtype}; shape={cont.shape}."
-        )
-    if cont.shape != (L, 3):
-        raise ValueError(
-            f"sample['cont'] shape mismatch for spectrum_id={sid}: "
-            f"expected ({L}, 3) but got {cont.shape}. "
-            f"cont must always be (L, 3); check token_builder._build_single_sample."
-        )
-
-    # --- cls_formula (precursor formula) ---
-    cls_formula = sample["cls_formula"]
-    if not isinstance(cls_formula, np.ndarray):
-        raise TypeError(
-            f"sample['cls_formula'] must be a numpy.ndarray for "
-            f"spectrum_id={sid}; got {type(cls_formula).__name__}."
-        )
-    if cls_formula.dtype != np.int32:
-        raise ValueError(
-            f"sample['cls_formula'] dtype mismatch for spectrum_id={sid}: "
-            f"expected int32 but got {cls_formula.dtype}."
-        )
-    if cls_formula.shape != (formula_length,):
-        raise ValueError(
-            f"sample['cls_formula'] shape mismatch for spectrum_id={sid}: "
-            f"expected ({formula_length},) but got {cls_formula.shape}."
-        )
-
-    # --- cls_cont -> ion_mode + precursor_mz + energy ---
-    cls_cont = sample["cls_cont"]
-    ion_mode = _check_cls_cont(cls_cont, sid)
-    precursor_mz = float(cls_cont[0])
-    energy = float(cls_cont[1])
-
-    # --- mask (optional) ---
-    mask: np.ndarray | None = None
-    mask_present = bool(store_mask) and (sample.get("mask") is not None) and L > 0
-    if mask_present:
-        mask = sample["mask"]
-        if not isinstance(mask, np.ndarray):
-            raise TypeError(
-                f"sample['mask'] must be a numpy.ndarray for "
-                f"spectrum_id={sid}; got {type(mask).__name__}."
-            )
-        if mask.dtype != np.uint8:
-            raise ValueError(
-                f"sample['mask'] dtype mismatch for spectrum_id={sid}: "
-                f"expected uint8 but got {mask.dtype}."
-            )
-        if mask.shape != (L, L):
-            raise ValueError(
-                f"sample['mask'] shape mismatch for spectrum_id={sid}: "
-                f"expected ({L}, {L}) but got {mask.shape}."
-            )
-        has_mask = 1
-    else:
-        has_mask = 0
-
-    # --- pack header ---
-    header = _HEADER_FMT.pack(
-        MAGIC,
-        VERSION,
-        int(formula_length),
-        int(L),
-        has_mask,
-        int(ion_mode),
-        int(sid),
-        float(precursor_mz),
-        float(energy),
-    )
-
-    # --- assemble body ---
-    # cls_formula is always present (length F). fragment_formula and cont are
-    # always appended; they are empty when L == 0. mask is appended only if
-    # has_mask == 1 AND L > 0 (an L==0 record with has_mask==1 has no mask
-    # bytes because (0,0) is the empty array).
-    body = cls_formula.tobytes() + formula.tobytes() + cont.tobytes()
-    if has_mask == 1 and L > 0 and mask is not None:
-        body += mask.tobytes()
-
-    return header + body
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -301,7 +106,7 @@ def _decode_spectrum_id_from_record(record: bytes) -> int:
         raise ValueError(
             f"Record too short to contain header: len={len(record)}, "
             f"required >= {HEADER_SIZE}. This indicates a corrupt LMDB "
-            f"or a write that did not use encode_token_sample."
+            f"or a write that did not use the token writer."
         )
     magic, version, _F, _L, _has_mask, _ion_mode, sid, _mz, _energy = (
         _HEADER_FMT.unpack(record[:HEADER_SIZE])
@@ -309,7 +114,7 @@ def _decode_spectrum_id_from_record(record: bytes) -> int:
     if magic != MAGIC:
         raise ValueError(
             f"Invalid magic in LMDB record: got {magic!r}, expected {MAGIC!r}. "
-            f"This LMDB was not written by encode_token_sample (or is corrupt)."
+            f"This LMDB was not written by the token writer (or is corrupt)."
         )
     if version != VERSION:
         raise ValueError(
@@ -366,23 +171,17 @@ def build_full_tokens(
     write_batch_size: int = 1000,
     dataprep_batch_size: int = 500_000,
 ) -> None:
-    """Stream all per-spectrum tokens to ``full_tokens.lmdb``.
+    """Stream all per-spectrum tokens to ``full_tokens.lmdb`` via the Rust
+    ``token_loader.TokenWriter``.
 
-    Token samples are produced by :func:`iter_tokens` and serialized via
-    :func:`encode_token_sample`. Encoded records are committed to LMDB
-    in incremental write transactions of ``write_batch_size`` records
-    so peak memory is bounded to roughly one batch of encoded bytes.
-
-    The full DataFrame is processed in contiguous chunks of
-    ``dataprep_batch_size`` rows so that per-chunk peak memory stays
-    bounded for large spectral libraries (each chunk's records are
-    appended to the same LMDB environment, with sequential indices).
-
-    The ``__len__`` key is updated atomically in the same write
-    transaction as the records it counts.
+    The DataFrame is processed in contiguous chunks of
+    ``dataprep_batch_size`` rows so that peak memory stays bounded for large
+    spectral libraries. Each chunk is forwarded to the Rust writer which
+    handles sample building, flat-binary encoding, and LMDB write transactions
+    internally (no Python loops over individual spectra).
 
     ``mask_logic`` is supplied externally (from the model config) and is
-    forwarded to :func:`iter_tokens` for each dataprep chunk.
+    forwarded to the Rust builder for each dataprep chunk.
     """
     num_rows = len(df)
     if num_rows == 0:
@@ -416,7 +215,8 @@ def build_full_tokens(
     path_str = str(full_tokens_path)
 
     # If a previous partial run left a stale LMDB file behind, remove it so
-    # we start from a clean __len__ = 0.
+    # we start from a clean slate. The Rust TokenWriter also removes any
+    # existing LMDB, but we do it here for log visibility.
     if full_tokens_path.exists():
         if full_tokens_path.is_dir():
             with log_call("remove_existing_lmdb_dir", path=path_str):
@@ -425,110 +225,55 @@ def build_full_tokens(
             with log_call("remove_existing_lmdb_file", path=path_str):
                 full_tokens_path.unlink()
 
-    env = lmdb.open(path_str, map_size=2**40, subdir=False, lock=True)
+    # Instantiate the Rust TokenWriter (handles LMDB creation, record encoding,
+    # and incremental write transactions internally).
+    writer = token_loader.TokenWriter(
+        path_str, formula_length, mask_logic, store_mask, write_batch_size
+    )
+
     total = 0
+    num_chunks = (num_rows + dataprep_batch_size - 1) // dataprep_batch_size
     try:
-        # Initialize __len__ = 0 so the LMDB is valid even if zero records
-        # are written below (caller may pass an empty DataFrame filtered
-        # upstream; the early-return above already handles the "df is empty
-        # at function entry" case).
-        _write_len(env, 0)
-
-        # Accumulate encoded records until the write batch fills up.
-        batch_records: list[bytes] = []
-        batch_indices: list[int] = []
-
-        def _flush_batch() -> None:
-            nonlocal total
-            if not batch_records:
-                return
-            with env.begin(write=True) as txn:
-                for idx, rec in zip(batch_indices, batch_records):
-                    txn.put(str(idx).encode("ascii"), rec)
-                txn.put(
-                    b"__len__",
-                    struct.pack("<q", int(total + len(batch_records))),
-                )
-            total += len(batch_records)
-            print(
-                f"[lmdb_token_ops] build_full_tokens: "
-                f"wrote {len(batch_records)} tokens (total={total})"
-            )
-            batch_records.clear()
-            batch_indices.clear()
-
-        # Slice the full DataFrame into contiguous chunks of
-        # ``dataprep_batch_size`` rows and process each chunk sequentially.
-        # Records from all chunks are appended to the same LMDB with
-        # sequential global indices so ``__len__`` semantics are preserved.
-        num_chunks = (num_rows + dataprep_batch_size - 1) // dataprep_batch_size
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * dataprep_batch_size
             chunk_end = min(chunk_start + dataprep_batch_size, num_rows)
             chunk_df = df[chunk_start:chunk_end]
+
+            # The Rust TokenWriter expects Int64 formula arrays; source parquets
+            # may store them as Int32. Cast here to avoid a runtime type error
+            # inside the writer while keeping the rest of the pipeline on Int32.
+            if "precursor_formula_array" in chunk_df.columns:
+                chunk_df = chunk_df.with_columns(
+                    pl.col("precursor_formula_array").cast(
+                        pl.Array(pl.Int64, formula_length)
+                    )
+                )
+            if "cleaned_fragment_formulas" in chunk_df.columns:
+                chunk_df = chunk_df.with_columns(
+                    pl.col("cleaned_fragment_formulas").cast(
+                        pl.List(pl.Array(pl.Int64, formula_length))
+                    )
+                )
+
             print(
                 f"[lmdb_token_ops] build_full_tokens: "
                 f"Processing dataprep batch {chunk_idx + 1}/{num_chunks} "
                 f"(rows {chunk_start}..{chunk_end})"
             )
-            for sample in iter_tokens(
-                chunk_df, data_config, mask_logic=mask_logic, inference=False
-            ):
-                record = encode_token_sample(
-                    sample,
-                    formula_length=formula_length,
-                    store_mask=store_mask,
-                )
-                batch_records.append(record)
-                batch_indices.append(total + len(batch_records) - 1)
-                if len(batch_records) >= write_batch_size:
-                    _flush_batch()
-
-            # Flush any records accumulated during this dataprep chunk
-            # before moving on to the next chunk, so per-chunk progress
-            # is reflected in __len__ and the write batches do not
-            # straddle chunk boundaries.
-            _flush_batch()
-
+            writer.write_chunk(chunk_df)
+            total += len(chunk_df)
     finally:
-        env.close()
+        recorded = writer.finalize()
 
-    print(
-        f"[lmdb_token_ops] build_full_tokens: Finished building {total} "
-        f"tokens to {path_str}"
+    assert recorded == total, (
+        f"build_full_tokens: TokenWriter.finalize() returned {recorded} "
+        f"records, but expected {total} (sum of chunk sizes). "
+        f"Full token LMDB at '{path_str}' may be corrupted."
     )
 
-    # Validate the LMDB was written correctly
-    try:
-        with log_call("lmdb.open(full_tokens,readonly)", path=path_str):
-            verify_env = lmdb.open(
-                path_str,
-                map_size=2**40,
-                subdir=False,
-                readonly=True,
-                lock=False,
-            )
-        try:
-            with verify_env.begin() as txn:
-                length_bytes = txn.get(b"__len__")
-            if not length_bytes:
-                raise ValueError(
-                    f"full_tokens.lmdb validation failed: __len__ key is missing."
-                )
-            lmdb_count = int(struct.unpack("<q", length_bytes)[0])
-        finally:
-            verify_env.close()
-    except Exception as e:
-        raise ValueError(f"full_tokens.lmdb validation failed: {e}") from e
-
-    if lmdb_count != total:
-        raise ValueError(
-            f"full_tokens.lmdb validation failed: expected {total} entries, "
-            f"but LMDB reports {lmdb_count}."
-        )
     print(
-        f"[lmdb_token_ops] build_full_tokens: Validated {lmdb_count} "
-        f"entries in {path_str}"
+        f"[lmdb_token_ops] build_full_tokens: Finished building {recorded} "
+        f"tokens to {path_str}"
     )
 
 
@@ -813,7 +558,7 @@ def compute_featurizer_meta_tokens(
     Note:
         The on-disk fragment count ``L`` is encoded as ``uint16`` in each
         LMDB record, so any spectrum with more than 65535 fragments will
-        fail at :func:`encode_token_sample`. There is no ``max_peaks``
+        fail at encoding time in the Rust writer. There is no ``max_peaks``
         plumbed through the data config anymore — fragment counts are
         determined by the upstream spectral library.
     """
@@ -952,7 +697,6 @@ def compute_split_metadata(
 
 
 __all__ = [
-    "encode_token_sample",
     "build_full_tokens",
     "split_tokens_to_lmdb",
     "compute_featurizer_meta_tokens",

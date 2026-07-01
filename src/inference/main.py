@@ -8,6 +8,7 @@ from typing import ChainMap, List, Optional
 
 import numpy as np
 import polars as pl
+import token_loader
 import torch
 from hrms_utils.formats import annotate_chromatogram_with_formulas, get_chromatogram
 
@@ -15,8 +16,7 @@ from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingC
 from ..configs.definitions import ClassifierConfig, EncoderArchitectureConfig, MLPHeadConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.mol_annotation import FLAT_CLASSES
-from ..data.token_building.token_builder import get_tokens_batch
-from ..data.token_dataloader import TokenBatch
+from ..data.token_dataloader import TokenBatch, pack_samples
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
 
@@ -281,13 +281,6 @@ def _build_model(
     return model, device
 
 
-def _numpy_batch_to_token_batch(batch: dict, device: torch.device) -> TokenBatch:
-    """Convert a numpy token batch from :func:`get_tokens_batch` to a TokenBatch."""
-    from ..data.token_dataloader import pack_padded_numpy_batch
-
-    return pack_padded_numpy_batch(batch).to(device)
-
-
 def _run_prediction(
     chromatogram: pl.DataFrame,
     chromatogram_all: pl.DataFrame,
@@ -325,11 +318,11 @@ def _run_prediction(
                 print(f"[inference]   Processed batch {i + 1}/{num_batches}...")
             start = i * batch_size
             end = min(start + batch_size, num_spectra)
-            indices = list(range(start, end))
-            batch_np = get_tokens_batch(
-                indices, chromatogram, data_cfg, model.encoder.mask_logic, inference=True
+            batch_df = chromatogram[start:end]
+            samples = token_loader.build_samples_from_dataframe(
+                batch_df, data_cfg.formula_length, model.encoder.mask_logic, store_mask=False, inference=True
             )
-            batch = _numpy_batch_to_token_batch(batch_np, device)
+            batch = pack_samples(samples, with_labels=False).to(device)
             logits = model(batch)
             if logits.shape[1] == 1:
                 probs = torch.sigmoid(logits).cpu().numpy()

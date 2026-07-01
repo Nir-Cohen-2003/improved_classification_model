@@ -49,6 +49,15 @@ class UnfoldingMLP(nn.Module):
         self.output_dim = output_dim
         self.mlp = self._build_mlp(layer_sizes, dropout_rate, use_layer_norm)
 
+        # Scale down the final output layer to keep initial head outputs small.
+        # This prevents large gradients feeding back into the encoder without
+        # changing the loss landscape for cosine-similarity targets.
+        final_linear = self.mlp[-1]
+        assert isinstance(final_linear, nn.Linear)
+        nn.init.normal_(final_linear.weight, mean=0.0, std=0.02 / (self.output_dim ** 0.5))
+        if final_linear.bias is not None:
+            nn.init.zeros_(final_linear.bias)
+
     def _compute_layer_sizes(
         self,
         input_dim: int,
