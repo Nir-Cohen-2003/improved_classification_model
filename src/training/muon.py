@@ -48,7 +48,14 @@ def zeropower_via_newtonschulz5(
             f"with shape {G.shape}."
         )
 
-    X = G.to(dtype=torch.bfloat16)
+    # Run the Newton-Schulz iteration in fp32.  The iteration computes
+    # ``A = X @ X.mT`` and ``B = _NS_B * A + _NS_C * (A @ A)`` with coefficients
+    # (_NS_A=3.44, _NS_B=-4.78, _NS_C=2.03); in bf16 a matrix whose singular
+    # values drift slightly above 1 overflows to inf within the 5 steps,
+    # producing inf updates that corrupt the master weights and surface as NaN
+    # loss on the next forward pass.  fp32 keeps the iteration stable; the
+    # speed cost is negligible for the small weight matrices in this model.
+    X = G.to(dtype=torch.float32)
 
     # Work on the smaller of (rows, cols) for speed.
     transpose = X.size(-2) > X.size(-1)

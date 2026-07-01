@@ -8,7 +8,7 @@ model_config:
   # Token Encoder Architecture
   architecture:
     formula_featurizer_type: learned
-    hidden_dim: 16
+    hidden_dim: 64
     depth: 2
     pooling: cls
     dropout: 0.1
@@ -16,6 +16,7 @@ model_config:
     # Flex Attention backend: AUTO (pick best), TRITON, FLASH (flash-attn),
     # or TRITON_DECODE. Set to FLASH to force flash-attn when installed.
     flex_attention_backend: AUTO
+    cls_layer_concat: true
 
   # Projection head for SSL (contrastive learning)
   projection_dim: 128
@@ -27,6 +28,6 @@ model_config:
   # Fingerprint prediction head
   fingerprint_dim: 2048
   fingerprint_head:
-    num_hidden_layers: 2
+    num_hidden_layers: 1
     use_layer_norm: true
     dropout: 0.1

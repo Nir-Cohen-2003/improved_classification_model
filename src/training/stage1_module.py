@@ -30,15 +30,20 @@ class CosineLoss(nn.Module):
         self.prediction_clip = prediction_clip
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        probs = torch.sigmoid(logits)
-        if self.prediction_clip > 0:
-            probs = torch.where(
-                probs < self.prediction_clip,
-                torch.zeros_like(probs),
-                probs,
-            )
-        cos_sim = F.cosine_similarity(probs, targets.float(), dim=1)
-        return (1.0 - cos_sim).mean()
+        # Force fp32: sigmoid + cosine_similarity under bf16-mixed lose
+        # precision on the denominator norm and can return NaN when the
+        # sigmoid output is near-saturated (large logits).
+        with torch.autocast(device_type=logits.device.type, enabled=False):
+            logits = logits.float()
+            probs = torch.sigmoid(logits)
+            if self.prediction_clip > 0:
+                probs = torch.where(
+                    probs < self.prediction_clip,
+                    torch.zeros_like(probs),
+                    probs,
+                )
+            cos_sim = F.cosine_similarity(probs, targets.float(), dim=1)
+            return (1.0 - cos_sim).mean()
 
 
 class EmbeddingCosineLoss(nn.Module):
@@ -48,8 +53,13 @@ class EmbeddingCosineLoss(nn.Module):
         super().__init__()
 
     def forward(self, pred: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
-        return (1.0 - cos_sim).mean()
+        # Force fp32: cosine_similarity normalizes by the L2 norm of each
+        # vector; under bf16-mixed a near-zero-norm row (e.g. a sparse
+        # embedding) divides 0/0 and returns NaN, which then propagates.
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            pred = pred.float()
+            cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
+            return (1.0 - cos_sim).mean()
 
 
 class EmbeddingMSECosineLoss(nn.Module):
@@ -59,10 +69,16 @@ class EmbeddingMSECosineLoss(nn.Module):
         super().__init__()
 
     def forward(self, pred: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        mse = F.mse_loss(pred, targets.float(), reduction="mean")
-        cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
-        cosine = (1.0 - cos_sim).mean()
-        return mse + cosine
+        # Force fp32: MSE over a 2048-dim embedding summed with a cosine term
+        # can overflow bf16's ~3.4e4 max when the prediction drifts away from
+        # the (near-zero) chemeleon targets mid-training; the cosine
+        # denominator is also unstable for near-zero-norm rows under bf16.
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            pred = pred.float()
+            mse = F.mse_loss(pred, targets.float(), reduction="mean")
+            cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
+            cosine = (1.0 - cos_sim).mean()
+            return mse + cosine
 
 
 class TanimotoLoss(nn.Module):
@@ -71,24 +87,30 @@ class TanimotoLoss(nn.Module):
         self.prediction_clip = prediction_clip
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        # Expected logits, convert to probabilities
-        probs = torch.sigmoid(logits)
-        if self.prediction_clip > 0:
-            probs = torch.where(
-                probs < self.prediction_clip,
-                torch.zeros_like(probs),
-                probs,
-            )
+        # Force fp32: sigmoid + a sum-of-squares denominator over 2048 dims
+        # overflows bf16's ~3.4e4 max when logits drift, and the 1e-6 guard
+        # is below bf16's resolution (~1e-2 relative), so the division can
+        # produce NaN under bf16-mixed.
+        with torch.autocast(device_type=logits.device.type, enabled=False):
+            logits = logits.float()
+            # Expected logits, convert to probabilities
+            probs = torch.sigmoid(logits)
+            if self.prediction_clip > 0:
+                probs = torch.where(
+                    probs < self.prediction_clip,
+                    torch.zeros_like(probs),
+                    probs,
+                )
 
-        # Tanimoto Similarity (Continuous)
-        dot_prod = (probs * targets).sum(dim=1)
-        a_sq = (probs * probs).sum(dim=1)
-        b_sq = (targets * targets).sum(dim=1)
+            # Tanimoto Similarity (Continuous)
+            dot_prod = (probs * targets).sum(dim=1)
+            a_sq = (probs * probs).sum(dim=1)
+            b_sq = (targets * targets).sum(dim=1)
 
-        denom = a_sq + b_sq - dot_prod
-        tanimoto = dot_prod / (denom + 1e-6)
+            denom = a_sq + b_sq - dot_prod
+            tanimoto = dot_prod / (denom + 1e-6)
 
-        return (1.0 - tanimoto).mean()
+            return (1.0 - tanimoto).mean()
 
 
 class ClippedBCEWithLogitsLoss(nn.Module):
@@ -100,18 +122,23 @@ class ClippedBCEWithLogitsLoss(nn.Module):
         self.eps = eps
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        probs = torch.sigmoid(logits)
-        if self.prediction_clip > 0:
-            probs = torch.where(
-                probs < self.prediction_clip,
-                torch.zeros_like(probs),
-                probs,
+        # Force fp32: log of clamped sigmoid probabilities under bf16 loses
+        # precision near 0/1 (the clamp eps=1e-8 is below bf16 resolution),
+        # producing -inf or NaN gradients through saturated logits.
+        with torch.autocast(device_type=logits.device.type, enabled=False):
+            logits = logits.float()
+            probs = torch.sigmoid(logits)
+            if self.prediction_clip > 0:
+                probs = torch.where(
+                    probs < self.prediction_clip,
+                    torch.zeros_like(probs),
+                    probs,
+                )
+            loss = -(
+                targets * torch.log(probs.clamp(min=self.eps))
+                + (1.0 - targets) * torch.log((1.0 - probs).clamp(min=self.eps))
             )
-        loss = -(
-            targets * torch.log(probs.clamp(min=self.eps))
-            + (1.0 - targets) * torch.log((1.0 - probs).clamp(min=self.eps))
-        )
-        return loss.mean()
+            return loss.mean()
 
 
 class BarlowTwinsLoss(nn.Module):
