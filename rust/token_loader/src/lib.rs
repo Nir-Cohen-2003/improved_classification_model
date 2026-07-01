@@ -10,6 +10,16 @@ use pyo3::types::{PyDict, PyList};
 
 use heed::types::Bytes;
 use heed::{Database, Env, EnvFlags, EnvOpenOptions};
+use pyo3_polars::PyDataFrame;
+
+mod builder;
+mod encoder;
+mod mask;
+mod schema;
+mod writer;
+
+use builder::build_samples_from_dataframe as build_samples;
+use writer::TokenWriter as InnerTokenWriter;
 
 // -----------------------------------------------------------------------------
 // Record format constants
@@ -23,7 +33,7 @@ const HEADER_SIZE: usize = 26;
 // Python-facing configuration
 // -----------------------------------------------------------------------------
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct TokenConfig {
     #[pyo3(get)]
@@ -226,7 +236,7 @@ impl TokenReader {
         let expected_f = cfg.formula_length;
         drop(cfg);
 
-        let (records, headers) = py.allow_threads(|| -> PyResult<_> {
+        let (records, headers) = {
             let (env, db) = open_env_and_db(&path)?;
             let db_len = read_len(&db, &env, &path)?;
 
@@ -287,8 +297,8 @@ impl TokenReader {
                 headers.push(header);
             }
 
-            Ok((records, headers))
-        })?;
+            (records, headers)
+        };
 
         let f = expected_f as usize;
         let result_list = PyList::empty(py);
@@ -364,6 +374,81 @@ fn decode_err<E: std::fmt::Display>(
 }
 
 // -----------------------------------------------------------------------------
+// Python-facing writer
+// -----------------------------------------------------------------------------
+
+#[pyclass]
+pub struct TokenWriter {
+    inner: Option<InnerTokenWriter>,
+}
+
+#[pymethods]
+impl TokenWriter {
+    #[new]
+    #[pyo3(signature = (lmdb_path, formula_length, mask_logic, store_mask, write_batch_size))]
+    fn new(
+        lmdb_path: &str,
+        formula_length: u8,
+        mask_logic: &str,
+        store_mask: bool,
+        write_batch_size: usize,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: Some(InnerTokenWriter::new(
+                lmdb_path,
+                formula_length,
+                mask_logic,
+                store_mask,
+                write_batch_size,
+            )?),
+        })
+    }
+
+    fn write_chunk(&mut self, df: PyDataFrame) -> PyResult<()> {
+        let inner = self.inner.as_mut().ok_or_else(|| {
+            PyValueError::new_err("TokenWriter has already been finalized.")
+        })?;
+        inner.write_chunk(&df.0)
+    }
+
+    fn finalize(&mut self) -> PyResult<usize> {
+        let inner = self.inner.take().ok_or_else(|| {
+            PyValueError::new_err("TokenWriter has already been finalized.")
+        })?;
+        inner.finalize()
+    }
+}
+
+// -----------------------------------------------------------------------------
+// DataFrame -> sample dicts
+// -----------------------------------------------------------------------------
+
+#[pyfunction]
+#[pyo3(signature = (df, formula_length, mask_logic, store_mask, inference))]
+fn build_samples_from_dataframe<'py>(
+    py: Python<'py>,
+    df: PyDataFrame,
+    formula_length: u8,
+    mask_logic: &str,
+    store_mask: bool,
+    inference: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let samples = build_samples(&df.0, formula_length, mask_logic, store_mask, inference)?;
+    let result_list = PyList::empty(py);
+    for sample in samples {
+        let dict = PyDict::new(py);
+        dict.set_item("formula", sample.formula.into_pyarray(py))?;
+        dict.set_item("cont", sample.cont.into_pyarray(py))?;
+        dict.set_item("cls_formula", sample.cls_formula.into_pyarray(py))?;
+        dict.set_item("cls_cont", sample.cls_cont.into_pyarray(py))?;
+        dict.set_item("lengths", sample.lengths as i64)?;
+        dict.set_item("spectrum_id", sample.spectrum_id)?;
+        result_list.append(&dict)?;
+    }
+    Ok(result_list)
+}
+
+// -----------------------------------------------------------------------------
 // Module entry point
 // -----------------------------------------------------------------------------
 
@@ -377,6 +462,8 @@ fn token_loader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<TokenConfig>()?;
     m.add_class::<TokenReader>()?;
+    m.add_class::<TokenWriter>()?;
+    m.add_function(wrap_pyfunction!(build_samples_from_dataframe, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     Ok(())
 }

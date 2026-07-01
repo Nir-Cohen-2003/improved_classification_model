@@ -1,10 +1,9 @@
 """
-Tests for the token builder batch API.
+Tests for the Rust-backed token builder.
 
-Covers :func:`src.data.token_building.token_builder.get_tokens_batch` and
-verifies consistency with the streaming :func:`get_tokens` API. Uses
-:func:`src.data.token_building.token_builder._build_pairwise_mask` (the
-numpy per-sample storage mask) to validate the batched ``mask`` output.
+Exercises :func:`token_loader.build_samples_from_dataframe` directly and
+verifies :func:`src.data.token_dataloader.pack_samples` on the returned
+per-sample record dicts.
 """
 
 from __future__ import annotations
@@ -12,280 +11,339 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 import pytest
+import torch
 
-from src.configs import EncoderPretrainDataConfig
-from src.data.token_building import get_tokens, get_tokens_batch
-from src.data.token_building.token_builder import _build_pairwise_mask
+import token_loader
+
+from src.data.token_dataloader import pack_samples
 
 
 # ---------------------------------------------------------------------------
-# Test data
+# Constants
 # ---------------------------------------------------------------------------
 
 FORMULA_LENGTH = 7
-MASK_LOGIC = "formula_dominance"
 
 
-def make_df() -> pl.DataFrame:
+# ---------------------------------------------------------------------------
+# Test-data helper
+# ---------------------------------------------------------------------------
+
+
+def _make_df(
+    n_spectra: int = 3,
+    inference: bool = False,
+) -> pl.DataFrame:
+    """Build a small Polars DataFrame with the required schema.
+
+    Spectra:
+        index 0: spectrum_id=10, 2 fragments, positive mode, mol_label=0
+        index 1: spectrum_id=20, 3 fragments, negative mode, mol_label=1
+        index 2: spectrum_id=30, 1 fragment,  positive mode, mol_label=2
     """
-    Build a small Polars DataFrame matching the post-``prepare_spectral_library``
-    schema with 3 spectra, each with a different number of fragments:
-
-    - spectrum_id=10: 2 fragments, positive ion mode, mol_label=0
-    - spectrum_id=20: 3 fragments, negative ion mode, mol_label=1
-    - spectrum_id=30: 1 fragment,  positive ion mode, mol_label=2
-    """
-    return pl.DataFrame(
+    F = FORMULA_LENGTH
+    df = pl.DataFrame(
         {
-            "spectrum_id": [10, 20, 30],
             "precursor_mz": [100.0, 200.0, 50.0],
-            "precursor_formula_array": [
-                np.array([4, 2, 0, 1, 0, 0, 0], dtype=np.int32),
-                np.array([6, 3, 1, 0, 0, 0, 0], dtype=np.int32),
-                np.array([2, 1, 0, 0, 0, 0, 0], dtype=np.int32),
-            ],
-            "cleaned_fragment_formulas": [
+            "precursor_formula_array": pl.Series(
                 [
-                    np.array([4, 2, 0, 1, 0, 0, 0], dtype=np.int64),
-                    np.array([2, 1, 0, 1, 0, 0, 0], dtype=np.int64),
+                    [4, 2, 0, 1, 0, 0, 0],
+                    [6, 3, 1, 0, 0, 0, 0],
+                    [2, 1, 0, 0, 0, 0, 0],
                 ],
+                dtype=pl.Array(pl.Int64, F),
+            ),
+            "cleaned_fragment_formulas": pl.Series(
                 [
-                    np.array([6, 3, 1, 0, 0, 0, 0], dtype=np.int64),
-                    np.array([4, 2, 0, 0, 0, 0, 0], dtype=np.int64),
-                    np.array([2, 1, 0, 0, 0, 0, 0], dtype=np.int64),
+                    [
+                        [4, 2, 0, 1, 0, 0, 0],
+                        [2, 1, 0, 1, 0, 0, 0],
+                    ],
+                    [
+                        [6, 3, 1, 0, 0, 0, 0],
+                        [4, 2, 0, 0, 0, 0, 0],
+                        [2, 1, 0, 0, 0, 0, 0],
+                    ],
+                    [[2, 1, 0, 0, 0, 0, 0]],
                 ],
-                [np.array([2, 1, 0, 0, 0, 0, 0], dtype=np.int64)],
+                dtype=pl.List(pl.Array(pl.Int64, F)),
+            ),
+            "cleaned_normalized_intensity": [
+                [0.5, 1.0],
+                [0.7, 0.4, 0.1],
+                [0.9],
             ],
-            "cleaned_normalized_intensity": [[0.5, 1.0], [0.7, 0.4, 0.1], [0.9]],
-            "spectrum_DBE": [[1.0, 1.0], [2.0, 1.0, 0.5], [0.5]],
+            "spectrum_DBE": [
+                [1.0, 1.0],
+                [2.0, 1.0, 0.5],
+                [0.5],
+            ],
             "collision_energy_NCE": [30.0, 25.0, 40.0],
             "ion_mode": ["P", "N", "P"],
-            "mol_label": [0, 1, 2],
+            "spectrum_id": pl.Series([10, 20, 30], dtype=pl.UInt32),
         }
     )
+    if not inference:
+        df = df.with_columns(
+            pl.Series("mol_label", [0, 1, 2], dtype=pl.UInt32)
+        )
+    return df
 
 
-def make_cfg(store_mask: bool = False) -> EncoderPretrainDataConfig:
-    return EncoderPretrainDataConfig(
-        formula_length=FORMULA_LENGTH,
-        store_mask=store_mask,
+# ---------------------------------------------------------------------------
+# Test 1: keys & shapes from build_samples_from_dataframe
+# ---------------------------------------------------------------------------
+
+
+def test_build_samples_returns_expected_keys_and_shapes():
+    df = _make_df()
+    samples = token_loader.build_samples_from_dataframe(
+        df, FORMULA_LENGTH, "formula_dominance", False, False
     )
 
-
-# ---------------------------------------------------------------------------
-# Test 1: keys & shapes
-# ---------------------------------------------------------------------------
-
-
-def test_batch_returns_expected_keys_and_shapes():
-    df = make_df()
-    cfg = make_cfg(store_mask=False)
-    indices = [0, 2, 1]  # different order; tests ordering preservation
-    batch = get_tokens_batch(indices, df, cfg, inference=False, mask_logic=MASK_LOGIC)
-
-    B = 3
-    L_max = 3  # spectrum_id=20 has 3 fragments (the max)
     F = FORMULA_LENGTH
+    # The DataFrame is processed in original order, but fragments are sorted
+    # descending by intensity within each spectrum.
+    #
+    #   spectrum 10: 2 fragments (intensities 0.5, 1.0) → sorted [1.0, 0.5]
+    #   spectrum 20: 3 fragments (intensities 0.7, 0.4, 0.1) → sorted [0.7, 0.4, 0.1]
+    #   spectrum 30: 1 fragment  (intensity  0.9) → sorted [0.9]
+    expected_lengths = [2, 3, 1]
+    expected_sids = [10, 20, 30]
 
-    expected_shapes = {
-        "formula": (B, L_max, F),
-        "cont": (B, L_max, 3),
-        "cls_formula": (B, F),
-        "cls_cont": (B, 4),
-        "padding_mask": (B, L_max),
-        "lengths": (B,),
-        "spectrum_id": (B,),
-        "mol_label": (B,),
-    }
-    for key, shape in expected_shapes.items():
-        assert key in batch, f"Missing key {key!r} in batch dict"
-        assert batch[key].shape == shape, (
-            f"Wrong shape for {key!r}: expected {shape}, got {batch[key].shape}"
+    assert len(samples) == 3
+
+    for i, s in enumerate(samples):
+        L = expected_lengths[i]
+
+        # Check keys are present
+        assert "formula" in s, f"sample {i}: missing 'formula'"
+        assert "cont" in s, f"sample {i}: missing 'cont'"
+        assert "cls_formula" in s, f"sample {i}: missing 'cls_formula'"
+        assert "cls_cont" in s, f"sample {i}: missing 'cls_cont'"
+        assert "lengths" in s, f"sample {i}: missing 'lengths'"
+        assert "spectrum_id" in s, f"sample {i}: missing 'spectrum_id'"
+
+        # Check shapes
+        assert s["formula"].shape == (L, F), (
+            f"sample {i}: formula shape expected ({L}, {F}), got {s['formula'].shape}"
+        )
+        assert s["cont"].shape == (L, 3), (
+            f"sample {i}: cont shape expected ({L}, 3), got {s['cont'].shape}"
+        )
+        assert s["cls_formula"].shape == (F,), (
+            f"sample {i}: cls_formula shape expected ({F},), got {s['cls_formula'].shape}"
+        )
+        assert s["cls_cont"].shape == (4,), (
+            f"sample {i}: cls_cont shape expected (4,), got {s['cls_cont'].shape}"
         )
 
-    # Ordering: indices = [0, 2, 1] -> [spectrum_id 10, 30, 20]
-    assert batch["spectrum_id"].tolist() == [10, 30, 20]
-    assert batch["lengths"].tolist() == [2, 1, 3]
-    assert batch["mol_label"].tolist() == [0, 2, 1]
+        # Check dtypes
+        assert s["formula"].dtype == np.int32, (
+            f"sample {i}: formula dtype is {s['formula'].dtype}, expected int32"
+        )
+        assert s["cont"].dtype == np.float32, (
+            f"sample {i}: cont dtype is {s['cont'].dtype}, expected float32"
+        )
+        assert s["cls_formula"].dtype == np.int32, (
+            f"sample {i}: cls_formula dtype is {s['cls_formula'].dtype}, expected int32"
+        )
+        assert s["cls_cont"].dtype == np.float32, (
+            f"sample {i}: cls_cont dtype is {s['cls_cont'].dtype}, expected float32"
+        )
 
-    # No mask when store_mask=False
-    assert "mask" not in batch
+        # Check lengths (returned as Python int, not array)
+        assert s["lengths"] == L, (
+            f"sample {i}: lengths expected {L}, got {s['lengths']}"
+        )
+        assert isinstance(s["lengths"], int), (
+            f"sample {i}: lengths type is {type(s['lengths'])}, expected int"
+        )
 
-    # store_mask=False with mask_logic="none" -> no mask
-    cfg2 = make_cfg(store_mask=False)
-    batch_no_mask = get_tokens_batch(indices, df, cfg2, inference=False, mask_logic="none")
-    assert "mask" not in batch_no_mask
+        # Check spectrum_id
+        assert s["spectrum_id"] == expected_sids[i], (
+            f"sample {i}: spectrum_id expected {expected_sids[i]}, got {s['spectrum_id']}"
+        )
+
+    # mol_label is not returned by build_samples_from_dataframe
+    for i, s in enumerate(samples):
+        assert "mol_label" not in s, f"sample {i}: mol_label unexpectedly present"
+
+    # mask is not returned either
+    for i, s in enumerate(samples):
+        assert "mask" not in s, f"sample {i}: mask unexpectedly present"
 
 
 # ---------------------------------------------------------------------------
-# Test 2: padding is zero and padding_mask is correct
+# Test 2: descending stability sort by intensity
 # ---------------------------------------------------------------------------
 
 
-def test_padding_is_zero_and_padding_mask_is_correct():
-    df = make_df()
-    cfg = make_cfg()
-    batch = get_tokens_batch([0, 2, 1], df, cfg, inference=False, mask_logic=MASK_LOGIC)
-    L_max = int(batch["lengths"].max())
-    lengths = batch["lengths"]
-
-    # Padding rows in formula and cont are zero
-    for i in range(len(lengths)):
-        L = int(lengths[i])
-        padded_formula = batch["formula"][i, L:L_max, :]
-        padded_cont = batch["cont"][i, L:L_max, :]
-        assert np.all(padded_formula == 0), (
-            f"Padded formula rows for sample {i} (L={L}, L_max={L_max}) "
-            f"are not zero: {padded_formula}"
-        )
-        assert np.all(padded_cont == 0), (
-            f"Padded cont rows for sample {i} (L={L}, L_max={L_max}) "
-            f"are not zero: {padded_cont}"
-        )
-
-    # padding_mask: True for valid positions, False for padded
-    for i in range(len(lengths)):
-        L = int(lengths[i])
-        expected_padding = np.zeros(L_max, dtype=bool)
-        expected_padding[:L] = True
-        assert np.array_equal(batch["padding_mask"][i], expected_padding), (
-            f"padding_mask mismatch for sample {i}: "
-            f"expected {expected_padding}, got {batch['padding_mask'][i]}"
-        )
-        # Convention check: True means valid
-        assert batch["padding_mask"][i, :L].all()
-        assert not batch["padding_mask"][i, L:].any()
-
-
-# ---------------------------------------------------------------------------
-# Test 3: batched mask matches _build_pairwise_mask per sample
-# ---------------------------------------------------------------------------
-
-
-def test_batched_mask_matches_per_sample_pairwise_mask():
-    df = make_df()
-    cfg = make_cfg(store_mask=True)
-    batch = get_tokens_batch([0, 1, 2], df, cfg, inference=False, mask_logic=MASK_LOGIC)
-    assert "mask" in batch, "mask must be present when store_mask=True"
-
-    assert batch["mask"].dtype == bool
-    B, L_max, _ = batch["mask"].shape
-
-    # Also build the streaming list of samples for the same indices, so we
-    # can compare the unpadded data in the same order.
-    samples = get_tokens(df, cfg, inference=False, mask_logic=MASK_LOGIC)
-
-    for i in range(B):
-        L = int(batch["lengths"][i])
-        sample_formula = samples[i]["formula"]
-        expected = _build_pairwise_mask(
-            formula=sample_formula, mask_logic="formula_dominance"
-        ).astype(bool)
-        actual = batch["mask"][i, :L, :L]
-        assert actual.shape == (L, L), (
-            f"Per-sample mask shape mismatch for sample {i}: "
-            f"expected ({L}, {L}), got {actual.shape}"
-        )
-        assert np.array_equal(actual, expected), (
-            f"Per-sample mask mismatch for sample {i} "
-            f"(spectrum_id={int(batch['spectrum_id'][i])}):\n"
-            f"expected:\n{expected.astype(int)}\n"
-            f"actual:\n{actual.astype(int)}"
-        )
-
-    # Padded rows/cols must be False
-    for i in range(B):
-        L = int(batch["lengths"][i])
-        if L < L_max:
-            # Rows beyond L
-            assert not batch["mask"][i, L:, :].any(), (
-                f"Sample {i}: padded rows (L:={L}:) in mask must be all False; "
-                f"got non-zero entries in rows {L}:."
-            )
-            # Cols beyond L
-            assert not batch["mask"][i, :, L:].any(), (
-                f"Sample {i}: padded cols (:, L:) in mask must be all False; "
-                f"got non-zero entries in cols {L}:."
-            )
-
-
-# ---------------------------------------------------------------------------
-# Test 4: batched output is consistent with get_tokens for the same indices
-# ---------------------------------------------------------------------------
-
-
-def test_batch_matches_get_tokens_for_same_indices():
-    df = make_df()
-    cfg = make_cfg(store_mask=True)
-    indices = [2, 0]  # out-of-order, dropped the middle sample
-    batch = get_tokens_batch(indices, df, cfg, inference=False, mask_logic=MASK_LOGIC)
-    samples = get_tokens(df, cfg, inference=False, mask_logic=MASK_LOGIC)
-
-    L_max = int(batch["lengths"].max())
-    for slot_i, sample_i in enumerate(indices):
-        L = int(batch["lengths"][slot_i])
-        s = samples[sample_i]
-
-        # Non-padded fragment arrays match
-        np.testing.assert_array_equal(
-            batch["formula"][slot_i, :L, :], s["formula"]
-        )
-        np.testing.assert_array_equal(
-            batch["cont"][slot_i, :L, :], s["cont"]
-        )
-        np.testing.assert_array_equal(
-            batch["cls_formula"][slot_i, :], s["cls_formula"]
-        )
-        np.testing.assert_array_equal(
-            batch["cls_cont"][slot_i, :], s["cls_cont"]
-        )
-
-        # Mask: per-sample slice matches the storage mask
-        if "mask" in batch:
-            assert s["mask"] is not None, (
-                f"Streaming sample {sample_i} should have a mask when "
-                f"store_mask=True."
-            )
-            np.testing.assert_array_equal(
-                batch["mask"][slot_i, :L, :L], s["mask"].astype(bool)
-            )
-
-
-# ---------------------------------------------------------------------------
-# Test 5: inference=True drops mol_label from required columns and output
-# ---------------------------------------------------------------------------
-
-
-def test_inference_true_does_not_require_or_return_mol_label():
-    df = make_df().drop("mol_label")
-    cfg = make_cfg()
-    batch = get_tokens_batch([0, 1, 2], df, cfg, inference=True, mask_logic=MASK_LOGIC)
-
-    # mol_label must not be a key
-    assert "mol_label" not in batch, (
-        f"mol_label must be omitted from the batch when inference=True; "
-        f"keys found: {list(batch.keys())}"
+def test_descending_intensity_sort():
+    """Fragments must be sorted in descending order by intensity."""
+    df = _make_df()
+    samples = token_loader.build_samples_from_dataframe(
+        df, FORMULA_LENGTH, "formula_dominance", False, False
     )
 
-    # Other keys still present
-    for key in (
-        "formula", "cont", "cls_formula", "cls_cont",
-        "padding_mask", "lengths", "spectrum_id",
-    ):
-        assert key in batch, f"Missing key {key!r} in inference batch."
+    # Sample 0 (spectrum_id=10): intensities [1.0, 0.5] after sort
+    assert samples[0]["cont"][0, 1] == 1.0, (
+        f"Highest intensity should be first, got {samples[0]['cont'][0, 1]}"
+    )
+    assert samples[0]["cont"][1, 1] == 0.5, (
+        f"Lowest intensity should be last, got {samples[0]['cont'][1, 1]}"
+    )
+
+    # Sample 1 (spectrum_id=20): intensities [0.7, 0.4, 0.1] after sort
+    assert samples[1]["cont"][0, 1] == 0.7
+    assert samples[1]["cont"][1, 1] == 0.4
+    assert samples[1]["cont"][2, 1] == 0.1
+    # The corresponding formulas should be sorted the same way as cont
+    # (index 0 had highest intensity, index 2 had lowest)
+    # Original formulas at indices: 0=[6,3,1,0,0,0,0], 1=[4,2,0,0,0,0,0], 2=[2,1,0,0,0,0,0]
+    # Original intensities: [0.7, 0.4, 0.1]
+    # After stable descending sort, order is [0, 1, 2] → formulas match original order
+    np.testing.assert_array_equal(
+        samples[1]["formula"][0], [6, 3, 1, 0, 0, 0, 0]
+    )
+    np.testing.assert_array_equal(
+        samples[1]["formula"][1], [4, 2, 0, 0, 0, 0, 0]
+    )
+    np.testing.assert_array_equal(
+        samples[1]["formula"][2], [2, 1, 0, 0, 0, 0, 0]
+    )
 
 
 # ---------------------------------------------------------------------------
-# Test 6: empty indices raises a clear ValueError
+# Test 3: cls_cont correctly encodes ion_mode, precursor_mz, energy
 # ---------------------------------------------------------------------------
 
 
-def test_empty_indices_raises_value_error():
-    df = make_df()
-    cfg = make_cfg()
-    with pytest.raises(ValueError) as excinfo:
-        get_tokens_batch([], df, cfg, inference=False, mask_logic=MASK_LOGIC)
+def test_cls_cont_encoding():
+    df = _make_df()
+    samples = token_loader.build_samples_from_dataframe(
+        df, FORMULA_LENGTH, "formula_dominance", False, False
+    )
+
+    # Sample 0: P mode, mz=100.0, energy=30.0
+    np.testing.assert_allclose(samples[0]["cls_cont"], [100.0, 30.0, 1.0, 0.0])
+    # Sample 1: N mode, mz=200.0, energy=25.0
+    np.testing.assert_allclose(samples[1]["cls_cont"], [200.0, 25.0, 0.0, 1.0])
+    # Sample 2: P mode, mz=50.0, energy=40.0
+    np.testing.assert_allclose(samples[2]["cls_cont"], [50.0, 40.0, 1.0, 0.0])
+
+
+# ---------------------------------------------------------------------------
+# Test 4: inference=True does not require mol_label
+# ---------------------------------------------------------------------------
+
+
+def test_inference_true_does_not_require_mol_label():
+    df = _make_df(inference=True)  # no mol_label column
+    # This should not raise
+    samples = token_loader.build_samples_from_dataframe(
+        df, FORMULA_LENGTH, "formula_dominance", False, True
+    )
+    assert len(samples) == 3
+
+    # All expected keys still present
+    for s in samples:
+        assert "formula" in s
+        assert "cont" in s
+        assert "cls_formula" in s
+        assert "cls_cont" in s
+        assert "lengths" in s
+        assert "spectrum_id" in s
+
+    # inference=False should raise if mol_label is missing
+    df_no_label = _make_df(inference=True)  # no mol_label
+    with pytest.raises((ValueError, TypeError)) as excinfo:
+        token_loader.build_samples_from_dataframe(
+            df_no_label, FORMULA_LENGTH, "formula_dominance", False, False
+        )
     msg = str(excinfo.value)
-    assert "non-empty" in msg or "empty" in msg, (
-        f"Error message should mention non-empty/empty; got: {msg}"
+    assert "mol_label" in msg, (
+        f"Error message should mention mol_label when missing, got: {msg}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Test 5: empty DataFrame behavior
+# ---------------------------------------------------------------------------
+
+
+def test_empty_dataframe_returns_empty_list():
+    df = _make_df().clear()
+    samples = token_loader.build_samples_from_dataframe(
+        df, FORMULA_LENGTH, "formula_dominance", False, False
+    )
+    assert samples == [], f"Expected empty list, got {samples}"
+
+
+# ---------------------------------------------------------------------------
+# Test 6: pack_samples on build_samples_from_dataframe output
+# ---------------------------------------------------------------------------
+
+
+def test_pack_samples_on_rust_output():
+    df = _make_df()
+    samples = token_loader.build_samples_from_dataframe(
+        df, FORMULA_LENGTH, "formula_dominance", False, False
+    )
+    batch = pack_samples(samples, with_labels=False)
+
+    assert isinstance(batch.formula, torch.Tensor)
+    assert isinstance(batch.cont, torch.Tensor)
+    assert isinstance(batch.cls_cont, torch.Tensor)
+    assert isinstance(batch.offsets, torch.Tensor)
+    assert isinstance(batch.position_ids, torch.Tensor)
+    assert isinstance(batch.lengths, torch.Tensor)
+    assert isinstance(batch.spectrum_id, torch.Tensor)
+
+    # 3 samples with 2, 3, 1 fragments → total T = (2+1)+(3+1)+(1+1) = 9
+    T = 9
+    assert batch.formula.shape == (T, FORMULA_LENGTH)
+    # cont is fragments only: 2 + 3 + 1 = 6
+    assert batch.cont.shape == (6, 3)
+    # cls_cont: 3 samples × 4
+    assert batch.cls_cont.shape == (3, 4)
+    # Offsets: [0, 3, 7, 9]
+    assert batch.offsets.tolist() == [0, 3, 7, 9]
+    # Position IDs reset per sample
+    assert batch.position_ids.tolist() == [0, 1, 2, 0, 1, 2, 3, 0, 1]
+    # Lengths
+    assert batch.lengths.tolist() == [2, 3, 1]
+    # Spectrum IDs
+    assert batch.spectrum_id.tolist() == [10, 20, 30]
+
+    # y and possible_targets should be None when with_labels=False
+    assert batch.y is None
+    assert batch.possible_targets is None
+
+
+# ---------------------------------------------------------------------------
+# Test 7: pack_samples with_labels=True requires y in samples
+# ---------------------------------------------------------------------------
+
+
+def test_pack_samples_with_labels_requires_y():
+    samples = token_loader.build_samples_from_dataframe(
+        _make_df(), FORMULA_LENGTH, "formula_dominance", False, False
+    )
+    # Add y to samples
+    for i, s in enumerate(samples):
+        s["y"] = np.array([float(i)], dtype=np.float32)
+
+    batch = pack_samples(samples, with_labels=True)
+    assert batch.y is not None
+    assert batch.y.shape == (3, 1)
+
+
+# ---------------------------------------------------------------------------
+# Test 8: pack_samples empty list raises
+# ---------------------------------------------------------------------------
+
+
+def test_pack_samples_empty_raises():
+    with pytest.raises(ValueError, match="empty sample list"):
+        pack_samples([], with_labels=False)
