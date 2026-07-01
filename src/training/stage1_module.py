@@ -52,13 +52,58 @@ class EmbeddingCosineLoss(nn.Module):
     def __init__(self):
         super().__init__()
 
+    @staticmethod
+    def _check_inputs(pred: torch.Tensor, targets: torch.Tensor) -> None:
+        """Validate inputs are finite and have non-zero norm rows."""
+        if not torch.isfinite(pred).all():
+            nan_cnt = int(torch.isnan(pred).sum().item())
+            inf_cnt = int(torch.isinf(pred).sum().item())
+            raise RuntimeError(
+                f"EmbeddingCosineLoss: non-finite values in pred. "
+                f"shape={list(pred.shape)}, NaN count={nan_cnt}, Inf count={inf_cnt}"
+            )
+        if not torch.isfinite(targets).all():
+            nan_cnt = int(torch.isnan(targets).sum().item())
+            inf_cnt = int(torch.isinf(targets).sum().item())
+            raise RuntimeError(
+                f"EmbeddingCosineLoss: non-finite values in targets. "
+                f"shape={list(targets.shape)}, NaN count={nan_cnt}, Inf count={inf_cnt}"
+            )
+        pred_norms = pred.norm(dim=1)
+        target_norms = targets.norm(dim=1)
+        eps = 1e-12
+        zero_pred_rows = (pred_norms < eps).nonzero(as_tuple=True)[0]
+        zero_target_rows = (target_norms < eps).nonzero(as_tuple=True)[0]
+        if zero_pred_rows.numel() > 0:
+            bad_indices = zero_pred_rows.tolist()
+            bad_norms = pred_norms[zero_pred_rows].tolist()
+            raise RuntimeError(
+                f"EmbeddingCosineLoss: near-zero-norm rows in pred. "
+                f"Offending row indices={bad_indices}, "
+                f"their norms={bad_norms}, "
+                f"threshold={eps}. "
+                f"The caller should add spectrum IDs if needed."
+            )
+        if zero_target_rows.numel() > 0:
+            bad_indices = zero_target_rows.tolist()
+            bad_norms = target_norms[zero_target_rows].tolist()
+            raise RuntimeError(
+                f"EmbeddingCosineLoss: near-zero-norm rows in targets. "
+                f"Offending row indices={bad_indices}, "
+                f"their norms={bad_norms}, "
+                f"threshold={eps}. "
+                f"The caller should add spectrum IDs if needed."
+            )
+
     def forward(self, pred: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         # Force fp32: cosine_similarity normalizes by the L2 norm of each
         # vector; under bf16-mixed a near-zero-norm row (e.g. a sparse
         # embedding) divides 0/0 and returns NaN, which then propagates.
         with torch.autocast(device_type=pred.device.type, enabled=False):
             pred = pred.float()
-            cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
+            targets_f = targets.float()
+            self._check_inputs(pred, targets_f)
+            cos_sim = F.cosine_similarity(pred, targets_f, dim=1)
             return (1.0 - cos_sim).mean()
 
 
@@ -68,6 +113,49 @@ class EmbeddingMSECosineLoss(nn.Module):
     def __init__(self):
         super().__init__()
 
+    @staticmethod
+    def _check_inputs(pred: torch.Tensor, targets: torch.Tensor) -> None:
+        """Validate inputs are finite and have non-zero norm rows."""
+        if not torch.isfinite(pred).all():
+            nan_cnt = int(torch.isnan(pred).sum().item())
+            inf_cnt = int(torch.isinf(pred).sum().item())
+            raise RuntimeError(
+                f"EmbeddingMSECosineLoss: non-finite values in pred. "
+                f"shape={list(pred.shape)}, NaN count={nan_cnt}, Inf count={inf_cnt}"
+            )
+        if not torch.isfinite(targets).all():
+            nan_cnt = int(torch.isnan(targets).sum().item())
+            inf_cnt = int(torch.isinf(targets).sum().item())
+            raise RuntimeError(
+                f"EmbeddingMSECosineLoss: non-finite values in targets. "
+                f"shape={list(targets.shape)}, NaN count={nan_cnt}, Inf count={inf_cnt}"
+            )
+        pred_norms = pred.norm(dim=1)
+        target_norms = targets.norm(dim=1)
+        eps = 1e-12
+        zero_pred_rows = (pred_norms < eps).nonzero(as_tuple=True)[0]
+        zero_target_rows = (target_norms < eps).nonzero(as_tuple=True)[0]
+        if zero_pred_rows.numel() > 0:
+            bad_indices = zero_pred_rows.tolist()
+            bad_norms = pred_norms[zero_pred_rows].tolist()
+            raise RuntimeError(
+                f"EmbeddingMSECosineLoss: near-zero-norm rows in pred. "
+                f"Offending row indices={bad_indices}, "
+                f"their norms={bad_norms}, "
+                f"threshold={eps}. "
+                f"The caller should add spectrum IDs if needed."
+            )
+        if zero_target_rows.numel() > 0:
+            bad_indices = zero_target_rows.tolist()
+            bad_norms = target_norms[zero_target_rows].tolist()
+            raise RuntimeError(
+                f"EmbeddingMSECosineLoss: near-zero-norm rows in targets. "
+                f"Offending row indices={bad_indices}, "
+                f"their norms={bad_norms}, "
+                f"threshold={eps}. "
+                f"The caller should add spectrum IDs if needed."
+            )
+
     def forward(self, pred: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         # Force fp32: MSE over a 2048-dim embedding summed with a cosine term
         # can overflow bf16's ~3.4e4 max when the prediction drifts away from
@@ -75,8 +163,10 @@ class EmbeddingMSECosineLoss(nn.Module):
         # denominator is also unstable for near-zero-norm rows under bf16.
         with torch.autocast(device_type=pred.device.type, enabled=False):
             pred = pred.float()
-            mse = F.mse_loss(pred, targets.float(), reduction="mean")
-            cos_sim = F.cosine_similarity(pred, targets.float(), dim=1)
+            targets_f = targets.float()
+            self._check_inputs(pred, targets_f)
+            mse = F.mse_loss(pred, targets_f, reduction="mean")
+            cos_sim = F.cosine_similarity(pred, targets_f, dim=1)
             cosine = (1.0 - cos_sim).mean()
             return mse + cosine
 
@@ -348,6 +438,9 @@ class Stage1LitModule(L.LightningModule):
         else:
             self.model = model
 
+        # Register gradient NaN hooks on all trainable parameters.
+        self._register_grad_nan_hooks()
+
         if self.use_ssl:
             # Only create augmenter if SSL is enabled
             self.augmenter = SpectralAugmenter(
@@ -425,6 +518,41 @@ class Stage1LitModule(L.LightningModule):
                 f"(prediction_clip={prediction_clip})"
             )
 
+    def _register_grad_nan_hooks(self) -> None:
+        """Register backward hooks that detect NaN gradients.
+
+        Every requires_grad parameter in the model gets a hook that raises
+        RuntimeError if a NaN/Inf gradient is detected, reporting the parameter
+        name, NaN count, and finite gradient range/norm.
+        """
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            pname = name  # captured in closure
+
+            def _hook(grad: torch.Tensor | None, _pname: str = pname) -> None:
+                if grad is None:
+                    return
+                if not torch.isfinite(grad).all():
+                    nan_cnt = int(torch.isnan(grad).sum().item())
+                    inf_cnt = int(torch.isinf(grad).sum().item())
+                    finite_vals = grad[torch.isfinite(grad)]
+                    if finite_vals.numel() > 0:
+                        grad_range = (
+                            f"range=[{finite_vals.min().item():.6e}, {finite_vals.max().item():.6e}], "
+                            f"norm={finite_vals.norm().item():.6e}"
+                        )
+                    else:
+                        grad_range = "range=[], norm=0"
+                    raise RuntimeError(
+                        f"NaN gradient detected on parameter '{_pname}'. "
+                        f"NaN count={nan_cnt}, Inf count={inf_cnt}, "
+                        f"grad shape={list(grad.shape)}, {grad_range}. "
+                        f"This indicates numerical instability in the backward pass."
+                    )
+
+            param.register_hook(_hook)
+
     def configure_optimizers(self):
         cfg = self.training_config
         opt_name = cfg.optimizer.lower()
@@ -458,6 +586,44 @@ class Stage1LitModule(L.LightningModule):
             return [optimizer], [scheduler]
 
         return optimizer
+
+    def _check_finite_tensor(
+        self,
+        tensor: torch.Tensor,
+        label: str,
+        batch_idx: int,
+        spectrum_ids: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Assert tensor entries are all finite, raising a verbose RuntimeError if not."""
+        if not torch.isfinite(tensor).all():
+            nan_count = int(torch.isnan(tensor).sum().item())
+            inf_count = int(torch.isinf(tensor).sum().item())
+            finite_vals = tensor[torch.isfinite(tensor)]
+            finite_range = (
+                f"[{finite_vals.min().item():.6e}, {finite_vals.max().item():.6e}]"
+                if finite_vals.numel() > 0
+                else "[]"
+            )
+            # Find first offending rows
+            offending_mask = ~torch.isfinite(tensor)
+            if tensor.dim() >= 2:
+                offending_rows = torch.any(offending_mask, dim=1).nonzero(as_tuple=True)[0]
+                first_offending = offending_rows[:5].tolist() if offending_rows.numel() > 0 else []
+            else:
+                first_offending = offending_mask.nonzero(as_tuple=True)[0][:5].tolist()
+
+            sid_info = ""
+            if spectrum_ids is not None and first_offending:
+                sid_list = spectrum_ids[first_offending].tolist() if isinstance(first_offending, list) else []
+                sid_info = f", offending spectrum_ids={sid_list}"
+
+            raise RuntimeError(
+                f"Non-finite tensor detected in training_step: {label}. "
+                f"batch_idx={batch_idx}, shape={list(tensor.shape)}, "
+                f"NaN count={nan_count}, Inf count={inf_count}, "
+                f"finite_range={finite_range}, "
+                f"first offending rows (up to 5)={first_offending}{sid_info}"
+            )
 
     def training_step(self, batch: TokenBatch, batch_idx: int) -> torch.Tensor:
         total_loss = torch.tensor(0.0, device=self.device)
@@ -506,6 +672,11 @@ class Stage1LitModule(L.LightningModule):
             # Just single forward pass for fingerprint prediction
             fp_pred_1, _ = self.model(batch)
 
+        # --- Assert predictions are finite ---
+        self._check_finite_tensor(
+            fp_pred_1, "fp_pred_1 (model output)", batch_idx, spectrum_ids=batch.spectrum_id
+        )
+
         # --- Target Loss (always active) ---
         targets = batch.y
         if targets is None:
@@ -521,7 +692,20 @@ class Stage1LitModule(L.LightningModule):
                 f"train_annotation={self.training_config.train_annotation}"
             )
 
+        # --- Assert targets are finite ---
+        self._check_finite_tensor(targets, "batch.y (targets)", batch_idx, spectrum_ids=batch.spectrum_id)
+
         loss_fp = self.fp_criterion(fp_pred_1, targets.float())
+
+        # --- Assert loss is finite ---
+        if not torch.isfinite(loss_fp):
+            raise RuntimeError(
+                f"Non-finite fingerprint loss in training_step. "
+                f"batch_idx={batch_idx}, loss_fp={loss_fp.item() if loss_fp.numel() == 1 else loss_fp.tolist()}, "
+                f"train_annotation={self.training_config.train_annotation}, "
+                f"is_embedding_target={self.is_embedding_target}, "
+                f"fp_pred_1 shape={list(fp_pred_1.shape)}, targets shape={list(targets.shape)}"
+            )
         self.log(
             "train/loss_fp",
             loss_fp,

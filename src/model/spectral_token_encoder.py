@@ -152,6 +152,12 @@ class FlexTransformerEncoderLayer(nn.Module):
         k = self.k_proj(x).view(T, self.nhead, self.head_dim).transpose(0, 1).unsqueeze(0)
         v = self.v_proj(x).view(T, self.nhead, self.head_dim).transpose(0, 1).unsqueeze(0)
 
+        # Scale queries by 1/sqrt(head_dim) so attention logits stay in a
+        # numerically stable range. Without this, large QK dot products can
+        # saturate softmax and produce Inf/NaN gradients in the backward pass,
+        # especially with bf16-mixed precision and high-dimensional targets.
+        q = q / (self.head_dim ** 0.5)
+
         q, k, v = (t.contiguous() for t in (q, k, v))
 
         # ``flex_attention`` is configured with the backend chosen in the
@@ -351,6 +357,27 @@ class SpectralTokenEncoder(nn.Module):
             device=device,
         )
 
+    @staticmethod
+    def _check_finite(
+        tensor: torch.Tensor, label: str, batch_idx: int = -1
+    ) -> None:
+        """Assert all entries are finite; raise verbose RuntimeError otherwise."""
+        if not torch.isfinite(tensor).all():
+            nan_cnt = int(torch.isnan(tensor).sum().item())
+            inf_cnt = int(torch.isinf(tensor).sum().item())
+            finite_vals = tensor[torch.isfinite(tensor)]
+            finite_range = (
+                f"[{finite_vals.min().item():.6e}, {finite_vals.max().item():.6e}]"
+                if finite_vals.numel() > 0
+                else "[]"
+            )
+            raise RuntimeError(
+                f"Non-finite tensor in SpectralTokenEncoder.forward: {label}. "
+                f"shape={list(tensor.shape)}, "
+                f"NaN count={nan_cnt}, Inf count={inf_cnt}, "
+                f"finite_range={finite_range}"
+            )
+
     def forward(self, batch: TokenBatch) -> torch.Tensor:
         formula = batch.formula           # [T, F]
         cont = batch.cont                 # [T - B, 3]
@@ -365,17 +392,22 @@ class SpectralTokenEncoder(nn.Module):
 
         # Embed raw formulas for all tokens (CLS + fragments) in one call.
         formula_emb = self.formula_featurizer(formula)  # [T, formula_feat_dim]
+        self._check_finite(formula_emb, "formula_emb (after formula_featurizer)")
 
         # Fragment-only continuous features.
         frag_cont_emb = self.cont_proj(cont)  # [T - B, hidden_dim]
+        self._check_finite(frag_cont_emb, "frag_cont_emb (after cont_proj)")
         frag_formula_emb = formula_emb[position_ids > 0]  # [T - B, formula_feat_dim]
         frag_emb = self.frag_proj(torch.cat([frag_formula_emb, frag_cont_emb], dim=-1))
+        self._check_finite(frag_emb, "frag_emb (after frag_proj)")
 
         # CLS continuous features.
         cls_indices = offsets[:-1]  # [B]
         cls_formula_emb = formula_emb[cls_indices]  # [B, formula_feat_dim]
         cls_cont_emb = self.cls_cont_proj(cls_cont)  # [B, hidden_dim]
+        self._check_finite(cls_cont_emb, "cls_cont_emb (after cls_cont_proj)")
         cls_emb = self.cls_proj(torch.cat([cls_formula_emb, cls_cont_emb], dim=-1))
+        self._check_finite(cls_emb, "cls_emb (after cls_proj)")
 
         # Pack CLS and fragment embeddings into a single sequence.
         x = torch.empty(T, self.hidden_dim, device=device, dtype=frag_emb.dtype)
@@ -387,6 +419,7 @@ class SpectralTokenEncoder(nn.Module):
         pe = self.positional_encoding(position_ids).to(x.device)
         if pe.numel() > 0:
             x = x + pe
+        self._check_finite(x, "x (after positional encoding)")
 
         # Build block mask once and reuse across all transformer layers.
         block_mask = self._build_block_mask(formula, offsets, position_ids)
@@ -405,11 +438,13 @@ class SpectralTokenEncoder(nn.Module):
             cls_outputs: list[torch.Tensor] = []
             if self.cls_concat_include_input:
                 cls_outputs.append(x[cls_indices])
-            for layer in self.transformer.layers:
+            for i, layer in enumerate(self.transformer.layers):
                 x = layer(x, block_mask)
+                self._check_finite(x, f"x after transformer layer {i}")
                 cls_outputs.append(x[cls_indices])
             return torch.cat(cls_outputs, dim=-1)
         else:
             # Standard path: run all layers, return final CLS.
             x = self.transformer(x, block_mask)  # [T, hidden_dim]
+            self._check_finite(x, "x (after all transformer layers)")
             return x[cls_indices]

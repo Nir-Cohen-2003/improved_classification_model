@@ -45,7 +45,10 @@ from .lmdb_token_ops import (
     split_tokens_to_lmdb,
 )
 from .logging_utils import log_call, log_function
+from parallel_rdkit.mol import sanitize_smiles_parallel
+
 from .mol_annotation import (
+    EMBEDDING_DIMS,
     FLAT_CLASSES,
     annotation_column_name,
     is_all_classes_polars,
@@ -617,6 +620,36 @@ class TokenDataEngine:
                 )
 
             df = prepare_spectral_library(spectral_library=df)
+
+            # If any requested annotation is an embedding (chemeleon, cddd, ...),
+            # drop rows with invalid/missing SMILES before splitting and building
+            # LMDBs. mol_embed_service returns a zero vector for invalid SMILES,
+            # which makes cosine-based losses divide by zero. Filtering here keeps
+            # splits, LMDBs, and annotations aligned.
+            required_annotations = (
+                self.data_config.annotations_to_generate or [self.train_annotation]
+            )
+            if self.train_annotation not in required_annotations:
+                required_annotations.append(self.train_annotation)
+            if any(ann in EMBEDDING_DIMS for ann in required_annotations):
+                smiles_list = df["smiles"].to_list()
+                cleaned = [s if s is not None else "" for s in smiles_list]
+                sanitized = sanitize_smiles_parallel(cleaned)
+                valid_mask = pl.Series([s != "" for s in sanitized])
+                n_before = df.height
+                df = df.filter(valid_mask)
+                n_dropped = n_before - df.height
+                if n_dropped > 0:
+                    print(
+                        f"[TokenDataEngine] _prepare_base_tokens: Dropped {n_dropped} "
+                        f"rows with invalid/missing SMILES before splitting "
+                        f"(retained {df.height} rows)."
+                    )
+                if df.height == 0:
+                    raise RuntimeError(
+                        "No valid SMILES remain after filtering; cannot prepare "
+                        "embedding targets."
+                    )
 
             if "universal_all_classes" not in df.columns:
                 print(

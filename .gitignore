@@ -37,4 +37,6 @@ tabpfn_results/
 tabpfn_results_ensemble/fitted_classifiers/**.json
 analysis_results/plots/
 analysis_results/
-rast/target/
+**/target/
+**/vendor
+**.conda

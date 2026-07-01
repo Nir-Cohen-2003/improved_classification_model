@@ -2,10 +2,10 @@
 authors = ["Nir Cohen"]
 channels = [
   "https://prefix.dev/pixi-build-backends",
-  "https://prefix.dev/conda-forge",
+  "http://localhost:8080/conda-forge",
   "https://prefix.dev/nir-cohen",
 ]
-name = "tidy_amphetamines"
+name = "multidrug_classification"
 platforms = [{platform="linux-64", cuda="13.0"}]
 version = "0.1.0"
 preview = ["pixi-build"]

@@ -1,0 +1,31 @@
+# Fast test data configuration for chemeleon encoder smoke test.
+# Mirrors configs/test/data.yaml but generates chemeleon embedding targets
+# so the mse_cosine loss path is exercised end-to-end on test.parquet.
+
+data_config:
+  formula_length: 7
+  store_mask: false
+  mask_build_device: cpu
+  token_feature_spec:
+    version: 1
+    fields: [formula, dbe, intensity, mz]
+    formula_layout: reduced_7
+    cont_order: [dbe, intensity, mz]
+    cls_cont_order: [precursor_mz, energy, ion_mode_0, ion_mode_1]
+
+  annotations_to_generate:
+    - chemeleon
+
+  fingerprint_params:
+    fpSize: 2048
+    fp_type: morgan
+
+  filter_ion_mode: P
+
+  splitting_method: multilabel_stratified
+  splitting_seed: 42
+  stratify_by_classes: true
+  test_fraction: 0.1
+  val_fraction: 0.1
+
+  spectral_library_path: data/processed_data/nist_and_open_260629.parquet

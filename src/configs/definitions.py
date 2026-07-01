@@ -405,6 +405,12 @@ class PretrainEncoderTrainingConfig:
     # Embedding loss parameters (used for embedding targets only)
     embedding_loss_type: Literal["mse", "cosine", "mse_cosine"] = "mse"
 
+    # Gradient clipping value. When set to a positive float, the Trainer clips
+    # the global gradient norm to this value before the optimizer step. Set to
+    # null to disable. A default of 1.0 is used for encoder pretraining to
+    # prevent gradient explosions with high-dimensional embedding targets.
+    gradient_clip_val: Optional[float] = 1.0
+
     # ASL parameters (used when fingerprint_loss_type == "asl")
     asl_gamma_neg: float = 4.0
     asl_gamma_pos: float = 0.0

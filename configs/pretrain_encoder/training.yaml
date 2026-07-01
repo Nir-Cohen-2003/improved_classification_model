@@ -6,7 +6,7 @@ training_config:
   epochs: 50
   lr: 0.0005
   optimizer: muon
-  batch_size: 32
+  batch_size: 128
   precision: 32-true
 
   # Early stopping

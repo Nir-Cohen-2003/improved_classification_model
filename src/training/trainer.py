@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import pickle
 
 import torch
 
@@ -163,6 +164,61 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
             f"Failed to torch.compile encoder; proceeding with uncompiled encoder. Error: {exc}"
         )
         return encoder
+
+
+class NaNGuardCallback(Callback):
+    """Callback that detects NaN/Inf in training outputs and dumps the offending batch."""
+
+    def on_train_batch_end(
+        self,
+        trainer: ptl.Trainer,
+        pl_module: ptl.LightningModule,
+        outputs: torch.Tensor | dict | None,
+        batch: Any,
+        batch_idx: int,
+    ) -> None:
+        # outputs can be a tensor (the loss) or a dict with "loss".
+        if isinstance(outputs, dict):
+            loss_val = outputs.get("loss", None)
+        else:
+            loss_val = outputs
+
+        if loss_val is not None:
+            loss_t = loss_val if isinstance(loss_val, torch.Tensor) else torch.tensor(loss_val)
+            if not torch.isfinite(loss_t).all():
+                epoch = trainer.current_epoch
+                log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else Path(".")
+                dump_path = log_dir / f"nan_batch_{epoch}_{batch_idx}.pkl"
+
+                # Move batch to CPU for pickling
+                try:
+                    cpu_batch = {}
+                    if hasattr(batch, "__dataclass_fields__"):
+                        for field_name in batch.__dataclass_fields__:
+                            val = getattr(batch, field_name)
+                            if isinstance(val, torch.Tensor):
+                                cpu_batch[field_name] = val.detach().cpu()
+                            else:
+                                cpu_batch[field_name] = val
+                    elif isinstance(batch, dict):
+                        for k, v in batch.items():
+                            if isinstance(v, torch.Tensor):
+                                cpu_batch[k] = v.detach().cpu()
+                            else:
+                                cpu_batch[k] = v
+                    else:
+                        cpu_batch = str(batch)
+                    with open(dump_path, "wb") as fh:
+                        pickle.dump(cpu_batch, fh)
+                except Exception as exc:
+                    logger.error(f"Failed to dump NaN batch to {dump_path}: {exc}")
+
+                raise RuntimeError(
+                    f"NaN/Inf detected in training loss at "
+                    f"epoch={epoch}, batch_idx={batch_idx}, "
+                    f"loss_value={loss_t.item() if loss_t.numel() == 1 else loss_t.tolist()}. "
+                    f"Batch dumped to {dump_path}"
+                )
 
 
 class FocalLoss(nn.Module):
@@ -3268,6 +3324,10 @@ def train_from_configs(
 
     callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
 
+    # Add NaN-guard callback for pretraining (debug NaN explosions)
+    if stage == "pretrain":
+        callbacks.append(NaNGuardCallback())
+
     per_class_cbs = {}
     per_class_csv_logger = None
     if stage == "finetune" and lit.target_names is not None:
@@ -3310,6 +3370,20 @@ def train_from_configs(
             f"[train_from_configs] Starting fresh training for {training_cfg.epochs} epochs based on current config"
         )
 
+    # Enable PyTorch autograd anomaly detection when the environment variable
+    # TORCH_ANOMALY_DETECT=1 or TORCH_ANOMALY_DETECT=true is set. This causes
+    # the autograd engine to record the full backward graph and detect NaN/Inf
+    # gradients at the source operation (slower, but invaluable for debugging).
+    if os.environ.get("TORCH_ANOMALY_DETECT", "").lower() in ("1", "true"):
+        print("[train_from_configs] TORCH_ANOMALY_DETECT enabled; turning on autograd anomaly detection.")
+        torch.autograd.set_detect_anomaly(True, check_nan=True)
+
+    # Gradient clipping: only the pretrain encoder config carries the field;
+    # finetune and head-pretrain configs do not have it.
+    gradient_clip_val: Optional[float] = None
+    if hasattr(training_cfg, "gradient_clip_val"):
+        gradient_clip_val = training_cfg.gradient_clip_val
+
     trainer = ptl.Trainer(
         max_epochs=max_epochs,
         accelerator="auto",
@@ -3319,6 +3393,7 @@ def train_from_configs(
         logger=logger,
         log_every_n_steps=10,
         enable_progress_bar=True,
+        gradient_clip_val=gradient_clip_val,
     )
 
     trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path, weights_only=False)

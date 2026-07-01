@@ -1,0 +1,33 @@
+# Minimal test training config for chemeleon encoder smoke test.
+# Mirrors configs/test/training.yaml but trains on chemeleon embeddings with
+# mse_cosine loss (the configuration that reproduced the NaN).
+
+training_config:
+  epochs: 1
+  lr: 0.0005
+  optimizer: muon
+  batch_size: 32
+  precision: bf16-mixed
+
+  early_stop_patience: 1
+  min_delta: 0
+
+  train_annotation: chemeleon
+  embedding_loss_type: mse_cosine
+
+  fingerprint_loss_type: cosine
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
+  prediction_clip: 0.0
+
+  aug_prob: 0.5
+  aug_noise_std: 0.05
+  tanimoto_threshold: 0.15
+
+  use_ssl: false
+  ssl_method: contrastive
+  ssl_weight: 0.0
+  ssl_start_epoch: 0
+  temperature: 0.1
+  positive_mode: both

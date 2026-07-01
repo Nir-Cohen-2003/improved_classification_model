@@ -18,7 +18,7 @@ import polars as pl
 import torch
 from torch.utils.data import Dataset
 
-from .mol_annotation import FLAT_CLASSES, annotation_column_name
+from .mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES, annotation_column_name
 from .token_building.rust_loader import RustTokenReader, _read_len
 
 
@@ -195,7 +195,46 @@ class AnnotatedLMDBTokenDataset(Dataset):
                     pt = pt[self._target_indices]
                 sample["possible_targets"] = pt
 
-        return _pack_samples(samples, with_labels=True)
+        batch = _pack_samples(samples, with_labels=True)
+
+        # --- Data validation ---
+        if batch.y is not None:
+            # Assert all target values are finite
+            if not torch.isfinite(batch.y).all():
+                nan_cnt = int(torch.isnan(batch.y).sum().item())
+                inf_cnt = int(torch.isinf(batch.y).sum().item())
+                offending_rows = torch.any(~torch.isfinite(batch.y), dim=1).nonzero(as_tuple=True)[0]
+                sid_list = batch.spectrum_id[offending_rows].tolist() if offending_rows.numel() > 0 else []
+                raise RuntimeError(
+                    f"Non-finite target values detected in collated batch. "
+                    f"shape={list(batch.y.shape)}, "
+                    f"NaN count={nan_cnt}, Inf count={inf_cnt}, "
+                    f"offending spectrum_ids={sid_list}"
+                )
+
+            # For embedding targets (chemeleon, chemberta, etc.), check for near-zero-norm rows.
+            # The annotation type is stored in self.annotation_type.
+            # If it matches an embedding type, the targets are continuous vectors that should not
+            # be all-zero (which would cause 0/0 in cosine similarity).
+            if self.annotation_type in EMBEDDING_DIMS:
+                row_norms = batch.y.norm(dim=1)
+                eps = 1e-12
+                zero_rows = (row_norms < eps).nonzero(as_tuple=True)[0]
+                if zero_rows.numel() > 0:
+                    bad_indices = zero_rows.tolist()
+                    bad_norms = row_norms[zero_rows].tolist()
+                    bad_sids = batch.spectrum_id[zero_rows].tolist()
+                    raise RuntimeError(
+                        f"Near-zero-norm target rows detected in collated batch "
+                        f"for embedding annotation_type={self.annotation_type!r}. "
+                        f"Offending row indices={bad_indices}, "
+                        f"their L2 norms={bad_norms}, "
+                        f"offending spectrum_ids={bad_sids}, "
+                        f"threshold={eps}. "
+                        f"Zero-norm embedding targets will produce NaN in cosine-based losses."
+                    )
+
+        return batch
 
 
 def _pack_samples(samples: list[dict[str, Any]], with_labels: bool) -> TokenBatch:

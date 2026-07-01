@@ -6,6 +6,8 @@ from time import perf_counter
 import numpy as np
 import polars as pl
 
+from parallel_rdkit.mol import sanitize_smiles_parallel
+
 from ..configs.definitions import FinetuneDataConfig
 from .logging_utils import log_function
 from .mol_annotation import (
@@ -67,6 +69,31 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
     elif annotation_type in EMBEDDING_DIMS:
         model_name = annotation_type
         dim = EMBEDDING_DIMS[model_name]
+
+        # Embedding targets (chemeleon, cddd, mist-*) require a parseable SMILES.
+        # mol_embed_service returns a zero vector for invalid/missing SMILES, which
+        # makes cosine-based losses divide by zero. Drop those rows before
+        # computing embeddings.
+        smiles_list = df["smiles"].to_list()
+        cleaned = [s if s is not None else "" for s in smiles_list]
+        sanitized = sanitize_smiles_parallel(cleaned)
+        valid_mask = [s != "" for s in sanitized]
+        n_before = df.height
+        df = df.filter(pl.Series(valid_mask))
+        n_dropped = n_before - df.height
+        if n_dropped > 0:
+            print(
+                f"[target_generation] add_annotation: Dropped {n_dropped} rows with "
+                f"invalid/missing SMILES before computing '{model_name}' embeddings "
+                f"(retained {df.height} rows)."
+            )
+
+        if df.height == 0:
+            raise RuntimeError(
+                f"No valid SMILES remain after filtering for embedding annotation "
+                f"'{annotation_type}'. Cannot generate {dim}-dimensional embeddings."
+            )
+
         df = df.with_columns(
             get_embedding_polars(
                 df["smiles"],
