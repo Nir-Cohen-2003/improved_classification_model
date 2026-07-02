@@ -8,7 +8,7 @@ model_config:
   # Token Encoder Architecture
   architecture:
     formula_featurizer_type: learned
-    hidden_dim: 64
+    hidden_dim: 128
     depth: 2
     pooling: cls
     dropout: 0.1

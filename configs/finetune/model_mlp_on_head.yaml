@@ -17,12 +17,6 @@ model_config:
     classifier_type: mlp
     embedding_source: head
     mlp_head:
-      hidden_layers_sizes: [2048, 2048]
+      hidden_layers_sizes: [512, 64]
       use_layer_norm: true
       dropout: 0.1
-
-  # Legacy head field (used as fallback when classifier.mlp_head is default)
-  head:
-    hidden_layers_sizes: [2048, 2048]
-    use_layer_norm: true
-    dropout: 0.1

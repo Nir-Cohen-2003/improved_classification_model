@@ -7,7 +7,7 @@ model_config:
   # Token Encoder Architecture
   encoder_architecture:
     formula_featurizer_type: learned
-    hidden_dim: 64
+    hidden_dim: 128
     depth: 2
     pooling: cls
     dropout: 0.1
@@ -22,7 +22,7 @@ model_config:
     classifier_type: mlp
     embedding_source: encoder
     mlp_head:
-      hidden_layers_sizes: [32, 32]
+      hidden_layers_sizes: [64, 32]
       use_layer_norm: true
       dropout: 0.1
   # Number of output classes (will be set based on target_classes)
