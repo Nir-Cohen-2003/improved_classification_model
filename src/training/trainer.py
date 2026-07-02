@@ -1511,6 +1511,22 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
 
         load_dict = dict(encoder_dict)
 
+        # If checkpoint contains target_heads (multi-target), skip head loading
+        target_heads_keys = [k for k in new_state_dict.keys() if k.startswith("target_heads.")]
+        if target_heads_keys:
+            print(
+                f"[load_weights] Found {len(target_heads_keys)} target_heads. keys in checkpoint "
+                f"(multi-target Stage 1). Skipping head load; classifier head will be randomly initialised. "
+                f"Keys: {target_heads_keys[:3]}..."
+            )
+            # Do not attempt to remap; just load encoder weights
+            missing, unexpected = model.load_state_dict(load_dict, strict=False)
+            print(
+                f"[load_weights] Encoder-only load complete (multi-target checkpoint). "
+                f"Missing keys: {len(missing)}, Unexpected keys: {len(unexpected)}"
+            )
+            return
+
         head_dict = {
             k: v for k, v in new_state_dict.items() if k.startswith("fingerprint_head.")
         }
@@ -1670,7 +1686,17 @@ def _load_pretraining_head_from_checkpoint(
 
     # Determine checkpoint type by keys
     has_fingerprint_head = any(k.startswith("fingerprint_head.") for k in state_dict.keys())
+    has_target_heads = any(k.startswith("target_heads.") for k in state_dict.keys())
     has_encoder = any(k.startswith("encoder.") for k in state_dict.keys())
+
+    if has_target_heads and not has_fingerprint_head:
+        logger.warning(
+            f"[_load_pretraining_head] Checkpoint {checkpoint_path} contains target_heads keys "
+            f"(multi-target Stage 1 checkpoint) but no fingerprint_head keys. "
+            f"A multi-target checkpoint cannot be used as a single pretraining head. "
+            f"Returning nn.Identity()."
+        )
+        return nn.Identity()
 
     if not has_fingerprint_head:
         logger.warning(
@@ -2930,6 +2956,7 @@ def train_from_configs(
         barlow_exclusive_batches=use_exclusive_batches,
         train_annotation=training_cfg.train_annotation,
         target_classes=training_cfg.target_classes,
+        multi_target=training_cfg.multi_target if hasattr(training_cfg, "multi_target") else None,
     )
 
     dm.prepare_data()
@@ -2961,7 +2988,26 @@ def train_from_configs(
 
         # Resolve target dimension based on annotation type
         train_annotation = pretrain_training_cfg.train_annotation
-        if train_annotation in EMBEDDING_DIMS:
+        if pretrain_training_cfg.multi_target:
+            target_dims = {}
+            for target in pretrain_training_cfg.multi_target:
+                if target in EMBEDDING_DIMS:
+                    target_dims[target] = EMBEDDING_DIMS[target]
+                elif target == "fingerprint":
+                    if not pretrain_data_cfg.fingerprint_params:
+                        raise ValueError(
+                            "data_cfg.fingerprint_params must be defined for Stage 1 multi-target pretraining "
+                            "when 'fingerprint' is in multi_target."
+                        )
+                    target_dims[target] = pretrain_data_cfg.fingerprint_params.fpSize
+                else:
+                    raise ValueError(
+                        f"Unsupported target '{target}' in multi_target for Stage 1. "
+                        f"Only fingerprint and embedding targets are supported."
+                    )
+            target_dim = target_dims
+            print(f"[train_from_configs] Multi-target: {target_dims}")
+        elif train_annotation in EMBEDDING_DIMS:
             model_name = train_annotation
             target_dim = EMBEDDING_DIMS[model_name]
             print(f"[train_from_configs] Embedding target: {model_name}, dim={target_dim}")
@@ -3021,8 +3067,12 @@ def train_from_configs(
             model=model,
         )
 
-        monitor_metric = "val/loss_fp"
-        monitor_mode = "min"
+        if pretrain_training_cfg.multi_target:
+            monitor_metric = "val/loss"
+            monitor_mode = "min"
+        else:
+            monitor_metric = "val/loss_fp"
+            monitor_mode = "min"
 
     elif stage == "head_pretrain":
         # Stage 2: Head pretraining on embeddings

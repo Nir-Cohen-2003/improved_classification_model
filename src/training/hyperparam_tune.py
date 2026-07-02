@@ -554,6 +554,9 @@ def build_pretrain_objective(
             checkpoint_dir=None,
             checkpoint_path=None,
             load_mode="from_scratch",
+            multi_target=base_training_cfg.multi_target,
+            multi_target_weights=base_training_cfg.multi_target_weights,
+            normalize_losses=base_training_cfg.normalize_losses,
         )
 
         # Ensure reproducibility per trial
@@ -566,7 +569,26 @@ def build_pretrain_objective(
 
         # Resolve target dimension
         train_annotation = training_cfg.train_annotation
-        if train_annotation in EMBEDDING_DIMS:
+        if training_cfg.multi_target:
+            target_dims = {}
+            for target in training_cfg.multi_target:
+                if target in EMBEDDING_DIMS:
+                    target_dims[target] = EMBEDDING_DIMS[target]
+                elif target == "fingerprint":
+                    if data_cfg.fingerprint_params is None:
+                        raise ValueError(
+                            "data_cfg.fingerprint_params is required for fingerprint pretraining tuning "
+                            "when 'fingerprint' is in multi_target."
+                        )
+                    target_dims[target] = data_cfg.fingerprint_params.fpSize
+                else:
+                    raise ValueError(
+                        f"Unsupported target '{target}' in multi_target for Stage 1 tuning. "
+                        f"Only fingerprint and embedding targets are supported."
+                    )
+            target_dim = target_dims
+            print(f"[Tuning] Multi-target: {target_dims}")
+        elif train_annotation in EMBEDDING_DIMS:
             target_dim = EMBEDDING_DIMS[train_annotation]
         elif train_annotation == "fingerprint":
             if data_cfg.fingerprint_params is None:
@@ -602,12 +624,17 @@ def build_pretrain_objective(
 
         trial_ckpt_dir = study_logger.get_log_dir() / f"trial_{trial.number}"
         trial_ckpt_dir.mkdir(parents=True, exist_ok=True)
-        monitor_metric = "val/cosine_sim"
+        if training_cfg.multi_target:
+            monitor_metric = "val/loss"
+            monitor_mode = "min"
+        else:
+            monitor_metric = "val/cosine_sim"
+            monitor_mode = "max"
 
         trial_ckpt_cb = ModelCheckpoint(
             dirpath=str(trial_ckpt_dir),
             monitor=monitor_metric,
-            mode="max",
+            mode=monitor_mode,
             save_top_k=1,
             filename="best_model",
         )
@@ -998,6 +1025,7 @@ def main():
             barlow_exclusive_batches=use_exclusive_batches,
             train_annotation=pretrain_training_cfg.train_annotation,
             target_classes=pretrain_training_cfg.target_classes,
+            multi_target=pretrain_training_cfg.multi_target,
         )
     else:
         finetune_data_cfg = cast(FinetuneDataConfig, data_cfg)

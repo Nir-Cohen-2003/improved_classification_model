@@ -266,6 +266,12 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             extract_fn = lambda batch: model(batch)[0]
             embed_dim = target_dim
         elif embedding_source == "last_hidden_layer":
+            if hasattr(model, "target_heads"):
+                raise ValueError(
+                    "embedding_source='last_hidden_layer' is not supported for multi-target "
+                    f"pretrained checkpoints. Available target heads: {sorted(model.target_heads.keys())}. "
+                    "Use embedding_source='encoder' or 'head' instead."
+                )
             extract_fn = lambda batch: model.fingerprint_head.get_last_hidden_layer(model.encoder(batch))
             embed_dim = model.fingerprint_head.last_hidden_layer_dim
         else:

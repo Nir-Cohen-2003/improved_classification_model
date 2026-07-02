@@ -6,8 +6,8 @@ training_config:
   epochs: 50
   lr: 0.0005
   optimizer: muon
-  batch_size: 32
-  precision: bf16-mixed
+  batch_size: 256
+  precision: 32-true
 
   # Early stopping
   early_stop_patience: 10
@@ -25,24 +25,24 @@ training_config:
     # - tryptamine
     # - phenethylamine
     # - lysergamide
-    - phenmetrazine_common
-    - phenmetrazine_phenmetrazol_like
+    # - phenmetrazine_common
+    # - phenmetrazine_phenmetrazol_like
     - piprazine_benzyl
     - piprazine_phenyl
     # - piprazine_benzoyl
     - phenidate_common
-    - phenidate_piparadol_like
+    # - phenidate_piparadol_like
     - phencyclidine_common
-    - phencyclidine_thio
+    # - phencyclidine_thio
     # - orphine_common
     # - orphine_spirorphine
-    - nitazene
+    # - nitazene
     - fentanyl_common
     - fentanyl_all_tails
     # - fentanyl_car_oct_remi
     - fentanyl_benzyl
-    # - cannabinoid_classical
-    # - cannabinoid_non_classical
+    - cannabinoid_classical
+    - cannabinoid_non_classical
     - cannabinoid_aminoalkylindole
     - benzodiazepine_1,4
     - benzodiazepine_thein
@@ -59,19 +59,18 @@ training_config:
   positive_threshold: 0.5
 
   # F-beta score parameter
-  fbeta_beta: 4.0
+  fbeta_beta: 3.0
 
   # Use formula to mask loss
   use_formula_to_mask_loss: true
 
   # Focal loss
   use_focal_loss: false
-  start_focal_loss: 25
-  focal_gamma: 2.0
+
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_and_head
-  checkpoint_path: logs/gnn_pretrain/version_33/best_model.ckpt
+  checkpoint_path: logs/gnn_pretrain/version_6/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
 

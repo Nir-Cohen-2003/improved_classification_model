@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Dict, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -18,7 +18,7 @@ class SpectralTokenRegressor(nn.Module):
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
         mask_logic: str,
-        target_dim: int = 2048,
+        target_dim: Union[int, Dict[str, int]] = 2048,
         projection_dim: int = 128,
         use_projection_head: bool = True,
     ):
@@ -30,14 +30,31 @@ class SpectralTokenRegressor(nn.Module):
             mask_logic=mask_logic,
         )
 
-        # Target head: MLP projecting latent dim -> target dim
-        self.fingerprint_head = create_mlp_head(
-            input_dim=self.encoder.output_dim,
-            output_dim=target_dim,
-            hidden_layers_sizes=config.fingerprint_head.hidden_layers_sizes,
-            dropout_rate=config.fingerprint_head.dropout,
-            use_layer_norm=config.fingerprint_head.use_layer_norm,
-        )
+        self.is_multi_target = isinstance(target_dim, dict)
+        self.target_dim = target_dim
+
+        if self.is_multi_target:
+            # Multi-target mode: one head per target, shared encoder trunk
+            self.target_heads = nn.ModuleDict()
+            for target_name in sorted(target_dim.keys()):
+                dim = target_dim[target_name]
+                self.target_heads[target_name] = create_mlp_head(
+                    input_dim=self.encoder.output_dim,
+                    output_dim=dim,
+                    hidden_layers_sizes=config.fingerprint_head.hidden_layers_sizes,
+                    dropout_rate=config.fingerprint_head.dropout,
+                    use_layer_norm=config.fingerprint_head.use_layer_norm,
+                )
+            self.target_names = list(self.target_heads.keys())
+        else:
+            # Single-target mode: single fingerprint head
+            self.fingerprint_head = create_mlp_head(
+                input_dim=self.encoder.output_dim,
+                output_dim=target_dim,
+                hidden_layers_sizes=config.fingerprint_head.hidden_layers_sizes,
+                dropout_rate=config.fingerprint_head.dropout,
+                use_layer_norm=config.fingerprint_head.use_layer_norm,
+            )
 
         # Projection head for SSL (Barlow Twins / contrastive)
         if use_projection_head:
@@ -52,20 +69,40 @@ class SpectralTokenRegressor(nn.Module):
             self.projection_head = None
 
     def forward(self, batch):
-        """Returns ``(fp_logits, proj)`` where ``proj`` may be ``None``."""
+        """Returns ``(head_outputs, proj)`` where ``proj`` may be ``None``.
+
+        In single-target mode, ``head_outputs`` is a single tensor of fp_logits.
+        In multi-target mode, ``head_outputs`` is a dict mapping target name to
+        logits tensor.
+        """
         x = self.encoder(batch)
-        fp_logits = self.fingerprint_head(x)
+        if self.is_multi_target:
+            head_outputs = {name: head(x) for name, head in self.target_heads.items()}
+        else:
+            head_outputs = self.fingerprint_head(x)
         if self.projection_head is not None:
             proj = self.projection_head(x)
-            return fp_logits, proj
-        return fp_logits, None
+            return head_outputs, proj
+        return head_outputs, None
 
     @torch.no_grad()
-    def predict(self, batch) -> torch.Tensor:
-        """Inference with sigmoid applied."""
+    def predict(self, batch, target: Optional[str] = None) -> torch.Tensor:
+        """Inference with sigmoid applied.
+
+        In single-target mode, ``target`` is ignored.
+        In multi-target mode, ``target`` must specify which head to use.
+        """
         self.eval()
-        fp_logits, _ = self.forward(batch)
-        return torch.sigmoid(fp_logits)
+        head_outputs, _ = self.forward(batch)
+        if self.is_multi_target:
+            if target is None or target not in self.target_heads:
+                raise ValueError(
+                    f"Multi-target model requires a valid ``target`` name. "
+                    f"Got target={target!r}, available targets: "
+                    f"{sorted(self.target_heads.keys())}."
+                )
+            return torch.sigmoid(head_outputs[target])
+        return torch.sigmoid(head_outputs)
 
     @torch.no_grad()
     def get_embedding(self, batch) -> torch.Tensor:
@@ -74,8 +111,21 @@ class SpectralTokenRegressor(nn.Module):
         return self.encoder(batch)
 
     @torch.no_grad()
-    def get_head_output(self, batch) -> torch.Tensor:
-        """Return the fingerprint_head logits (no sigmoid)."""
+    def get_head_output(self, batch, target: Optional[str] = None) -> torch.Tensor:
+        """Return the logits from the specified head (no sigmoid).
+
+        In single-target mode, ``target`` is ignored and returns from the
+        single fingerprint head.
+        In multi-target mode, ``target`` must specify which head to use.
+        """
         self.eval()
         x = self.encoder(batch)
+        if self.is_multi_target:
+            if target is None or target not in self.target_heads:
+                raise ValueError(
+                    f"Multi-target model requires a valid ``target`` name. "
+                    f"Got target={target!r}, available targets: "
+                    f"{sorted(self.target_heads.keys())}."
+                )
+            return self.target_heads[target](x)
         return self.fingerprint_head(x)

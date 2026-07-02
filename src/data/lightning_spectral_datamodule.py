@@ -41,6 +41,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         barlow_exclusive_batches: bool = False,
         train_annotation: str | None = None,
         target_classes: list[str] | None = None,
+        multi_target: list[str] | None = None,
     ):
         super().__init__()
 
@@ -65,6 +66,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             train_annotation=resolved_annotation,
             mask_logic=mask_logic,
             target_classes=target_classes,
+            multi_target=multi_target,
             split_column="base_inchikey",
             test_fraction=test_fraction,
             val_fraction=val_fraction,
@@ -82,6 +84,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.train_annotation = self.engine.train_annotation
         self.mask_logic = self.engine.mask_logic
         self.target_classes = target_classes
+        self.multi_target = self.engine.multi_target
         self.split_column = self.engine.split_column
         self.test_fraction = test_fraction
         self.val_fraction = val_fraction

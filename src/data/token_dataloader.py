@@ -12,7 +12,7 @@ attention boundaries required by Flex Attention.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import polars as pl
@@ -43,6 +43,7 @@ class TokenBatch:
     lengths: torch.Tensor          # [B]  fragment counts (no CLS)
     spectrum_id: torch.Tensor      # [B]
     y: Optional[torch.Tensor] = None
+    multi_y: Optional[Dict[str, torch.Tensor]] = None
     possible_targets: Optional[torch.Tensor] = None
 
     def to(self, device: torch.device | str) -> "TokenBatch":
@@ -64,6 +65,13 @@ class TokenBatch:
                 kwargs[field_name] = value.to(device)
             else:
                 kwargs[field_name] = value
+        # multi_y is a dict of tensors; move each tensor individually.
+        if self.multi_y is not None:
+            kwargs["multi_y"] = {
+                k: v.to(device) for k, v in self.multi_y.items()
+            }
+        else:
+            kwargs["multi_y"] = None
         return TokenBatch(**kwargs)
 
     def __len__(self) -> int:
@@ -128,41 +136,71 @@ class AnnotatedLMDBTokenDataset(Dataset):
         possible_targets_df: pl.DataFrame | None = None,
         target_classes: list[str] | None = None,
         flat_classes: list[str] | None = None,
+        annotation_types: Optional[List[str]] = None,
     ):
         self.lmdb_dataset = lmdb_dataset
         self.annotation_type = annotation_type
         self.target_classes = target_classes
         self.flat_classes = flat_classes
+        self.annotation_types = annotation_types
 
-        ann_col = annotation_column_name(annotation_type)
-        if ann_col not in annotation_df.columns:
-            raise ValueError(
-                f"Annotation column '{ann_col}' not found in annotation_df. "
-                f"Available columns: {annotation_df.columns}"
-            )
+        if annotation_types is not None and len(annotation_types) > 0:
+            # --- Multi-target mode ---
+            # annotation_types takes precedence; annotation_type is ignored.
+            self._lookups: Dict[str, Dict[int, np.ndarray]] = {}
+            for target in annotation_types:
+                col = annotation_column_name(target)
+                if col not in annotation_df.columns:
+                    raise ValueError(
+                        f"Annotation column '{col}' (for target '{target}') not found "
+                        f"in annotation_df. Available columns: {annotation_df.columns}"
+                    )
+                lookup: Dict[int, np.ndarray] = {}
+                for row in annotation_df.iter_rows(named=True):
+                    sid = int(row["spectrum_id"])
+                    lookup[sid] = _to_float_array(row[col])
+                self._lookups[target] = lookup
 
-        # Precompute target-class indices exactly like AnnotatedLMDBGraphDataset.
-        # When target_classes/flat_classes are provided, the position of each
-        # requested class in flat_classes defines the column index we keep.
-        self._target_indices: list[int] | None = None
-        if self.target_classes is not None and self.flat_classes is not None:
-            self._target_indices = [
-                self.flat_classes.index(c)
-                for c in self.target_classes
-                if c in self.flat_classes
-            ]
+            # Unused in multi-target mode; kept for attribute consistency.
+            self._lookup = {}
+            self._target_indices = None
+            self._possible_targets_lookup = None
+        else:
+            # --- Single-target mode (existing behavior) ---
+            if not annotation_type:
+                raise ValueError(
+                    "At least one of annotation_type or annotation_types must be provided."
+                )
 
-        self._lookup: dict[int, np.ndarray] = {}
-        for row in annotation_df.iter_rows(named=True):
-            sid = int(row["spectrum_id"])
-            self._lookup[sid] = _to_float_array(row[ann_col])
+            ann_col = annotation_column_name(annotation_type)
+            if ann_col not in annotation_df.columns:
+                raise ValueError(
+                    f"Annotation column '{ann_col}' not found in annotation_df. "
+                    f"Available columns: {annotation_df.columns}"
+                )
 
-        self._possible_targets_lookup: dict[int, np.ndarray] | None = None
-        if possible_targets_df is not None and "possible_targets" in possible_targets_df.columns:
-            self._possible_targets_lookup = {}
-            for row in possible_targets_df.iter_rows(named=True):
+            # Precompute target-class indices exactly like AnnotatedLMDBGraphDataset.
+            # When target_classes/flat_classes are provided, the position of each
+            # requested class in flat_classes defines the column index we keep.
+            self._target_indices: list[int] | None = None
+            if self.target_classes is not None and self.flat_classes is not None:
+                self._target_indices = [
+                    self.flat_classes.index(c)
+                    for c in self.target_classes
+                    if c in self.flat_classes
+                ]
+
+            self._lookup: dict[int, np.ndarray] = {}
+            for row in annotation_df.iter_rows(named=True):
                 sid = int(row["spectrum_id"])
-                self._possible_targets_lookup[sid] = _to_float_array(row["possible_targets"])
+                self._lookup[sid] = _to_float_array(row[ann_col])
+
+            self._possible_targets_lookup: dict[int, np.ndarray] | None = None
+            if possible_targets_df is not None and "possible_targets" in possible_targets_df.columns:
+                self._possible_targets_lookup = {}
+                for row in possible_targets_df.iter_rows(named=True):
+                    sid = int(row["spectrum_id"])
+                    self._possible_targets_lookup[sid] = _to_float_array(row["possible_targets"])
 
     def __len__(self) -> int:
         return len(self.lmdb_dataset)
@@ -174,6 +212,40 @@ class AnnotatedLMDBTokenDataset(Dataset):
         """Read a feature batch, merge annotations, and pack."""
         samples = self.lmdb_dataset._read_batch_raw(indices)
 
+        if self.annotation_types is not None and len(self.annotation_types) > 0:
+            # --- Multi-target mode ---
+            # Extract per-sample target arrays without putting them on samples
+            # (so pack_samples does NOT see them as a single y).
+            per_sample_targets: List[Dict[str, np.ndarray]] = []
+            for sample in samples:
+                sid_int = int(sample["spectrum_id"])
+                target_dict: Dict[str, np.ndarray] = {}
+                for target in self.annotation_types:
+                    if sid_int not in self._lookups[target]:
+                        raise KeyError(
+                            f"Spectrum ID {sid_int} not found in annotation lookup "
+                            f"for target={target!r}."
+                        )
+                    target_dict[target] = self._lookups[target][sid_int]
+                per_sample_targets.append(target_dict)
+
+            # Pack features only (no labels).
+            batch = pack_samples(samples, with_labels=False)
+
+            # Build multi_y: one stacked tensor per target.
+            multi_y: Dict[str, torch.Tensor] = {}
+            for target in self.annotation_types:
+                tensors = [
+                    torch.from_numpy(pts[target]).float()
+                    for pts in per_sample_targets
+                ]
+                multi_y[target] = torch.stack(tensors)
+
+            batch.multi_y = multi_y
+            batch.y = None
+            return batch
+
+        # --- Single-target mode (existing behavior) ---
         for sample in samples:
             sid_int = int(sample["spectrum_id"])
             if sid_int not in self._lookup:

@@ -1,23 +1,32 @@
 # Stage 3: Finetuning - Model Configuration for TabICL Classifier
 # This config uses TabICL in-context learning on frozen encoder embeddings.
+# Stage 1: Encoder Pretraining - Model Configuration
+# This config defines the GNN architecture and projection heads
 
 model_config:
-  # Encoder architecture (should match pretrained encoder)
+  # Token masking strategy (moved from data config)
+  mask_logic: formula_dominance
+
+  # Token Encoder Architecture
   encoder_architecture:
     formula_featurizer_type: learned
-    hidden_dim: 16
+    hidden_dim: 64
     depth: 2
     pooling: cls
     dropout: 0.1
-    heads: 16
+    heads: 4
+    # Flex Attention backend: TRITON is the stable Triton Flex kernel. AUTO can
+    # select the experimental FLASH path, which is currently less stable for this
+    # use case. Set to FLASH only if you want to force flash-attn explicitly.
+    flex_attention_backend: TRITON
+    cls_layer_concat: true
 
-  # NEW: classifier backend configuration
   classifier:
     classifier_type: tabicl
-    embedding_source: encoder
+    embedding_source: last_hidden_layer
     tabicl_params: {}
     # Ensemble parameters (specific to tabpfn / tabicl)
-    max_context_size: 50000
-    negatives_per_instance: 40000
+    max_context_size: 500000
+    negatives_per_instance: 400000
     predict_batch_size: 4096
     ensemble_seed: 42

@@ -1,6 +1,6 @@
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import lightning as L
 import torch
@@ -381,7 +381,7 @@ class Stage1LitModule(L.LightningModule):
     fp_criterion: Union[
         TanimotoLoss, CosineLoss, EmbeddingCosineLoss, EmbeddingMSECosineLoss,
         nn.BCEWithLogitsLoss, ClippedBCEWithLogitsLoss, nn.MSELoss,
-        AsymmetricLoss
+        AsymmetricLoss, Dict[str, Any]
     ]
     augmenter: Optional[SpectralAugmenter]
 
@@ -406,8 +406,11 @@ class Stage1LitModule(L.LightningModule):
         self.fbeta_metric_name = "fbeta_1.0"
         self.last_epoch_metrics = {"train": {}, "val": {}, "test": {}}
 
-        # Determine if target is an embedding (continuous vector) or fingerprint (bit vector)
-        self.is_embedding_target = training_config.train_annotation in EMBEDDING_DIMS
+        # Detect multi-target mode
+        self.is_multi_target = training_config.multi_target is not None
+        if not self.is_multi_target:
+            # Single-target: determine if target is an embedding (continuous vector) or fingerprint (bit vector)
+            self.is_embedding_target = training_config.train_annotation in EMBEDDING_DIMS
 
         # Determine if SSL should be used
         self.use_ssl = training_config.use_ssl and training_config.ssl_weight > 0
@@ -464,7 +467,71 @@ class Stage1LitModule(L.LightningModule):
             )
 
         # Loss selection based on target type
-        if self.is_embedding_target:
+        if self.is_multi_target:
+            # Multi-target mode: build per-target criteria
+            self.target_names = list(training_config.multi_target)
+            self.target_weights = {
+                name: w
+                for name, w in zip(
+                    self.target_names, training_config.multi_target_weights
+                )
+            }
+            self.normalize_losses = training_config.normalize_losses
+
+            self.fp_criterion = {}
+            for target in self.target_names:
+                prediction_clip = training_config.prediction_clip
+                if target in EMBEDDING_DIMS:
+                    embedding_loss_type = training_config.embedding_loss_type
+                    if embedding_loss_type == "cosine":
+                        self.fp_criterion[target] = EmbeddingCosineLoss()
+                    elif embedding_loss_type == "mse":
+                        self.fp_criterion[target] = nn.MSELoss()
+                    elif embedding_loss_type == "mse_cosine":
+                        self.fp_criterion[target] = EmbeddingMSECosineLoss()
+                    else:
+                        raise ValueError(
+                            f"Invalid embedding_loss_type '{embedding_loss_type}' for "
+                            f"multi-target '{target}'. Must be one of: 'mse', 'cosine', "
+                            f"'mse_cosine'. multi_target={self.target_names}"
+                        )
+                else:
+                    loss_type = training_config.fingerprint_loss_type
+                    if loss_type == "tanimoto":
+                        self.fp_criterion[target] = TanimotoLoss(
+                            prediction_clip=prediction_clip
+                        )
+                    elif loss_type == "cosine":
+                        self.fp_criterion[target] = CosineLoss(
+                            prediction_clip=prediction_clip
+                        )
+                    elif loss_type == "asl":
+                        self.fp_criterion[target] = AsymmetricLoss(
+                            gamma_neg=training_config.asl_gamma_neg,
+                            gamma_pos=training_config.asl_gamma_pos,
+                            clip=None,
+                            pos_penalty=training_config.asl_pos_penalty,
+                            prediction_clip=prediction_clip,
+                        )
+                    else:
+                        if prediction_clip > 0:
+                            self.fp_criterion[target] = ClippedBCEWithLogitsLoss(
+                                prediction_clip=prediction_clip
+                            )
+                        else:
+                            self.fp_criterion[target] = nn.BCEWithLogitsLoss()
+                display_clip = prediction_clip if target not in EMBEDDING_DIMS else "N/A"
+                print(
+                    f"[Stage1LitModule] Using {self.fp_criterion[target].__class__.__name__} "
+                    f"for target '{target}'"
+                    f"(prediction_clip={display_clip})"
+                )
+
+            # Init per-epoch tracking state for loss normalization
+            self._epoch_target_loss_sum = {target: 0.0 for target in self.target_names}
+            self._epoch_target_count = 0
+            self._prev_epoch_target_loss = {target: 1.0 for target in self.target_names}
+        elif self.is_embedding_target:
             # Embedding targets: only MSE or Cosine are allowed
             embedding_loss_type = training_config.embedding_loss_type
             if embedding_loss_type == "cosine":
@@ -672,6 +739,104 @@ class Stage1LitModule(L.LightningModule):
             # Just single forward pass for fingerprint prediction
             fp_pred_1, _ = self.model(batch)
 
+        # --- Multi-target loss computation ---
+        if self.is_multi_target:
+            target_logits = fp_pred_1  # dict from model forward
+
+            if batch.multi_y is None:
+                raise RuntimeError(
+                    f"Multi-target mode requires batch.multi_y to be set. "
+                    f"Expected targets for: {self.target_names}. "
+                    f"Got None. This indicates the dataloader has not been "
+                    f"configured for multi-target training."
+                )
+
+            missing = [t for t in self.target_names if t not in batch.multi_y]
+            if missing:
+                raise RuntimeError(
+                    f"Multi-target batch is missing targets: {missing}. "
+                    f"Expected all of {self.target_names}. "
+                    f"Available in batch.multi_y: {list(batch.multi_y.keys())}"
+                )
+
+            for target in self.target_names:
+                logits = target_logits[target]
+                targets = batch.multi_y[target]
+
+                if logits.shape != targets.shape:
+                    raise RuntimeError(
+                        f"Target shape mismatch for target '{target}' in training_step. "
+                        f"Expected prediction shape {logits.shape}, "
+                        f"but got target shape {targets.shape}. "
+                        f"multi_target={self.target_names}, "
+                        f"target_weights={self.target_weights}"
+                    )
+
+                self._check_finite_tensor(
+                    logits, f"logits[{target}]", batch_idx, spectrum_ids=batch.spectrum_id
+                )
+                self._check_finite_tensor(
+                    targets, f"targets[{target}]", batch_idx, spectrum_ids=batch.spectrum_id
+                )
+
+                loss_t = self.fp_criterion[target](logits, targets.float())
+
+                if not torch.isfinite(loss_t):
+                    raise RuntimeError(
+                        f"Non-finite loss for target '{target}' in training_step. "
+                        f"batch_idx={batch_idx}, "
+                        f"loss_t={loss_t.item() if loss_t.numel() == 1 else loss_t.tolist()}, "
+                        f"multi_target={self.target_names}"
+                    )
+
+                self.log(
+                    f"train/loss_{target}",
+                    loss_t,
+                    batch_size=batch_size,
+                    on_step=True,
+                    on_epoch=True,
+                )
+
+                effective_weight = self.target_weights[target]
+                if self.normalize_losses:
+                    effective_weight = effective_weight / (
+                        self._prev_epoch_target_loss[target] + 1e-8
+                    )
+
+                weighted_loss_t = effective_weight * loss_t
+                total_loss = total_loss + weighted_loss_t
+
+                # Accumulate running sum for epoch-end normalization
+                self._epoch_target_loss_sum[target] = (
+                    self._epoch_target_loss_sum[target] + loss_t.detach().item() * batch_size
+                )
+
+            self._epoch_target_count += batch_size
+
+            if not total_loss.requires_grad:
+                ssl_active = (
+                    self.use_ssl
+                    and self.training_config.ssl_weight > 0
+                    and self.current_epoch >= self.training_config.ssl_start_epoch
+                )
+                raise RuntimeError(
+                    f"No trainable loss was computed in training_step (multi-target). "
+                    f"SSL active: {ssl_active}, "
+                    f"multi_target: {self.target_names}, "
+                    f"target_weights: {self.target_weights}, "
+                    f"normalize_losses: {self.normalize_losses}. "
+                    f"At least one loss component must be active and differentiable."
+                )
+
+            self.log(
+                "train/loss",
+                total_loss,
+                batch_size=batch_size,
+                on_step=True,
+                on_epoch=True,
+            )
+            return total_loss
+
         # --- Assert predictions are finite ---
         self._check_finite_tensor(
             fp_pred_1, "fp_pred_1 (model output)", batch_idx, spectrum_ids=batch.spectrum_id
@@ -743,9 +908,101 @@ class Stage1LitModule(L.LightningModule):
         )
         return total_loss
 
+    def on_train_epoch_end(self):
+        """Epoch-end normalization of per-target losses for multi-target training."""
+        if self.is_multi_target:
+            if self.normalize_losses and self.current_epoch > 0:
+                for target in self.target_names:
+                    avg = self._epoch_target_loss_sum[target] / self._epoch_target_count
+                    self._prev_epoch_target_loss[target] = avg
+            # Reset accumulators for next epoch
+            for target in self.target_names:
+                self._epoch_target_loss_sum[target] = 0.0
+            self._epoch_target_count = 0
+
     def _log_fp_metrics(self, batch: TokenBatch, prefix: str):
-        targets = batch.y
         batch_size = len(batch)
+
+        if self.is_multi_target:
+            target_logits, _ = self.model(batch)
+            if batch.multi_y is None:
+                # No multi-target data available; skip silently
+                return
+
+            for target in self.target_names:
+                if target not in batch.multi_y:
+                    continue
+
+                targets = batch.multi_y[target]
+                pred = target_logits[target]
+
+                if target in EMBEDDING_DIMS:
+                    # Embedding metrics: raw predictions (no sigmoid)
+                    mse = F.mse_loss(pred, targets.float())
+                    self.log(
+                        f"{prefix}/{target}/mse",
+                        mse,
+                        batch_size=batch_size,
+                        on_epoch=True,
+                        prog_bar=False,
+                    )
+
+                    cos_sim = F.cosine_similarity(pred, targets.float(), dim=1).mean()
+                    self.log(
+                        f"{prefix}/{target}/cosine_sim",
+                        cos_sim,
+                        batch_size=batch_size,
+                        on_epoch=True,
+                        prog_bar=False,
+                    )
+
+                    loss_fp = self.fp_criterion[target](pred, targets.float())
+                    self.log(
+                        f"{prefix}/{target}/loss_fp",
+                        loss_fp,
+                        batch_size=batch_size,
+                        on_epoch=True,
+                    )
+                else:
+                    # Fingerprint targets: sigmoid + bit-based metrics
+                    probs = torch.sigmoid(pred)
+
+                    cos_sim = F.cosine_similarity(probs, targets.float(), dim=1).mean()
+                    self.log(
+                        f"{prefix}/{target}/cosine_sim",
+                        cos_sim,
+                        batch_size=batch_size,
+                        on_epoch=True,
+                        prog_bar=False,
+                    )
+
+                    # Tanimoto Similarity (rounded)
+                    threshold = self.training_config.tanimoto_threshold
+                    fp_rounded = (probs >= threshold).float()
+                    dot_prod = (fp_rounded * targets).sum(dim=1)
+                    a_sq = (fp_rounded * fp_rounded).sum(dim=1)
+                    b_sq = (targets * targets).sum(dim=1)
+
+                    denom = a_sq + b_sq - dot_prod
+                    tanimoto = dot_prod / (denom + 1e-6)
+                    self.log(
+                        f"{prefix}/{target}/tanimoto_sim",
+                        tanimoto.mean(),
+                        batch_size=batch_size,
+                        on_epoch=True,
+                        prog_bar=False,
+                    )
+
+                    loss_fp = self.fp_criterion[target](pred, targets.float())
+                    self.log(
+                        f"{prefix}/{target}/loss_fp",
+                        loss_fp,
+                        batch_size=batch_size,
+                        on_epoch=True,
+                    )
+            return
+
+        targets = batch.y
 
         if targets is None:
             return

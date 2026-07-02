@@ -15,6 +15,7 @@ and the graph datasets for the token datasets in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -81,6 +82,7 @@ class TokenDataSpec:
     spectral_library_path: Path
     data_config: EncoderPretrainDataConfig | FinetuneDataConfig
     train_annotation: str
+    multi_target: Optional[list[str]] = None
     mask_logic: str
     pubchem_path: Optional[Path] = None
     target_classes: Optional[list[str]] = None
@@ -117,7 +119,16 @@ class TokenDataEngine:
     def __init__(self, spec: TokenDataSpec):
         self.spec = spec
         self.data_config = spec.data_config
-        self.train_annotation = spec.train_annotation
+        self.multi_target = spec.multi_target
+        if self.multi_target:
+            # Stable composite directory name for multi-target runs.
+            targets_sorted = sorted(self.multi_target)
+            composite_annotation = "multi_" + hashlib.sha256(
+                "|".join(targets_sorted).encode()
+            ).hexdigest()[:12]
+            self.train_annotation = composite_annotation
+        else:
+            self.train_annotation = spec.train_annotation
         self.mask_logic = spec.mask_logic
         self.target_classes = spec.target_classes
         self.split_column = spec.split_column
@@ -131,14 +142,14 @@ class TokenDataEngine:
             "select_or_create_run_dir",
             base_lmdb_dir=str(spec.lmdb_base_dir),
             spectral_library_path=str(spec.spectral_library_path),
-            train_annotation=spec.train_annotation,
+            train_annotation=self.train_annotation,
             mask_logic=self.mask_logic,
         ):
             run_dirs = select_or_create_run_dir(
                 spec.lmdb_base_dir,
                 self.data_config,
                 spec.spectral_library_path,
-                spec.train_annotation,
+                self.train_annotation,
                 self.mask_logic,
             )
         spec.graph_dir = run_dirs["graph_dir"]
@@ -168,9 +179,11 @@ class TokenDataEngine:
         self._bounds: dict = {}
         self._prepare_data_done = False
 
+        targets_str = self.multi_target if self.multi_target else self.train_annotation
         print(
             f"[TokenDataEngine] __init__ completed — split_column={self.split_column}, "
-            f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}"
+            f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}, "
+            f"targets={targets_str}"
         )
 
     # ---------------------------------------------------------------------
@@ -195,14 +208,40 @@ class TokenDataEngine:
         # Validate existing data
         print("[TokenDataEngine] prepare_data: Validating existing data...")
         with log_call("validate_existing_token_data", lmdb_dir=str(self.lmdb_dir)):
+            # For multi-target, pass the first target to schema validation since the
+            # composite name is not a real annotation type.
+            validation_annotation = (
+                self.multi_target[0] if self.multi_target else self.train_annotation
+            )
             validation = validate_existing_token_data(
                 self.lmdb_dir,
                 self.lmdb_paths,
                 self.full_tokens_path,
                 self.data_config,
-                self.train_annotation,
+                validation_annotation,
             )
         all_valid = all(validation["valid"].values())
+
+        # For multi-target, additionally verify that all annotation columns exist.
+        if all_valid and self.multi_target:
+            train_path = self.lmdb_dir / "train.parquet"
+            if train_path.exists():
+                existing_train = pl.read_parquet(train_path)
+                missing_cols = [
+                    t
+                    for t in self.multi_target
+                    if annotation_column_name(t) not in existing_train.columns
+                ]
+                if missing_cols:
+                    all_valid = False
+                    validation.setdefault("invalid_reasons", {}).setdefault(
+                        "train.parquet", []
+                    ).append(
+                        f"Missing multi-target annotation columns: {missing_cols}"
+                    )
+                    print(
+                        f"[TokenDataEngine] prepare_data: Multi-target columns missing: {missing_cols}. Triggering regeneration."
+                    )
 
         if all_valid:
             needs_bounds = self.train_annotation in ("class", "all_classes")
@@ -212,12 +251,15 @@ class TokenDataEngine:
             )
             if metadata_ready:
                 # Check if all required annotations are present in existing files
-                required_annotations = (
-                    self.data_config.annotations_to_generate
-                    or [self.train_annotation]
-                )
-                if self.train_annotation not in required_annotations:
-                    required_annotations.append(self.train_annotation)
+                if self.multi_target:
+                    required_annotations = list(self.multi_target)
+                else:
+                    required_annotations = (
+                        self.data_config.annotations_to_generate
+                        or [self.train_annotation]
+                    )
+                    if self.train_annotation not in required_annotations:
+                        required_annotations.append(self.train_annotation)
 
                 train_path = self.lmdb_dir / "train.parquet"
                 missing_annotations: list[str] = []
@@ -313,11 +355,14 @@ class TokenDataEngine:
         self._prepare_base_tokens(t0)
 
         # Determine all required annotations (data_config might have annotations_to_generate)
-        required_annotations = (
-            self.data_config.annotations_to_generate or [self.train_annotation]
-        )
-        if self.train_annotation not in required_annotations:
-            required_annotations.append(self.train_annotation)
+        if self.multi_target:
+            required_annotations = list(self.multi_target)
+        else:
+            required_annotations = (
+                self.data_config.annotations_to_generate or [self.train_annotation]
+            )
+            if self.train_annotation not in required_annotations:
+                required_annotations.append(self.train_annotation)
 
         # Load splits: prefer checkpoint, then existing target parquet, then base.
         # Checkpoints preserve all base columns + annotations computed so far,
@@ -431,8 +476,13 @@ class TokenDataEngine:
                 f"[TokenDataEngine] prepare_data: Applied bounds mask to splits."
             )
         else:
+            bounds_skip_reason = (
+                f"multi_target={self.multi_target}"
+                if self.multi_target
+                else f"train_annotation='{self.train_annotation}'"
+            )
             print(
-                f"[TokenDataEngine] prepare_data: train_annotation='{self.train_annotation}', skipping bounds filtering."
+                f"[TokenDataEngine] prepare_data: {bounds_skip_reason}, skipping bounds filtering."
             )
             self.bounds = {}
 
@@ -482,7 +532,17 @@ class TokenDataEngine:
 
                 # Compute metadata using the shared helper (re-exported from lmdb_token_ops).
                 total = len(split_df)
-                meta = compute_split_metadata(split_df, self.train_annotation, total)
+                if self.multi_target:
+                    meta = {"total": total, "is_multilabel": False, "per_target": {}}
+                    for target in self.multi_target:
+                        target_meta = compute_split_metadata(
+                            split_df, target, total
+                        )
+                        meta["per_target"][target] = target_meta
+                else:
+                    meta = compute_split_metadata(
+                        split_df, self.train_annotation, total
+                    )
 
                 meta_path = self.lmdb_dir / f"{split_name}_meta.json"
                 with open(meta_path, "w") as fh:
@@ -626,11 +686,14 @@ class TokenDataEngine:
             # LMDBs. mol_embed_service returns a zero vector for invalid SMILES,
             # which makes cosine-based losses divide by zero. Filtering here keeps
             # splits, LMDBs, and annotations aligned.
-            required_annotations = (
-                self.data_config.annotations_to_generate or [self.train_annotation]
-            )
-            if self.train_annotation not in required_annotations:
-                required_annotations.append(self.train_annotation)
+            if self.multi_target:
+                required_annotations = list(self.multi_target)
+            else:
+                required_annotations = (
+                    self.data_config.annotations_to_generate or [self.train_annotation]
+                )
+                if self.train_annotation not in required_annotations:
+                    required_annotations.append(self.train_annotation)
             if any(ann in EMBEDDING_DIMS for ann in required_annotations):
                 smiles_list = df["smiles"].to_list()
                 cleaned = [s if s is not None else "" for s in smiles_list]
@@ -872,26 +935,48 @@ class TokenDataEngine:
                     "Run prepare_data() first."
                 )
 
+            targets_desc = (
+                f"multi_target={self.multi_target}"
+                if self.multi_target
+                else f"train_annotation='{self.train_annotation}'"
+            )
             print(
                 f"[TokenDataEngine] setup: Loading annotations for split='{split}' "
-                f"with train_annotation='{self.train_annotation}'"
+                f"with {targets_desc}"
             )
             with log_call("pl.read_parquet", path=str(split_parquet_path)):
                 annotation_df = pl.read_parquet(split_parquet_path)
 
-            # Get annotation column name
-            ann_col = annotation_column_name(self.train_annotation)
-
-            if ann_col not in annotation_df.columns:
-                available_cols = [
-                    c for c in annotation_df.columns if "annotation" in c.lower()
+            if self.multi_target:
+                # Multi-target: validate all annotation columns exist, select them all.
+                ann_cols = ["spectrum_id"] + [
+                    annotation_column_name(t) for t in self.multi_target
                 ]
-                raise ValueError(
-                    f"Annotation column '{ann_col}' not found in split data. "
-                    f"This column should have been computed during prepare_data(). "
-                    f"Available annotation-like columns: {available_cols}. "
-                    f"Please run prepare_data() first or check your data configuration."
-                )
+                missing_cols = [
+                    c for c in ann_cols[1:] if c not in annotation_df.columns
+                ]
+                if missing_cols:
+                    raise ValueError(
+                        f"Annotation columns missing for multi-target: {missing_cols}. "
+                        f"Available columns: {annotation_df.columns}. "
+                        f"Please run prepare_data() first."
+                    )
+                annotation_selection = annotation_df.select(ann_cols)
+            else:
+                # Get annotation column name
+                ann_col = annotation_column_name(self.train_annotation)
+
+                if ann_col not in annotation_df.columns:
+                    available_cols = [
+                        c for c in annotation_df.columns if "annotation" in c.lower()
+                    ]
+                    raise ValueError(
+                        f"Annotation column '{ann_col}' not found in split data. "
+                        f"This column should have been computed during prepare_data(). "
+                        f"Available annotation-like columns: {available_cols}. "
+                        f"Please run prepare_data() first or check your data configuration."
+                    )
+                annotation_selection = annotation_df.select(["spectrum_id", ann_col])
 
             # Load possible_targets if available for this split
             possible_targets_df = None
@@ -915,16 +1000,29 @@ class TokenDataEngine:
                             )
 
             # Create annotated dataset that injects y (+ possible_targets) at collate time.
-            dataset = AnnotatedLMDBTokenDataset(
-                lmdb_dataset=base_dataset,
-                annotation_df=annotation_df.select(["spectrum_id", ann_col]),
-                annotation_type=self.train_annotation,
-                possible_targets_df=possible_targets_df,
-                target_classes=self.target_classes,
-                flat_classes=FLAT_CLASSES
-                if self.train_annotation == "all_classes"
-                else None,
-            )
+            if self.multi_target:
+                dataset = AnnotatedLMDBTokenDataset(
+                    lmdb_dataset=base_dataset,
+                    annotation_df=annotation_selection,
+                    annotation_type=self.train_annotation,
+                    annotation_types=self.multi_target,
+                    possible_targets_df=possible_targets_df,
+                    target_classes=self.target_classes,
+                    flat_classes=FLAT_CLASSES
+                    if self.train_annotation == "all_classes"
+                    else None,
+                )
+            else:
+                dataset = AnnotatedLMDBTokenDataset(
+                    lmdb_dataset=base_dataset,
+                    annotation_df=annotation_selection,
+                    annotation_type=self.train_annotation,
+                    possible_targets_df=possible_targets_df,
+                    target_classes=self.target_classes,
+                    flat_classes=FLAT_CLASSES
+                    if self.train_annotation == "all_classes"
+                    else None,
+                )
 
             self.datasets[split] = dataset
             print(
@@ -937,27 +1035,34 @@ class TokenDataEngine:
             with open(meta_path, "r") as fh:
                 meta = json.load(fh)
             total = meta.get("total", 0)
-            pos = meta.get("pos_count")
-            neg = meta.get("neg_count")
             is_multilabel = meta.get("is_multilabel", False)
 
-            if not is_multilabel and (pos is None or neg is None):
-                counts = meta.get("counts", {})
-                if isinstance(counts, dict) and counts:
-                    try:
-                        max_idx = max(int(k) for k in counts.keys())
-                        num_classes = max_idx + 1
-                        neg_idx = num_classes - 1
-                        neg = counts.get(str(neg_idx), counts.get(neg_idx, 0))
-                        pos = total - neg
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to calculate pos/neg counts from metadata: {e}"
-                        )
+            if self.multi_target:
+                # Multi-target metadata has per_target sub-dicts; top-level
+                # pos/neg are not meaningful across heterogeneous targets.
+                pos = "N/A (multi-target)"
+                neg = "N/A (multi-target)"
+            else:
+                pos = meta.get("pos_count")
+                neg = meta.get("neg_count")
 
-            if is_multilabel:
-                pos = "N/A (multilabel)"
-                neg = "N/A (multilabel)"
+                if not is_multilabel and (pos is None or neg is None):
+                    counts = meta.get("counts", {})
+                    if isinstance(counts, dict) and counts:
+                        try:
+                            max_idx = max(int(k) for k in counts.keys())
+                            num_classes = max_idx + 1
+                            neg_idx = num_classes - 1
+                            neg = counts.get(str(neg_idx), counts.get(neg_idx, 0))
+                            pos = total - neg
+                        except Exception as e:
+                            logger.warning(
+                                f"Failed to calculate pos/neg counts from metadata: {e}"
+                            )
+
+                if is_multilabel:
+                    pos = "N/A (multilabel)"
+                    neg = "N/A (multilabel)"
 
             if total == 0:
                 print(

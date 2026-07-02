@@ -20,6 +20,22 @@ from parallel_rdkit.fingerprint import FingerprintParams
 
 logger = logging.getLogger(__name__)
 
+# Valid annotation targets for Stage 1 encoder pretraining.
+# Used in PretrainEncoderTrainingConfig for both single-target and multi-target modes.
+STAGE1_VALID_ANNOTATIONS: tuple[str, ...] = (
+    "fingerprint",
+    "class",
+    "all_classes",
+    "chemberta-v1",
+    "chemberta-v2",
+    "chemberta-v3",
+    "cddd",
+    "chemformer",
+    "molformer",
+    "chemeleon",
+    "mist-1.8B",
+    "mist-28M",
+)
 
 # Canonical token-feature layout descriptor. Bumping this version changes the
 # run-directory hash in ``src.data.run_dir_manager`` and forces a fresh LMDB.
@@ -379,21 +395,8 @@ class PretrainEncoderTrainingConfig:
     early_stop_patience: int = 10
     min_delta: float = 0.0
 
-    # Which annotation to train on (must be in annotations_to_generate)
-    train_annotation: Literal[
-        "fingerprint",
-        "class",
-        "all_classes",
-        "chemberta-v1",
-        "chemberta-v2",
-        "chemberta-v3",
-        "cddd",
-        "chemformer",
-        "molformer",
-        "chemeleon",
-        "mist-1.8B",
-        "mist-28M",
-    ] = "fingerprint"
+    # Which annotation to train on (must be in STAGE1_VALID_ANNOTATIONS, or "multi" for multi-target)
+    train_annotation: Literal[*STAGE1_VALID_ANNOTATIONS, "multi"] = "fingerprint"
 
     # SSL parameters
     ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
@@ -438,36 +441,88 @@ class PretrainEncoderTrainingConfig:
     target_classes: Optional[List[str]] = None
     checkpoint_dir: Optional[str] = None
     checkpoint_path: Optional[str] = None
+
+    # Multi-target training
+    multi_target: Optional[List[str]] = None
+    multi_target_weights: Optional[List[float]] = None
+    normalize_losses: bool = False
+
     load_mode: Literal["from_scratch", "resume", "encoder_only", "strict"] = (
         "from_scratch"
     )
 
     def __post_init__(self):
-        valid_annotations = [
-            "fingerprint",
-            "class",
-            "all_classes",
-            "chemberta-v1",
-            "chemberta-v2",
-            "chemberta-v3",
-            "cddd",
-            "chemformer",
-            "molformer",
-            "chemeleon",
-            "mist-1.8B",
-            "mist-28M",
-        ]
-        if self.train_annotation not in valid_annotations:
-            raise ValueError(
-                f"train_annotation must be one of {valid_annotations}, "
-                f"got {self.train_annotation}"
-            )
-        if self.prediction_clip > 0 and self.train_annotation != "fingerprint":
-            raise ValueError(
-                f"prediction_clip ({self.prediction_clip}) is only supported when "
-                f"train_annotation is 'fingerprint', but got '{self.train_annotation}'. "
-                f"Either set train_annotation to 'fingerprint' or set prediction_clip to 0.0."
-            )
+        if self.multi_target is not None:
+            # ------------------------------------------------------------------
+            # Multi-target mode validation
+            # ------------------------------------------------------------------
+            if self.train_annotation != "multi":
+                raise ValueError(
+                    f"When multi_target is provided, train_annotation must be 'multi', "
+                    f"but got {self.train_annotation!r}. "
+                    f"multi_target={self.multi_target}"
+                )
+            if not self.multi_target:
+                raise ValueError(
+                    f"multi_target must be a non-empty list when provided. "
+                    f"Got: {self.multi_target}"
+                )
+            # Every target must be valid and must not be 'class' or 'all_classes'
+            forbidden = {"class", "all_classes"}
+            invalid_targets = [
+                t for t in self.multi_target
+                if t not in STAGE1_VALID_ANNOTATIONS or t in forbidden
+            ]
+            if invalid_targets:
+                raise ValueError(
+                    f"Each target in multi_target must be a valid annotation "
+                    f"(one of {STAGE1_VALID_ANNOTATIONS}) and must not be "
+                    f"'class' or 'all_classes'. Invalid targets: {invalid_targets}. "
+                    f"multi_target={self.multi_target}"
+                )
+            if self.multi_target_weights is None:
+                raise ValueError(
+                    f"multi_target_weights must be provided when multi_target is set. "
+                    f"multi_target={self.multi_target}"
+                )
+            if len(self.multi_target_weights) != len(self.multi_target):
+                raise ValueError(
+                    f"multi_target_weights length ({len(self.multi_target_weights)}) "
+                    f"must match multi_target length ({len(self.multi_target)}). "
+                    f"weights={self.multi_target_weights}, targets={self.multi_target}"
+                )
+            if any(w < 0 for w in self.multi_target_weights):
+                raise ValueError(
+                    f"All multi_target_weights must be non-negative. "
+                    f"Got: {self.multi_target_weights}"
+                )
+            if all(w == 0 for w in self.multi_target_weights):
+                raise ValueError(
+                    f"At least one multi_target_weights must be strictly positive. "
+                    f"Got: {self.multi_target_weights}"
+                )
+            if self.prediction_clip > 0 and "fingerprint" not in self.multi_target:
+                raise ValueError(
+                    f"prediction_clip ({self.prediction_clip}) is only supported when "
+                    f"'fingerprint' is one of the multi_targets, but fingerprint is not "
+                    f"in {self.multi_target}. Either include 'fingerprint' in "
+                    f"multi_target or set prediction_clip to 0.0."
+                )
+        else:
+            # ------------------------------------------------------------------
+            # Single-target validation (existing behavior, using module constant)
+            # ------------------------------------------------------------------
+            if self.train_annotation not in STAGE1_VALID_ANNOTATIONS:
+                raise ValueError(
+                    f"train_annotation must be one of {STAGE1_VALID_ANNOTATIONS}, "
+                    f"got {self.train_annotation}"
+                )
+            if self.prediction_clip > 0 and self.train_annotation != "fingerprint":
+                raise ValueError(
+                    f"prediction_clip ({self.prediction_clip}) is only supported when "
+                    f"train_annotation is 'fingerprint', but got '{self.train_annotation}'. "
+                    f"Either set train_annotation to 'fingerprint' or set prediction_clip to 0.0."
+                )
 
 
 # =============================================================================
