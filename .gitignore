@@ -40,3 +40,4 @@ analysis_results/
 **/target/
 **/vendor
 **.conda
+**.whl
