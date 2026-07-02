@@ -13,23 +13,18 @@ class UnfoldingMLP(nn.Module):
     Constructs an MLP that unfolds from an input dimension to an output dimension.
     Uses a controlled expansion/reduction strategy with layer normalization.
 
-    The architecture progressively expands or reduces hidden dimensions based on the specified
-    number of hidden layers, calculating appropriate growth factors automatically.
+    The architecture is defined by a list of hidden-layer sizes::
 
-    ``num_hidden_layers`` counts the hidden layers (layers with activation /
-    norm / dropout).  The total number of ``nn.Linear`` layers is
-    ``num_hidden_layers + 1``::
-
-        num_hidden_layers=0  →  [input, output]              → 1 Linear  (pure linear)
-        num_hidden_layers=1  →  [input, h1, output]          → 2 Linears (1 hidden)
-        num_hidden_layers=2  →  [input, h1, h2, output]      → 3 Linears (2 hidden)
+        hidden_layers_sizes=[]       →  [input, output]              → 1 Linear  (pure linear)
+        hidden_layers_sizes=[512]    →  [input, 512, output]         → 2 Linears (1 hidden)
+        hidden_layers_sizes=[256,64] →  [input, 256, 64, output]    → 3 Linears (2 hidden)
     """
 
     def __init__(
         self,
         input_dim: int,
         output_dim: int,
-        num_hidden_layers: int,
+        hidden_layers_sizes: List[int],
         dropout_rate: float = 0.1,
         use_layer_norm: bool = True,
     ):
@@ -39,14 +34,15 @@ class UnfoldingMLP(nn.Module):
             raise ValueError(f"input_dim must be positive, got {input_dim}")
         if output_dim <= 0:
             raise ValueError(f"output_dim must be positive, got {output_dim}")
-        if num_hidden_layers < 0:
+        if not isinstance(hidden_layers_sizes, list) or not all(isinstance(s, int) and s > 0 for s in hidden_layers_sizes):
             raise ValueError(
-                f"num_hidden_layers must be non-negative, got {num_hidden_layers}"
+                f"hidden_layers_sizes must be a list of positive ints, got {hidden_layers_sizes}"
             )
 
-        layer_sizes = self._compute_layer_sizes(input_dim, output_dim, num_hidden_layers)
+        layer_sizes = [input_dim] + list(hidden_layers_sizes) + [output_dim]
 
         self.output_dim = output_dim
+        self.last_hidden_layer_dim = layer_sizes[-2]
         self.mlp = self._build_mlp(layer_sizes, dropout_rate, use_layer_norm)
 
         # Scale down the final output layer to keep initial head outputs small.
@@ -58,39 +54,11 @@ class UnfoldingMLP(nn.Module):
         if final_linear.bias is not None:
             nn.init.zeros_(final_linear.bias)
 
-    def _compute_layer_sizes(
-        self,
-        input_dim: int,
-        output_dim: int,
-        num_hidden_layers: int,
-    ) -> List[int]:
-        """Compute the intermediate layer sizes for the unfolding MLP.
-
-        Returns a list of ``num_hidden_layers + 2`` entries:
-        ``[input, h_1, ..., h_{num_hidden_layers}, output]``.
-        """
-        layer_sizes = [input_dim]
-        total_linears = num_hidden_layers + 1  # number of nn.Linear layers
-
-        if num_hidden_layers == 0:
-            layer_sizes.append(output_dim)
-        elif output_dim <= input_dim:
-            # Linear interpolation for reduction
-            step = (output_dim - input_dim) / total_linears
-            for i in range(1, total_linears):
-                next_size = int(input_dim + i * step)
-                layer_sizes.append(max(1, next_size))
-            layer_sizes[-1] = output_dim
-        else:
-            # Exponential growth for expansion
-            growth_factor = (output_dim / input_dim) ** (1.0 / total_linears)
-            current_size = input_dim
-            for _ in range(total_linears - 1):
-                current_size = int(current_size * growth_factor)
-                layer_sizes.append(current_size)
-            layer_sizes.append(output_dim)
-
-        return layer_sizes
+    def get_last_hidden_layer(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply every module in ``self.mlp`` except the final ``nn.Linear``."""
+        for module in self.mlp[:-1]:
+            x = module(x)
+        return x
 
     @staticmethod
     def _build_mlp(
@@ -117,7 +85,7 @@ class UnfoldingMLP(nn.Module):
 def create_mlp_head(
     input_dim: int,
     output_dim: int,
-    num_hidden_layers: int,
+    hidden_layers_sizes: List[int],
     dropout_rate: float = 0.1,
     use_layer_norm: bool = True,
 ) -> nn.Module:
@@ -127,7 +95,7 @@ def create_mlp_head(
     Args:
         input_dim: Input dimension
         output_dim: Output dimension
-        num_hidden_layers: Number of hidden layers (0 = pure linear)
+        hidden_layers_sizes: List of hidden layer sizes (empty = pure linear)
         dropout_rate: Dropout probability
         use_layer_norm: Whether to use layer normalization
 
@@ -137,7 +105,7 @@ def create_mlp_head(
     return UnfoldingMLP(
         input_dim=input_dim,
         output_dim=output_dim,
-        num_hidden_layers=num_hidden_layers,
+        hidden_layers_sizes=hidden_layers_sizes,
         dropout_rate=dropout_rate,
         use_layer_norm=use_layer_norm,
     )

@@ -132,17 +132,15 @@ class EncoderArchitectureConfig:
 class MLPHeadConfig:
     """MLP head architecture configuration.
 
-    ``num_hidden_layers`` counts the hidden layers (layers with
-    activation / norm / dropout).  The total number of ``nn.Linear``
-    layers is ``num_hidden_layers + 1``, and the ``layer_sizes`` list
-    has ``num_hidden_layers + 2`` entries::
+    ``hidden_layers_sizes`` is a list of hidden-layer sizes (not the count).
+    The total number of ``nn.Linear`` layers is ``len(hidden_layers_sizes) + 1``::
 
-        num_hidden_layers=0  →  [input, output]              → 1 Linear  (pure linear)
-        num_hidden_layers=1  →  [input, h1, output]          → 2 Linears (1 hidden)
-        num_hidden_layers=2  →  [input, h1, h2, output]      → 3 Linears (2 hidden)
+        hidden_layers_sizes=[]       →  [input, output]              → 1 Linear  (pure linear)
+        hidden_layers_sizes=[512]    →  [input, 512, output]         → 2 Linears (1 hidden)
+        hidden_layers_sizes=[256,64] →  [input, 256, 64, output]    → 3 Linears (2 hidden)
     """
 
-    num_hidden_layers: int = 0
+    hidden_layers_sizes: List[int] = field(default_factory=list)
     use_layer_norm: bool = True
     dropout: float = 0.1
 
@@ -153,9 +151,11 @@ class ClassifierConfig:
 
     Selects which classifier backend to use and provides backend-specific
     hyperparameters.  The ``embedding_source`` field controls whether the
-    classifier receives encoder embeddings (``"encoder"``) or the output
-    of the pretraining head (``"head"``), e.g. predicted fingerprints or
-    predicted ChemBERTa embeddings.
+    classifier receives encoder embeddings (``"encoder"``), the output
+    of the pretraining head (``"head"``, e.g. predicted fingerprints or
+    predicted ChemBERTa embeddings), or the activation after the last
+    hidden layer of the pretraining head (``"last_hidden_layer"``, i.e.
+    before the target projection).
     """
 
     classifier_type: Literal[
@@ -181,9 +181,11 @@ class ClassifierConfig:
     macau_params: Dict[str, Any] = field(default_factory=dict)
 
     # What vector to feed the classifier:
-    # "encoder" = pooled GNN encoder output
-    # "head"    = pretraining head output (predicted fingerprint / embedding)
-    embedding_source: Literal["encoder", "head"] = "encoder"
+    # "encoder"            = pooled GNN encoder output
+    # "head"               = pretraining head output (predicted fingerprint / embedding)
+    # "last_hidden_layer"  = activation after the last hidden layer of the
+    #                        pretraining head (before the target projection)
+    embedding_source: Literal["encoder", "head", "last_hidden_layer"] = "encoder"
 
     # ------------------------------------------------------------------
     # Ensemble parameters (used by tabpfn / tabicl backends)

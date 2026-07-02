@@ -3087,13 +3087,14 @@ def train_from_configs(
         )
 
         # ------------------------------------------------------------------
-        # Optionally load pretraining head for "head" embedding source
+        # Optionally load pretraining head for "head" or "last_hidden_layer" embedding source
         # ------------------------------------------------------------------
         pretraining_head: Optional[nn.Module] = None
-        if model_cfg.classifier.embedding_source == "head":
+        if model_cfg.classifier.embedding_source in ("head", "last_hidden_layer"):
             if not training_cfg.checkpoint_path:
                 raise ValueError(
-                    f"classifier.embedding_source='head' requires a checkpoint_path to load the pretraining head, "
+                    f"classifier.embedding_source='{model_cfg.classifier.embedding_source}' requires a "
+                    f"checkpoint_path to load the pretraining head, "
                     f"but checkpoint_path is None. Please provide a Stage 1 pretrain checkpoint."
                 )
             pretraining_head = _load_pretraining_head_from_checkpoint(
@@ -3105,7 +3106,7 @@ def train_from_configs(
             )
             print(
                 f"[train_from_configs] Loaded pretraining head from {training_cfg.checkpoint_path} "
-                f"for embedding_source='head'."
+                f"for embedding_source='{model_cfg.classifier.embedding_source}'."
             )
 
         model = SimpleTokenClassifier(

@@ -154,7 +154,7 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
             "input_dim": self.input_dim,
             "num_classes": self.num_classes,
             "head_config": {
-                "num_hidden_layers": self.head_config.num_hidden_layers,
+                "hidden_layers_sizes": self.head_config.hidden_layers_sizes,
                 "use_layer_norm": self.head_config.use_layer_norm,
                 "dropout": self.head_config.dropout,
             },
@@ -165,7 +165,13 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
     def load(cls, path: Path, **kwargs: Any) -> "MLPClassifierBackend":
         """Restore from a file written by ``save``."""
         payload = torch.load(path, map_location="cpu", weights_only=False)
-        head_cfg = MLPHeadConfig(**payload["head_config"])
+        head_cfg_dict = dict(payload["head_config"])
+        # Backward compatibility: migrate old num_hidden_layers to hidden_layers_sizes
+        if "num_hidden_layers" in head_cfg_dict and "hidden_layers_sizes" not in head_cfg_dict:
+            input_dim = payload["input_dim"]
+            n = head_cfg_dict.pop("num_hidden_layers")
+            head_cfg_dict["hidden_layers_sizes"] = [input_dim] * n
+        head_cfg = MLPHeadConfig(**head_cfg_dict)
         inst = cls(
             input_dim=payload["input_dim"],
             num_classes=payload["num_classes"],
@@ -180,7 +186,7 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
             "input_dim": self.input_dim,
             "num_classes": self.num_classes,
             "head_config": {
-                "num_hidden_layers": self.head_config.num_hidden_layers,
+                "hidden_layers_sizes": self.head_config.hidden_layers_sizes,
                 "use_layer_norm": self.head_config.use_layer_norm,
                 "dropout": self.head_config.dropout,
             },

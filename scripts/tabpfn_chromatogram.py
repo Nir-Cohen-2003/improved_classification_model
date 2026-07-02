@@ -176,7 +176,7 @@ def main():
     )
     parser.add_argument(
         "--embedding-source",
-        choices=["encoder", "head"],
+        choices=["encoder", "head", "last_hidden_layer"],
         default="head",
         help="Source of embeddings to feed to the classifier.",
     )

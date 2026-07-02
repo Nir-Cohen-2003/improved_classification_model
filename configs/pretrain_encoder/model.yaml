@@ -22,13 +22,13 @@ model_config:
   # Projection head for SSL (contrastive learning)
   projection_dim: 128
   projection_head:
-    num_hidden_layers: 2
+    hidden_layers_sizes: [128, 128]
     use_layer_norm: true
     dropout: 0.1
 
   # Fingerprint prediction head
   fingerprint_dim: 2048
   fingerprint_head:
-    num_hidden_layers: 1
+    hidden_layers_sizes: [512]
     use_layer_norm: true
     dropout: 0.1

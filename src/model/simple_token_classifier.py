@@ -6,7 +6,7 @@ This is the token analogue of ``SimpleGNNClassifier``: it wraps a
 backend, consuming :class:`~src.data.token_dataloader.TokenBatch` inputs.
 """
 
-from typing import Optional
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
@@ -67,11 +67,18 @@ class SimpleTokenClassifier(nn.Module):
         self.pretraining_head = pretraining_head
 
         # Determine classifier input dimension
-        if (
-            self.config.classifier.embedding_source == "head"
-            and self.pretraining_head is not None
-        ):
+        if self.config.classifier.embedding_source == "head":
+            if self.pretraining_head is None:
+                raise ValueError(
+                    "embedding_source='head' requires a pretraining_head, but got None."
+                )
             self._classifier_input_dim = self.pretraining_head.output_dim
+        elif self.config.classifier.embedding_source == "last_hidden_layer":
+            if self.pretraining_head is None:
+                raise ValueError(
+                    "embedding_source='last_hidden_layer' requires a pretraining_head, but got None."
+                )
+            self._classifier_input_dim = self.pretraining_head.last_hidden_layer_dim
         else:
             self._classifier_input_dim = self.encoder.output_dim
 
@@ -83,7 +90,7 @@ class SimpleTokenClassifier(nn.Module):
             # Backward compatibility: if classifier config is default,
             # fall back to the legacy ``head`` field.
             if (
-                mlp_cfg.num_hidden_layers == MLPHeadConfig().num_hidden_layers
+                mlp_cfg.hidden_layers_sizes == MLPHeadConfig().hidden_layers_sizes
                 and mlp_cfg.use_layer_norm == MLPHeadConfig().use_layer_norm
                 and mlp_cfg.dropout == MLPHeadConfig().dropout
             ):
@@ -91,7 +98,7 @@ class SimpleTokenClassifier(nn.Module):
             self.classifier = create_mlp_head(
                 input_dim=self._classifier_input_dim,
                 output_dim=num_classes,
-                num_hidden_layers=mlp_cfg.num_hidden_layers,
+                hidden_layers_sizes=mlp_cfg.hidden_layers_sizes,
                 dropout_rate=mlp_cfg.dropout,
                 use_layer_norm=mlp_cfg.use_layer_norm,
             )
@@ -108,11 +115,11 @@ class SimpleTokenClassifier(nn.Module):
         """
         x = self.encoder(batch)
 
-        if (
-            self.pretraining_head is not None
-            and self.config.classifier.embedding_source == "head"
-        ):
-            x = self.pretraining_head(x)
+        if self.pretraining_head is not None:
+            if self.config.classifier.embedding_source == "head":
+                x = self.pretraining_head(x)
+            elif self.config.classifier.embedding_source == "last_hidden_layer":
+                x = self.pretraining_head.get_last_hidden_layer(x)
 
         if self.classifier is not None:
             return self.classifier(x)
@@ -123,11 +130,11 @@ class SimpleTokenClassifier(nn.Module):
     def get_embedding(self, batch) -> torch.Tensor:
         """Extract the embedding vector that classifiers consume."""
         x = self.encoder(batch)
-        if (
-            self.pretraining_head is not None
-            and self.config.classifier.embedding_source == "head"
-        ):
-            x = self.pretraining_head(x)
+        if self.pretraining_head is not None:
+            if self.config.classifier.embedding_source == "head":
+                x = self.pretraining_head(x)
+            elif self.config.classifier.embedding_source == "last_hidden_layer":
+                x = self.pretraining_head.get_last_hidden_layer(x)
         return x
 
     @property

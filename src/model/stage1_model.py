@@ -34,7 +34,7 @@ class SpectralTokenRegressor(nn.Module):
         self.fingerprint_head = create_mlp_head(
             input_dim=self.encoder.output_dim,
             output_dim=target_dim,
-            num_hidden_layers=config.fingerprint_head.num_hidden_layers,
+            hidden_layers_sizes=config.fingerprint_head.hidden_layers_sizes,
             dropout_rate=config.fingerprint_head.dropout,
             use_layer_norm=config.fingerprint_head.use_layer_norm,
         )
@@ -44,7 +44,7 @@ class SpectralTokenRegressor(nn.Module):
             self.projection_head = create_mlp_head(
                 input_dim=self.encoder.output_dim,
                 output_dim=projection_dim,
-                num_hidden_layers=config.projection_head.num_hidden_layers,
+                hidden_layers_sizes=config.projection_head.hidden_layers_sizes,
                 dropout_rate=config.projection_head.dropout,
                 use_layer_norm=config.projection_head.use_layer_norm,
             )

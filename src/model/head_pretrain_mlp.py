@@ -4,7 +4,7 @@ MLP model for head pretraining on molecular embeddings.
 This module provides a simple MLP that takes pre-computed molecular embeddings
 (fingerprint, ChemBERTa, or CDDD) and outputs class predictions.
 """
-from typing import List, Optional
+from typing import List
 
 import torch
 import torch.nn as nn
@@ -23,11 +23,11 @@ class HeadPretrainMLP(nn.Module):
     
     Architecture:
     - Input: embedding vector (dimension depends on embedding type)
-    - Hidden layers: ``num_hidden_layers`` layers with configurable width
+    - Hidden layers defined by ``head_config.hidden_layers_sizes``
     - Output: logits for each class (no activation, for use with BCEWithLogitsLoss)
     
     Example:
-        >>> config = MLPHeadConfig(num_hidden_layers=2, use_layer_norm=True, dropout=0.1)
+        >>> config = MLPHeadConfig(hidden_layers_sizes=[1024, 512], use_layer_norm=True, dropout=0.1)
         >>> model = HeadPretrainMLP(input_dim=2048, num_classes=25, head_config=config)
         >>> output = model(embeddings)  # Shape: (batch_size, num_classes)
     """
@@ -37,7 +37,6 @@ class HeadPretrainMLP(nn.Module):
         input_dim: int,
         num_classes: int,
         head_config: MLPHeadConfig,
-        hidden_dims: Optional[List[int]] = None,
     ):
         """
         Initialize the HeadPretrainMLP.
@@ -46,8 +45,6 @@ class HeadPretrainMLP(nn.Module):
             input_dim: Dimension of input embeddings (e.g., 2048 for fingerprints)
             num_classes: Number of output classes (logits dimension)
             head_config: MLPHeadConfig with architecture parameters
-            hidden_dims: Optional list of hidden layer dimensions. If None, defaults
-                        to input_dim for all hidden layers to maintain embedding space structure.
         """
         super().__init__()
         
@@ -55,33 +52,22 @@ class HeadPretrainMLP(nn.Module):
             raise ValueError(f"input_dim must be positive, got {input_dim}")
         if num_classes <= 0:
             raise ValueError(f"num_classes must be positive, got {num_classes}")
-        if head_config.num_hidden_layers < 0:
-            raise ValueError(
-                f"num_hidden_layers must be non-negative, got {head_config.num_hidden_layers}"
-            )
+        
+        hidden_sizes = head_config.hidden_layers_sizes
+        for h in hidden_sizes:
+            if h <= 0:
+                raise ValueError(
+                    f"All hidden layer sizes must be positive, got {h} in {hidden_sizes}"
+                )
         
         self.input_dim = input_dim
         self.num_classes = num_classes
-        self.num_hidden_layers = head_config.num_hidden_layers
-        
-        # Determine hidden dimensions
-        if hidden_dims is not None:
-            if len(hidden_dims) != head_config.num_hidden_layers:
-                raise ValueError(
-                    f"hidden_dims length ({len(hidden_dims)}) must match num_hidden_layers "
-                    f"({head_config.num_hidden_layers})"
-                )
-            self.hidden_dims = hidden_dims
-        else:
-            # Default: maintain input dimension through all hidden layers
-            # This preserves the embedding space structure
-            self.hidden_dims = [input_dim] * head_config.num_hidden_layers
         
         # Build layers
         layers: List[nn.Module] = []
         in_dim = input_dim
         
-        for i, hidden_dim in enumerate(self.hidden_dims):
+        for hidden_dim in hidden_sizes:
             # Linear layer
             layers.append(nn.Linear(in_dim, hidden_dim))
             
@@ -92,7 +78,7 @@ class HeadPretrainMLP(nn.Module):
             # Activation
             layers.append(nn.ReLU(inplace=True))
             
-            # Dropout (if not last hidden layer or if specified)
+            # Dropout
             if head_config.dropout > 0:
                 layers.append(nn.Dropout(p=head_config.dropout))
             

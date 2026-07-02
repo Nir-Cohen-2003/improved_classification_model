@@ -141,13 +141,15 @@ def main():
     )
     parser.add_argument(
         "--embedding-source",
-        choices=["encoder", "head"],
+        choices=["encoder", "head", "last_hidden_layer"],
         default="head",
         help=(
             "What vector to feed to TabPFN/TabICL. "
             "'encoder' = GNN pooled output (before any head). "
             "'head' = final head output: classifier logits for finetuned checkpoints, "
-            "fingerprint logits for pretrained encoder checkpoints."
+            "fingerprint logits for pretrained encoder checkpoints. "
+            "'last_hidden_layer' = activation after the last hidden layer of the "
+            "pretraining head (before the target projection)."
         ),
     )
     parser.add_argument(
