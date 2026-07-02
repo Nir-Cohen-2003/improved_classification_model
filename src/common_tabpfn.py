@@ -1,7 +1,7 @@
-"""Common utilities for TabPFN / TabICL classification pipelines.
+"""Common utilities for TabPFN / TabICL / TabFM classification pipelines.
 
 This module provides checkpoint loading, model loading, embedding extraction,
-classifier I/O wrappers, and metric helpers shared across tabpfn scripts.
+classifier I/O wrappers, and metric helpers shared across tabpfn/tabicl/tabfm scripts.
 """
 
 import json
@@ -45,6 +45,36 @@ logger = logging.getLogger(__name__)
 def _filter_kwargs(cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     valid_keys = {f.name for f in fields(cls)}
     return {k: v for k, v in kwargs.items() if k in valid_keys}
+
+
+class _TabFMWrapper:
+    """Thin wrapper around TabFMClassifier that converts NumPy arrays to
+    pandas DataFrames with string column names (feat_0, feat_1, ...).
+
+    This lets the common fit/evaluate pipeline use TabFMClassifier without
+    changing every call site.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs) -> None:
+        import pandas as pd
+        X_df = pd.DataFrame(X, columns=[f"feat_{i}" for i in range(X.shape[1])])
+        self._inner.fit(X_df, y, **kwargs)
+
+    def predict_proba(self, X: np.ndarray):
+        import pandas as pd
+        X_df = pd.DataFrame(X, columns=[f"feat_{i}" for i in range(X.shape[1])])
+        return self._inner.predict_proba(X_df)
+
+    def save(self, path: str, **kwargs) -> None:
+        import pickle
+        with open(path, "wb") as fh:
+            pickle.dump(self._inner, fh)  # pragma: no cover
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 
 
 def _get_safe_cname(cname: str) -> str:
@@ -877,6 +907,8 @@ def _predict_proba_with_fallback(
 
 
 def save_classifier(clf, path: Path, backend: str) -> None:
+    import pickle
+
     path.parent.mkdir(parents=True, exist_ok=True)
     if backend == "tabpfn":
         from tabpfn.model_loading import save_fitted_tabpfn_model
@@ -889,11 +921,19 @@ def save_classifier(clf, path: Path, backend: str) -> None:
             save_training_data=True,
             save_kv_cache=True,
         )
+    elif backend == "tabfm":
+        # Unwrap _TabFMWrapper if present to store the raw TabFMClassifier
+        inner = clf._inner if hasattr(clf, "_inner") else clf
+        with open(path, "wb") as fh:
+            pickle.dump(inner, fh)
     else:
-        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn', 'tabicl', or 'tabfm'.")
 
 
 def load_classifier(path: Path, backend: str, device: str):
+    import json
+    import pickle
+
     if backend == "tabpfn":
         from tabpfn.model_loading import load_fitted_tabpfn_model
 
@@ -902,8 +942,33 @@ def load_classifier(path: Path, backend: str, device: str):
         from tabicl import TabICLClassifier
 
         return TabICLClassifier.load(str(path), device=device)
+    elif backend == "tabfm":
+        meta_path = path.with_suffix(".json")
+        backend_variant = "pytorch"
+        tabfm_kwargs = {}
+        if meta_path.exists():
+            with open(meta_path, "r") as fh:
+                meta = json.load(fh)
+            backend_variant = meta.get("backend_variant", backend_variant)
+            tabfm_kwargs = meta.get("kwargs", {})
+
+        from tabfm import TabFMClassifier
+        from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
+
+        model = tabfm_backend.load()
+        if hasattr(model, "to"):
+            model = model.to(device)
+        clf = TabFMClassifier(model=model, **tabfm_kwargs)
+
+        # Unpickle the fitted state into the classifier
+        with open(path, "rb") as fh:
+            fitted = pickle.load(fh)
+        # Transfer fitted attributes from the unpickled object to our new instance
+        if hasattr(fitted, "__dict__"):
+            clf.__dict__.update(fitted.__dict__)
+        return clf
     else:
-        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn', 'tabicl', or 'tabfm'.")
 
 
 def compute_aggregate_metrics(
@@ -1052,6 +1117,7 @@ def fit_and_evaluate(
     device: str,
     eval_splits: List[str],
     predict_batch_size: int,
+    backend_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[dict, dict]:
     try:
         X_ctx, y_ctx, ctx_pos, ctx_neg = build_balanced_context(
@@ -1070,8 +1136,18 @@ def fit_and_evaluate(
 
         clf = TabICLClassifier(kv_cache=True, device=device)
         ext = "pkl"
+    elif backend == "tabfm":
+        from tabfm import TabFMClassifier
+        from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
+
+        model = tabfm_backend.load()
+        if hasattr(model, "to"):
+            model = model.to(device)
+        bk = backend_kwargs or {}
+        clf = _TabFMWrapper(TabFMClassifier(model=model, **bk))
+        ext = "pkl"
     else:
-        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn', 'tabicl', or 'tabfm'.")
 
     logger.info(
         f"[{class_name}] Fitting {backend} on context size {len(X_ctx)} "
@@ -1160,6 +1236,7 @@ def fit_and_evaluate_ensemble(
     predict_batch_size: int,
     ensemble_predictions_dir: Path,
     X_train_predict: Optional[np.ndarray] = None,
+    backend_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[dict, dict]:
     """Fit an ensemble of classifiers on chunks of negatives and average predictions.
 
@@ -1237,8 +1314,17 @@ def fit_and_evaluate_ensemble(
         clf = TabICLClassifier(kv_cache=True, device=device)
         # Monkey-patch _load_model so the checkpoint is only loaded on the first fit()
         clf._load_model = _LoadModelOnce(clf, clf._load_model)
+    elif backend == "tabfm":
+        from tabfm import TabFMClassifier
+        from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
+
+        model = tabfm_backend.load()
+        if hasattr(model, "to"):
+            model = model.to(device)
+        bk = backend_kwargs or {}
+        clf = _TabFMWrapper(TabFMClassifier(model=model, **bk))
     else:
-        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn', 'tabicl', or 'tabfm'.")
 
     # Loop chunks
     for i, chunk_neg in enumerate(tqdm(chunks, desc=f"[{class_name}] ensemble instances")):
@@ -1492,6 +1578,7 @@ def fit_and_evaluate_hard_negative_ensemble(
     hard_negative_mode: Optional[str] = None,
     X_train_ground_truth: Optional[np.ndarray] = None,
     hard_negative_cap_ratio: float = 5.0,
+    backend_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[dict, dict]:
     """Fit an ensemble with hard negative mining.
 
@@ -1627,8 +1714,17 @@ def fit_and_evaluate_hard_negative_ensemble(
         clf = TabICLClassifier(kv_cache=True, device=device)
         # Monkey-patch _load_model so the checkpoint is only loaded on the first fit()
         clf._load_model = _LoadModelOnce(clf, clf._load_model)
+    elif backend == "tabfm":
+        from tabfm import TabFMClassifier
+        from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
+
+        model = tabfm_backend.load()
+        if hasattr(model, "to"):
+            model = model.to(device)
+        bk = backend_kwargs or {}
+        clf = _TabFMWrapper(TabFMClassifier(model=model, **bk))
     else:
-        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn' or 'tabicl'.")
+        raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn', 'tabicl', or 'tabfm'.")
 
     # Loop chunks
     for i, chunk_idx in enumerate(tqdm(chunks_idx, desc=f"[{class_name}] ensemble instances")):
@@ -1878,8 +1974,9 @@ def fit_tab_classifiers(
     embedding_source: str,
     targets_dir_override: Optional[Path] = None,
     ensemble_predictions_dir: Optional[Path] = None,
+    backend_kwargs: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Fit TabPFN/TabICL classifiers for target classes using a pretrained encoder.
+    """Fit TabPFN/TabICL/TabFM classifiers for target classes using a pretrained encoder.
 
     Loads the model from ``checkpoint_path``, extracts embeddings from the
     train/val/test LMDB splits described by ``data_config_path``, and fits
@@ -2051,6 +2148,7 @@ def fit_tab_classifiers(
                 eval_splits=["val", "test"],
                 predict_batch_size=predict_batch_size,
                 ensemble_predictions_dir=ensemble_predictions_dir,
+                backend_kwargs=backend_kwargs,
             )
             fitted_classes.append(class_name)
             ctx_info = (

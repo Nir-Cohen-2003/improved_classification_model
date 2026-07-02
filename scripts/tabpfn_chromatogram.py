@@ -42,7 +42,7 @@ def _infer_target_names_from_dir(classifiers_dir: Path, backend: str) -> list[st
     extract the original class names. Falls back to filename parsing if no
     metadata is available.
     """
-    ext = "pkl" if backend == "tabicl" else "tabpfn_fit"
+    ext = "pkl" if backend in ("tabicl", "tabfm") else "tabpfn_fit"
     class_names = set()
 
     # 1. Try metadata files first (contains exact class_name)
@@ -80,13 +80,13 @@ def _infer_target_names_from_dir(classifiers_dir: Path, backend: str) -> list[st
 
 
 def _find_single_classifier(classifiers_dir: Path, safe_name: str, backend: str) -> Path | None:
-    ext = "pkl" if backend == "tabicl" else "tabpfn_fit"
+    ext = "pkl" if backend in ("tabicl", "tabfm") else "tabpfn_fit"
     path = classifiers_dir / f"class_{safe_name}.{ext}"
     return path if path.exists() else None
 
 
 def _find_instance_classifiers(classifiers_dir: Path, safe_name: str, backend: str) -> list[Path]:
-    ext = "pkl" if backend == "tabicl" else "tabpfn_fit"
+    ext = "pkl" if backend in ("tabicl", "tabfm") else "tabpfn_fit"
     return sorted(classifiers_dir.glob(f"class_{safe_name}_instance_*.{ext}"))
 
 
@@ -146,7 +146,7 @@ def main():
     )
     parser.add_argument(
         "--backend",
-        choices=["tabpfn", "tabicl"],
+        choices=["tabpfn", "tabicl", "tabfm"],
         default="tabicl",
         help="Backend used to save the classifiers.",
     )

@@ -126,7 +126,7 @@ cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config con
 
 
 # =============================================================================
-# Stage 3b: Finetune with Non-MLP Classifiers (XGBoost, RF, TabPFN, TabICL, Macau)
+# Stage 3b: Finetune with Non-MLP Classifiers (XGBoost, RF, TabPFN, TabICL, TabFM, Macau)
 # =============================================================================
 [tasks.finetune-xgboost]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_xgboost.yaml --training-config configs/finetune/training_from_encoder.yaml "
@@ -142,6 +142,10 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 [tasks.finetune-tabicl]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
+
+
+[tasks.finetune-tabfm]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabfm.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
 
 
 [tasks.finetune-macau]
@@ -389,6 +393,7 @@ matplotlib = "*"
 seaborn = "*"
 
 [pypi-dependencies]
+tabfm = { git = "https://github.com/google-research/tabfm.git",extras = ["pytorch"] }
 cddd-onnx = ">=0.1.0"
 onnxruntime-gpu = ">=1.24.3, <2"
 gmpy2 = "*"

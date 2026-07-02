@@ -2077,7 +2077,7 @@ def _train_non_mlp_classifier(
     beta = float(training_cfg.fbeta_beta)
 
     class_iterator = enumerate(target_names)
-    if ctype in ("tabpfn", "tabicl"):
+    if ctype in ("tabpfn", "tabicl", "tabfm"):
         class_iterator = tqdm(
             list(class_iterator),
             total=len(target_names),
@@ -2140,12 +2140,13 @@ def _train_non_mlp_classifier(
             random_forest_params=classifier_cfg.random_forest_params,
             tabpfn_params=classifier_cfg.tabpfn_params,
             tabicl_params=classifier_cfg.tabicl_params,
+            tabfm_params=classifier_cfg.tabfm_params,
             macau_params=classifier_cfg.macau_params,
             device=device,
         )
 
         # ------------------------------------------------------------------
-        # Branch: ensemble backends (TabPFN / TabICL) vs single-fit backends
+        # Branch: ensemble backends (TabPFN / TabICL / TabFM) vs single-fit backends
         # ------------------------------------------------------------------
         from ..model.classifier_backends import EnsembleClassifierBackend
 
@@ -2222,7 +2223,7 @@ def _train_non_mlp_classifier(
             continue
 
         # ------------------------------------------------------------------
-        # Single-fit backends (XGBoost, Random Forest, or TabPFN/TabICL in
+        # Single-fit backends (XGBoost, Random Forest, or TabPFN/TabICL/TabFM in
         # non-ensemble mode when called via fit() directly)
         # ------------------------------------------------------------------
         try:
@@ -2308,6 +2309,8 @@ def _train_non_mlp_classifier(
         if ctype == "tabpfn":
             ext = "tabpfn_fit"
         elif ctype == "tabicl":
+            ext = "pkl"
+        elif ctype == "tabfm":
             ext = "pkl"
         elif ctype == "macau":
             # Macau/SMURFF persists the trained model as an HDF5 checkpoint.

@@ -84,7 +84,7 @@ def main():
     )
     parser.add_argument(
         "--backend",
-        choices=["tabpfn", "tabicl"],
+        choices=["tabpfn", "tabicl", "tabfm"],
         default="tabicl",
         help="Which in-context model to use when generating missing TabICL predictions",
     )

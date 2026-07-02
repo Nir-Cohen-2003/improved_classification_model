@@ -10,6 +10,7 @@ Supported backends:
 - random_forest: XGBoost random forest (GPU-accelerated)
 - tabpfn: TabPFN in-context classifier
 - tabicl: TabICL in-context classifier
+- tabfm: TabFM in-context classifier
 - macau: Macau/SMURFF Bayesian matrix factorization (Probit)
 
 All non-MLP backends operate on frozen encoder embeddings and are fitted
@@ -832,6 +833,168 @@ class TabICLClassifierBackend(EnsembleClassifierBackend):
         }
 
 
+class TabFMClassifierBackend(EnsembleClassifierBackend):
+    """TabFM in-context classifier backend with ensemble support.
+
+    Supports both single-context mode (via ``fit()`` / ``predict_proba()``)
+    and negative-chunk ensemble mode (via ``fit_and_predict_ensemble()``).
+    Uses the PyTorch backend variant by default.
+    """
+
+    def __init__(self, device: str = "cuda", backend_variant: str = "pytorch", **tabfm_kwargs: Any):
+        self.device = device
+        self.backend_variant = backend_variant
+        self.tabfm_kwargs = tabfm_kwargs
+        self.model: Optional[Any] = None
+        self.clf: Optional[Any] = None
+
+        # Load the base TabFM model once
+        if backend_variant == "jax":
+            from tabfm import tabfm_v1_0_0_jax as tabfm_backend
+        elif backend_variant == "pytorch":
+            from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
+        else:
+            raise ValueError(
+                f"Unknown TabFM backend_variant '{backend_variant}'. "
+                f"Supported variants: 'pytorch', 'jax'."
+            )
+        base_model = tabfm_backend.load()
+        if hasattr(base_model, "to"):
+            base_model = base_model.to(self.device)
+        self.model = base_model
+
+    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> None:
+        from tabfm import TabFMClassifier
+
+        if y.ndim > 1 and y.shape[1] > 1:
+            raise ValueError(
+                f"TabFM backend only supports binary classification per class. "
+                f"Got y shape {y.shape}. Please fit one backend per class."
+            )
+        y_flat = y.ravel().astype(np.int64)
+
+        # Convert X to pandas DataFrame with string column names
+        import pandas as pd
+        X_df = pd.DataFrame(X, columns=[f"feat_{i}" for i in range(X.shape[1])])
+
+        self.clf = TabFMClassifier(model=self.model, **self.tabfm_kwargs)
+        assert self.clf is not None
+        self.clf.fit(X_df, y_flat, **kwargs)
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if self.clf is None:
+            raise RuntimeError("TabFM backend has not been fitted yet.")
+
+        import pandas as pd
+        X_df = pd.DataFrame(X, columns=[f"feat_{i}" for i in range(X.shape[1])])
+        proba = self.clf.predict_proba(X_df)
+        if proba.ndim == 2 and proba.shape[1] >= 2:
+            return proba[:, 1].astype(np.float32)
+        return proba.astype(np.float32)
+
+    def fit_and_predict_ensemble(
+        self,
+        X_train: np.ndarray,
+        y_train: np.ndarray,
+        pt_train: np.ndarray,
+        X_val: np.ndarray,
+        y_val: np.ndarray,
+        pt_val: np.ndarray,
+        X_test: np.ndarray,
+        y_test: np.ndarray,
+        pt_test: np.ndarray,
+        class_idx: int,
+        class_name: str,
+        threshold: float,
+        max_context_size: int,
+        negatives_per_instance: int,
+        seed: int,
+        predict_batch_size: int,
+        save_dir: Optional[Path] = None,
+        ensemble_predictions_dir: Optional[Path] = None,
+        **kwargs: Any,
+    ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+        from src.common_tabpfn import fit_and_evaluate_ensemble
+
+        if ensemble_predictions_dir is None:
+            raise ValueError(
+                "TabFM ensemble mode requires ensemble_predictions_dir. "
+                "Please provide a directory to persist intermediate predictions."
+            )
+
+        result, predictions = fit_and_evaluate_ensemble(
+            backend="tabfm",
+            X_train=X_train,
+            y_train=y_train,
+            pt_train=pt_train,
+            X_val=X_val,
+            y_val=y_val,
+            pt_val=pt_val,
+            X_test=X_test,
+            y_test=y_test,
+            pt_test=pt_test,
+            class_idx=class_idx,
+            class_name=class_name,
+            threshold=threshold,
+            save_dir=save_dir,
+            max_context_size=max_context_size,
+            negatives_per_instance=negatives_per_instance,
+            balance_ratio=1.0,  # unused in ensemble mode, kept for API compat
+            seed=seed,
+            device=self.device,
+            eval_splits=["train", "val", "test"],
+            predict_batch_size=predict_batch_size,
+            ensemble_predictions_dir=ensemble_predictions_dir,
+            backend_kwargs=self.tabfm_kwargs,
+        )
+        return predictions, result
+
+    def save(self, path: Path) -> None:
+        import pickle
+
+        if self.clf is None:
+            raise RuntimeError("Cannot save an unfitted TabFM backend.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as fh:
+            pickle.dump(self.clf, fh)
+        meta = {
+            "backend": "tabfm",
+            "device": self.device,
+            "backend_variant": self.backend_variant,
+            "kwargs": self.tabfm_kwargs,
+        }
+        meta_path = path.with_suffix(".json")
+        with open(meta_path, "w") as fh:
+            json.dump(meta, fh, indent=2, default=str)
+
+    @classmethod
+    def load(cls, path: Path, **kwargs: Any) -> "TabFMClassifierBackend":
+        import pickle
+
+        device = kwargs.get("device", "cuda")
+        meta_path = path.with_suffix(".json")
+        backend_variant = "pytorch"
+        tabfm_kwargs = {}
+        if meta_path.exists():
+            with open(meta_path, "r") as fh:
+                meta = json.load(fh)
+            device = meta.get("device", device)
+            backend_variant = meta.get("backend_variant", backend_variant)
+            tabfm_kwargs = meta.get("kwargs", {})
+        inst = cls(device=device, backend_variant=backend_variant, **tabfm_kwargs)
+        with open(path, "rb") as fh:
+            inst.clf = pickle.load(fh)
+        return inst
+
+    def get_config(self) -> Dict[str, Any]:
+        return {
+            "backend": "tabfm",
+            "device": self.device,
+            "backend_variant": self.backend_variant,
+            "kwargs": self.tabfm_kwargs,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
@@ -842,6 +1005,7 @@ BACKEND_REGISTRY: Dict[str, Type[ClassifierBackend]] = {
     "random_forest": RandomForestClassifierBackend,
     "tabpfn": TabPFNClassifierBackend,
     "tabicl": TabICLClassifierBackend,
+    "tabfm": TabFMClassifierBackend,
     "macau": MacauClassifierBackend,
 }
 
@@ -855,6 +1019,7 @@ def create_classifier_backend(
     random_forest_params: Optional[Dict[str, Any]] = None,
     tabpfn_params: Optional[Dict[str, Any]] = None,
     tabicl_params: Optional[Dict[str, Any]] = None,
+    tabfm_params: Optional[Dict[str, Any]] = None,
     macau_params: Optional[Dict[str, Any]] = None,
     device: str = "cuda",
 ) -> ClassifierBackend:
@@ -862,7 +1027,7 @@ def create_classifier_backend(
 
     Args:
         classifier_type: One of ``mlp``, ``xgboost``, ``random_forest``,
-            ``tabpfn``, ``tabicl``, ``macau``.
+            ``tabpfn``, ``tabicl``, ``tabfm``, ``macau``.
         input_dim: Feature dimension (ignored for tree/tab/macau backends).
         num_classes: Number of output classes (ignored for tree/tab/macau
             backends because they are fitted per-class).
@@ -871,6 +1036,7 @@ def create_classifier_backend(
         random_forest_params: Optional dict forwarded to ``XGBRFClassifier``.
         tabpfn_params: Optional dict forwarded to ``TabPFNClassifier``.
         tabicl_params: Optional dict forwarded to ``TabICLClassifier``.
+        tabfm_params: Optional dict forwarded to ``TabFMClassifier``.
         macau_params: Optional dict forwarded to ``smurff.TrainSession``.
         device: CUDA/CPU device for GPU-backed backends.
 
@@ -909,6 +1075,9 @@ def create_classifier_backend(
 
     if ctype == "tabicl":
         return TabICLClassifierBackend(device=device, **(tabicl_params or {}))
+
+    if ctype == "tabfm":
+        return TabFMClassifierBackend(device=device, **(tabfm_params or {}))
 
     if ctype == "macau":
         return MacauClassifierBackend(params=macau_params)

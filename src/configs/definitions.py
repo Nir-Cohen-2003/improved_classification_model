@@ -175,7 +175,7 @@ class ClassifierConfig:
     """
 
     classifier_type: Literal[
-        "mlp", "xgboost", "random_forest", "tabpfn", "tabicl", "macau"
+        "mlp", "xgboost", "random_forest", "tabpfn", "tabicl", "tabfm", "macau"
     ] = "mlp"
 
     # MLP-specific architecture
@@ -193,6 +193,9 @@ class ClassifierConfig:
     # TabICL-specific parameters (forwarded to tabicl.TabICLClassifier)
     tabicl_params: Dict[str, Any] = field(default_factory=dict)
 
+    # TabFM-specific parameters (forwarded to TabFMClassifier)
+    tabfm_params: Dict[str, Any] = field(default_factory=dict)
+
     # Macau/SMURFF-specific parameters (forwarded to smurff.TrainSession)
     macau_params: Dict[str, Any] = field(default_factory=dict)
 
@@ -204,7 +207,7 @@ class ClassifierConfig:
     embedding_source: Literal["encoder", "head", "last_hidden_layer"] = "encoder"
 
     # ------------------------------------------------------------------
-    # Ensemble parameters (used by tabpfn / tabicl backends)
+    # Ensemble parameters (used by tabpfn / tabicl / tabfm backends)
     # ------------------------------------------------------------------
     # Total context-size limit per ensemble instance (positives + negatives).
     # Must be larger than ``negatives_per_instance`` so that all positives
