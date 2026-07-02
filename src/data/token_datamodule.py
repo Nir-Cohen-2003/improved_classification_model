@@ -82,8 +82,8 @@ class TokenDataSpec:
     spectral_library_path: Path
     data_config: EncoderPretrainDataConfig | FinetuneDataConfig
     train_annotation: str
-    multi_target: Optional[list[str]] = None
     mask_logic: str
+    multi_target: Optional[list[str]] = None
     pubchem_path: Optional[Path] = None
     target_classes: Optional[list[str]] = None
     split_column: str = "base_inchikey"
