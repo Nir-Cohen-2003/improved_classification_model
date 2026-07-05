@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 # "highest" avoids TF32 precision loss in the flex_attention softmax backward
 # pass, which can produce Inf/NaN gradients with the Triton Flex kernel.
 try:
-    torch.set_float32_matmul_precision("highest")
+    torch.set_float32_matmul_precision("medium")
 except Exception as e:
     # older PyTorch / unsupported backends will raise
     logger.warning(f"Failed to set float32 matmul precision: {e}")
@@ -1849,23 +1849,48 @@ def _extract_embeddings_for_classifier(
         # Only fast-path for known embedding sources
         pass
     else:
-        # Determine where to look for precomputed embeddings
+        # Determine where to look for precomputed embeddings.
+        # The primary location is always <encoder_checkpoint_dir>/precomputed_embeddings.
+        # An explicit override via precomputed_embeddings_path is respected.
         if training_cfg.precomputed_embeddings_path is not None:
             embeddings_dir = Path(training_cfg.precomputed_embeddings_path)
+            dir_source = "precomputed_embeddings_path config override"
         elif training_cfg.checkpoint_path is not None:
-            embeddings_dir = Path(training_cfg.checkpoint_path).parent / "precomputed_embeddings"
+            encoder_ckpt_dir = Path(training_cfg.checkpoint_path).parent
+            embeddings_dir = encoder_ckpt_dir / "precomputed_embeddings"
+            dir_source = f"encoder checkpoint dir ({encoder_ckpt_dir})"
         else:
             embeddings_dir = None
+            dir_source = ""
 
-        if embeddings_dir is not None and embeddings_dir.exists():
+        if embeddings_dir is not None:
             required_files = [
                 embeddings_dir / f"{split}_embeddings.parquet"
                 for split in ("train", "val", "test")
             ]
-            if all(f.exists() for f in required_files):
+            all_found = all(f.exists() for f in required_files)
+
+            if embeddings_dir.exists():
+                if all_found:
+                    print(
+                        f"[_extract_embeddings] Precomputed embeddings FOUND at {embeddings_dir} "
+                        f"(inferred from {dir_source}). Loading from disk — skipping live extraction."
+                    )
+                else:
+                    missing = [f.name for f in required_files if not f.exists()]
+                    found = [f.name for f in required_files if f.exists()]
+                    print(
+                        f"[_extract_embeddings] Precomputed embeddings dir exists at {embeddings_dir} "
+                        f"(inferred from {dir_source}) but some files are MISSING. "
+                        f"Found: {found or 'none'}. Missing: {missing}. Will compute and save."
+                    )
+            else:
                 print(
-                    f"[_extract_embeddings] Fast path: loading precomputed embeddings from {embeddings_dir}"
+                    f"[_extract_embeddings] Precomputed embeddings dir NOT FOUND at {embeddings_dir} "
+                    f"(inferred from {dir_source}). Will compute from scratch and save."
                 )
+
+            if all_found:
                 results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
                 ann_col = annotation_column_name(training_cfg.train_annotation)
 
@@ -1957,28 +1982,22 @@ def _extract_embeddings_for_classifier(
 
                     results[split] = (X, y, pt, ids)
                     logger.info(
-                        f"[_extract_embeddings] {split} (fast path): X={X.shape}, y={y.shape}, "
+                        f"[_extract_embeddings] {split} (loaded from cache): X={X.shape}, y={y.shape}, "
                         f"pt={pt.shape}, ids={ids.shape}"
                     )
 
                 return results
-            else:
-                missing = [f.name for f in required_files if not f.exists()]
-                print(
-                    f"[_extract_embeddings] Precomputed embeddings dir exists but missing files: {missing}. "
-                    f"Falling back to live extraction."
-                )
-        else:
-            print(
-                f"[_extract_embeddings] No precomputed embeddings found at {embeddings_dir}. "
-                f"Falling back to live extraction."
-            )
 
     # ------------------------------------------------------------------
-    # Fallback: live extraction through the dataloader
+    # Compute embeddings from scratch via the frozen encoder + dataloader.
+    # (No TabPFN fitting yet — we are just extracting embeddings.)
     # ------------------------------------------------------------------
     from torch.utils.data import DataLoader
 
+    print(
+        "[_extract_embeddings] Computing embeddings from scratch via frozen encoder. "
+        "(No classifier fitting yet.)"
+    )
     model.eval()
     model.to(device)
     for param in model.parameters():
@@ -2035,12 +2054,13 @@ def _extract_embeddings_for_classifier(
         ids = np.concatenate(all_ids).astype(np.int64)
         results[split_name] = (X, y, pt, ids)
         logger.info(
-            f"[_extract_embeddings] {split_name}: X={X.shape}, y={y.shape}, "
+            f"[_extract_embeddings] {split_name} (computed from scratch): X={X.shape}, y={y.shape}, "
             f"pt={pt.shape}, ids={ids.shape}"
         )
 
     # ------------------------------------------------------------------
-    # Save extracted embeddings so they can be reused on future runs
+    # Save extracted embeddings for reuse on future runs.
+    # Save to the same dir we would have loaded from (encoder checkpoint dir).
     # ------------------------------------------------------------------
     save_dir: Optional[Path] = None
     if training_cfg.precomputed_embeddings_path is not None:
@@ -2059,14 +2079,23 @@ def _extract_embeddings_for_classifier(
             })
             df.write_parquet(out_path)
             logger.info(
-                f"[_extract_embeddings] Saved precomputed {emb_col} to {out_path}"
+                f"[_extract_embeddings] Saved {split_name} embeddings ({emb_col}) to {out_path} "
+                f"(shape: {X_s.shape})"
             )
+    else:
+        logger.info(
+            "[_extract_embeddings] No checkpoint_path configured; embeddings not saved to disk."
+        )
 
-    # Free encoder from VRAM — embeddings are now on CPU as numpy arrays
+    # Free encoder from VRAM — embeddings are now on CPU as numpy arrays.
+    # Classifier fitting will operate on these numpy arrays directly.
     model.cpu()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    logger.info("[_extract_embeddings] Encoder moved to CPU; VRAM cache cleared.")
+    logger.info(
+        "[_extract_embeddings] Embedding extraction complete. Encoder moved to CPU; "
+        "VRAM freed for downstream classifier fitting."
+    )
 
     return results
 
@@ -2101,7 +2130,8 @@ def _train_non_mlp_classifier(
     ctype = classifier_cfg.classifier_type
 
     logger.info(
-        f"[_train_non_mlp_classifier] Starting {ctype} classifier training on frozen embeddings."
+        f"[_train_non_mlp_classifier] Step 1/2: Extracting frozen embeddings for {ctype} classifier. "
+        f"(classifier fitting starts after extraction.)"
     )
 
     # ------------------------------------------------------------------
@@ -2117,6 +2147,10 @@ def _train_non_mlp_classifier(
     # ------------------------------------------------------------------
     # 2. Fit one backend per class
     # ------------------------------------------------------------------
+    logger.info(
+        f"[_train_non_mlp_classifier] Step 2/2: Embedding extraction done. "
+        f"Now fitting {ctype} classifier per class on frozen embeddings."
+    )
     per_class_metrics: Dict[str, dict] = {}
     all_predictions: Dict[str, Dict[str, dict]] = {}
     fitted_paths: Dict[str, Path] = {}
@@ -3270,7 +3304,7 @@ def train_from_configs(
             # Non-MLP classifiers always require a frozen encoder
             print(
                 f"[train_from_configs] Non-MLP backend '{model_cfg.classifier.classifier_type}' detected. "
-                f"Freezing encoder and training classifier on extracted embeddings."
+                f"Freezing encoder. Will extract embeddings, then fit classifier per class."
             )
             for param in model.encoder.parameters():
                 param.requires_grad = False
@@ -3397,7 +3431,7 @@ def train_from_configs(
     if not target_bounds_path.exists():
         with open(target_bounds_path, "w") as fh:
             json.dump(dm.bounds, fh, indent=2)
-            
+
     target_featurizer_meta_path = ckpt_dir / "featurizer_meta.json"
     if not target_featurizer_meta_path.exists():
         with open(target_featurizer_meta_path, "w") as fh:
