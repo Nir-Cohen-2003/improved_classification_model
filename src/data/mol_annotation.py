@@ -260,6 +260,99 @@ def is_all_classes_polars(smiles_series: pl.Series) -> pl.Series:
     )
 
 
+@log_function
+def compute_class_stats(
+    df: pl.DataFrame,
+    graph_dir: Path,
+    class_names: Optional[List[str]] = None,
+) -> dict[str, Any]:
+    """Compute per-class spectra/molecule counts using universal_all_classes.
+
+    If ``class_stats.json`` already exists in *graph_dir*, it is loaded and
+    returned immediately (idempotent).  Otherwise the counts are derived from
+    the ``universal_all_classes`` and ``base_inchikey`` columns of *df* (the
+    annotation is computed on-the-fly for SMILES rows if that column is
+    missing, but this path is a fallback; the normal pipeline always provides
+    the precomputed column).
+
+    Parameters
+    ----------
+    df : pl.DataFrame
+        Must contain ``base_inchikey`` and ``smiles`` columns.
+        ``universal_all_classes`` is used if present; otherwise it is computed
+        from ``smiles`` via :func:`is_all_classes_polars`.
+    graph_dir : Path
+        Directory where ``class_stats.json`` will be written / read.
+    class_names : list[str] | None
+        Class names to report (default: ``FLAT_CLASSES``).
+
+    Returns
+    -------
+    dict
+        ``{"class_names": [...], "total_spectra": int, "total_molecules": int,
+        "per_class": {class_name: {"spectra": int, "molecules": int}, ...}}``
+    """
+    stats_path = graph_dir / "class_stats.json"
+
+    if stats_path.exists():
+        print(f"[mol_annotation] compute_class_stats: Loading cached {stats_path}")
+        with open(stats_path, "r") as fh:
+            return json.load(fh)
+
+    print(
+        f"[mol_annotation] compute_class_stats: Computing per-class stats → {stats_path}"
+    )
+
+    if class_names is None:
+        class_names = FLAT_CLASSES
+
+    # Use precomputed column if available; fall back to on-the-fly computation.
+    if "universal_all_classes" in df.columns:
+        print(
+            "[mol_annotation] compute_class_stats: using existing universal_all_classes column"
+        )
+        class_arr = np.stack(df["universal_all_classes"].to_list())  # (N, num_classes)
+    else:
+        print(
+            "[mol_annotation] compute_class_stats: computing universal_all_classes from SMILES"
+        )
+        series = is_all_classes_polars(df["smiles"])
+        class_arr = np.stack(series.to_list())
+
+    if "base_inchikey" not in df.columns:
+        raise KeyError(
+            f"Required column 'base_inchikey' not found in DataFrame. "
+            f"Available columns: {df.columns}"
+        )
+
+    inchikeys = df["base_inchikey"].to_numpy()
+
+    per_class: dict[str, dict[str, int]] = {}
+    for idx, class_name in enumerate(class_names):
+        pos_mask = class_arr[:, idx] > 0.0
+        n_spectra = int(pos_mask.sum())
+        n_molecules = int(len(set(inchikeys[pos_mask])))
+        per_class[class_name] = {"spectra": n_spectra, "molecules": n_molecules}
+
+    stats: dict[str, Any] = {
+        "class_names": class_names,
+        "total_spectra": df.height,
+        "total_molecules": int(len(set(inchikeys))),
+        "per_class": per_class,
+    }
+
+    graph_dir.mkdir(parents=True, exist_ok=True)
+    with open(stats_path, "w") as fh:
+        json.dump(stats, fh, indent=2)
+
+    print(
+        f"[mol_annotation] compute_class_stats: Wrote {stats_path} "
+        f"({stats['total_spectra']} spectra, {stats['total_molecules']} molecules, "
+        f"{len(class_names)} classes)"
+    )
+    return stats
+
+
 def _get_embedding_cache_path(
     smiles_list: List[str],
     model_name: str,

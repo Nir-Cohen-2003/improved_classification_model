@@ -52,6 +52,7 @@ from .mol_annotation import (
     EMBEDDING_DIMS,
     FLAT_CLASSES,
     annotation_column_name,
+    compute_class_stats,
     is_all_classes_polars,
 )
 from .run_dir_manager import select_or_create_run_dir
@@ -272,6 +273,16 @@ class TokenDataEngine:
                             missing_annotations.append(ann)
 
                 if not missing_annotations:
+                    # Ensure class_stats.json exists even when skipping full
+                    # regeneration (e.g. the cached JSON was deleted externally).
+                    stats_path = self.graph_dir / "class_stats.json"
+                    if not stats_path.exists():
+                        base_dataset_path = self.graph_dir / "base_dataset.parquet"
+                        if base_dataset_path.exists():
+                            with log_call("pl.read_parquet", path=str(base_dataset_path)):
+                                base_df = pl.read_parquet(base_dataset_path)
+                            compute_class_stats(base_df, self.graph_dir)
+
                     print(
                         "[TokenDataEngine] prepare_data: All data files valid with all required annotations. Skipping generation."
                     )
@@ -352,7 +363,10 @@ class TokenDataEngine:
             )
 
         # Phase 1: Base token preparation & base split loading
-        self._prepare_base_tokens(t0)
+        df = self._prepare_base_tokens(t0)
+
+        # Compute & cache per-class spectra/molecule stats (idempotent).
+        compute_class_stats(df, self.graph_dir)
 
         # Determine all required annotations (data_config might have annotations_to_generate)
         if self.multi_target:
