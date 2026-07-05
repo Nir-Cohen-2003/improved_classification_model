@@ -144,14 +144,12 @@ class TokenDataEngine:
             base_lmdb_dir=str(spec.lmdb_base_dir),
             spectral_library_path=str(spec.spectral_library_path),
             train_annotation=self.train_annotation,
-            mask_logic=self.mask_logic,
         ):
             run_dirs = select_or_create_run_dir(
                 spec.lmdb_base_dir,
                 self.data_config,
                 spec.spectral_library_path,
                 self.train_annotation,
-                self.mask_logic,
             )
         spec.graph_dir = run_dirs["graph_dir"]
         spec.split_dir = run_dirs["split_dir"]
@@ -314,7 +312,6 @@ class TokenDataEngine:
                     featurizer_meta = compute_featurizer_meta_tokens(
                         df,
                         self.data_config.formula_length,
-                        self.mask_logic,
                         self.data_config.token_feature_spec,
                     )
                     with open(featurizer_meta_path, "w") as fh:
@@ -756,7 +753,6 @@ class TokenDataEngine:
             featurizer_meta = compute_featurizer_meta_tokens(
                 df,
                 self.data_config.formula_length,
-                self.mask_logic,
                 self.data_config.token_feature_spec,
             )
             with open(featurizer_meta_path, "w") as fh:

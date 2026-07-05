@@ -128,7 +128,7 @@ def load_configs_from_checkpoint(checkpoint_dir: Path) -> dict:
         "training_config": payload.get("training_config", {}),
         "norm_vec": featurizer_meta.get("norm_vec_formula_elements"),
         "max_dbe": featurizer_meta.get("max_dbe_val"),
-        "mask_logic": featurizer_meta.get("mask_logic"),
+        "mask_logic": payload.get("model_config", {}).get("mask_logic"),
         "bounds": bounds,
     }
 
@@ -157,9 +157,9 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         )
     if mask_logic is None:
         raise ValueError(
-            f"featurizer_meta.json in {checkpoint_dir} is missing 'mask_logic'. "
+            f"configs_used.json in {checkpoint_dir} is missing 'model_config.mask_logic'. "
             f"This field is required to instantiate token-based models. "
-            f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
+            f"Got model_config keys: {list(configs.get('model_config', {}).keys()) if isinstance(configs, dict) else 'N/A'}"
         )
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)

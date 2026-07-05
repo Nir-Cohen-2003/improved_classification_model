@@ -2,8 +2,7 @@
 # This config defines the GNN architecture and projection heads
 
 model_config:
-  # Token masking strategy (moved from data config)
-  mask_logic: formula_dominance
+  mask_logic: none
 
   # Token Encoder Architecture
   architecture:

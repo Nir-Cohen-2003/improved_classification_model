@@ -55,17 +55,14 @@ def select_or_create_run_dir(
     data_config,
     spectral_library_path: Path,
     train_annotation: str,
-    mask_logic: str,
 ) -> dict:
     """
     Choose or create run directory (uuid'd) based on args fingerprint.
     Returns a dict with keys: graph_dir, split_dir, lmdb_dir.
 
-    ``mask_logic`` is supplied externally (from the model config) and is
-    part of the token-creation fingerprint. ``data_config.filter_ion_mode``
-    controls the (optional) ion-mode filter applied during base token
-    preparation; it is included in the fingerprint only for hashing
-    purposes.
+    ``data_config.filter_ion_mode`` controls the (optional) ion-mode filter
+    applied during base token preparation; it is included in the fingerprint
+    only for hashing purposes.
     """
     base_lmdb_dir.mkdir(parents=True, exist_ok=True)
 
@@ -102,7 +99,6 @@ def select_or_create_run_dir(
     token_payload = {
         "spectral_library_path": str(spectral_library_path.resolve()),
         "formula_length": data_config.formula_length,
-        "mask_logic": mask_logic,
         "token_feature_spec": data_config.token_feature_spec,
         "ion_mode": data_config.filter_ion_mode,
     }

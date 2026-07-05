@@ -191,9 +191,7 @@ def filter_metadata(spectral_library: pl.DataFrame) -> pl.DataFrame:
     """
     precursor_filter = pl.col("precursor_type").is_in(["[M+H]+", "[M+Na]+", "[M-H]-"])
 
-    instrument_filter = pl.col("instrument_type").eq("HCD") | pl.col(
-        "instrument_type"
-    ).str.contains("FT")
+    instrument_filter = pl.col("is_orbitrap")
     if "is_TOF" in spectral_library.columns:
         instrument_filter = instrument_filter | pl.col("is_TOF")
 

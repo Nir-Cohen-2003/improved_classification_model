@@ -248,27 +248,24 @@ def _build_model(
 
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
-    mask_logic = meta.get("mask_logic")
 
     if not norm_vec or max_dbe is None:
         raise ValueError(
             f"featurizer_meta.json in {checkpoint_dir} is malformed or missing keys."
         )
-    if mask_logic is None:
-        raise ValueError("featurizer_meta.json is missing 'mask_logic'.")
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
 
     print(
-        f"[inference] Instantiating SimpleTokenClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val}, mask_logic={mask_logic})"
+        f"[inference] Instantiating SimpleTokenClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val}, mask_logic={model_cfg.mask_logic})"
     )
     model = SimpleTokenClassifier(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         num_classes=num_classes,
-        mask_logic=mask_logic,
+        mask_logic=model_cfg.mask_logic,
     )
 
     print(f"[inference] Loading trained weights from {ckpt_path.name}")

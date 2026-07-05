@@ -26,7 +26,7 @@ model_config:
     embedding_source: last_hidden_layer
     tabfm_params: {}
     # Ensemble parameters (specific to tabpfn / tabicl / tabfm)
-    max_context_size: 500000
-    negatives_per_instance: 400000
+    max_context_size: 150000
+    negatives_per_instance: 100000
     predict_batch_size: 4096
     ensemble_seed: 42

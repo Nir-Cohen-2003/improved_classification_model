@@ -533,7 +533,6 @@ def _write_split_records(
 def compute_featurizer_meta_tokens(
     df: pl.DataFrame,
     formula_length: int,
-    mask_logic: str,
     token_feature_spec: dict,
 ) -> dict[str, Any]:
     """Compute the ``featurizer_meta.json`` payload for the token representation.
@@ -542,7 +541,6 @@ def compute_featurizer_meta_tokens(
         - ``formula_length``                  (int)
         - ``token_feature_dim`` = F + 3       (int)
         - ``cls_feature_dim``   = 4           (int)
-        - ``mask_logic``                     (str)
         - ``ion_mode_categories``            (list[str]) = ["P", "N"]
         - ``token_feature_spec``             (dict, the versioned layout descriptor)
         - ``norm_vec_formula_elements``      (list[float], max per element over
@@ -613,7 +611,6 @@ def compute_featurizer_meta_tokens(
         "formula_length": int(formula_length),
         "token_feature_dim": int(formula_length) + 3,
         "cls_feature_dim": 4,
-        "mask_logic": str(mask_logic),
         "ion_mode_categories": ["P", "N"],
         "token_feature_spec": dict(token_feature_spec),
         "norm_vec_formula_elements": norm_vec,
