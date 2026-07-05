@@ -340,7 +340,7 @@ class PretrainEncoderConfig:
     architecture: EncoderArchitectureConfig = field(default_factory=EncoderArchitectureConfig)
 
     # Token masking strategy (moved from EncoderPretrainDataConfig — model-level concern)
-    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
+    mask_logic: Optional[Literal["formula_dominance", "none"]] = None
 
     # Projection head for SSL
     projection_dim: int = 128
@@ -354,7 +354,7 @@ class PretrainEncoderConfig:
         if self.mask_logic is None:
             raise ValueError(
                 "PretrainEncoderConfig.mask_logic is required (no default — "
-                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
+                "choose one of: formula_dominance, none). "
                 f"Config: {self}"
             )
 
@@ -819,7 +819,7 @@ class FinetuneModelConfig:
     )
 
     # Token masking strategy (moved from FinetuneDataConfig — model-level concern)
-    mask_logic: Optional[Literal["formula_dominance", "anti_directed_tree", "all_to_all", "none"]] = None
+    mask_logic: Optional[Literal["formula_dominance", "none"]] = None
 
     # Classification head (legacy field – kept for backward compatibility.
     # When ``classifier`` is default-initialised and ``classifier_type == "mlp"``,
@@ -837,7 +837,7 @@ class FinetuneModelConfig:
         if self.mask_logic is None:
             raise ValueError(
                 "FinetuneModelConfig.mask_logic is required (no default — "
-                "choose one of: formula_dominance, anti_directed_tree, all_to_all, none). "
+                "choose one of: formula_dominance, none). "
                 f"Config: {self}"
             )
 

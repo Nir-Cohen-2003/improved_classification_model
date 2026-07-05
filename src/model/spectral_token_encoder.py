@@ -368,7 +368,6 @@ class SpectralTokenEncoder(nn.Module):
         T = formula.shape[0]
         device = formula.device
         B = int(offsets.shape[0]) - 1
-        mask_logic = self.mask_logic
 
         # document_id[i] = sample index for token i.
         lengths_with_cls = offsets[1:] - offsets[:-1]
@@ -388,14 +387,7 @@ class SpectralTokenEncoder(nn.Module):
             # Fragment-fragment pairwise rule using raw formula counts.
             f_q = formula[q_idx]
             f_kv = formula[kv_idx]
-            if mask_logic == "formula_dominance":
-                pairwise = ((f_q >= f_kv).all() | (f_kv >= f_q).all())
-            elif mask_logic == "anti_directed_tree":
-                pairwise = (f_q >= f_kv).all()
-            elif mask_logic in ("all_to_all", "none"):
-                pairwise = torch.tensor(True, device=device, dtype=torch.bool)
-            else:
-                raise ValueError(f"Unsupported mask_logic in flex mask_mod: {mask_logic}")
+            pairwise = ((f_q >= f_kv).all() | (f_kv >= f_q).all())
 
             return same_doc & (cls_allowed | pairwise)
 
@@ -480,7 +472,16 @@ class SpectralTokenEncoder(nn.Module):
         self._check_finite(x, "x (after input_norm)")
 
         # Build block mask once and reuse across all transformer layers.
-        block_mask = self._build_block_mask(formula, offsets, position_ids)
+        if self.mask_logic == "none":
+            lengths_with_cls = offsets[1:] - offsets[:-1]
+            document_id = torch.repeat_interleave(
+                torch.arange(B, device=device, dtype=torch.int64),
+                lengths_with_cls.long(),
+            )
+            # Boolean (T, T) tensor: True if same document, False otherwise
+            block_mask = (document_id.unsqueeze(1) == document_id.unsqueeze(0))
+        else:
+            block_mask = self._build_block_mask(formula, offsets, position_ids)
 
         # Pooling: the CLS token represents the whole spectrum.
         if self.pooling != "cls":

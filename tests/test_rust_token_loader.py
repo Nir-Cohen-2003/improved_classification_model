@@ -159,7 +159,7 @@ def _assert_samples_consistent(
         )
 
 
-@pytest.mark.parametrize("mask_logic", ["formula_dominance", "anti_directed_tree", "all_to_all"])
+@pytest.mark.parametrize("mask_logic", ["formula_dominance"])
 def test_round_trip_with_mask(tmp_path: Path, mask_logic: str) -> None:
     """Write+read round-trip with store_mask=True for each mask logic."""
     lmdb_path = _build_lmdb(tmp_path, mask_logic, store_mask=True)
@@ -211,11 +211,11 @@ def test_round_trip_no_mask(tmp_path: Path) -> None:
 
 
 def test_round_trip_all_mask_logics(tmp_path: Path) -> None:
-    """Write+read round-trip for all four mask logics and for
+    """Write+read round-trip for all supported mask logics and for
     store_mask=False."""
     df = _make_df()
 
-    for mask_logic in ("formula_dominance", "anti_directed_tree", "all_to_all", "none"):
+    for mask_logic in ("formula_dominance", "none"):
         for store_mask in (True, False):
             lmdb_path = _build_lmdb(tmp_path, mask_logic, store_mask)
 

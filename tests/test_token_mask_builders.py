@@ -68,25 +68,7 @@ def _ref_formula_dominance(formula: np.ndarray) -> np.ndarray:
     return mask
 
 
-def _ref_anti_directed_tree(formula: np.ndarray) -> np.ndarray:
-    """Unidirectional element-wise dominance.
 
-    Edge i→j exists iff formula[i] >= formula[j] element-wise.
-    Returns (L, L) bool array.
-    """
-    n = formula.shape[0]
-    mask = np.zeros((n, n), dtype=bool)
-    for i in range(n):
-        for j in range(n):
-            if np.all(formula[i] >= formula[j]):
-                mask[i, j] = True
-    return mask
-
-
-def _ref_all_to_all(formula: np.ndarray) -> np.ndarray:
-    """Every valid token attends to every valid token."""
-    n = formula.shape[0]
-    return np.ones((n, n), dtype=bool)
 
 
 # ---------------------------------------------------------------------------
@@ -238,8 +220,6 @@ def _get_sorted_formulas() -> list[np.ndarray]:
     "mask_logic,ref_fn",
     [
         ("formula_dominance", _ref_formula_dominance),
-        ("anti_directed_tree", _ref_anti_directed_tree),
-        ("all_to_all", _ref_all_to_all),
     ],
 )
 def test_mask_round_trip(tmp_path: Path, mask_logic: str, ref_fn):
@@ -294,7 +274,7 @@ def test_none_mask_stores_no_mask(tmp_path: Path):
 def test_store_mask_false_stores_no_mask(tmp_path: Path):
     """When store_mask=False, no mask bytes should be stored even for a
     non-none mask logic."""
-    for logic in ("formula_dominance", "anti_directed_tree", "all_to_all", "none"):
+    for logic in ("formula_dominance", "none"):
         lmdb_path = _write_lmdb(tmp_path, logic, store_mask=False)
         records = _read_records_sorted(lmdb_path)
         for idx, record in enumerate(records):
@@ -315,7 +295,7 @@ def test_store_mask_false_stores_no_mask(tmp_path: Path):
 
 def test_reader_non_mask_fields_round_trip_with_all_logics(tmp_path: Path):
     """Verify that non-mask fields survive write+read for every mask logic."""
-    for logic in ("formula_dominance", "anti_directed_tree", "all_to_all", "none"):
+    for logic in ("formula_dominance", "none"):
         lmdb_path = _write_lmdb(tmp_path, logic, store_mask=True)
         read_path = _copy_lmdb(lmdb_path, tmp_path / f"read_{logic}")
         reader = RustTokenReader(str(read_path), type("Cfg", (), {"formula_length": FORMULA_LENGTH})())
