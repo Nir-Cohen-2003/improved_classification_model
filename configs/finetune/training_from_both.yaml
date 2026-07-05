@@ -6,8 +6,8 @@ training_config:
   epochs: 50
   lr: 0.0005
   optimizer: muon
-  batch_size: 32
-  precision: bf16-mixed
+  batch_size: 128
+  precision: 32-true
 
   # Early stopping
   early_stop_patience: 10
@@ -22,7 +22,7 @@ training_config:
   positive_threshold: 0.5
 
   # F-beta score parameter
-  fbeta_beta: 4.0
+  fbeta_beta: 3.0
 
   # Use formula to mask loss
   use_formula_to_mask_loss: true

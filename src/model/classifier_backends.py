@@ -19,6 +19,7 @@ outside the standard PyTorch Lightning training loop.
 
 import json
 import logging
+import os
 import shutil
 import tempfile
 from abc import ABC, abstractmethod
@@ -587,8 +588,9 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
     and negative-chunk ensemble mode (via ``fit_and_predict_ensemble()``).
     """
 
-    def __init__(self, device: str = "cuda", **tabpfn_kwargs: Any):
+    def __init__(self, device: str = "cuda", checkpoint_path: Optional[str] = None, **tabpfn_kwargs: Any):
         self.device = device
+        self._checkpoint_path = checkpoint_path
         self.tabpfn_kwargs = tabpfn_kwargs
         self.model: Optional[Any] = None
 
@@ -602,6 +604,8 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
             )
         y_flat = y.ravel().astype(np.int64)
         tabpfn_kwargs = {"ignore_pretraining_limits": True, **self.tabpfn_kwargs}
+        if self._checkpoint_path is not None:
+            tabpfn_kwargs["model_path"] = self._checkpoint_path
         self.model = TabPFNClassifier(
             device=self.device, **tabpfn_kwargs
         )
@@ -714,8 +718,9 @@ class TabICLClassifierBackend(EnsembleClassifierBackend):
     and negative-chunk ensemble mode (via ``fit_and_predict_ensemble()``).
     """
 
-    def __init__(self, device: str = "cuda", **tabicl_kwargs: Any):
+    def __init__(self, device: str = "cuda", checkpoint_path: Optional[str] = None, **tabicl_kwargs: Any):
         self.device = device
+        self._checkpoint_path = checkpoint_path
         self.tabicl_kwargs = tabicl_kwargs
         self.model: Optional[Any] = None
 
@@ -728,9 +733,68 @@ class TabICLClassifierBackend(EnsembleClassifierBackend):
                 f"Got y shape {y.shape}. Please fit one backend per class."
             )
         y_flat = y.ravel().astype(np.int64)
+
+        # Ensure a .ckpt file exists — TabICL only supports torch.load(),
+        # but the user may have downloaded model.safetensors from HF.
+        model_path: Optional[str] = self._checkpoint_path
+        if model_path is not None and os.path.isdir(model_path) and self.tabicl_kwargs.get("checkpoint_version"):
+            model_path = self._ensure_ckpt_checkpoint(
+                model_path, self.tabicl_kwargs["checkpoint_version"]
+            )
+
+        tabicl_kwargs = dict(self.tabicl_kwargs)
+        if model_path is not None:
+            tabicl_kwargs["model_path"] = model_path
         self.model = TabICLClassifier(
-            kv_cache=True, device=self.device, **self.tabicl_kwargs
+            kv_cache=True, device=self.device, **tabicl_kwargs
         )
+        assert self.model is not None
+        self.model.fit(X, y_flat, **kwargs)
+
+    @staticmethod
+    def _ensure_ckpt_checkpoint(checkpoint_dir: str, checkpoint_version: str) -> str:
+        """Convert model.safetensors → .ckpt if .ckpt is missing.
+
+        TabICL only uses ``torch.load()`` and expects a dict with ``config``
+        and ``state_dict`` keys.  This converts a safetensors file (with
+        ``config`` stored as JSON in the safetensors metadata) to a torch-
+        pickle ``.ckpt`` file that TabICL can consume.
+        """
+        ckpt_path = os.path.join(checkpoint_dir, checkpoint_version)
+        st_path = os.path.join(checkpoint_dir, "model.safetensors")
+        if os.path.exists(ckpt_path):
+            return ckpt_path
+        if not os.path.exists(st_path):
+            # Neither format found — let TabICLClassifer raise its own error.
+            return ckpt_path
+
+        logger.info(
+            "TabICL: converting safetensors → .ckpt at %s", ckpt_path
+        )
+        try:
+            from safetensors import safe_open
+        except ImportError:
+            raise ImportError(
+                "safetensors is required to convert model.safetensors to .ckpt. "
+                "Install it with: pip install safetensors"
+            )
+
+        with safe_open(st_path, framework="pt", device="cpu") as f:
+            header = f.metadata() or {}
+            state_dict = {k: f.get_tensor(k) for k in f.keys()}
+
+        # Reconstruct TabICL's expected checkpoint format:
+        # {"config": {…}, "state_dict": {…}}
+        config_dict = {}
+        for key, val in header.items():
+            if key == "config":
+                import json
+                config_dict["config"] = json.loads(val)
+            else:
+                config_dict[key] = val
+        checkpoint = {"config": config_dict.get("config", {}), "state_dict": state_dict}
+        torch.save(checkpoint, ckpt_path)
+        return ckpt_path
         assert self.model is not None
         self.model.fit(X, y_flat, **kwargs)
 
@@ -841,12 +905,18 @@ class TabFMClassifierBackend(EnsembleClassifierBackend):
     Uses the PyTorch backend variant by default.
     """
 
-    def __init__(self, device: str = "cuda", backend_variant: str = "pytorch", **tabfm_kwargs: Any):
+    def __init__(self, device: str = "cuda", backend_variant: str = "pytorch", checkpoint_path: Optional[str] = None, model_type: str = "classification", **tabfm_kwargs: Any):
         self.device = device
         self.backend_variant = backend_variant
         self.tabfm_kwargs = tabfm_kwargs
         self.model: Optional[Any] = None
         self.clf: Optional[Any] = None
+
+        # If a local directory is provided, ensure the expected .bin checkpoint
+        # exists — the tabfm library only probes for pytorch_model.bin, but the
+        # HF repo uses safetensors. Convert transparently so both formats work.
+        if checkpoint_path is not None and os.path.isdir(checkpoint_path):
+            self._ensure_bin_checkpoint(checkpoint_path, model_type)
 
         # Load the base TabFM model once
         if backend_variant == "jax":
@@ -858,7 +928,42 @@ class TabFMClassifierBackend(EnsembleClassifierBackend):
                 f"Unknown TabFM backend_variant '{backend_variant}'. "
                 f"Supported variants: 'pytorch', 'jax'."
             )
-        base_model = tabfm_backend.load()
+        base_model = tabfm_backend.load(checkpoint_path=checkpoint_path, model_type=model_type)
+
+    @staticmethod
+    def _ensure_bin_checkpoint(checkpoint_dir: str, model_type: str) -> None:
+        """Convert model.safetensors → pytorch_model.bin if .bin is missing.
+
+        The tabfm library only probes for ``pytorch_model.bin``, but the
+        Hugging Face repo ``google/tabfm-1.0.0-pytorch`` distributes weights
+        as ``model.safetensors``.  This method transparently converts so that
+        a manually downloaded safetensors directory Just Works.
+        """
+        candidates = [
+            os.path.join(checkpoint_dir, model_type),
+            checkpoint_dir,
+        ]
+        for base in candidates:
+            bin_path = os.path.join(base, "pytorch_model.bin")
+            st_path = os.path.join(base, "model.safetensors")
+            if os.path.exists(bin_path):
+                return  # already have .bin, nothing to do
+            if os.path.exists(st_path):
+                logger.info(
+                    "TabFM: converting safetensors → pytorch_model.bin at %s", bin_path
+                )
+                try:
+                    from safetensors.torch import load_file
+                except ImportError:
+                    raise ImportError(
+                        "safetensors is required to convert model.safetensors to "
+                        "pytorch_model.bin. Install it with: pip install safetensors"
+                    )
+                state_dict = load_file(st_path)
+                torch.save(state_dict, bin_path)
+                return
+        # Neither .bin nor .safetensors found — let tabfm.load() give the
+        # original FileNotFoundError with its own message.
         if hasattr(base_model, "to"):
             base_model = base_model.to(self.device)
         self.model = base_model

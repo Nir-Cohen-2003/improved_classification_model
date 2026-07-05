@@ -2,7 +2,7 @@
 authors = ["Nir Cohen"]
 channels = [
   "https://prefix.dev/pixi-build-backends",
-  "http://localhost:8080/conda-forge",
+  "http://prefix.dev/conda-forge",
   "https://prefix.dev/nir-cohen",
 ]
 name = "multidrug_classification"
@@ -83,11 +83,11 @@ cmd = "python -m src.training.hyperparam_tune --stage head_pretrain --data-confi
 # Stage 3: Finetune (was stage2)
 # =============================================================================
 [tasks.finetune-from-scratch]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --load-mode from_scratch"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_from_scratch.yaml --training-config configs/finetune/training_from_scratch.yaml --load-mode from_scratch"
 
 
 [tasks.finetune-from-encoder]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_finetune.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
 
 
 [tasks.finetune-from-both]
