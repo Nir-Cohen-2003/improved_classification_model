@@ -885,25 +885,20 @@ def _predict_proba_with_fallback(
     instance_idx: int,
     split_name: str,
 ) -> np.ndarray:
-    """Predict probabilities with automatic batch-size halving on RuntimeError."""
-    current = batch_size
-    while current >= 1:
-        try:
-            return _predict_proba_batched(clf, X, current)
-        except RuntimeError as exc:
-            new_batch = current // 2
-            if new_batch < 1:
-                raise RuntimeError(
-                    f"[{class_name}] Predict failed for instance {instance_idx} on {split_name} "
-                    f"even with batch_size=1: {exc}"
-                ) from exc
-            logger.warning(
-                f"[{class_name}] RuntimeError during predict for instance {instance_idx} on {split_name} "
-                f"with batch_size={current}. Retrying with batch_size={new_batch}."
-            )
-            current = new_batch
-    # Should never reach here, but satisfy type checker
-    return _predict_proba_batched(clf, X, 1)
+    """Predict probabilities, failing immediately on RuntimeError.
+
+    OOM during predict is a context-size problem, not a batch-size problem.
+    Halving the batch size is wasted time — raise with a clear recommendation.
+    """
+    try:
+        return _predict_proba_batched(clf, X, batch_size)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"[{class_name}] CUDA OOM during predict for instance {instance_idx} on {split_name}. "
+            f"The fitted context is too large for available GPU memory. "
+            f"Reduce max_context_size and/or negatives_per_instance in the config. "
+            f"Original error: {exc}"
+        ) from exc
 
 
 def save_classifier(clf, path: Path, backend: str) -> None:
@@ -1421,6 +1416,10 @@ def fit_and_evaluate_ensemble(
             with open(meta_path, "w") as fh:
                 json.dump(meta, fh, indent=2)
 
+        # Release VRAM between instances
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     # Average predictions only over eval_splits
     X_train_infer = X_train if X_train_predict is None else X_train_predict
     all_splits = {
@@ -1814,6 +1813,10 @@ def fit_and_evaluate_hard_negative_ensemble(
             }
             with open(meta_path, "w") as fh:
                 json.dump(meta, fh, indent=2)
+
+        # Release VRAM between instances
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # Average predictions only over eval_splits
     all_splits = {

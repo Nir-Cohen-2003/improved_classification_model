@@ -1804,6 +1804,29 @@ def _load_pretraining_head_from_checkpoint(
     return regressor.fingerprint_head
 
 
+def _log_class_metrics(class_name: str, class_idx: int, metrics: Dict[str, dict]) -> None:
+    """Log a one-line summary of per-class metrics immediately after fitting."""
+    parts: List[str] = []
+    for split in ("train", "val", "test"):
+        m = metrics.get(split)
+        if m is not None and m.get("f1") is not None:
+            parts.append(f"{split}_f1={m['f1']:.4f}")
+        elif m is not None:
+            parts.append(f"{split}_f1=N/A")
+    summary = " ".join(parts)
+    logger.info(f"[{class_name}] [{class_idx}] Metrics -> {summary}")
+
+
+def _save_incremental_metrics(ckpt_dir: Path, per_class_metrics: Dict[str, dict]) -> None:
+    """Save per_class_metrics incrementally so partial results survive crashes."""
+    out_path = ckpt_dir / "per_class_metrics.json"
+    try:
+        with open(out_path, "w") as fh:
+            json.dump(per_class_metrics, fh, indent=2, default=str)
+    except Exception:
+        logger.warning(f"Failed to save incremental metrics to {out_path}")
+
+
 def _extract_embeddings_for_classifier(
     model: SimpleTokenClassifier,
     datamodule: SpectralLightningDataModule,
@@ -2017,6 +2040,35 @@ def _extract_embeddings_for_classifier(
             f"pt={pt.shape}, ids={ids.shape}"
         )
 
+    # ------------------------------------------------------------------
+    # Save extracted embeddings so they can be reused on future runs
+    # ------------------------------------------------------------------
+    save_dir: Optional[Path] = None
+    if training_cfg.precomputed_embeddings_path is not None:
+        save_dir = Path(training_cfg.precomputed_embeddings_path)
+    elif training_cfg.checkpoint_path is not None:
+        save_dir = Path(training_cfg.checkpoint_path).parent / "precomputed_embeddings"
+
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        emb_col = "encoder_embedding" if embedding_source == "encoder" else "head_output"
+        for split_name, (X_s, _y_s, _pt_s, ids_s) in results.items():
+            out_path = save_dir / f"{split_name}_embeddings.parquet"
+            df = pl.DataFrame({
+                "spectrum_id": ids_s.astype(np.int64),
+                emb_col: X_s.tolist(),
+            })
+            df.write_parquet(out_path)
+            logger.info(
+                f"[_extract_embeddings] Saved precomputed {emb_col} to {out_path}"
+            )
+
+    # Free encoder from VRAM — embeddings are now on CPU as numpy arrays
+    model.cpu()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    logger.info("[_extract_embeddings] Encoder moved to CPU; VRAM cache cleared.")
+
     return results
 
 
@@ -2220,6 +2272,9 @@ def _train_non_mlp_classifier(
                 "insufficient_data": False,
             }
             all_predictions[class_name] = predictions
+
+            _log_class_metrics(class_name, class_idx, metrics)
+            _save_incremental_metrics(ckpt_dir, per_class_metrics)
             continue
 
         # ------------------------------------------------------------------
@@ -2328,6 +2383,9 @@ def _train_non_mlp_classifier(
             "insufficient_data": False,
         }
         all_predictions[class_name] = predictions
+
+        _log_class_metrics(class_name, class_idx, metrics)
+        _save_incremental_metrics(ckpt_dir, per_class_metrics)
 
     # ------------------------------------------------------------------
     # 3. Aggregate metrics
