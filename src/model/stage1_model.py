@@ -20,7 +20,7 @@ class SpectralTokenRegressor(nn.Module):
         mask_logic: str,
         target_dim: Union[int, Dict[str, int]] = 2048,
         projection_dim: int = 128,
-        use_projection_head: bool = True,
+        use_projection_head: bool = False,
     ):
         super().__init__()
         self.encoder = SpectralTokenEncoder(

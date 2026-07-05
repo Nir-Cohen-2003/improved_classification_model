@@ -65,7 +65,6 @@ from ..model.classifier_backends import (
 )
 from ..data.token_dataloader import TokenBatch
 from ..model.head_pretrain_mlp import HeadPretrainMLP
-from ..model.mlp_heads import create_mlp_head
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from ..model.stage1_model import SpectralTokenRegressor
 from .head_pretrain_module import HeadPretrainLitModule

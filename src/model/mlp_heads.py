@@ -1,6 +1,5 @@
 """
 MLP head implementations for model output layers.
-Supports both standard MLP and unfolding/expansion MLP architectures.
 """
 from typing import List
 
@@ -8,10 +7,9 @@ import torch
 import torch.nn as nn
 
 
-class UnfoldingMLP(nn.Module):
+class MLP(nn.Module):
     """
-    Constructs an MLP that unfolds from an input dimension to an output dimension.
-    Uses a controlled expansion/reduction strategy with layer normalization.
+    Constructs a multi-layer perceptron (MLP) with layer normalization and dropout.
 
     The architecture is defined by a list of hidden-layer sizes::
 
@@ -44,15 +42,6 @@ class UnfoldingMLP(nn.Module):
         self.output_dim = output_dim
         self.last_hidden_layer_dim = layer_sizes[-2]
         self.mlp = self._build_mlp(layer_sizes, dropout_rate, use_layer_norm)
-
-        # Scale down the final output layer to keep initial head outputs small.
-        # This prevents large gradients feeding back into the encoder without
-        # changing the loss landscape for cosine-similarity targets.
-        final_linear = self.mlp[-1]
-        assert isinstance(final_linear, nn.Linear)
-        nn.init.normal_(final_linear.weight, mean=0.0, std=0.02 / (self.output_dim ** 0.5))
-        if final_linear.bias is not None:
-            nn.init.zeros_(final_linear.bias)
 
     def get_last_hidden_layer(self, x: torch.Tensor) -> torch.Tensor:
         """Apply every module in ``self.mlp`` except the final ``nn.Linear``."""
@@ -90,7 +79,7 @@ def create_mlp_head(
     use_layer_norm: bool = True,
 ) -> nn.Module:
     """
-    Factory function to create an UnfoldingMLP head.
+    Factory function to create an MLP head.
 
     Args:
         input_dim: Input dimension
@@ -100,12 +89,17 @@ def create_mlp_head(
         use_layer_norm: Whether to use layer normalization
 
     Returns:
-        Configured UnfoldingMLP module
+        Configured MLP module
     """
-    return UnfoldingMLP(
+    return MLP(
         input_dim=input_dim,
         output_dim=output_dim,
         hidden_layers_sizes=hidden_layers_sizes,
         dropout_rate=dropout_rate,
         use_layer_norm=use_layer_norm,
     )
+
+
+# Backward-compatibility alias for old checkpoints that reference the
+# previous ``UnfoldingMLP`` class name by its fully-qualified path.
+UnfoldingMLP = MLP
