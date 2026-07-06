@@ -478,8 +478,23 @@ class SpectralTokenEncoder(nn.Module):
                 torch.arange(B, device=device, dtype=torch.int64),
                 lengths_with_cls.long(),
             )
-            # Boolean (T, T) tensor: True if same document, False otherwise
-            block_mask = (document_id.unsqueeze(1) == document_id.unsqueeze(0))
+
+            def mask_mod(
+                b: torch.Tensor,
+                h: torch.Tensor,
+                q_idx: torch.Tensor,
+                kv_idx: torch.Tensor,
+            ) -> torch.Tensor:
+                return document_id[q_idx] == document_id[kv_idx]
+
+            block_mask = create_block_mask(
+                mask_mod,
+                B=1,
+                H=None,
+                Q_LEN=T,
+                KV_LEN=T,
+                device=device,
+            )
         else:
             block_mask = self._build_block_mask(formula, offsets, position_ids)
 
