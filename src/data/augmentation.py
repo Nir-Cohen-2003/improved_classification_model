@@ -60,6 +60,8 @@ class SpectralAugmenter:
         T = formula.shape[0]
         device = cont.device
 
+        assert cont.shape[-1] >= 3, f"cont must have at least 3 channels, got shape {cont.shape}"
+
         # cont contains only fragment positions; all are valid.
         # formula contains CLS tokens (position_ids == 0) which must stay unchanged.
         fragment_mask_formula = (batch.position_ids > 0).unsqueeze(-1).float()  # [T, 1]

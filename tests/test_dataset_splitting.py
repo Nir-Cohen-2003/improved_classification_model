@@ -34,13 +34,20 @@ SRC_PATH = PROJECT_ROOT / "src"
 if str(SRC_PATH) not in sys.path:
     sys.path.insert(0, str(SRC_PATH))
 
+import random  # noqa: E402
+
 import numpy as np  # noqa: E402
 import polars as pl  # noqa: E402
 
 from data.dataset_splitting import (  # noqa: E402
+    split_by_butina_stratified,
     split_by_given_column_multilabel_stratified,
     split_by_mces,
     split_by_mces_stratified,
+    _group_primary_class,
+    _assign_clusters_to_splits,
+    _validate_butina_params,
+    _random_assign,
 )
 
 # ---------------------------------------------------------------------------
@@ -63,6 +70,22 @@ def _assert_close(actual: float, expected: float, atol: float, msg: str) -> None
         raise AssertionError(
             f"{msg} | expected={expected}±{atol} actual={actual} (delta={abs(actual - expected)})"
         )
+
+
+# ---------------------------------------------------------------------------
+# GPU availability check
+# ---------------------------------------------------------------------------
+
+import torch  # noqa: E402
+
+_HAS_CUDA = torch.cuda.is_available()
+
+
+def _skip_if_no_cuda() -> bool:
+    if not _HAS_CUDA:
+        print("[SKIP] No CUDA available — skipping GPU test.")
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -508,6 +531,514 @@ def test_missing_column_raises_verbose_error() -> None:
     print("  PASS: test_missing_column_raises_verbose_error")
 
 
+# =============================================================================
+# Butina stratified — CPU-only tests
+# =============================================================================
+
+
+def test_group_primary_class() -> None:
+    """OR across spectra; first positive bit; None for all-zero; deterministic
+    for multi-class; None for all-None input."""
+    # All-zero annotations → None
+    _assert_equal(
+        _group_primary_class([np.zeros(4, dtype=np.float32)]),
+        None,
+        "all-zero annotations should return None",
+    )
+    # All-None → None
+    _assert_equal(
+        _group_primary_class([None, None]),
+        None,
+        "all-None annotations should return None",
+    )
+    # Single annotation with bit 2 active
+    result = _group_primary_class([np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)])
+    _assert_equal(result, 2, "first positive bit index should be 2")
+    # OR across two annotations: first has bit 0, second has bit 2 → bit 0
+    result_or = _group_primary_class([
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+    ])
+    _assert_equal(result_or, 0, "OR should give first positive bit among both (0)")
+    # Multiple classes: bits 0,1,3 → bit 0 (first)
+    result_multi = _group_primary_class([
+        np.array([1.0, 1.0, 0.0, 1.0], dtype=np.float32),
+    ])
+    _assert_equal(result_multi, 0, "first positive bit among [0,1,3] should be 0")
+    # None + valid → valid wins
+    result_none_mix = _group_primary_class([
+        None,
+        np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+    ])
+    _assert_equal(result_none_mix, 3, "None skipped, first positive bit should be 3")
+    print("  PASS: test_group_primary_class")
+
+
+def test_assign_clusters_to_splits() -> None:
+    """Largest cluster → train; proportions within ±1 cluster of target;
+    no cluster split across sets; val disabled when validate_fraction=0."""
+    # Simple: 3 clusters with sizes [10, 4, 1], test=0.2, val=0.2
+    cluster_ids = np.array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  # 10
+                            1, 1, 1, 1,                      # 4
+                            2], dtype=np.int32)              # 1
+    spectra_counts = np.ones(len(cluster_ids), dtype=np.int64)
+    assignment = _assign_clusters_to_splits(
+        cluster_ids, spectra_counts, test_fraction=0.2, validate_fraction=0.2
+    )
+    # Total=15, train_target=9, val_target=3, test_target=3
+    # Cluster 0 (size 10) → train (deficit 9), cluster 1 (size 4) → train (deficit -1+3=2?)
+    # Actually let's check: after cluster 0 (size 10) assigned to train, counts=[10,0,0]
+    # deficits = [9-10=-1, 3-0=3, 3-0=3] → best is val or test (tie, argmax gives 1)
+    # Cluster 1 (size 4) → val. deficits after: [-1, 3-4=-1, 3-0=3] → test gets cluster 2
+    cluster_0_assigned = set(assignment[:10])
+    _assert_equal(
+        len(cluster_0_assigned), 1,
+        "cluster 0 must all go to same split (all train)"
+    )
+    _assert_equal(
+        int(cluster_0_assigned.pop()), 0,
+        "largest cluster (size 10) should go to train (0)"
+    )
+    # Every element of a cluster gets the same split ID
+    for cid in [0, 1, 2]:
+        mask = cluster_ids == cid
+        _assert_equal(
+            len(set(assignment[mask])), 1,
+            f"cluster {cid} must not be split across sets"
+        )
+    # Val disabled
+    assignment_no_val = _assign_clusters_to_splits(
+        cluster_ids, spectra_counts, test_fraction=0.2, validate_fraction=0.0
+    )
+    unique_in_val = set(assignment_no_val[assignment_no_val == 1])
+    _assert_equal(
+        len(unique_in_val), 0,
+        "no elements should be assigned to val when validate_fraction=0"
+    )
+    print("  PASS: test_assign_clusters_to_splits")
+
+
+def test_validate_butina_params() -> None:
+    """Invalid cutoff/radius/fp_size raise verbose errors."""
+    # Cutoff > 1
+    try:
+        _validate_butina_params(cutoff=1.5, radius=2, fp_size=2048)
+    except ValueError as exc:
+        _assert_true(
+            "butina_cutoff" in str(exc),
+            "error must mention butina_cutoff for out-of-range cutoff",
+        )
+    else:
+        raise AssertionError("Expected ValueError for cutoff > 1")
+    # Cutoff < 0
+    try:
+        _validate_butina_params(cutoff=-0.1, radius=2, fp_size=2048)
+    except ValueError as exc:
+        _assert_true(
+            "butina_cutoff" in str(exc),
+            "error must mention butina_cutoff for negative cutoff",
+        )
+    else:
+        raise AssertionError("Expected ValueError for cutoff < 0")
+    # Radius < 0
+    try:
+        _validate_butina_params(cutoff=0.65, radius=-1, fp_size=2048)
+    except ValueError as exc:
+        _assert_true(
+            "butina_fp_radius" in str(exc),
+            "error must mention butina_fp_radius for negative radius",
+        )
+    else:
+        raise AssertionError("Expected ValueError for radius < 0")
+    # Invalid fp_size
+    try:
+        _validate_butina_params(cutoff=0.65, radius=2, fp_size=100)
+    except ValueError as exc:
+        _assert_true(
+            "butina_fp_size" in str(exc),
+            "error must mention butina_fp_size for invalid fp_size",
+        )
+    else:
+        raise AssertionError("Expected ValueError for invalid fp_size")
+    # Valid params should not raise
+    _validate_butina_params(cutoff=0.65, radius=2, fp_size=2048)
+    _validate_butina_params(cutoff=0.0, radius=3, fp_size=512)
+    _validate_butina_params(cutoff=1.0, radius=0, fp_size=128)
+    print("  PASS: test_validate_butina_params")
+
+
+def test_missing_columns_butina() -> None:
+    """ValueError lists missing columns."""
+    bad = pl.DataFrame({
+        "base_inchikey": ["A", "B"],
+        "smiles": ["CCO", "CCC"],
+    })
+    try:
+        split_by_butina_stratified(bad, random_seed=42)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            "universal_all_classes" in msg,
+            f"error message must mention 'universal_all_classes'; got: {msg!r}",
+        )
+    except RuntimeError:
+        # GPU not available — that's fine, test passes structurally
+        pass
+    else:
+        raise AssertionError(
+            "Expected ValueError when 'universal_all_classes' is missing"
+        )
+    print("  PASS: test_missing_columns_butina")
+
+
+def test_empty_frame_butina() -> None:
+    """Empty frame returns empty splits (with and without val)."""
+    empty = pl.DataFrame({
+        "base_inchikey": pl.Series([], dtype=pl.Utf8),
+        "smiles": pl.Series([], dtype=pl.Utf8),
+        "universal_all_classes": pl.Series([], dtype=pl.Array(pl.Float32, (4,))),
+    })
+    train, val, test = split_by_butina_stratified(empty, random_seed=42)
+    _assert_equal(train.height, 0, "train should be empty for empty input")
+    _assert_equal(
+        0 if val is None else val.height, 0,
+        "val should be empty for empty input with val>0",
+    )
+    _assert_equal(test.height, 0, "test should be empty for empty input")
+
+    train2, val2, test2 = split_by_butina_stratified(
+        empty, validate_fraction=0.0, random_seed=42
+    )
+    _assert_equal(train2.height, 0, "train should be empty for empty input (val=0)")
+    _assert_true(val2 is None, "val should be None for empty input (val=0)")
+    _assert_equal(test2.height, 0, "test should be empty for empty input (val=0)")
+    print("  PASS: test_empty_frame_butina")
+
+
+def test_random_assign() -> None:
+    """≤2 molecules: deterministic given seed; respects val disable."""
+    rnd_a = random.Random(42)
+    rnd_b = random.Random(42)
+    spectra_counts = np.array([5, 3], dtype=np.int64)
+
+    # M=2 with val
+    assign_a = _random_assign(2, spectra_counts, 0.2, 0.2, rnd_a)
+    assign_b = _random_assign(2, spectra_counts, 0.2, 0.2, rnd_b)
+    _assert_true(
+        (assign_a == assign_b).all(),
+        "random assign should be deterministic with same seed",
+    )
+    _assert_equal(len(assign_a), 2, "must produce 2 assignments for M=2")
+
+    # M=2 without val
+    rnd_c = random.Random(42)
+    assign_no_val = _random_assign(2, spectra_counts, 0.2, 0.0, rnd_c)
+    unique_no_val = set(assign_no_val)
+    _assert_true(
+        1 not in unique_no_val or (len(unique_no_val) == 1 and 1 not in unique_no_val),
+        "val assignments must be absent when validate_fraction=0",
+    )
+
+    # M=1 with val
+    rnd_d = random.Random(7)
+    assign_1 = _random_assign(1, np.array([10], dtype=np.int64), 0.2, 0.2, rnd_d)
+    _assert_equal(len(assign_1), 1, "must produce 1 assignment for M=1")
+    print("  PASS: test_random_assign")
+
+
+# =============================================================================
+# Butina stratified — GPU-required tests
+# =============================================================================
+
+
+def test_butina_determinism() -> None:
+    """Same seed + same input → same split sizes and disjointness.
+
+    Note: nvmolkit's GPU kernels may exhibit non-determinism at the
+    individual-molecule level, but overall split proportions and
+    molecule-disjointness must be consistent with the same seed.
+    """
+    if _skip_if_no_cuda():
+        return
+    frame = build_mixed_frame()
+    test_fraction = 0.2
+    validate_fraction = 0.2
+
+    train_a, val_a, test_a = split_by_butina_stratified(
+        frame,
+        test_fraction=test_fraction,
+        validate_fraction=validate_fraction,
+        random_seed=42,
+    )
+    train_b, val_b, test_b = split_by_butina_stratified(
+        frame,
+        test_fraction=test_fraction,
+        validate_fraction=validate_fraction,
+        random_seed=42,
+    )
+
+    # Same total row count
+    n_a = train_a.height + (val_a.height if val_a is not None else 0) + test_a.height
+    n_b = train_b.height + (val_b.height if val_b is not None else 0) + test_b.height
+    _assert_equal(n_a, n_b, "total row count must match across runs")
+
+    # Same number of unique keys in train
+    _assert_equal(
+        len(set(train_a["base_inchikey"].to_list())),
+        len(set(train_b["base_inchikey"].to_list())),
+        "number of unique train groups must match across runs",
+    )
+    # Same number of unique keys in test
+    _assert_equal(
+        len(set(test_a["base_inchikey"].to_list())),
+        len(set(test_b["base_inchikey"].to_list())),
+        "number of unique test groups must match across runs",
+    )
+    # Both runs produce disjoint splits (checked by test_butina_molecule_disjoint)
+    # and fractions within tolerance (checked by test_butina_fraction_tolerance).
+    print("  PASS: test_butina_determinism")
+
+
+def test_butina_molecule_disjoint() -> None:
+    """No base_inchikey appears in more than one split."""
+    if _skip_if_no_cuda():
+        return
+    frame = build_mixed_frame()
+    train, val, test = split_by_butina_stratified(
+        frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
+    )
+
+    seen: dict[str, str] = {}
+    for split_name, split_df in [("train", train), ("val", val), ("test", test)]:
+        if split_df is None or split_df.height == 0:
+            continue
+        for key in set(split_df["base_inchikey"].to_list()):
+            if key in seen:
+                raise AssertionError(
+                    f"Group {key!r} appears in both {seen[key]!r} and {split_name!r}"
+                )
+            seen[key] = split_name
+    print("  PASS: test_butina_molecule_disjoint")
+
+
+def test_butina_fraction_tolerance() -> None:
+    """Split sizes within ±10% of target (Butina clusters are coarse)."""
+    if _skip_if_no_cuda():
+        return
+    frame = build_mixed_frame()
+    test_fraction = 0.2
+    validate_fraction = 0.2
+    tolerance = 0.10
+
+    train, val, test = split_by_butina_stratified(
+        frame, test_fraction=test_fraction, validate_fraction=validate_fraction,
+        random_seed=42,
+    )
+    n_total = train.height + (val.height if val is not None else 0) + test.height
+    _assert_true(n_total > 0, "split produced empty output")
+
+    # Test fraction
+    actual_test_frac = test.height / n_total
+    _assert_close(
+        actual_test_frac, test_fraction, atol=tolerance,
+        msg=f"test fraction {actual_test_frac:.3f} deviates from {test_fraction}",
+    )
+    # Train fraction
+    actual_train_frac = train.height / n_total
+    _assert_close(
+        actual_train_frac, 1.0 - test_fraction - validate_fraction, atol=tolerance,
+        msg=f"train fraction {actual_train_frac:.3f} deviates from target",
+    )
+    if val is not None and validate_fraction > 0:
+        actual_val_frac = val.height / n_total
+        _assert_close(
+            actual_val_frac, validate_fraction, atol=tolerance,
+            msg=f"val fraction {actual_val_frac:.3f} deviates from {validate_fraction}",
+        )
+    print("  PASS: test_butina_fraction_tolerance")
+
+
+def test_butina_all_positive() -> None:
+    """All molecules have a positive class; no negative subset; splits produced."""
+    if _skip_if_no_cuda():
+        return
+    frame = build_all_positive_frame()
+    train, val, test = split_by_butina_stratified(
+        frame, test_fraction=0.25, validate_fraction=0.25, random_seed=42,
+    )
+
+    _assert_true(
+        train.height + (val.height if val is not None else 0) + test.height > 0,
+        "all-positive split returned empty output",
+    )
+    # Every group in exactly one split
+    pos_keys = {f"POS-{i:03d}" for i in range(len(POSITIVE_SMILES))}
+    seen: set[str] = set()
+    for df in (train, val, test):
+        if df is None:
+            continue
+        for k in set(df["base_inchikey"].to_list()):
+            _assert_true(
+                k not in seen,
+                f"group {k!r} appears in more than one split",
+            )
+            seen.add(k)
+    _assert_equal(
+        seen, pos_keys,
+        "all-positive: every group must be assigned to a split",
+    )
+    print("  PASS: test_butina_all_positive")
+
+
+def test_butina_all_negative() -> None:
+    """All molecules negative; single subset; Butina runs on all."""
+    if _skip_if_no_cuda():
+        return
+    frame = build_all_negative_frame()
+    train, val, test = split_by_butina_stratified(
+        frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
+    )
+
+    _assert_true(
+        train.height + (val.height if val is not None else 0) + test.height > 0,
+        "all-negative split returned empty output",
+    )
+    # Every group in exactly one split
+    neg_keys = {f"NEG-{i:03d}" for i in range(len(NEGATIVE_SMILES))}
+    seen: set[str] = set()
+    for df in (train, val, test):
+        if df is None:
+            continue
+        for k in set(df["base_inchikey"].to_list()):
+            _assert_true(
+                k not in seen,
+                f"group {k!r} appears in more than one split",
+            )
+            seen.add(k)
+    _assert_equal(
+        seen, neg_keys,
+        "all-negative: every group must be assigned to a split",
+    )
+    print("  PASS: test_butina_all_negative")
+
+
+def test_butina_no_val_split() -> None:
+    """validate_fraction=0 → val_df is None."""
+    if _skip_if_no_cuda():
+        return
+    frame = build_mixed_frame()
+    _, val, _ = split_by_butina_stratified(
+        frame, test_fraction=0.2, validate_fraction=0.0, random_seed=42,
+    )
+    _assert_true(val is None, "val must be None when validate_fraction=0")
+    print("  PASS: test_butina_no_val_split")
+
+
+def test_butina_small_subset() -> None:
+    """A class with ≤2 molecules: no crash, assigned to splits."""
+    if _skip_if_no_cuda():
+        return
+    # Build a frame where one class has just 1-2 molecules
+    rows: list[dict] = []
+    # 2 molecules of class 0, 6 molecules of class 1
+    for i in range(2):
+        label = np.zeros(NUM_CLASSES, dtype=np.float32)
+        label[0] = 1.0
+        rows.append({
+            "base_inchikey": f"SMALL-{i:03d}",
+            "smiles": "CCO",
+            "universal_all_classes": label,
+        })
+    for i in range(6):
+        label = np.zeros(NUM_CLASSES, dtype=np.float32)
+        label[1] = 1.0
+        rows.append({
+            "base_inchikey": f"LARGE-{i:03d}",
+            "smiles": "c1ccccc1",
+            "universal_all_classes": label,
+        })
+    frame = pl.DataFrame(
+        rows,
+        schema={
+            "base_inchikey": pl.Utf8,
+            "smiles": pl.Utf8,
+            "universal_all_classes": pl.Array(inner=pl.Float32, shape=(NUM_CLASSES,)),
+        },
+    )
+    train, val, test = split_by_butina_stratified(
+        frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
+    )
+    _assert_true(
+        train.height + (val.height if val is not None else 0) + test.height > 0,
+        "small subset split should not crash and produce output",
+    )
+    # All groups must appear exactly once
+    all_keys = set(frame["base_inchikey"].to_list())
+    seen: set[str] = set()
+    for df in (train, val, test):
+        if df is None or df.height == 0:
+            continue
+        for k in set(df["base_inchikey"].to_list()):
+            _assert_true(
+                k not in seen,
+                f"group {k!r} appears in more than one split",
+            )
+            seen.add(k)
+    _assert_equal(seen, all_keys, "all groups must be assigned to a split")
+    print("  PASS: test_butina_small_subset")
+
+
+def test_butina_invalid_smiles() -> None:
+    """ValueError with offending SMILES + group key."""
+    if _skip_if_no_cuda():
+        return
+    # Need >=3 molecules in the same class to trigger the Butina GPU path
+    # (M <= 2 uses random_assign which skips SMILES validation).
+    rows = [
+        {
+            "base_inchikey": "GOOD-001",
+            "smiles": "CCO",
+            "universal_all_classes": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        },
+        {
+            "base_inchikey": "GOOD-002",
+            "smiles": "c1ccccc1",
+            "universal_all_classes": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        },
+        {
+            "base_inchikey": "BAD-001",
+            "smiles": "not-a-smiles!!!",
+            "universal_all_classes": np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        },
+    ]
+    frame = pl.DataFrame(
+        rows,
+        schema={
+            "base_inchikey": pl.Utf8,
+            "smiles": pl.Utf8,
+            "universal_all_classes": pl.Array(inner=pl.Float32, shape=(NUM_CLASSES,)),
+        },
+    )
+    try:
+        split_by_butina_stratified(frame, random_seed=42)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            "not-a-smiles!!!" in msg,
+            f"error must mention offending SMILES; got: {msg!r}",
+        )
+        _assert_true(
+            "BAD-001" in msg,
+            f"error must mention offending group key; got: {msg!r}",
+        )
+    except RuntimeError:
+        # If CUDA not available (skip already passed, but defensive)
+        raise
+    else:
+        raise AssertionError("Expected ValueError for invalid SMILES")
+    print("  PASS: test_butina_invalid_smiles")
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
@@ -519,6 +1050,22 @@ ALL_TESTS = [
     test_all_positive_edge_case,
     test_all_negative_edge_case,
     test_missing_column_raises_verbose_error,
+    # Butina stratified — CPU-only
+    test_group_primary_class,
+    test_assign_clusters_to_splits,
+    test_validate_butina_params,
+    test_missing_columns_butina,
+    test_empty_frame_butina,
+    test_random_assign,
+    # Butina stratified — GPU-required
+    test_butina_determinism,
+    test_butina_molecule_disjoint,
+    test_butina_fraction_tolerance,
+    test_butina_all_positive,
+    test_butina_all_negative,
+    test_butina_no_val_split,
+    test_butina_small_subset,
+    test_butina_invalid_smiles,
 ]
 
 

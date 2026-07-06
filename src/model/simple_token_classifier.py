@@ -49,7 +49,7 @@ class SimpleTokenClassifier(nn.Module):
         config: FinetuneModelConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
-        num_classes: int = 2,
+        num_classes: int,
         mask_logic: str = "formula_dominance",
         pretraining_head: Optional[nn.Module] = None,
         classifier_backend: Optional[nn.Module] = None,

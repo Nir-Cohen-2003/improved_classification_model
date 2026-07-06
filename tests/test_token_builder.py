@@ -134,8 +134,8 @@ def test_build_samples_returns_expected_keys_and_shapes():
         assert s["cls_formula"].shape == (F,), (
             f"sample {i}: cls_formula shape expected ({F},), got {s['cls_formula'].shape}"
         )
-        assert s["cls_cont"].shape == (4,), (
-            f"sample {i}: cls_cont shape expected (4,), got {s['cls_cont'].shape}"
+        assert s["cls_cont"].shape == (5,), (
+            f"sample {i}: cls_cont shape expected (5,), got {s['cls_cont'].shape}"
         )
 
         # Check dtypes
@@ -225,12 +225,12 @@ def test_cls_cont_encoding():
         df, FORMULA_LENGTH, "formula_dominance", False, False
     )
 
-    # Sample 0: P mode, mz=100.0, energy=30.0
-    np.testing.assert_allclose(samples[0]["cls_cont"], [100.0, 30.0, 1.0, 0.0])
-    # Sample 1: N mode, mz=200.0, energy=25.0
-    np.testing.assert_allclose(samples[1]["cls_cont"], [200.0, 25.0, 0.0, 1.0])
-    # Sample 2: P mode, mz=50.0, energy=40.0
-    np.testing.assert_allclose(samples[2]["cls_cont"], [50.0, 40.0, 1.0, 0.0])
+    # Sample 0: P mode, mz=100.0, energy=30.0, has_energy=1.0
+    np.testing.assert_allclose(samples[0]["cls_cont"], [100.0, 30.0, 1.0, 0.0, 1.0])
+    # Sample 1: N mode, mz=200.0, energy=25.0, has_energy=1.0
+    np.testing.assert_allclose(samples[1]["cls_cont"], [200.0, 25.0, 0.0, 1.0, 1.0])
+    # Sample 2: P mode, mz=50.0, energy=40.0, has_energy=1.0
+    np.testing.assert_allclose(samples[2]["cls_cont"], [50.0, 40.0, 1.0, 0.0, 1.0])
 
 
 # ---------------------------------------------------------------------------
@@ -305,8 +305,8 @@ def test_pack_samples_on_rust_output():
     assert batch.formula.shape == (T, FORMULA_LENGTH)
     # cont is fragments only: 2 + 3 + 1 = 6
     assert batch.cont.shape == (6, 3)
-    # cls_cont: 3 samples × 4
-    assert batch.cls_cont.shape == (3, 4)
+    # cls_cont: 3 samples × 5
+    assert batch.cls_cont.shape == (3, 5)
     # Offsets: [0, 3, 7, 9]
     assert batch.offsets.tolist() == [0, 3, 7, 9]
     # Position IDs reset per sample

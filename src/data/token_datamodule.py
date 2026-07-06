@@ -34,6 +34,7 @@ from .data_preprocessing import (
     prepare_spectral_library,
 )
 from .dataset_splitting import (
+    split_by_butina_stratified,
     split_by_given_column_balanced_positives,
     split_by_given_column_multilabel_stratified,
     split_by_mces,
@@ -430,17 +431,74 @@ class TokenDataEngine:
         print(
             f"[TokenDataEngine] prepare_data: Generating annotations: {required_annotations}"
         )
+
+        # Build per-split unique-molecule DataFrames for deduplicated annotation.
+        # mol_label uniquely identifies a molecule (1:1 with base_inchikey, assigned
+        # in _prepare_base_tokens via _make_mol_label_from_base_inchikey). Annotations
+        # are per-molecule, so we compute each once on the deduplicated frame and join
+        # the result back to all spectrum rows. Dedup key is mol_label ONLY (not
+        # mol_label+smiles): two SMILES variants of the same molecule must collapse to
+        # one row, otherwise the join-back would explode the row count.
+        unique_mols: dict[str, Optional[pl.DataFrame]] = {}
+        for split_name, split_df in splits.items():
+            if split_df is None:
+                unique_mols[split_name] = None
+                continue
+            missing = [c for c in ("mol_label", "smiles") if c not in split_df.columns]
+            if missing:
+                raise ValueError(
+                    f"[TokenDataEngine] prepare_data: Cannot deduplicate {split_name} "
+                    f"split for annotation — required column(s) {missing} missing. "
+                    f"Available columns: {split_df.columns}. mol_label is assigned in "
+                    f"_prepare_base_tokens (_make_mol_label_from_base_inchikey) and "
+                    f"smiles is sanitized in prepare_spectral_library (step 8); both "
+                    f"must be present before the annotation loop."
+                )
+            umol = split_df.unique(
+                subset=["mol_label"], maintain_order=True
+            )
+            unique_mols[split_name] = umol
+            print(
+                f"[TokenDataEngine] prepare_data: Deduplicated {split_name} for "
+                f"annotation: {split_df.height} spectra -> "
+                f"{umol.height} unique molecules."
+            )
+
         for ann in required_annotations:
             ann_col = annotation_column_name(ann)
             needs_computation = False
             for split_name, split_df in splits.items():
-                if split_df is not None and ann_col not in split_df.columns:
+                if split_df is None:
+                    continue
+                umol = unique_mols[split_name]
+                assert umol is not None  # invariant: umol non-None iff split_df non-None (by construction above)
+                if ann_col not in umol.columns:
                     needs_computation = True
                     print(
-                        f"[TokenDataEngine] prepare_data: Computing '{ann}' for {split_name}..."
+                        f"[TokenDataEngine] prepare_data: Computing '{ann}' for {split_name} "
+                        f"on {umol.height} unique molecules (deduplicated from "
+                        f"{split_df.height} spectra)..."
                     )
-                    splits[split_name] = add_annotation(split_df, ann, self.data_config)
-                elif split_df is not None:
+                    umol = add_annotation(umol, ann, self.data_config)
+                    unique_mols[split_name] = umol
+                    # Broadcast the per-molecule annotation back to every spectrum row.
+                    # Select ONLY [mol_label, ann_col] so per-spectrum columns
+                    # (notably possible_targets, added later) are never overwritten.
+                    # __join_row_order guarantees split_df row order is preserved
+                    # across the join regardless of Polars join ordering guarantees.
+                    splits[split_name] = (
+                        split_df.with_row_index("__join_row_order")
+                        .join(
+                            umol.select(["mol_label", ann_col]),
+                            on="mol_label",
+                            how="left",
+                        )
+                        .sort("__join_row_order")
+                        .drop("__join_row_order")
+                    )
+                else:
+                    # ann_col present in umol => present in split_df too (umol is built
+                    # from split_df and columns are only ever added to both together).
                     print(
                         f"[TokenDataEngine] prepare_data: '{ann}' already present in {split_name}, skipping."
                     )
@@ -546,14 +604,34 @@ class TokenDataEngine:
                 if self.multi_target:
                     meta = {"total": total, "is_multilabel": False, "per_target": {}}
                     for target in self.multi_target:
-                        target_meta = compute_split_metadata(
-                            split_df, target, total
-                        )
+                        if target in EMBEDDING_DIMS:
+                            target_meta = {
+                                "total": total,
+                                "is_multilabel": False,
+                                "is_embedding": True,
+                                "embedding_dim": EMBEDDING_DIMS[target],
+                            }
+                        else:
+                            target_meta = compute_split_metadata(
+                                split_df, target, total
+                            )
                         meta["per_target"][target] = target_meta
                 else:
-                    meta = compute_split_metadata(
-                        split_df, self.train_annotation, total
-                    )
+                    # Embeddings produce high-dimensional vectors, not
+                    # classification labels that ``compute_split_metadata``
+                    # expects.  Skip the class-count logic to avoid OOM on
+                    # millions of floats materialised as Python objects.
+                    if self.train_annotation in EMBEDDING_DIMS:
+                        meta = {
+                            "total": total,
+                            "is_multilabel": False,
+                            "is_embedding": True,
+                            "embedding_dim": EMBEDDING_DIMS[self.train_annotation],
+                        }
+                    else:
+                        meta = compute_split_metadata(
+                            split_df, self.train_annotation, total
+                        )
 
                 meta_path = self.lmdb_dir / f"{split_name}_meta.json"
                 with open(meta_path, "w") as fh:
@@ -786,6 +864,18 @@ class TokenDataEngine:
                 initial_distinction_threshold=self.data_config.mces_initial_threshold,
                 min_distinction_threshold=self.data_config.mces_min_threshold,
                 min_ratio=self.data_config.mces_min_ratio,
+            )
+        elif self.data_config.splitting_method == "butina_stratified":
+            train_df, val_df, test_df = split_by_butina_stratified(
+                df,
+                column=self.split_column,
+                test_fraction=self.test_fraction,
+                validate_fraction=self.val_fraction,
+                positive_column="universal_all_classes",
+                random_seed=self.data_config.splitting_seed,
+                butina_cutoff=self.data_config.butina_cutoff,
+                butina_fp_radius=self.data_config.butina_fp_radius,
+                butina_fp_size=self.data_config.butina_fp_size,
             )
         else:
             train_df, val_df, test_df = split_by_given_column_balanced_positives(

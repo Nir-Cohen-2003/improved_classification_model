@@ -60,7 +60,7 @@ import polars as pl
 import token_loader
 
 from .logging_utils import log_call, log_function
-from .mol_annotation import annotation_column_name
+from .mol_annotation import EMBEDDING_DIMS, annotation_column_name
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 MAGIC: bytes = b"GTTK"
-VERSION: int = 1
+VERSION: int = 2
 
 # Header struct (little-endian, no internal padding):
 #   <  4s  B  B  H  B  B  q  f  f
@@ -116,9 +116,9 @@ def _decode_spectrum_id_from_record(record: bytes) -> int:
             f"Invalid magic in LMDB record: got {magic!r}, expected {MAGIC!r}. "
             f"This LMDB was not written by the token writer (or is corrupt)."
         )
-    if version != VERSION:
+    if version < 1 or version > VERSION:
         raise ValueError(
-            f"Unsupported record version: got {version}, expected {VERSION}. "
+            f"Unsupported record version: got {version}, expected 1..={VERSION}. "
             f"This LMDB was written by a different/incompatible version."
         )
     return int(sid)
@@ -447,7 +447,15 @@ def split_tokens_to_lmdb(
             split_df.write_parquet(split_path)
 
     if save_meta:
-        meta = compute_split_metadata(split_df, train_annotation, total)
+        if train_annotation in EMBEDDING_DIMS:
+            meta = {
+                "total": total,
+                "is_multilabel": False,
+                "is_embedding": True,
+                "embedding_dim": EMBEDDING_DIMS[train_annotation],
+            }
+        else:
+            meta = compute_split_metadata(split_df, train_annotation, total)
         meta_path = lmdb_dir / f"{split_name}_meta.json"
         with open(meta_path, "w") as fh:
             json.dump(meta, fh)
@@ -540,7 +548,7 @@ def compute_featurizer_meta_tokens(
     Fields:
         - ``formula_length``                  (int)
         - ``token_feature_dim`` = F + 3       (int)
-        - ``cls_feature_dim``   = 4           (int)
+        - ``cls_feature_dim``   = 5           (int)
         - ``ion_mode_categories``            (list[str]) = ["P", "N"]
         - ``token_feature_spec``             (dict, the versioned layout descriptor)
         - ``norm_vec_formula_elements``      (list[float], max per element over

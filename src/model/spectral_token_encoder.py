@@ -460,6 +460,38 @@ class SpectralTokenEncoder(nn.Module):
         # CLS continuous features.
         cls_indices = offsets[:-1]  # [B]
         cls_formula_emb = formula_emb[cls_indices]  # [B, formula_feat_dim]
+        max_cls_idx = max(self._cls_cont_slice)
+        if cls_cont.shape[-1] <= max_cls_idx:
+            # Old LMDBs may have 4-D cls_cont (missing has_energy at index 4).
+            # If use_collision_energy='when_available', pad with has_energy=0
+            # for backward compatibility instead of crashing.
+            if (
+                self.use_collision_energy == "when_available"
+                and cls_cont.shape[-1] == 4
+                and max_cls_idx == 4
+            ):
+                import warnings
+                warnings.warn(
+                    f"cls_cont has only 4 columns but use_collision_energy="
+                    f"'when_available' expects 5 (missing has_energy flag). "
+                    f"Padding with has_energy=0 for backward compatibility. "
+                    f"Consider rebuilding the LMDB with the latest pipeline.",
+                    UserWarning,
+                )
+                padding = torch.zeros(
+                    cls_cont.shape[0], 1,
+                    dtype=cls_cont.dtype, device=cls_cont.device,
+                )
+                cls_cont = torch.cat([cls_cont, padding], dim=-1)
+            else:
+                raise ValueError(
+                    f"cls_cont has {cls_cont.shape[-1]} columns, but the encoder "
+                    f"expects at least {max_cls_idx + 1} "
+                    f"(cls_cont_slice={self._cls_cont_slice}, "
+                    f"use_collision_energy={self.use_collision_energy!r}). "
+                    f"The data may have been generated with a different "
+                    f"token_feature_spec."
+                )
         cls_cont = cls_cont[:, self._cls_cont_slice]
         assert cls_cont.shape[-1] == self.cls_cont_proj.in_features, (
             f"cls_cont dim {cls_cont.shape[-1]} != cls_cont_proj input "

@@ -185,7 +185,7 @@ def test_round_trip_with_mask(tmp_path: Path, mask_logic: str) -> None:
     assert l0_sample["formula"].shape == (0, FORMULA_LENGTH)
     assert l0_sample["cont"].shape == (0, 3)
     assert l0_sample["cls_formula"].shape == (FORMULA_LENGTH,)
-    assert l0_sample["cls_cont"].shape == (4,)
+    assert l0_sample["cls_cont"].shape == (5,)
 
 
 def test_round_trip_no_mask(tmp_path: Path) -> None:

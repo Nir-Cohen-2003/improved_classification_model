@@ -128,6 +128,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
             flat_classes: Optional list of all class names for multi-label classification
         """
         super().__init__()
+        self.save_hyperparameters(ignore=["model", "class_weight"])
         self.model = model
         self.training_config = training_config
         self.flat_classes = flat_classes

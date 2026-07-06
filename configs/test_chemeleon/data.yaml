@@ -24,7 +24,6 @@ data_config:
 
   splitting_method: multilabel_stratified
   splitting_seed: 42
-  stratify_by_classes: true
   test_fraction: 0.1
   val_fraction: 0.1
 

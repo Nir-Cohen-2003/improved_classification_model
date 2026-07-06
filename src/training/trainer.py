@@ -77,6 +77,27 @@ except Exception:
     InductorError = Exception  # type: ignore[misc,assignment]
 
 
+def _cleanup_cuda_after_compile_failure() -> None:
+    """Consume deferred CUDA errors from a failed torch.compile probe.
+
+    A failed compile probe can leave the CUDA context in an error state
+    (e.g. a device-side assert in a compiled kernel).  If the error is
+    not consumed, the next CUDA API call (including :func:`torch.cuda.empty_cache`)
+    will surface it as a fatal exception that looks unrelated to the
+    original failure.  This helper drains and discards the deferred error
+    so the uncompiled fallback can proceed cleanly.
+    """
+    if not torch.cuda.is_available():
+        return
+    try:
+        torch.cuda.synchronize()
+    except RuntimeError:
+        # The synchronize call consumed the deferred error; the CUDA
+        # context is now clean.
+        pass
+    torch.cuda.empty_cache()
+
+
 def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
     """Compile the encoder submodule for faster training/inference.
 
@@ -109,18 +130,28 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
             device = torch.device("cuda")
         encoder = encoder.to(device)
 
-        # Use ``max-autotune-no-cudagraphs`` to maximise fusion for the
-        # FlexAttention block-mask path while skipping CUDA graph capture
-        # (which is incompatible with the dynamic sequence lengths we use).
+        # Use ``reduce-overhead`` for the FlexAttention block-mask path.
+        # ``max-autotune-no-cudagraphs`` was historically used here, but the
+        # aggressive autotuning can select triton kernel configurations that
+        # trigger device-side index-out-of-bounds asserts on real batches
+        # (even though the probe-dummy-batch benchmark succeeds).
+        # ``reduce-overhead`` suppresses the risky autotuning while still
+        # applying inductor's optimisation passes and lowering FlexAttention
+        # to fused triton kernels.  CUDA graph capture is skipped here anyway
+        # because it is incompatible with the dynamic sequence lengths we use.
         # ``flash_attn`` is not installed, so the ``AUTO`` backend in
         # ``flex_attention`` will fall back to the Triton Flex kernel.
-        compiled = torch.compile(encoder, dynamic=True, mode="max-autotune-no-cudagraphs")
+        compiled = torch.compile(encoder, dynamic=True, mode="reduce-overhead")
 
         # Probe-compile the encoder on a tiny dummy batch. This catches
         # environment issues (e.g. missing cuda.h for Triton) before training
         # starts, so we can fall back cleanly.
 
         B, F = 2, encoder.formula_length
+        # Read feature dimensions from the encoder rather than hardcoding
+        # values that drift when config or featurizer metadata changes.
+        cls_cont_dim = encoder.cls_cont_proj.in_features
+        cont_dim = encoder.cont_proj.in_features
         lengths = torch.tensor([3, 5], dtype=torch.int64, device=device)
         offsets = torch.cat([
             torch.zeros(1, dtype=torch.int64, device=device),
@@ -138,8 +169,8 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
 
         dummy = TokenBatch(
             formula=torch.zeros(T, F, dtype=torch.int32, device=device),
-            cont=torch.zeros(T_frag, 3, dtype=torch.float32, device=device),
-            cls_cont=torch.zeros(B, 4, dtype=torch.float32, device=device),
+            cont=torch.zeros(T_frag, cont_dim, dtype=torch.float32, device=device),
+            cls_cont=torch.zeros(B, cls_cont_dim, dtype=torch.float32, device=device),
             offsets=offsets,
             position_ids=position_ids,
             lengths=lengths,
@@ -156,11 +187,13 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
             f"torch.compile probe failed (likely missing CUDA dev headers); "
             f"using uncompiled encoder. Error: {exc}"
         )
+        _cleanup_cuda_after_compile_failure()
         return encoder
     except Exception as exc:
         logger.warning(
             f"Failed to torch.compile encoder; proceeding with uncompiled encoder. Error: {exc}"
         )
+        _cleanup_cuda_after_compile_failure()
         return encoder
 
 
@@ -306,6 +339,7 @@ class GNNLitModule(ptl.LightningModule):
         flat_classes: list[str] | None = None,
     ):
         super().__init__()
+        self.save_hyperparameters(ignore=["model", "class_weight"])
         self.model = model
         self.training_config = training_config
         self.flat_classes = flat_classes
@@ -584,6 +618,7 @@ class GNNLitModule(ptl.LightningModule):
                 m["auroc"].update(probs, y_bin)
             except Exception as e:
                 logger.warning(f"Failed to update AUROC metric: {e}")
+                _cleanup_cuda_after_compile_failure()
             m["specificity"].update(probs, y_bin)
             m["f1"].update(probs, y_bin)
             m["fbeta"].update(probs, y_bin)
@@ -836,6 +871,7 @@ class GNNLitModule(ptl.LightningModule):
                     aurocs = m["auroc"].compute()
                 except Exception:
                     aurocs = torch.zeros_like(precisions)
+                    _cleanup_cuda_after_compile_failure()
                 specificities = m["specificity"].compute()
                 f1s = m["f1"].compute()
                 fbetas = m["fbeta"].compute()
@@ -3067,9 +3103,6 @@ def train_from_configs(
     meta = dm.featurizer_meta
     norm_vec = meta.get("norm_vec_formula_elements")
     max_dbe = meta.get("max_dbe_val")
-    token_feature_dim = meta.get("token_feature_dim")
-    cls_feature_dim = meta.get("cls_feature_dim")
-
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{stage}'")
 

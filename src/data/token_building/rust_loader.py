@@ -68,7 +68,7 @@ class RustTokenReader:
 
         Each dict contains variable-length numpy arrays:
         ``formula`` (L, F), ``cont`` (L, 3), ``cls_formula`` (F,),
-        ``cls_cont`` (4,), ``lengths`` (int), ``spectrum_id`` (int).
+        ``cls_cont`` (5,), ``lengths`` (int), ``spectrum_id`` (int).
         """
         if not indices:
             raise ValueError("read_batch requires a non-empty list of indices.")

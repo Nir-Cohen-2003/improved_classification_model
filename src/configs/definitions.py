@@ -295,7 +295,7 @@ class EncoderPretrainDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
+    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "butina_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -308,12 +308,20 @@ class EncoderPretrainDataConfig:
     mces_min_threshold: int = 2
     mces_min_ratio: float = 0.7
 
+    # Butina stratified splitting configuration
+    # Tanimoto *distance* cutoff for butina() (similarity = 1 - cutoff).
+    # 0.65 = Tanimoto similarity 0.35 — standard for diverse splitting.
+    butina_cutoff: float = 0.65
+    # Morgan fingerprint radius (2 = ECFP4, 3 = ECFP6).
+    butina_fp_radius: int = 2
+    # Morgan fingerprint bit size. Must be in {128, 256, 512, 1024, 2048}.
+    butina_fp_size: int = 2048
+
     # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
     per_class_max_mass: Optional[Dict[str, float]] = None
 
     # Local additions (preserved from original config.py)
-    stratify_by_classes: bool = True
     existing_split_dir: Optional[str] = None
 
     # Required: Path to spectral library (no default)
@@ -800,7 +808,7 @@ class FinetuneDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
+    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "butina_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -813,8 +821,16 @@ class FinetuneDataConfig:
     mces_min_threshold: int = 2
     mces_min_ratio: float = 0.7
 
+    # Butina stratified splitting configuration
+    # Tanimoto *distance* cutoff for butina() (similarity = 1 - cutoff).
+    # 0.65 = Tanimoto similarity 0.35 — standard for diverse splitting.
+    butina_cutoff: float = 0.65
+    # Morgan fingerprint radius (2 = ECFP4, 3 = ECFP6).
+    butina_fp_radius: int = 2
+    # Morgan fingerprint bit size. Must be in {128, 256, 512, 1024, 2048}.
+    butina_fp_size: int = 2048
+
     # Local additions (preserved from original config.py)
-    stratify_by_classes: bool = True
     existing_split_dir: Optional[str] = None
 
     # Required: Path to spectral library (no default)

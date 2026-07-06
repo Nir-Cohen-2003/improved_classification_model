@@ -392,11 +392,11 @@ class Stage1LitModule(L.LightningModule):
         data_config: EncoderPretrainDataConfig,
         norm_vec_formula_elements: torch.Tensor,
         max_dbe_val: torch.Tensor,
-        target_dim: int = 2048,
+        target_dim: int,
         model: Optional[SpectralTokenRegressor] = None,
     ):
         super().__init__()
-        self.save_hyperparameters(ignore=["norm_vec_formula_elements", "max_dbe_val"])
+        self.save_hyperparameters(ignore=["norm_vec_formula_elements", "max_dbe_val", "model"])
 
         self.model_config = model_config
         self.training_config = training_config

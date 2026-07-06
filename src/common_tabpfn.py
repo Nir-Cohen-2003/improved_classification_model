@@ -42,6 +42,30 @@ from src.training.trainer import load_weights
 logger = logging.getLogger(__name__)
 
 
+def _cleanup_cuda_after_runtime_error() -> None:
+    """Consume deferred CUDA errors and free GPU memory after a RuntimeError.
+
+    A ``RuntimeError`` caught during a CUDA operation (e.g. ``clf.fit`` or
+    ``clf.predict`` executed on GPU) often leaves a deferred error on the
+    CUDA stream.  If the error is not drained before calling
+    :func:`torch.cuda.empty_cache`, the deferred error may surface as a
+    fatal exception on the *next* unrelated CUDA API call.
+
+    Call this helper inside every ``except RuntimeError`` handler that
+    wraps a CUDA operation to ensure the context is clean before
+    continuing to the next chunk / instance.
+    """
+    if not torch.cuda.is_available():
+        return
+    try:
+        torch.cuda.synchronize()
+    except RuntimeError:
+        # ``synchronize`` consumed the deferred error; the CUDA context
+        # is now clean.
+        pass
+    torch.cuda.empty_cache()
+
+
 def _filter_kwargs(cls, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     valid_keys = {f.name for f in fields(cls)}
     return {k: v for k, v in kwargs.items() if k in valid_keys}
@@ -1361,8 +1385,7 @@ def fit_and_evaluate_ensemble(
             logger.error(
                 f"[{class_name}] RuntimeError during fit of instance {i}: {exc}. Skipping chunk."
             )
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            _cleanup_cuda_after_runtime_error()
             continue
 
         # Predict only on eval_splits
@@ -1395,8 +1418,7 @@ def fit_and_evaluate_ensemble(
             logger.error(
                 f"[{class_name}] RuntimeError during predict of instance {i}: {exc}. Skipping chunk."
             )
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            _cleanup_cuda_after_runtime_error()
             continue
 
         for split_name, probs in instance_probs.items():
@@ -1758,8 +1780,7 @@ def fit_and_evaluate_hard_negative_ensemble(
             logger.error(
                 f"[{class_name}] RuntimeError during fit of instance {i}: {exc}. Skipping chunk."
             )
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            _cleanup_cuda_after_runtime_error()
             continue
 
         # Predict only on eval_splits
@@ -1791,8 +1812,7 @@ def fit_and_evaluate_hard_negative_ensemble(
             logger.error(
                 f"[{class_name}] RuntimeError during predict of instance {i}: {exc}. Skipping chunk."
             )
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            _cleanup_cuda_after_runtime_error()
             continue
 
         for split_name, probs in instance_probs.items():

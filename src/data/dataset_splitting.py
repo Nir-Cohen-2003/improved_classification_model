@@ -5,6 +5,17 @@ from typing import Optional, Iterable, Set, Literal, List, Dict
 
 from .logging_utils import log_call, log_function
 
+import torch
+from rdkit import Chem
+from nvmolkit.fingerprints import MorganFingerprintGenerator
+from nvmolkit.similarity import crossTanimotoSimilarity
+from nvmolkit.clustering import butina
+
+# Butina requires an O(N^2) distance matrix in float64.
+# N=50000 -> 50000^2 * 8 bytes = 20 GB. Above this limit, raise an error
+# directing the user to fused_butina (which avoids materializing the matrix).
+_BUTINA_MAX_SUBSET_SIZE = 50_000
+
 
 def split_by_given_column(
     frame: pl.DataFrame, 
@@ -721,5 +732,329 @@ def split_by_mces_stratified(
         f"(output_rows={n_output}, input_rows={frame.height}, "
         f"lost_to_mces_filtering={frame.height - n_output})"
     )
+
+    return train_df, val_df, test_df
+
+
+# =============================================================================
+# Butina stratified splitting helpers
+# =============================================================================
+
+
+_VALID_FP_SIZES = {128, 256, 512, 1024, 2048}
+
+
+def _group_primary_class(annotations) -> Optional[int]:
+    """
+    Determine the primary class index for a group of spectra.
+
+    ORs all class vectors in the group (a molecule belongs to a class if
+    any spectrum is positive for it), then returns the first positive bit
+    index in FLAT_CLASSES order, or None if no bit is positive.
+
+    A molecule belonging to 2+ classes is assigned to the first one in
+    bit order (deterministic, reproducible).
+    """
+    group_bits = None
+    for ann in annotations:
+        if ann is None:
+            continue
+        arr = np.array(ann, dtype=np.float32)
+        if group_bits is None:
+            group_bits = np.zeros_like(arr)
+        group_bits = np.maximum(group_bits, arr)
+    if group_bits is None:
+        return None  # all annotations were None
+    positive_indices = np.where(group_bits > 0.5)[0]
+    if len(positive_indices) == 0:
+        return None
+    return int(positive_indices[0])
+
+
+def _assign_clusters_to_splits(
+    cluster_ids: np.ndarray,
+    spectra_counts: np.ndarray,
+    test_fraction: float,
+    validate_fraction: float,
+) -> np.ndarray:
+    """
+    Assign whole clusters to train/val/test splits to achieve target
+    proportions. Follows the scikit-fingerprints approach: sort clusters
+    by spectra count descending, assign each cluster to the split with
+    the largest deficit (target - current).
+
+    Returns: (M,) int32 array — 0=train, 1=val, 2=test.
+    """
+    M = len(cluster_ids)
+    has_val = validate_fraction > 0
+
+    # Count spectra per cluster (re-index clusters 0..K-1 by first appearance)
+    unique_clusters, cluster_inverse = np.unique(cluster_ids, return_inverse=True)
+    cluster_spectra = np.bincount(cluster_inverse, weights=spectra_counts)
+
+    # Sort clusters by spectra count descending
+    sorted_order = np.argsort(-cluster_spectra)  # descending
+
+    total_spectra = spectra_counts.sum()
+    targets = np.array([
+        total_spectra * (1.0 - test_fraction - validate_fraction),  # train
+        total_spectra * validate_fraction,                          # val
+        total_spectra * test_fraction,                              # test
+    ])
+    counts = np.zeros(3)
+
+    assignment = np.zeros(M, dtype=np.int32)
+
+    for ci in sorted_order:
+        mol_mask = cluster_inverse == ci
+        cluster_size = spectra_counts[mol_mask].sum()
+
+        deficits = targets - counts
+        if not has_val:
+            deficits[1] = -np.inf  # val disabled
+
+        best = int(np.argmax(deficits))
+        assignment[mol_mask] = best
+        counts[best] += cluster_size
+
+    return assignment
+
+
+def _validate_butina_params(cutoff: float, radius: int, fp_size: int) -> None:
+    """Validate butina splitting parameters, raising verbose errors on failure."""
+    if not (0.0 <= cutoff <= 1.0):
+        raise ValueError(
+            f"butina_cutoff must be in [0, 1], got {cutoff}. "
+            f"(0.65 = Tanimoto similarity 0.35, standard for diverse splitting.)"
+        )
+    if radius < 0:
+        raise ValueError(f"butina_fp_radius must be >= 0, got {radius}.")
+    if fp_size not in _VALID_FP_SIZES:
+        raise ValueError(
+            f"butina_fp_size must be in {sorted(_VALID_FP_SIZES)}, "
+            f"got {fp_size}. (nvmolkit constraint.)"
+        )
+
+
+def _random_assign(
+    M: int,
+    spectra_counts: np.ndarray,
+    test_fraction: float,
+    validate_fraction: float,
+    rnd: random.Random,
+) -> np.ndarray:
+    """
+    Randomly assign M molecules to splits proportional to fractions.
+    Used when M <= 2 (Butina not meaningful).
+    """
+    has_val = validate_fraction > 0
+    train_thresh = 1.0 - test_fraction - validate_fraction
+    val_thresh = train_thresh + validate_fraction if has_val else 1.0
+
+    assignment = np.zeros(M, dtype=np.int32)
+    for i in range(M):
+        r = rnd.random()
+        if r < train_thresh:
+            assignment[i] = 0  # train
+        elif has_val and r < val_thresh:
+            assignment[i] = 1  # val
+        else:
+            assignment[i] = 2  # test
+    return assignment
+
+
+@log_function
+def split_by_butina_stratified(
+    frame: pl.DataFrame,
+    column: str = "base_inchikey",
+    test_fraction: float = 0.1,
+    validate_fraction: float = 0.1,
+    positive_column: str = "universal_all_classes",
+    random_seed: int = 42,
+    butina_cutoff: float = 0.65,
+    butina_fp_radius: int = 2,
+    butina_fp_size: int = 2048,
+) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
+    """
+    Structurally-aware, class-stratified, molecule-disjoint split using
+    Butina clustering on Morgan fingerprints (Tanimoto distance) via nvmolkit.
+
+    Algorithm:
+      1. Group by *column* (base_inchikey). Each group = one molecule.
+      2. For each group, determine primary class = first positive bit
+         (> 0.5) in FLAT_CLASSES order (OR'd across all spectra in the
+         group), or "negative" if none.
+      3. Partition groups into N+1 subsets (one per positive class + negatives).
+      4. For each non-empty subset:
+         a. Pick one representative SMILES per group (first sorted non-null).
+         b. Convert SMILES -> RDKit Mol (Chem.MolFromSmiles). Fail on invalid.
+         c. Generate Morgan fingerprints (nvmolkit, GPU).
+         d. Compute pairwise Tanimoto similarity -> distance (1 - sim), float64.
+         e. Run butina(distances, cutoff) -> cluster IDs.
+         f. Assign clusters to train/val/test (greedy deficit-based).
+         Edge case: <= 2 molecules -> skip GPU, random assignment by seed.
+      5. Map per-molecule split assignment back to all spectra in each group.
+      6. Concatenate across all subsets into final train/val/test.
+    """
+    # --- Validation ---
+    required = {column, positive_column, "smiles"}
+    missing = sorted(required - set(frame.columns))
+    if missing:
+        raise ValueError(
+            f"split_by_butina_stratified: required column(s) {missing} "
+            f"missing from input. Available: {sorted(frame.columns)}"
+        )
+    if frame.height == 0:
+        if validate_fraction <= 0:
+            return pl.DataFrame(), None, pl.DataFrame()
+        return pl.DataFrame(), pl.DataFrame(), pl.DataFrame()
+
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "split_by_butina_stratified requires CUDA (nvmolkit is GPU-only). "
+            f"Available devices: {torch.cuda.device_count()}. "
+            "Use a different splitting_method (e.g. multilabel_stratified) "
+            "on CPU-only environments."
+        )
+
+    _validate_butina_params(butina_cutoff, butina_fp_radius, butina_fp_size)
+
+    pl.set_random_seed(random_seed)
+    rnd = random.Random(random_seed)
+
+    # --- 1. Group by column, sort for determinism ---
+    groups_raw = list(frame.group_by(column).__iter__())
+    groups_raw.sort(key=lambda x: str(x[0]))
+
+    # --- 2. Determine primary class per group, partition into subsets ---
+    # subset_key: int (class index) or None (negative)
+    subsets: Dict[object, List[tuple]] = {}  # subset_key -> [(scalar_key, group_df), ...]
+    group_smiles: Dict[object, str] = {}     # scalar_key -> representative SMILES
+
+    for key, grp in groups_raw:
+        scalar_key = key[0] if isinstance(key, tuple) else key
+
+        # Primary class: OR all spectra's class vectors, then first positive bit
+        primary_class = _group_primary_class(grp[positive_column])
+        subsets.setdefault(primary_class, []).append((scalar_key, grp))
+
+        # Representative SMILES: first non-null, sorted for determinism
+        smiles_list = [s for s in grp["smiles"].to_list() if s is not None]
+        if not smiles_list:
+            raise ValueError(
+                f"split_by_butina_stratified: group {scalar_key!r} has no "
+                f"non-null SMILES. Cannot generate fingerprints."
+            )
+        group_smiles[scalar_key] = sorted(smiles_list)[0]
+
+    print(f"[split_by_butina_stratified] {len(groups_raw)} groups in "
+          f"{len(subsets)} subsets (classes + negatives).")
+
+    # --- 3. Create fingerprint generator once (reused across subsets) ---
+    fp_gen = MorganFingerprintGenerator(
+        radius=butina_fp_radius, fpSize=butina_fp_size
+    )
+
+    # --- 4. Process each subset ---
+    train_pieces, val_pieces, test_pieces = [], [], []
+
+    for subset_key, group_list in subsets.items():
+        label = f"class_{subset_key}" if subset_key is not None else "negative"
+
+        keys_in_subset = [k for k, _ in group_list]
+        spectra_counts = np.array(
+            [g.height for _, g in group_list], dtype=np.int64
+        )
+        M = len(group_list)
+
+        if M <= 2:
+            # Edge case: too few molecules for Butina. Random assignment.
+            split_ids = _random_assign(
+                M, spectra_counts, test_fraction, validate_fraction, rnd
+            )
+        else:
+            # --- GPU path: fingerprint -> similarity -> butina ---
+            smiles_in_subset = [group_smiles[k] for k in keys_in_subset]
+
+            # SMILES -> Mol (strict validation, no silent dropping)
+            mols = []
+            for smi, k in zip(smiles_in_subset, keys_in_subset):
+                mol = Chem.MolFromSmiles(smi)
+                if mol is None:
+                    raise ValueError(
+                        f"split_by_butina_stratified: failed to parse SMILES "
+                        f"{smi!r} for group {k!r} (subset={label}). "
+                        f"Fix the data or use a different splitting_method."
+                    )
+                mols.append(mol)
+
+            # Memory guard
+            if M > _BUTINA_MAX_SUBSET_SIZE:
+                raise RuntimeError(
+                    f"split_by_butina_stratified: subset {label!r} has {M} "
+                    f"molecules, exceeding the O(N^2) memory guard "
+                    f"({_BUTINA_MAX_SUBSET_SIZE}). Distance matrix would be "
+                    f"{M * M * 8 / 1e9:.1f} GB (float64). "
+                    f"Consider using fused_butina or reducing the subset."
+                )
+
+            # Fingerprints (GPU)
+            packed_fps = fp_gen.GetFingerprints(mols, num_threads=0)
+
+            # Tanimoto similarity -> distance (float64, required by butina)
+            similarities = crossTanimotoSimilarity(packed_fps).torch()
+            distances = (1.0 - similarities).to(torch.float64)
+
+            # Synchronise CUDA for determinism across GPU runs
+            torch.cuda.synchronize()
+
+            # Butina clustering
+            cluster_ids = butina(distances, butina_cutoff).torch()
+            cluster_ids_np = cluster_ids.cpu().numpy()
+
+            # Free GPU memory before next subset
+            del packed_fps, similarities, distances, cluster_ids
+            torch.cuda.empty_cache()
+
+            # Assign clusters to splits
+            split_ids = _assign_clusters_to_splits(
+                cluster_ids_np, spectra_counts, test_fraction, validate_fraction
+            )
+
+        # Map split assignment back to group DataFrames
+        for (k, grp_df), sid in zip(group_list, split_ids):
+            if sid == 0:
+                train_pieces.append(grp_df)
+            elif sid == 1:
+                val_pieces.append(grp_df)
+            else:
+                test_pieces.append(grp_df)
+
+        # Log subset summary
+        n_train = sum(spectra_counts[i] for i in range(M) if split_ids[i] == 0)
+        n_val = sum(spectra_counts[i] for i in range(M) if split_ids[i] == 1)
+        n_test = sum(spectra_counts[i] for i in range(M) if split_ids[i] == 2)
+        print(f"  [{label}] M={M} molecules, "
+              f"train={n_train} val={n_val} test={n_test} spectra")
+
+    # --- 5. Concatenate ---
+    def _safe_concat(pieces):
+        non_empty = [p for p in pieces if p is not None and p.height > 0]
+        return pl.concat(non_empty) if non_empty else pl.DataFrame()
+
+    train_df = _safe_concat(train_pieces)
+    test_df = _safe_concat(test_pieces)
+
+    if validate_fraction > 0 and val_pieces:
+        val_df = _safe_concat(val_pieces)
+    else:
+        val_df = None
+
+    # --- 6. Final summary ---
+    val_rows = val_df.height if val_df is not None else 0
+    print(f"[split_by_butina_stratified] Final: train={train_df.height}, "
+          f"val={val_rows}, test={test_df.height} "
+          f"(input={frame.height}, "
+          f"output={train_df.height + val_rows + test_df.height})")
 
     return train_df, val_df, test_df
