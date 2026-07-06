@@ -2,6 +2,10 @@
 # This config uses XGBoost's Random Forest implementation on frozen encoder embeddings.
 
 model_config:
+  # Whether the encoder consumes the 4-D cls_cont (includes energy).
+  # Set to false to slice out the energy slot and use a 3-D projection.
+  # use_collision_energy: true
+
   # Encoder architecture (should match pretrained encoder)
   encoder_architecture:
     formula_featurizer_type: learned

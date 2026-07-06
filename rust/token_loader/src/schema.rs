@@ -3,8 +3,19 @@ use pyo3::exceptions::PyValueError;
 use pyo3::PyResult;
 
 pub const MAGIC: &[u8] = b"GTTK";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const HEADER_SIZE: usize = 26;
+pub const HEADER_SIZE_V2: usize = 27;
+
+/// Return the on-disk header size for a given record version.
+/// v1 records use 26 bytes; v2+ records use 27 bytes.
+pub fn header_size_for_version(version: u8) -> usize {
+    if version >= 2 {
+        HEADER_SIZE_V2
+    } else {
+        HEADER_SIZE
+    }
+}
 
 /// Required columns for token construction.
 ///

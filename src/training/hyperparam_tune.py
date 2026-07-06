@@ -19,6 +19,7 @@ from ..configs import (
     TuningConfig,
     load_yaml_to_dataclass,
 )
+from ..configs.validation import validate_config_compatibility
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 from ..model.simple_token_classifier import SimpleTokenClassifier
@@ -962,6 +963,10 @@ def main():
         training_cfg = load_yaml_to_dataclass(
             args.training_config, FinetuneTrainingConfig
         )
+
+    # Cross-config validation for collision energy flags
+    validate_config_compatibility(data_cfg, model_cfg)
+
     tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
 
     # Resolve spectral library path from CLI or data config

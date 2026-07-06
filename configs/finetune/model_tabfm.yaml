@@ -7,6 +7,10 @@ model_config:
   # Token masking strategy (moved from data config)
   mask_logic: formula_dominance
 
+  # Whether the encoder consumes the 4-D cls_cont (includes energy).
+  # Set to false to slice out the energy slot and use a 3-D projection.
+  # use_collision_energy: true
+
   # Token Encoder Architecture
   encoder_architecture:
     formula_featurizer_type: learned

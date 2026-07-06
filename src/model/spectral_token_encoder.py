@@ -45,6 +45,12 @@ from ..configs import FinetuneModelConfig, PretrainEncoderConfig
 from ..data.token_dataloader import TokenBatch
 from .featurizers import get_formula_featurizer
 
+# cls_cont is always reconstructed as 5-D by the Rust reader:
+#   [precursor_mz, energy, ion_mode_P, ion_mode_N, has_energy]
+# The encoder slices per use_collision_energy mode.
+CLS_CONT_INDICES_ALWAYS         = [0, 1, 2, 3]        # 4-D: drop has_energy
+CLS_CONT_INDICES_NEVER          = [0, 2, 3]           # 3-D: drop energy + has_energy
+CLS_CONT_INDICES_WHEN_AVAILABLE = [0, 1, 2, 3, 4]    # 5-D: keep all
 
 # Maximum positional-encoding length for the packed token sequence.
 # 65536 = 1 + 65535, where 65535 is the largest unsigned 16-bit integer
@@ -266,6 +272,7 @@ class SpectralTokenEncoder(nn.Module):
         self.flex_attention_backend = arch.flex_attention_backend
         self.cls_layer_concat = arch.cls_layer_concat
         self.cls_concat_include_input = arch.cls_concat_include_input
+        self.use_collision_energy = config.use_collision_energy
 
         # JSON-loaded metadata may provide lists instead of tensors
         if not isinstance(norm_vec_formula_elements, torch.Tensor):
@@ -288,7 +295,13 @@ class SpectralTokenEncoder(nn.Module):
 
         # Continuous feature projections
         self.cont_proj = nn.Linear(3, self.hidden_dim)
-        self.cls_cont_proj = nn.Linear(4, self.hidden_dim)
+        _CLS_SLICE_FOR_MODE = {
+            "always":         CLS_CONT_INDICES_ALWAYS,
+            "never":          CLS_CONT_INDICES_NEVER,
+            "when_available": CLS_CONT_INDICES_WHEN_AVAILABLE,
+        }
+        self._cls_cont_slice = _CLS_SLICE_FOR_MODE[self.use_collision_energy]
+        self.cls_cont_proj = nn.Linear(len(self._cls_cont_slice), self.hidden_dim)
 
         # Token projection: concat formula features + continuous features -> hidden_dim
         self.frag_proj = nn.Linear(formula_feat_dim + self.hidden_dim, self.hidden_dim)
@@ -424,7 +437,7 @@ class SpectralTokenEncoder(nn.Module):
     def forward(self, batch: TokenBatch) -> torch.Tensor:
         formula = batch.formula           # [T, F]
         cont = batch.cont                 # [T - B, 3]
-        cls_cont = batch.cls_cont         # [B, 4]
+        cls_cont = batch.cls_cont         # [B, 5]  (reader always returns 5-D)
         offsets = batch.offsets           # [B + 1]
         position_ids = batch.position_ids # [T]
         lengths = batch.lengths           # [B]
@@ -447,6 +460,12 @@ class SpectralTokenEncoder(nn.Module):
         # CLS continuous features.
         cls_indices = offsets[:-1]  # [B]
         cls_formula_emb = formula_emb[cls_indices]  # [B, formula_feat_dim]
+        cls_cont = cls_cont[:, self._cls_cont_slice]
+        assert cls_cont.shape[-1] == self.cls_cont_proj.in_features, (
+            f"cls_cont dim {cls_cont.shape[-1]} != cls_cont_proj input "
+            f"{self.cls_cont_proj.in_features} (use_collision_energy="
+            f"{self.use_collision_energy!r})"
+        )
         cls_cont_emb = self.cls_cont_proj(cls_cont)  # [B, hidden_dim]
         self._check_finite(cls_cont_emb, "cls_cont_emb (after cls_cont_proj)")
         cls_emb = self.cls_proj(torch.cat([cls_formula_emb, cls_cont_emb], dim=-1))

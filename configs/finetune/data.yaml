@@ -19,6 +19,8 @@ data_config:
 
   # Data loading settings
   # filter_ion_mode: P
+  # filter_collision_energy: true (default) — set to false when use_collision_energy=False
+  #   to retain spectra with null collision energy (filled with 0.0 in Rust builder).
 
   # # Data splitting
   splitting_method: multilabel_stratified

@@ -23,6 +23,10 @@ data_config:
 
   filter_ion_mode: P
 
+  # Explicit flag-off for flag-off path exercise.
+  # Set use_collision_energy: false in the model config when enabling this.
+  # filter_collision_energy: false
+
   splitting_method: multilabel_stratified
   splitting_seed: 42
   stratify_by_classes: true

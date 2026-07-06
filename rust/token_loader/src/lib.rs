@@ -26,7 +26,7 @@ use writer::TokenWriter as InnerTokenWriter;
 // -----------------------------------------------------------------------------
 
 const MAGIC: &[u8] = b"GTTK";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HEADER_SIZE: usize = 26;
 
 // -----------------------------------------------------------------------------
@@ -54,6 +54,7 @@ impl TokenConfig {
 
 #[derive(Clone, Copy, Debug)]
 struct RecordHeader {
+    version: u8,        // NEW: needed to know header size
     f: u8,
     l: u16,
     has_mask: u8,
@@ -61,9 +62,12 @@ struct RecordHeader {
     spectrum_id: i64,
     precursor_mz: f32,
     energy: f32,
+    has_energy: u8,     // NEW
 }
 
 fn decode_header(record: &[u8], index: usize, path: &str) -> PyResult<RecordHeader> {
+    // Minimum check: v1 floor header size (26 bytes). v2 headers (27 bytes)
+    // also pass this check.
     if record.len() < HEADER_SIZE {
         return Err(PyValueError::new_err(format!(
             "Record at index {index} in '{path}' is too short to contain the header: len={record_len}, required >= {HEADER_SIZE}.",
@@ -79,9 +83,9 @@ fn decode_header(record: &[u8], index: usize, path: &str) -> PyResult<RecordHead
     }
 
     let version = record[4];
-    if version != VERSION {
+    if version < 1 || version > VERSION {
         return Err(PyValueError::new_err(format!(
-            "Unsupported record version at index {index} in '{path}': got {version}, expected {VERSION}."
+            "Unsupported record version at index {index} in '{path}': got {version}, expected 1..={VERSION}."
         )));
     }
 
@@ -94,7 +98,17 @@ fn decode_header(record: &[u8], index: usize, path: &str) -> PyResult<RecordHead
     let precursor_mz = cursor.read_f32::<LittleEndian>()?;
     let energy = cursor.read_f32::<LittleEndian>()?;
 
+    // has_energy: v2 stores it at byte 26; v1 derives it from energy value.
+    let has_energy = if version >= 2 {
+        record.get(26).copied().unwrap_or(0)
+    } else {
+        // Legacy v1: null energies filled to 0.0 by Python fill_null,
+        // so energy==0.0 ⟺ "no energy" and energy!=0.0 ⟺ "has energy".
+        if energy != 0.0 { 1u8 } else { 0u8 }
+    };
+
     Ok(RecordHeader {
+        version,
         f,
         l,
         has_mask,
@@ -102,6 +116,7 @@ fn decode_header(record: &[u8], index: usize, path: &str) -> PyResult<RecordHead
         spectrum_id,
         precursor_mz,
         energy,
+        has_energy,
     })
 }
 
@@ -279,14 +294,14 @@ impl TokenReader {
                     )));
                 }
 
-                let body_start = HEADER_SIZE;
+                let hdr_size = schema::header_size_for_version(header.version);
                 let expected = expected_body_size(&header);
-                if record.len() < body_start + expected {
+                if record.len() < hdr_size + expected {
                     return Err(PyValueError::new_err(format!(
                         "Record at index {idx} (spectrum_id={sid}) in '{path}' is too short for declared layout: len={record_len}, expected >= {expected_total}. (F={f}, L={l}, has_mask={has_mask})",
                         sid = header.spectrum_id,
                         record_len = record.len(),
-                        expected_total = body_start + expected,
+                        expected_total = hdr_size + expected,
                         f = header.f,
                         l = header.l,
                         has_mask = header.has_mask
@@ -305,7 +320,8 @@ impl TokenReader {
 
         for (i, (record, header)) in records.iter().zip(headers.iter()).enumerate() {
             let l = header.l as usize;
-            let body = &record[HEADER_SIZE..];
+            let hdr_size = schema::header_size_for_version(header.version);
+            let body = &record[hdr_size..];
             let mut cursor = Cursor::new(body);
 
             let mut cls_formula = Array1::<i32>::zeros(f);
@@ -324,7 +340,7 @@ impl TokenReader {
                 }
             }
 
-            let mut cls_cont = Array1::<f32>::zeros(4);
+            let mut cls_cont = Array1::<f32>::zeros(5);
             cls_cont[[0]] = header.precursor_mz;
             cls_cont[[1]] = header.energy;
             match header.ion_mode {
@@ -343,6 +359,7 @@ impl TokenReader {
                     )));
                 }
             }
+            cls_cont[[4]] = header.has_energy as f32;
 
             let sample = PyDict::new(py);
             sample.set_item("formula", formula.into_pyarray(py))?;

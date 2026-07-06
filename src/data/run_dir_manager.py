@@ -101,6 +101,7 @@ def select_or_create_run_dir(
         "formula_length": data_config.formula_length,
         "token_feature_spec": data_config.token_feature_spec,
         "ion_mode": data_config.filter_ion_mode,
+        "filter_collision_energy": data_config.filter_collision_energy,
     }
     token_fingerprint = hashlib.sha256(
         json.dumps(token_payload, sort_keys=True, default=str).encode()

@@ -115,50 +115,16 @@ def split_by_mces(
             f"but found columns: {frame.columns}"
         )
 
-    # Drop rows with missing SMILES — mces_splitting cannot handle None values
+    # SMILES are already MS-Ready standardized, validated, and filtered
+    # (no null, "", or "<INORGANIC>") by filter_spectral_data() step 8.
+    # The MCES algorithm only needs the standardized SMILES strings.
     n_before = frame.height
-    frame = frame.filter(pl.col("smiles").is_not_null())
-    n_after = frame.height
-    if n_after < n_before:
-        print(
-            f"[split_by_mces] Dropped {n_before - n_after} rows with missing 'smiles' "
-            f"before MCES splitting."
-        )
-    if frame.height == 0:
-        raise ValueError(
-            f"MCES splitting: after filtering out null smiles, dataframe is empty. "
-            f"Original height was {n_before}."
-        )
-
-    # Validate and standardize SMILES via parallel_rdkit MS-Ready conversion.
-    # Sentinel values returned by msready_smiles_parallel:
-    #   ""           -> invalid/unparseable SMILES
-    #   "<INORGANIC>" -> inorganic molecule (no carbon)
-    # Both must be dropped before mces_splitting.
-    from parallel_rdkit import msready_smiles_parallel
-
-    smiles_raw = frame["smiles"].to_list()
-    with log_call(
-        "parallel_rdkit.msready_smiles_parallel", n_smiles=len(smiles_raw)
-    ):
-        msready = msready_smiles_parallel(smiles_raw)
-
-    valid_mask = [s not in ("", "<INORGANIC>") and s is not None for s in msready]
-    n_invalid = len(msready) - sum(valid_mask)
-    if n_invalid > 0:
-        print(
-            f"[split_by_mces] Dropped {n_invalid} rows with invalid/inorganic SMILES "
-            f"(sentinel values: '', '<INORGANIC>', 'NOT FOUND', etc.)."
-        )
-
-    # Replace original SMILES with standardized MS-Ready versions
-    frame = frame.with_columns(pl.Series("smiles", msready))
-    frame = frame.filter(pl.Series(valid_mask))
 
     if frame.height == 0:
         raise ValueError(
-            f"MCES splitting: after filtering out invalid/inorganic smiles, dataframe is empty. "
-            f"Original height was {n_before}."
+            f"MCES splitting: dataframe is empty before splitting. "
+            f"Original height was {n_before}. Check that filter_spectral_data() "
+            f"retained enough rows."
         )
 
     # One representative SMILES per group key

@@ -16,6 +16,7 @@ from ..configs import (
     PretrainHeadTrainingConfig,
     load_yaml_to_dataclass,
 )
+from ..configs.validation import validate_config_compatibility
 from .trainer import train_from_configs
 
 
@@ -266,6 +267,10 @@ Examples:
             
     else:
         raise ValueError(f"Unknown stage: {args.stage}")
+
+    # Cross-config validation for stages that use collision-energy-aware configs
+    if args.stage in ("pretrain", "finetune"):
+        validate_config_compatibility(data_cfg, model_cfg)
 
     # Common CLI overrides
     if args.checkpoint_path is not None:

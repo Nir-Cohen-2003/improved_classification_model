@@ -646,6 +646,7 @@ class TokenDataEngine:
                 "instrument_type",
                 "precursor_type",
                 "base_inchikey",
+                "smiles",
             ]
             missing_cols = [col for col in required_cols if col not in df.columns]
             if missing_cols:
@@ -670,60 +671,18 @@ class TokenDataEngine:
             if "spectrum_id" not in df.columns:
                 df = df.with_row_index("spectrum_id")
 
-            target_mode = self.data_config.filter_ion_mode
-            if target_mode is not None:
-                print(
-                    f"[TokenDataEngine] _prepare_base_tokens: Filtering for ion_mode='{target_mode}'"
-                )
-                initial_count = df.height
-                df = df.filter(pl.col("ion_mode") == target_mode)
-                print(
-                    f"[TokenDataEngine] _prepare_base_tokens: Filtered from {initial_count} to {df.height} rows based on ion_mode."
-                )
-            else:
-                print(
-                    "[TokenDataEngine] _prepare_base_tokens: filter_ion_mode is None; using all spectra."
-                )
-
             if "FEATURE_ID" in df.columns:  # MSnLib
                 raise NotImplementedError(
                     "MSnLib support not implemented yet- need to find a spectrum key to use there"
                 )
 
-            df = prepare_spectral_library(spectral_library=df)
+            df = prepare_spectral_library(
+                spectral_library=df,
+                filter_ion_mode=self.data_config.filter_ion_mode,
+                filter_collision_energy=self.data_config.filter_collision_energy,
+            )
 
-            # If any requested annotation is an embedding (chemeleon, cddd, ...),
-            # drop rows with invalid/missing SMILES before splitting and building
-            # LMDBs. mol_embed_service returns a zero vector for invalid SMILES,
-            # which makes cosine-based losses divide by zero. Filtering here keeps
-            # splits, LMDBs, and annotations aligned.
-            if self.multi_target:
-                required_annotations = list(self.multi_target)
-            else:
-                required_annotations = (
-                    self.data_config.annotations_to_generate or [self.train_annotation]
-                )
-                if self.train_annotation not in required_annotations:
-                    required_annotations.append(self.train_annotation)
-            if any(ann in EMBEDDING_DIMS for ann in required_annotations):
-                smiles_list = df["smiles"].to_list()
-                cleaned = [s if s is not None else "" for s in smiles_list]
-                sanitized = sanitize_smiles_parallel(cleaned)
-                valid_mask = pl.Series([s != "" for s in sanitized])
-                n_before = df.height
-                df = df.filter(valid_mask)
-                n_dropped = n_before - df.height
-                if n_dropped > 0:
-                    print(
-                        f"[TokenDataEngine] _prepare_base_tokens: Dropped {n_dropped} "
-                        f"rows with invalid/missing SMILES before splitting "
-                        f"(retained {df.height} rows)."
-                    )
-                if df.height == 0:
-                    raise RuntimeError(
-                        "No valid SMILES remain after filtering; cannot prepare "
-                        "embedding targets."
-                    )
+            # SMILES sanitization is now handled inside filter_spectral_data() step 8.
 
             if "universal_all_classes" not in df.columns:
                 print(

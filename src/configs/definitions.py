@@ -40,11 +40,14 @@ STAGE1_VALID_ANNOTATIONS: tuple[str, ...] = (
 # Canonical token-feature layout descriptor. Bumping this version changes the
 # run-directory hash in ``src.data.run_dir_manager`` and forces a fresh LMDB.
 DEFAULT_TOKEN_FEATURE_SPEC: Dict[str, Any] = {
-    "version": 1,
+    "version": 2,
     "fields": ["formula", "dbe", "intensity", "mz"],
     "formula_layout": "reduced_7",
     "cont_order": ["dbe", "intensity", "mz"],
-    "cls_cont_order": ["precursor_mz", "energy", "ion_mode_0", "ion_mode_1"],
+    # cls_cont_order documents LMDB storage format (always 5-D after Rust reader).
+    # The reader always reconstructs 5-D: [precursor_mz, energy, ion_mode_P, ion_mode_N, has_energy].
+    # The encoder slices per PretrainEncoderConfig.use_collision_energy mode.
+    "cls_cont_order": ["precursor_mz", "energy", "ion_mode_0", "ion_mode_1", "has_energy"],
 }
 
 
@@ -288,6 +291,10 @@ class EncoderPretrainDataConfig:
 
     # Data loading and splitting
     filter_ion_mode: Optional[Literal["P", "N"]] = None
+    filter_collision_energy: bool = True
+    # If True, drop spectra where collision_energy_NCE is null.
+    # If False, retain them; allowed for use_collision_energy="never" and
+    # "when_available"; forbidden for "always" (enforced in validation.py).
     splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
@@ -350,7 +357,29 @@ class PretrainEncoderConfig:
     fingerprint_dim: int = 2048
     fingerprint_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
 
+    use_collision_energy: Literal["always", "never", "when_available"] = "always"
+    # Controls how the encoder consumes the 5-D cls_cont vector
+    # [precursor_mz, energy, ion_mode_P, ion_mode_N, has_energy]:
+    #   "always"         — 4-D: drop has_energy (requires filter_collision_energy=True).
+    #   "never"          — 3-D: drop energy + has_energy.
+    #   "when_available" — 5-D: keep all, including the has_energy flag bit.
+
     def __post_init__(self):
+        # Backward compat: coerce legacy bool values to the new Literal.
+        if isinstance(self.use_collision_energy, bool):
+            coerced = "always" if self.use_collision_energy else "never"
+            print(
+                f"[config] Coercing legacy use_collision_energy={self.use_collision_energy} "
+                f"to {coerced!r}. Please update your YAML to a string literal."
+            )
+            self.use_collision_energy = coerced
+        _VALID_ENERGY_MODES = ("always", "never", "when_available")
+        if self.use_collision_energy not in _VALID_ENERGY_MODES:
+            raise ValueError(
+                f"use_collision_energy must be one of {_VALID_ENERGY_MODES}, "
+                f"got {self.use_collision_energy!r}. (Legacy bool values are "
+                f"auto-coerced: True->'always', False->'never'.)"
+            )
         if self.mask_logic is None:
             raise ValueError(
                 "PretrainEncoderConfig.mask_logic is required (no default — "
@@ -767,6 +796,10 @@ class FinetuneDataConfig:
 
     # Data loading
     filter_ion_mode: Optional[Literal["P", "N"]] = None
+    filter_collision_energy: bool = True
+    # If True, drop spectra where collision_energy_NCE is null.
+    # If False, retain them; allowed for use_collision_energy="never" and
+    # "when_available"; forbidden for "always" (enforced in validation.py).
     splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
@@ -833,7 +866,29 @@ class FinetuneModelConfig:
     encoder_checkpoint_dir: Optional[str] = None
     head_checkpoint_dir: Optional[str] = None
 
+    use_collision_energy: Literal["always", "never", "when_available"] = "always"
+    # Controls how the encoder consumes the 5-D cls_cont vector
+    # [precursor_mz, energy, ion_mode_P, ion_mode_N, has_energy]:
+    #   "always"         — 4-D: drop has_energy (requires filter_collision_energy=True).
+    #   "never"          — 3-D: drop energy + has_energy.
+    #   "when_available" — 5-D: keep all, including the has_energy flag bit.
+
     def __post_init__(self):
+        # Backward compat: coerce legacy bool values to the new Literal.
+        if isinstance(self.use_collision_energy, bool):
+            coerced = "always" if self.use_collision_energy else "never"
+            print(
+                f"[config] Coercing legacy use_collision_energy={self.use_collision_energy} "
+                f"to {coerced!r}. Please update your YAML to a string literal."
+            )
+            self.use_collision_energy = coerced
+        _VALID_ENERGY_MODES = ("always", "never", "when_available")
+        if self.use_collision_energy not in _VALID_ENERGY_MODES:
+            raise ValueError(
+                f"use_collision_energy must be one of {_VALID_ENERGY_MODES}, "
+                f"got {self.use_collision_energy!r}. (Legacy bool values are "
+                f"auto-coerced: True->'always', False->'never'.)"
+            )
         if self.mask_logic is None:
             raise ValueError(
                 "FinetuneModelConfig.mask_logic is required (no default — "

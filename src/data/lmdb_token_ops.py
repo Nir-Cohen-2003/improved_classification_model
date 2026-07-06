@@ -610,7 +610,7 @@ def compute_featurizer_meta_tokens(
     return {
         "formula_length": int(formula_length),
         "token_feature_dim": int(formula_length) + 3,
-        "cls_feature_dim": 4,
+        "cls_feature_dim": 5,
         "ion_mode_categories": ["P", "N"],
         "token_feature_spec": dict(token_feature_spec),
         "norm_vec_formula_elements": norm_vec,

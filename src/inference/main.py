@@ -2,9 +2,9 @@ import argparse
 import glob
 import json
 import re
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import ChainMap, List, Optional
+from typing import ChainMap, List, Literal, Optional
 
 import numpy as np
 import polars as pl
@@ -14,11 +14,18 @@ from hrms_utils.formats import annotate_chromatogram_with_formulas, get_chromato
 
 from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig
 from ..configs.definitions import ClassifierConfig, EncoderArchitectureConfig, MLPHeadConfig
+from ..configs.validation import validate_config_compatibility
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.mol_annotation import FLAT_CLASSES
 from ..data.token_dataloader import TokenBatch, pack_samples
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
+
+
+@dataclass
+class InferenceEnergyConfig:
+    mode: Literal["nce", "ce"]
+    value: float
 
 
 def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Path:
@@ -81,6 +88,9 @@ def _load_configs(ckpt_dir: Path):
         )
 
     model_cfg = FinetuneModelConfig(**_filter_kwargs(FinetuneModelConfig, model_kwargs))
+
+    # Cross-config validation for collision energy flags
+    validate_config_compatibility(data_cfg, model_cfg)
 
     training_kwargs = payload.get("training_config", {})
     training_cfg = FinetuneTrainingConfig(
@@ -183,9 +193,14 @@ def _load_model_state_from_checkpoint(ckpt_path: Path) -> dict:
 def _prepare_chromatogram(
     chromatogram_path: str | Path,
     bounds: dict,
+    energy_cfg: InferenceEnergyConfig,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
     Load chromatogram, annotate formulas, rename columns, filter and preprocess.
+
+    Args:
+        energy_cfg: Collision energy configuration — either a fixed NCE value
+                    (``--nce``) or a per-spectrum NCE derived from eV (``--ce``).
 
     Returns:
         chromatogram_all: all spectra (before filtering), written to _all_peaks output
@@ -199,6 +214,23 @@ def _prepare_chromatogram(
     chromatogram = chromatogram.with_row_index(offset=1, name="spectrum_id")
     chromatogram_all = chromatogram.clone()
 
+    # Build the collision energy expression from the CLI energy config.
+    if energy_cfg.mode == "nce":
+        energy_expr = pl.lit(energy_cfg.value)
+    else:  # "ce"
+        # NCE = ce_eV / precursor_mz * 500, per spectrum.
+        bad = chromatogram.filter(
+            (pl.col("precursor_mz").is_null()) | (pl.col("precursor_mz") == 0.0)
+        )
+        if bad.height > 0:
+            bad_ids = bad["spectrum_id"].to_list()
+            raise ValueError(
+                f"Cannot compute NCE with --ce {energy_cfg.value}: "
+                f"precursor_mz is 0 or null for {bad.height} spectra. "
+                f"Offending spectrum_ids (first 50): {bad_ids[:50]}."
+            )
+        energy_expr = pl.lit(energy_cfg.value) / pl.col("precursor_mz") * 500.0
+
     chromatogram = (
         chromatogram.rename(
             {
@@ -210,7 +242,7 @@ def _prepare_chromatogram(
         )
         .with_columns(
             num_clean_peaks=pl.col("cleaned_fragment_formulas").list.len(),
-            collision_energy_NCE=pl.lit(35.0),
+            collision_energy_NCE=energy_expr,
             ion_mode=pl.lit("P"),
         )
         .filter(pl.col("num_clean_peaks") >= 3)
@@ -404,6 +436,7 @@ def _ensemble_results(results_list: list[pl.DataFrame], chromatogram: pl.DataFra
 def run_inference(
     chromatogram_path: str | Path,
     checkpoint_dirs: list[Path],
+    energy_cfg: InferenceEnergyConfig,
     batch_size: int = 256,
     checkpoint_name: str | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
@@ -413,14 +446,14 @@ def run_inference(
     print(f"[inference] Running global optimal model ensemble across {len(checkpoint_dirs)} models.")
     
     first_dir = checkpoint_dirs[0]
-    data_cfg, _, _, target_names, num_classes = _load_configs(first_dir)
+    data_cfg, model_cfg, _, target_names, num_classes = _load_configs(first_dir)
     bounds = _load_bounds(first_dir)
 
     active_targets = target_names
     print(f"[inference] Predicting targets: {active_targets}")
 
     chromatogram_all, chromatogram_filtered, chromatogram = _prepare_chromatogram(
-        chromatogram_path, bounds
+        chromatogram_path, bounds, energy_cfg=energy_cfg
     )
 
     all_results = []
@@ -495,6 +528,15 @@ def _parse_args():
         default=["all"],
         help="Classes to infer: 'all' (global model), 'all_optimized' (per-class models), or specific class names.",
     )
+    energy_group = p.add_mutually_exclusive_group(required=True)
+    energy_group.add_argument(
+        "--nce", type=float, metavar="VALUE",
+        help="Normalized collision energy applied to ALL spectra (e.g. --nce 35).",
+    )
+    energy_group.add_argument(
+        "--ce", type=float, metavar="VALUE",
+        help="Collision energy in eV; per-spectrum NCE = VALUE / precursor_mz * 500.",
+    )
     return p.parse_args()
 
 
@@ -518,6 +560,12 @@ if __name__ == "__main__":
     if not checkpoint_dirs:
         raise FileNotFoundError("No valid checkpoint directories found from the provided input.")
 
+    # Build energy config from the mutually exclusive CLI flags.
+    if args.nce is not None:
+        energy_cfg = InferenceEnergyConfig(mode="nce", value=args.nce)
+    else:
+        energy_cfg = InferenceEnergyConfig(mode="ce", value=args.ce)
+
     # Ensure configs are matching
     _validate_ensemble_configs(checkpoint_dirs)
 
@@ -526,13 +574,14 @@ if __name__ == "__main__":
             run_inference(
                 chromatogram_path=args.input,
                 checkpoint_dirs=checkpoint_dirs,
+                energy_cfg=energy_cfg,
                 batch_size=args.batch_size,
                 checkpoint_name=args.checkpoint_name,
             )
         )
     else:
         first_dir = checkpoint_dirs[0]
-        data_cfg, _, _, target_names, num_classes = _load_configs(first_dir)
+        data_cfg, model_cfg, _, target_names, num_classes = _load_configs(first_dir)
         bounds = _load_bounds(first_dir)
 
         # For per-class models, we check all checkpoint dirs for available models
@@ -562,7 +611,7 @@ if __name__ == "__main__":
             classes_to_run = args.classes
 
         chromatogram_all, chromatogram_filtered, chromatogram = _prepare_chromatogram(
-            args.input, bounds
+            args.input, bounds, energy_cfg=energy_cfg
         )
 
         class_results_list = []

@@ -11,16 +11,17 @@ use crate::schema::{HEADER_SIZE, MAGIC, VERSION};
 ///
 /// The layout is byte-compatible with `TokenReader` in `src/lib.rs`:
 ///
-/// Header (26 bytes, little-endian):
-///   magic[4]     = b"GTTK"
-///   version      = 1 (u8)
-///   F            = formula_length (u8)
-///   L            = fragment count (u16)
-///   has_mask     = 1 or 0 (u8)
-///   ion_mode     = 0 (P) or 1 (N) (u8)
-///   spectrum_id  = i64
-///   precursor_mz = f32
-///   energy       = f32
+/// Header (27 bytes for v2, little-endian):
+///   magic[4]      = b"GTTK"
+///   version       = 2 (u8)
+///   F             = formula_length (u8)
+///   L             = fragment count (u16)
+///   has_mask      = 1 or 0 (u8)
+///   ion_mode      = 0 (P) or 1 (N) (u8)
+///   spectrum_id   = i64
+///   precursor_mz  = f32
+///   energy        = f32
+///   has_energy    = 1 if energy present and non-zero, else 0 (u8)   [offset 26, v2 only]
 ///
 /// Body:
 ///   cls_formula      : i32[F]
@@ -60,6 +61,8 @@ pub fn encode_sample(
 
     let precursor_mz = cls_cont[0];
     let energy = cls_cont[1];
+    // cls_cont[2], [3] are the ion_mode one-hot (unchanged).
+    let has_energy_byte = if cls_cont[4] >= 0.5 { 1u8 } else { 0u8 };
 
     // Compute optional mask from the sorted formula.
     let formula_flat: Vec<i64> = formula.iter().map(|&v| v as i64).collect();
@@ -67,7 +70,7 @@ pub fn encode_sample(
     let has_mask = if mask.is_some() && l > 0 { 1u8 } else { 0u8 };
 
     let mut buf = Vec::with_capacity(
-        HEADER_SIZE
+        HEADER_SIZE + 1  // v2 header: +1 for has_energy byte
             + f * 4
             + l * f * 4
             + l * 3 * 4
@@ -83,6 +86,7 @@ pub fn encode_sample(
     buf.write_i64::<LittleEndian>(spectrum_id)?;
     buf.write_f32::<LittleEndian>(precursor_mz)?;
     buf.write_f32::<LittleEndian>(energy)?;
+    buf.write_u8(has_energy_byte)?;   // NEW: v2 has_energy flag
 
     for &v in cls_formula.iter() {
         buf.write_i32::<LittleEndian>(v)?;

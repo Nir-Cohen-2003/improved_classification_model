@@ -173,9 +173,20 @@ pub fn build_samples_from_dataframe(
         .map_err(|_| PyTypeError::new_err("spectrum_id must be UInt32"))?;
 
     let precursor_mz = extract_f64_vec(precursor_mz_ca);
-    let energies = extract_f64_vec(energies_ca);
     let ion_modes = extract_str_vec(ion_mode_ca);
     let spectrum_ids = extract_i64_from_u32(spectrum_id_ca);
+
+    // Derive (energy, has_energy) per spectrum from the null/zero state of
+    // collision_energy_NCE. has_energy=1 iff the value is present and non-zero
+    // (NCE==0 is physically meaningless -> treated as "no energy"). Null/zero
+    // energy is stored as 0.0 so no NaN ever enters cls_cont.
+    let energy_and_flag: Vec<(f32, f32)> = energies_ca
+        .iter()
+        .map(|opt: Option<f64>| match opt {
+            Some(v) if v != 0.0 => (v as f32, 1.0f32),
+            _ => (0.0f32, 0.0f32),
+        })
+        .collect();
 
     // Array column: precursor formula.
     let precursor_formula_ca = df
@@ -271,11 +282,13 @@ pub fn build_samples_from_dataframe(
             }
         };
 
-        let mut cls_cont = Array1::<f32>::zeros(4);
+        let (energy_val, has_energy) = energy_and_flag[i];
+        let mut cls_cont = Array1::<f32>::zeros(5);
         cls_cont[0] = precursor_mz[i] as f32;
-        cls_cont[1] = energies[i] as f32;
+        cls_cont[1] = energy_val;
         cls_cont[2] = p_onehot;
         cls_cont[3] = n_onehot;
+        cls_cont[4] = has_energy;
 
         samples.push(Sample {
             formula,

@@ -37,7 +37,7 @@ class TokenBatch:
 
     formula: torch.Tensor          # [T, F]        raw formulas: CLS + fragments
     cont: torch.Tensor             # [T - B, 3]    fragment continuous features
-    cls_cont: torch.Tensor         # [B, 4]        CLS continuous features
+    cls_cont: torch.Tensor         # [B, 5]        CLS continuous features
     offsets: torch.Tensor          # [B+1]
     position_ids: torch.Tensor     # [T]
     lengths: torch.Tensor          # [B]  fragment counts (no CLS)
@@ -327,7 +327,7 @@ def pack_samples(samples: list[dict[str, Any]], with_labels: bool) -> TokenBatch
         formula = sample["formula"]           # (L, F)
         cont = sample["cont"]                 # (L, 3)
         cls_formula = sample["cls_formula"]   # (F,)
-        cls_cont = sample["cls_cont"]         # (4,)
+        cls_cont = sample["cls_cont"]         # (5,)
         l = int(formula.shape[0])
 
         # Prepend CLS formula to the fragment sequence; cont stays fragment-only.
