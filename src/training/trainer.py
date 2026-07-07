@@ -119,6 +119,13 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
 
         torch._dynamo.config.cache_size_limit = 64
 
+        # Skip CUDA graph capture for subgraphs with dynamic input shapes.
+        # Packed variable-length sequences produce many distinct total lengths
+        # (T) per batch, so each recorded graph would rarely be reused.
+        # Skipping capture avoids graph-recording overhead and silences the
+        # "observed N distinct sizes" inductor warning.
+        torch._inductor.config.triton.cudagraph_skip_dynamic_graphs = True
+
         # The encoder is typically still on CPU here (Lightning moves it to
         # the accelerator later during ``Trainer.fit``). Move it to the probe
         # device now so the compiled encoder and the dummy batch below share a
