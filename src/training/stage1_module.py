@@ -693,6 +693,7 @@ class Stage1LitModule(L.LightningModule):
             )
 
     def training_step(self, batch: TokenBatch, batch_idx: int) -> torch.Tensor:
+        torch.compiler.cudagraph_mark_step_begin()
         total_loss = torch.tensor(0.0, device=self.device)
         batch_size = len(batch)
 
@@ -921,6 +922,7 @@ class Stage1LitModule(L.LightningModule):
             self._epoch_target_count = 0
 
     def _log_fp_metrics(self, batch: TokenBatch, prefix: str):
+        torch.compiler.cudagraph_mark_step_begin()
         batch_size = len(batch)
 
         if self.is_multi_target:

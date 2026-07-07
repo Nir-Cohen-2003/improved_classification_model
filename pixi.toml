@@ -21,6 +21,13 @@ test-validation-safety = { cmd = "PYTHONPATH=. python tests/test_data_validation
 # Fast end-to-end smoke test using a 50k-row subset of the spectral library.
 create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
 
+# Create a 1000-spectra test dataset for quick CUDAGraph validation.
+create-test-dataset-1000 = { cmd = "python scripts/create_test_dataset_1000.py" }
+
+# 1000-spectra encoder smoke test (chemeleon path) — exercises the full
+# training+validation loop to verify the CUDAGraph tensor-overwrite fix.
+test-pretrain-1000 = { cmd = "CUSTOM_LOG_DIR=logs/test_1000 python -m src.training.main --stage pretrain --data-config configs/test_1000/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test_1000/training.yaml --spectral-library test_1000.parquet --lmdb-dir data/lmdb_splits_test_1000" }
+
 # Migrate legacy parquet column names to canonical lowercase names.
 migrate-parquet-columns = { cmd = "python scripts/migrate_parquet_columns.py" }
 

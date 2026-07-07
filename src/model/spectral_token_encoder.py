@@ -418,6 +418,8 @@ class SpectralTokenEncoder(nn.Module):
         tensor: torch.Tensor, label: str, batch_idx: int = -1
     ) -> None:
         """Assert all entries are finite; raise verbose RuntimeError otherwise."""
+        if torch.compiler.is_compiling():
+            return  # skip debug checks inside torch.compile; they read back tensor values which is unsafe inside CUDAGraph regions
         if not torch.isfinite(tensor).all():
             nan_cnt = int(torch.isnan(tensor).sum().item())
             inf_cnt = int(torch.isinf(tensor).sum().item())
