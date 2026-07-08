@@ -708,23 +708,45 @@ class GNNLitModule(ptl.LightningModule):
         if pt is not None:
             pt = pt.to(logits.device)
 
+        # Row-wise reduction by molecule when pooling is on
+        strat = self.model.config.classifier.pooling_strategy
+        if strat is not None:
+            from src.model.pooling import reduce_labels_by_mol_torch
+
+            assert batch.mol_label is not None, (
+                "pooling_strategy is set but batch.mol_label is None. "
+                "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "
+                "are enabled when pooling_strategy is not None."
+            )
+            mol_label = batch.mol_label.to(logits.device)
+            # logits already [M, C] from forward() (pooling inside forward);
+            # y, pt reduced to [M, C]
+            y, pt, _ = reduce_labels_by_mol_torch(y, pt, mol_label)
+
         # Apply target slicing if configured and not already sliced by dataloader
+        # Composes AFTER row reduction: pooling reduces rows [B, C] -> [M, C],
+        # target slicing selects columns [M, C] -> [M, C_targets].
         if self.target_indices is not None and y.shape[1] > len(self.target_indices):
-            # y is [B, N_all_classes], slice to [B, N_targets]
             y = y[:, self.target_indices]
             if pt is not None and pt.shape[1] > len(self.target_indices):
                 pt = pt[:, self.target_indices]
 
+        # Assert shapes match (both must be M or B)
+        assert logits.shape[0] == y.shape[0], (
+            f"Shape mismatch in training_step: logits={logits.shape}, y={y.shape}. "
+            f"Ensure pooling reduction and target slicing produce aligned tensors."
+        )
+
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("train", logits, y, pt)
-        bs = self.batch_size
+        bs_for_log = logits.shape[0] if strat is not None else self.batch_size
         self.log(
             "train/loss",
             loss,
             prog_bar=True,
             on_step=False,
             on_epoch=True,
-            batch_size=bs,
+            batch_size=bs_for_log,
             sync_dist=True,
         )
         return loss
@@ -739,21 +761,40 @@ class GNNLitModule(ptl.LightningModule):
         if pt is not None:
             pt = pt.to(logits.device)
 
+        # Row-wise reduction by molecule when pooling is on
+        strat = self.model.config.classifier.pooling_strategy
+        if strat is not None:
+            from src.model.pooling import reduce_labels_by_mol_torch
+
+            assert batch.mol_label is not None, (
+                "pooling_strategy is set but batch.mol_label is None. "
+                "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "
+                "are enabled when pooling_strategy is not None."
+            )
+            mol_label = batch.mol_label.to(logits.device)
+            y, pt, _ = reduce_labels_by_mol_torch(y, pt, mol_label)
+
+        # Target slicing AFTER row reduction (orthogonal: pooling reduces rows,
+        # slicing selects columns).
         if self.target_indices is not None and y.shape[1] > len(self.target_indices):
             y = y[:, self.target_indices]
             if pt is not None and pt.shape[1] > len(self.target_indices):
                 pt = pt[:, self.target_indices]
 
+        assert logits.shape[0] == y.shape[0], (
+            f"Shape mismatch in validation_step: logits={logits.shape}, y={y.shape}."
+        )
+
         loss = self._compute_loss(logits, y, pt)
         self._update_metrics("val", logits, y, pt)
-        bs = self.batch_size
+        bs_for_log = logits.shape[0] if strat is not None else self.batch_size
         self.log(
             "val/loss",
             loss,
             prog_bar=True,
             on_step=False,
             on_epoch=True,
-            batch_size=bs,
+            batch_size=bs_for_log,
             sync_dist=True,
         )
 
@@ -767,32 +808,62 @@ class GNNLitModule(ptl.LightningModule):
         if pt is not None:
             pt = pt.to(logits.device)
 
+        # Row-wise reduction by molecule when pooling is on
+        strat = self.model.config.classifier.pooling_strategy
+        mol_labels_unique = None
+        if strat is not None:
+            from src.model.pooling import reduce_labels_by_mol_torch
+
+            assert batch.mol_label is not None, (
+                "pooling_strategy is set but batch.mol_label is None. "
+                "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "
+                "are enabled when pooling_strategy is not None."
+            )
+            mol_label = batch.mol_label.to(logits.device)
+            y, pt, mol_labels_unique = reduce_labels_by_mol_torch(y, pt, mol_label)
+
+        # Target slicing AFTER row reduction (orthogonal: pooling reduces rows,
+        # slicing selects columns).
         if self.target_indices is not None and y.shape[1] > len(self.target_indices):
             y = y[:, self.target_indices]
             if pt is not None and pt.shape[1] > len(self.target_indices):
                 pt = pt[:, self.target_indices]
 
+        assert logits.shape[0] == y.shape[0], (
+            f"Shape mismatch in test_step: logits={logits.shape}, y={y.shape}."
+        )
+
         loss = self._compute_loss(logits, y, pt)
         if not self._skip_prediction_metrics:
             self._update_metrics("test", logits, y, pt)
-            bs = self.batch_size
+            bs_for_log = logits.shape[0] if strat is not None else self.batch_size
             self.log(
                 "test/loss",
                 loss,
                 prog_bar=True,
                 on_step=False,
                 on_epoch=True,
-                batch_size=bs,
+                batch_size=bs_for_log,
                 sync_dist=True,
             )
 
-        ids = batch.spectrum_id
-        if isinstance(ids, torch.Tensor):
-            ids = ids.cpu()
-
-        self.test_step_outputs.append(
-            {"logits": logits.detach().cpu(), "y": y.detach().cpu(), "ids": ids}
-        )
+        # Store outputs: when pooling, use mol_labels_unique instead of spectrum_id
+        if strat is not None:
+            assert mol_labels_unique is not None, "mol_labels_unique must be set when pooling is on"
+            self.test_step_outputs.append({
+                "logits": logits.detach().cpu(),
+                "y": y.detach().cpu(),
+                "mol_labels": mol_labels_unique.detach().cpu(),
+            })
+        else:
+            ids = batch.spectrum_id
+            if isinstance(ids, torch.Tensor):
+                ids = ids.cpu()
+            self.test_step_outputs.append({
+                "logits": logits.detach().cpu(),
+                "y": y.detach().cpu(),
+                "ids": ids,
+            })
 
     def on_test_epoch_end(self):
         if not self._skip_prediction_metrics:
@@ -804,11 +875,20 @@ class GNNLitModule(ptl.LightningModule):
         all_logits = torch.cat([x["logits"] for x in self.test_step_outputs])
         all_y = torch.cat([x["y"] for x in self.test_step_outputs])
 
-        first_ids = self.test_step_outputs[0]["ids"]
-        if isinstance(first_ids, torch.Tensor):
-            all_ids = torch.cat([x["ids"] for x in self.test_step_outputs]).numpy()
+        # Determine if pooling was used — check for "mol_labels" key
+        strat = self.model.config.classifier.pooling_strategy
+        if strat is not None:
+            all_mol_labels = torch.cat(
+                [x["mol_labels"] for x in self.test_step_outputs]
+            ).numpy()
+            data: Dict[str, Any] = {"mol_label": all_mol_labels}
         else:
-            all_ids = [item for x in self.test_step_outputs for item in x["ids"]]
+            first_ids = self.test_step_outputs[0]["ids"]
+            if isinstance(first_ids, torch.Tensor):
+                all_ids = torch.cat([x["ids"] for x in self.test_step_outputs]).numpy()
+            else:
+                all_ids = [item for x in self.test_step_outputs for item in x["ids"]]
+            data = {"spectrum_id": all_ids}
 
         if self.is_multilabel:
             probs = torch.sigmoid(all_logits).numpy()
@@ -821,10 +901,6 @@ class GNNLitModule(ptl.LightningModule):
                 targets = all_y.argmax(dim=1).numpy()
             else:
                 targets = all_y.view(-1).long().numpy()
-
-        data = {
-            "spectrum_id": all_ids,
-        }
 
         if self.is_multilabel:
             # If we had target_indices, then flat_classes should be filtered to match
@@ -1874,161 +1950,192 @@ def _extract_embeddings_for_classifier(
     datamodule: SpectralLightningDataModule,
     training_cfg: FinetuneTrainingConfig,
     device: str,
-) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Extract embeddings and labels from all splits for non-MLP classifiers.
 
     Returns a dict with keys ``train``, ``val``, ``test``.  Each value is a
-    tuple ``(X, y, pt, ids)`` where:
+    tuple ``(X, y, pt, ids, mol_labels)`` where:
     - ``X``  : embedding matrix  (n_samples, embed_dim)
     - ``y``  : labels            (n_samples, n_classes) or (n_samples,)
     - ``pt`` : possible_targets  (n_samples, n_classes) or (n_samples,)
     - ``ids``: spectrum_ids      (n_samples,)
+    - ``mol_labels``: molecule labels (n_samples,) or None when pooling is off
     """
     # ------------------------------------------------------------------
     # Fast path: load precomputed embeddings from Stage 1
     # ------------------------------------------------------------------
     embedding_source = model.config.classifier.embedding_source
-    if embedding_source not in ("encoder", "head"):
-        # Only fast-path for known embedding sources
-        pass
+    pooling_strategy = model.config.classifier.pooling_strategy
+
+    # Determine where to look for precomputed embeddings.
+    # The primary location is always <encoder_checkpoint_dir>/precomputed_embeddings.
+    # An explicit override via precomputed_embeddings_path is respected.
+    if training_cfg.precomputed_embeddings_path is not None:
+        embeddings_dir = Path(training_cfg.precomputed_embeddings_path)
+        dir_source = "precomputed_embeddings_path config override"
+    elif training_cfg.checkpoint_path is not None:
+        encoder_ckpt_dir = Path(training_cfg.checkpoint_path).parent
+        embeddings_dir = encoder_ckpt_dir / "precomputed_embeddings"
+        dir_source = f"encoder checkpoint dir ({encoder_ckpt_dir})"
     else:
-        # Determine where to look for precomputed embeddings.
-        # The primary location is always <encoder_checkpoint_dir>/precomputed_embeddings.
-        # An explicit override via precomputed_embeddings_path is respected.
-        if training_cfg.precomputed_embeddings_path is not None:
-            embeddings_dir = Path(training_cfg.precomputed_embeddings_path)
-            dir_source = "precomputed_embeddings_path config override"
-        elif training_cfg.checkpoint_path is not None:
-            encoder_ckpt_dir = Path(training_cfg.checkpoint_path).parent
-            embeddings_dir = encoder_ckpt_dir / "precomputed_embeddings"
-            dir_source = f"encoder checkpoint dir ({encoder_ckpt_dir})"
-        else:
-            embeddings_dir = None
-            dir_source = ""
+        embeddings_dir = None
+        dir_source = ""
 
-        if embeddings_dir is not None:
-            required_files = [
-                embeddings_dir / f"{split}_embeddings.parquet"
-                for split in ("train", "val", "test")
-            ]
-            all_found = all(f.exists() for f in required_files)
+    if embeddings_dir is not None:
+        required_files = [
+            embeddings_dir / f"{split}_embeddings.parquet"
+            for split in ("train", "val", "test")
+        ]
+        all_found = all(f.exists() for f in required_files)
 
-            if embeddings_dir.exists():
-                if all_found:
-                    print(
-                        f"[_extract_embeddings] Precomputed embeddings FOUND at {embeddings_dir} "
-                        f"(inferred from {dir_source}). Loading from disk — skipping live extraction."
-                    )
-                else:
-                    missing = [f.name for f in required_files if not f.exists()]
-                    found = [f.name for f in required_files if f.exists()]
-                    print(
-                        f"[_extract_embeddings] Precomputed embeddings dir exists at {embeddings_dir} "
-                        f"(inferred from {dir_source}) but some files are MISSING. "
-                        f"Found: {found or 'none'}. Missing: {missing}. Will compute and save."
-                    )
-            else:
+        if embeddings_dir.exists():
+            if all_found:
                 print(
-                    f"[_extract_embeddings] Precomputed embeddings dir NOT FOUND at {embeddings_dir} "
-                    f"(inferred from {dir_source}). Will compute from scratch and save."
+                    f"[_extract_embeddings] Precomputed embeddings FOUND at {embeddings_dir} "
+                    f"(inferred from {dir_source}). Loading from disk — skipping live extraction."
+                )
+            else:
+                missing = [f.name for f in required_files if not f.exists()]
+                found = [f.name for f in required_files if f.exists()]
+                print(
+                    f"[_extract_embeddings] Precomputed embeddings dir exists at {embeddings_dir} "
+                    f"(inferred from {dir_source}) but some files are MISSING. "
+                    f"Found: {found or 'none'}. Missing: {missing}. Will compute and save."
+                )
+        else:
+            print(
+                f"[_extract_embeddings] Precomputed embeddings dir NOT FOUND at {embeddings_dir} "
+                f"(inferred from {dir_source}). Will compute from scratch and save."
+            )
+
+        if all_found:
+            results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
+            ann_col = annotation_column_name(training_cfg.train_annotation)
+            cache_miss = False
+
+            for split in ("train", "val", "test"):
+                embeddings_df = pl.read_parquet(embeddings_dir / f"{split}_embeddings.parquet")
+                annotations_df = pl.read_parquet(datamodule.lmdb_dir / f"{split}.parquet")
+
+                # Select only needed columns from annotations
+                needed_cols = ["spectrum_id", ann_col]
+                if "possible_targets" in annotations_df.columns:
+                    needed_cols.append("possible_targets")
+                if pooling_strategy is not None:
+                    needed_cols.append("mol_label")
+
+                # Validate annotation column exists
+                if ann_col not in annotations_df.columns:
+                    raise ValueError(
+                        f"Annotation column '{ann_col}' not found in {datamodule.lmdb_dir / f'{split}.parquet'}. "
+                        f"Available columns: {annotations_df.columns.tolist()}. "
+                        f"train_annotation='{training_cfg.train_annotation}'"
+                    )
+
+                annotations_df = annotations_df.select(needed_cols)
+                joined = embeddings_df.join(annotations_df, on="spectrum_id", how="inner")
+
+                if len(joined) != len(embeddings_df):
+                    raise ValueError(
+                        f"Embedding/annotation join mismatch for {split}: "
+                        f"embeddings={len(embeddings_df)}, joined={len(joined)}. "
+                        f"Splits or featurization may have changed since pretraining."
+                    )
+                if len(joined) != len(annotations_df):
+                    raise ValueError(
+                        f"Embedding/annotation coverage mismatch for {split}: "
+                        f"annotations={len(annotations_df)}, joined={len(joined)}. "
+                        f"Some spectra in the split are missing precomputed embeddings."
+                    )
+
+                if pooling_strategy is not None and "mol_label" not in joined.columns:
+                    raise ValueError(
+                        f"pooling_strategy='{pooling_strategy}' requires 'mol_label' column in "
+                        f"{datamodule.lmdb_dir / f'{split}.parquet'}, but it is missing. "
+                        f"Ensure the split parquet was generated with pooling support. "
+                        f"Available columns: {joined.columns.tolist()}"
+                    )
+
+                # Select embedding column
+                if embedding_source == "encoder":
+                    emb_col = "encoder_embedding"
+                elif embedding_source == "last_hidden_layer":
+                    emb_col = "last_hidden_layer_embedding"
+                elif embedding_source == "head":
+                    emb_col = "head_output"
+                else:
+                    emb_col = f"embedding_{embedding_source}"
+
+                # Graceful fall-through if expected column is not in cached file
+                if emb_col not in joined.columns:
+                    logger.warning(
+                        f"[_extract_embeddings] Expected column '{emb_col}' not found in cached "
+                        f"{split}_embeddings.parquet (available: {[c for c in joined.columns if c != 'spectrum_id']}). "
+                        f"Falling through to live computation."
+                    )
+                    cache_miss = True
+                    break
+
+                X = np.vstack(joined[emb_col].to_list()).astype(np.float32)
+                ids = joined["spectrum_id"].to_numpy().astype(np.int64)
+
+                # Extract mol_label if pooling
+                if pooling_strategy is not None:
+                    mol_labels = joined["mol_label"].to_numpy().astype(np.int64)
+                else:
+                    mol_labels = None
+
+                # Extract labels
+                y_raw = joined[ann_col].to_list()
+                first_y = y_raw[0]
+                if hasattr(first_y, "__len__") and not isinstance(first_y, (str, bytes)):
+                    y = np.vstack(y_raw).astype(np.float32)
+                else:
+                    y = np.array(y_raw, dtype=np.float32)
+
+                # Extract possible_targets
+                if "possible_targets" in joined.columns:
+                    pt_raw = joined["possible_targets"].to_list()
+                    first_pt = pt_raw[0]
+                    if hasattr(first_pt, "__len__") and not isinstance(first_pt, (str, bytes)):
+                        pt = np.vstack(pt_raw).astype(np.float32)
+                    else:
+                        pt = np.array(pt_raw, dtype=np.float32)
+                else:
+                    pt = np.ones_like(y)
+
+                # Apply target_classes slicing if configured
+                if training_cfg.target_classes is not None and y.ndim > 1:
+                    target_indices = [
+                        FLAT_CLASSES.index(c)
+                        for c in training_cfg.target_classes
+                        if c in FLAT_CLASSES
+                    ]
+                    if target_indices:
+                        y = y[:, target_indices]
+                        if pt.ndim > 1:
+                            pt = pt[:, target_indices]
+                        elif pt.ndim == 1 and len(pt) == y.shape[0]:
+                            # pt is per-sample scalar (unlikely), keep as-is
+                            pass
+
+                # Shape assertion
+                expected_dim = model.classifier_input_dim
+                actual_dim = X.shape[1]
+                if actual_dim != expected_dim:
+                    raise ValueError(
+                        f"Precomputed embedding dim mismatch for {split}: expected {expected_dim} "
+                        f"(embedding_source='{embedding_source}'), got {actual_dim}. "
+                        f"Checkpoint may have been trained with a different head or encoder config."
+                    )
+
+                results[split] = (X, y, pt, ids, mol_labels)
+                logger.info(
+                    f"[_extract_embeddings] {split} (loaded from cache): X={X.shape}, y={y.shape}, "
+                    f"pt={pt.shape}, ids={ids.shape}, mol_labels={mol_labels.shape if mol_labels is not None else None}"
                 )
 
-            if all_found:
-                results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-                ann_col = annotation_column_name(training_cfg.train_annotation)
-
-                for split in ("train", "val", "test"):
-                    embeddings_df = pl.read_parquet(embeddings_dir / f"{split}_embeddings.parquet")
-                    annotations_df = pl.read_parquet(datamodule.lmdb_dir / f"{split}.parquet")
-
-                    # Select only needed columns from annotations
-                    needed_cols = ["spectrum_id", ann_col]
-                    if "possible_targets" in annotations_df.columns:
-                        needed_cols.append("possible_targets")
-
-                    # Validate annotation column exists
-                    if ann_col not in annotations_df.columns:
-                        raise ValueError(
-                            f"Annotation column '{ann_col}' not found in {datamodule.lmdb_dir / f'{split}.parquet'}. "
-                            f"Available columns: {annotations_df.columns.tolist()}. "
-                            f"train_annotation='{training_cfg.train_annotation}'"
-                        )
-
-                    annotations_df = annotations_df.select(needed_cols)
-                    joined = embeddings_df.join(annotations_df, on="spectrum_id", how="inner")
-
-                    if len(joined) != len(embeddings_df):
-                        raise ValueError(
-                            f"Embedding/annotation join mismatch for {split}: "
-                            f"embeddings={len(embeddings_df)}, joined={len(joined)}. "
-                            f"Splits or featurization may have changed since pretraining."
-                        )
-                    if len(joined) != len(annotations_df):
-                        raise ValueError(
-                            f"Embedding/annotation coverage mismatch for {split}: "
-                            f"annotations={len(annotations_df)}, joined={len(joined)}. "
-                            f"Some spectra in the split are missing precomputed embeddings."
-                        )
-
-                    # Select embedding column
-                    if embedding_source == "encoder":
-                        emb_col = "encoder_embedding"
-                    else:
-                        emb_col = "head_output"
-
-                    X = np.vstack(joined[emb_col].to_list()).astype(np.float32)
-                    ids = joined["spectrum_id"].to_numpy().astype(np.int64)
-
-                    # Extract labels
-                    y_raw = joined[ann_col].to_list()
-                    first_y = y_raw[0]
-                    if hasattr(first_y, "__len__") and not isinstance(first_y, (str, bytes)):
-                        y = np.vstack(y_raw).astype(np.float32)
-                    else:
-                        y = np.array(y_raw, dtype=np.float32)
-
-                    # Extract possible_targets
-                    if "possible_targets" in joined.columns:
-                        pt_raw = joined["possible_targets"].to_list()
-                        first_pt = pt_raw[0]
-                        if hasattr(first_pt, "__len__") and not isinstance(first_pt, (str, bytes)):
-                            pt = np.vstack(pt_raw).astype(np.float32)
-                        else:
-                            pt = np.array(pt_raw, dtype=np.float32)
-                    else:
-                        pt = np.ones_like(y)
-
-                    # Apply target_classes slicing if configured
-                    if training_cfg.target_classes is not None and y.ndim > 1:
-                        target_indices = [
-                            FLAT_CLASSES.index(c)
-                            for c in training_cfg.target_classes
-                            if c in FLAT_CLASSES
-                        ]
-                        if target_indices:
-                            y = y[:, target_indices]
-                            if pt.ndim > 1:
-                                pt = pt[:, target_indices]
-                            elif pt.ndim == 1 and len(pt) == y.shape[0]:
-                                # pt is per-sample scalar (unlikely), keep as-is
-                                pass
-
-                    # Shape assertion
-                    expected_dim = model.classifier_input_dim
-                    actual_dim = X.shape[1]
-                    if actual_dim != expected_dim:
-                        raise ValueError(
-                            f"Precomputed embedding dim mismatch for {split}: expected {expected_dim} "
-                            f"(embedding_source='{embedding_source}'), got {actual_dim}. "
-                            f"Checkpoint may have been trained with a different head or encoder config."
-                        )
-
-                    results[split] = (X, y, pt, ids)
-                    logger.info(
-                        f"[_extract_embeddings] {split} (loaded from cache): X={X.shape}, y={y.shape}, "
-                        f"pt={pt.shape}, ids={ids.shape}"
-                    )
-
+            if not cache_miss:
                 return results
 
     # ------------------------------------------------------------------
@@ -2046,7 +2153,7 @@ def _extract_embeddings_for_classifier(
     for param in model.parameters():
         param.requires_grad = False
 
-    results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
 
     for split_name, split_dataset in [
         ("train", datamodule.train_dataset),
@@ -2068,6 +2175,7 @@ def _extract_embeddings_for_classifier(
         )
 
         all_X, all_y, all_pt, all_ids = [], [], [], []
+        all_mol_labels: List[np.ndarray] = []
         with torch.no_grad():
             for batch in loader:
                 batch = batch.to(device)
@@ -2087,6 +2195,9 @@ def _extract_embeddings_for_classifier(
 
                 all_ids.append(batch.spectrum_id.cpu().numpy())
 
+                if pooling_strategy is not None:
+                    all_mol_labels.append(batch.mol_label.cpu().numpy())  # type: ignore[union-attr]
+
         X = np.concatenate(all_X).astype(np.float32)
         y = np.concatenate(all_y).astype(np.float32)
         pt = (
@@ -2095,10 +2206,15 @@ def _extract_embeddings_for_classifier(
             else np.ones_like(y)
         )
         ids = np.concatenate(all_ids).astype(np.int64)
-        results[split_name] = (X, y, pt, ids)
+        mol_labels = (
+            np.concatenate(all_mol_labels).astype(np.int64)
+            if pooling_strategy is not None
+            else None
+        )
+        results[split_name] = (X, y, pt, ids, mol_labels)
         logger.info(
             f"[_extract_embeddings] {split_name} (computed from scratch): X={X.shape}, y={y.shape}, "
-            f"pt={pt.shape}, ids={ids.shape}"
+            f"pt={pt.shape}, ids={ids.shape}, mol_labels={mol_labels.shape if mol_labels is not None else None}"
         )
 
     # ------------------------------------------------------------------
@@ -2113,8 +2229,15 @@ def _extract_embeddings_for_classifier(
 
     if save_dir is not None:
         save_dir.mkdir(parents=True, exist_ok=True)
-        emb_col = "encoder_embedding" if embedding_source == "encoder" else "head_output"
-        for split_name, (X_s, _y_s, _pt_s, ids_s) in results.items():
+        if embedding_source == "encoder":
+            emb_col = "encoder_embedding"
+        elif embedding_source == "last_hidden_layer":
+            emb_col = "last_hidden_layer_embedding"
+        elif embedding_source == "head":
+            emb_col = "head_output"
+        else:
+            emb_col = f"embedding_{embedding_source}"
+        for split_name, (X_s, _y_s, _pt_s, ids_s, _mol_labels_s) in results.items():
             out_path = save_dir / f"{split_name}_embeddings.parquet"
             df = pl.DataFrame({
                 "spectrum_id": ids_s.astype(np.int64),
@@ -2129,6 +2252,31 @@ def _extract_embeddings_for_classifier(
         logger.info(
             "[_extract_embeddings] No checkpoint_path configured; embeddings not saved to disk."
         )
+
+    # ------------------------------------------------------------------
+    # Pool embeddings by molecule if pooling_strategy is set.
+    # Reduces per-spectrum arrays to per-molecule arrays for all splits.
+    # ------------------------------------------------------------------
+    if pooling_strategy is not None:
+        from src.utils.pooling import pool_embeddings_numpy, reduce_labels_by_mol_numpy
+
+        for s in ("train", "val", "test"):
+            if s not in results:
+                continue
+            X_s, y_s, pt_s, ids_s, ml_s = results[s]
+            assert ml_s is not None, (
+                f"pooling_strategy='{pooling_strategy}' set but mol_labels is None for split '{s}'. "
+                f"Ensure the split parquet has 'mol_label' column."
+            )
+            X_p, mol_unique = pool_embeddings_numpy(X_s, ml_s, pooling_strategy)
+            y_p, pt_p = reduce_labels_by_mol_numpy(y_s, pt_s, ml_s)
+            # Keep first spectrum_id per molecule as representative
+            ids_p = ids_s[np.unique(ml_s, return_index=True)[1]]
+            results[s] = (X_p, y_p, pt_p, ids_p, mol_unique)
+            logger.info(
+                f"[_extract_embeddings] Pooled {s}: X={X_p.shape}, y={y_p.shape}, "
+                f"mol_labels={mol_unique.shape} (strategy='{pooling_strategy}')"
+            )
 
     # Free encoder from VRAM — embeddings are now on CPU as numpy arrays.
     # Classifier fitting will operate on these numpy arrays directly.
@@ -2183,9 +2331,9 @@ def _train_non_mlp_classifier(
     embeddings = _extract_embeddings_for_classifier(
         model, datamodule, training_cfg=training_cfg, device=device
     )
-    X_train, y_train, pt_train, ids_train = embeddings["train"]
-    X_val, y_val, pt_val, ids_val = embeddings["val"]
-    X_test, y_test, pt_test, ids_test = embeddings["test"]
+    X_train, y_train, pt_train, ids_train, mol_labels_train = embeddings["train"]
+    X_val, y_val, pt_val, ids_val, mol_labels_val = embeddings["val"]
+    X_test, y_test, pt_test, ids_test, mol_labels_test = embeddings["test"]
 
     # ------------------------------------------------------------------
     # 2. Fit one backend per class
@@ -2270,6 +2418,7 @@ def _train_non_mlp_classifier(
             tabicl_params=classifier_cfg.tabicl_params,
             tabfm_params=classifier_cfg.tabfm_params,
             macau_params=classifier_cfg.macau_params,
+            local_checkpoint=classifier_cfg.local_checkpoint,
             device=device,
         )
 
@@ -2531,13 +2680,26 @@ def _train_non_mlp_classifier(
         }
 
     # Save predictions parquet
-    ids_per_split = {
-        "train": ids_train,
-        "val": ids_val,
-        "test": ids_test,
-    }
+    # When pooling is enabled, save mol_label (per-molecule ID) instead of spectrum_id.
+    pooling_strategy = classifier_cfg.pooling_strategy
+    if pooling_strategy is not None:
+        ids_per_split = {
+            "train": mol_labels_train,
+            "val": mol_labels_val,
+            "test": mol_labels_test,
+        }
+        id_col_name = "mol_label"
+    else:
+        ids_per_split = {
+            "train": ids_train,
+            "val": ids_val,
+            "test": ids_test,
+        }
+        id_col_name = "spectrum_id"
     _save_non_mlp_predictions(
-        all_predictions, target_names, ids_per_split, ckpt_dir / "predictions.parquet"
+        all_predictions, target_names, ids_per_split,
+        ckpt_dir / "predictions.parquet",
+        id_col_name=id_col_name,
     )
 
     # Save metrics JSONs
@@ -2570,14 +2732,21 @@ def _save_non_mlp_predictions(
     target_names: List[str],
     ids_per_split: Dict[str, np.ndarray],
     output_path: Path,
+    id_col_name: str = "spectrum_id",
 ) -> None:
-    """Save per-class predictions to a Parquet file (same schema as common_tabpfn)."""
+    """Save per-class predictions to a Parquet file (same schema as common_tabpfn).
+
+    Args:
+        id_col_name: Column name for the sample identifier. Defaults to
+            ``"spectrum_id"``. When pooling is on, use ``"mol_label"`` to store
+            per-molecule IDs instead.
+    """
     split_order = ("train", "val", "test")
     rows = []
     for split_name in split_order:
         sids = ids_per_split[split_name]
         for sid in sids:
-            rows.append({"spectrum_id": int(sid), "split": split_name})
+            rows.append({id_col_name: int(sid), "split": split_name})
 
     df = pl.DataFrame(rows)
 
@@ -3031,6 +3200,15 @@ def train_from_configs(
         # Copy data fields into encoder architecture
         model_cfg.architecture.formula_length = data_cfg.formula_length
         use_exclusive_batches = training_cfg.ssl_method == "barlow_twins"
+        pooling_strategy = getattr(model_cfg, 'pooling_strategy', None)
+        if pooling_strategy is not None and training_cfg.ssl_method == "barlow_twins":
+            raise ValueError(
+                f"pooling_strategy='{pooling_strategy}' is incompatible with "
+                f"ssl_method='barlow_twins'. Barlow Twins uses "
+                f"MoleculeExclusiveSampler (one spectrum per molecule), so "
+                f"molecule-level pooling is a no-op. Either set "
+                f"pooling_strategy=None or use a different SSL method."
+            )
     elif stage == "finetune":
         if not isinstance(data_cfg, FinetuneDataConfig):
             raise TypeError(
@@ -3050,6 +3228,7 @@ def train_from_configs(
         # Copy data fields into encoder architecture
         model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
         use_exclusive_batches = False
+        pooling_strategy = model_cfg.classifier.pooling_strategy
     elif stage == "head_pretrain":
         if not isinstance(data_cfg, HeadPretrainDataConfig):
             raise TypeError(
@@ -3094,6 +3273,7 @@ def train_from_configs(
         train_annotation=training_cfg.train_annotation,
         target_classes=training_cfg.target_classes,
         multi_target=training_cfg.multi_target if hasattr(training_cfg, "multi_target") else None,
+        pooling_strategy=pooling_strategy,
     )
 
     dm.prepare_data()
@@ -3401,6 +3581,16 @@ def train_from_configs(
         # ------------------------------------------------------------------
         # MLP backend (default, backward-compatible)
         # ------------------------------------------------------------------
+        # If pooling_strategy is set, ensure the datamodule has pooling enabled
+        # (MoleculeGroupingBatchSampler for all splits).
+        if model_cfg.classifier.pooling_strategy is not None:
+            assert dm.pooling_strategy is not None, (
+                f"MLP pooling requires pooling_strategy to be set on the datamodule. "
+                f"model_cfg.classifier.pooling_strategy='{model_cfg.classifier.pooling_strategy}' "
+                f"but dm.pooling_strategy is None. "
+                f"Ensure pooling_strategy is propagated via the data config or training config."
+            )
+
         # Validate and apply encoder freezing
         if training_cfg.freeze_encoder:
             allowed_modes = [

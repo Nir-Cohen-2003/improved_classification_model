@@ -19,6 +19,15 @@ model_config:
   classifier:
     classifier_type: random_forest
     embedding_source: head
+    # Molecule-level pooling: aggregate spectra of the same molecule into one
+    # embedding before the classifier. One of: mean, median, density, robust,
+    # cluster. Omit / null for per-spectrum (current behavior). For MLP, this
+    # auto-enables MoleculeGroupingBatchSampler (batch_size becomes max spectra
+    # per batch; no molecule is split across batches).
+    # IMPORTANT: when pooling is enabled, metrics are computed per-molecule,
+    # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
+    # metrics from prior runs.
+    # pooling_strategy: mean
     random_forest_params:
       tree_method: hist
       device: cuda

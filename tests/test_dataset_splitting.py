@@ -40,13 +40,13 @@ import numpy as np  # noqa: E402
 import polars as pl  # noqa: E402
 
 from data.dataset_splitting import (  # noqa: E402
-    split_by_butina_stratified,
+    split_by_bitbirch_stratified,
     split_by_given_column_multilabel_stratified,
     split_by_mces,
     split_by_mces_stratified,
     _group_primary_class,
     _assign_clusters_to_splits,
-    _validate_butina_params,
+    _validate_bitbirch_params,
     _random_assign,
 )
 
@@ -70,22 +70,6 @@ def _assert_close(actual: float, expected: float, atol: float, msg: str) -> None
         raise AssertionError(
             f"{msg} | expected={expected}±{atol} actual={actual} (delta={abs(actual - expected)})"
         )
-
-
-# ---------------------------------------------------------------------------
-# GPU availability check
-# ---------------------------------------------------------------------------
-
-import torch  # noqa: E402
-
-_HAS_CUDA = torch.cuda.is_available()
-
-
-def _skip_if_no_cuda() -> bool:
-    if not _HAS_CUDA:
-        print("[SKIP] No CUDA available — skipping GPU test.")
-        return True
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +516,7 @@ def test_missing_column_raises_verbose_error() -> None:
 
 
 # =============================================================================
-# Butina stratified — CPU-only tests
+# BitBirch stratified — CPU-only tests
 # =============================================================================
 
 
@@ -618,87 +602,130 @@ def test_assign_clusters_to_splits() -> None:
     print("  PASS: test_assign_clusters_to_splits")
 
 
-def test_validate_butina_params() -> None:
-    """Invalid cutoff/radius/fp_size raise verbose errors."""
-    # Cutoff > 1
+def test_validate_bitbirch_params() -> None:
+    """Invalid threshold/fp_kind/fp_size/branching_factor/tolerance raise verbose errors."""
+    # threshold > 1
     try:
-        _validate_butina_params(cutoff=1.5, radius=2, fp_size=2048)
+        _validate_bitbirch_params(threshold=1.5, fp_kind="ecfp4", fp_size=2048, branching_factor=50, tolerance=0.8)
     except ValueError as exc:
         _assert_true(
-            "butina_cutoff" in str(exc),
-            "error must mention butina_cutoff for out-of-range cutoff",
+            "bitbirch_threshold" in str(exc),
+            "error must mention bitbirch_threshold for out-of-range threshold",
         )
     else:
-        raise AssertionError("Expected ValueError for cutoff > 1")
-    # Cutoff < 0
+        raise AssertionError("Expected ValueError for threshold > 1")
+    # threshold < 0
     try:
-        _validate_butina_params(cutoff=-0.1, radius=2, fp_size=2048)
+        _validate_bitbirch_params(threshold=-0.1, fp_kind="ecfp4", fp_size=2048, branching_factor=50, tolerance=0.8)
     except ValueError as exc:
         _assert_true(
-            "butina_cutoff" in str(exc),
-            "error must mention butina_cutoff for negative cutoff",
+            "bitbirch_threshold" in str(exc),
+            "error must mention bitbirch_threshold for negative threshold",
         )
     else:
-        raise AssertionError("Expected ValueError for cutoff < 0")
-    # Radius < 0
+        raise AssertionError("Expected ValueError for threshold < 0")
+    # fp_kind not in valid set
     try:
-        _validate_butina_params(cutoff=0.65, radius=-1, fp_size=2048)
+        _validate_bitbirch_params(threshold=0.3, fp_kind="invalid_fp", fp_size=2048, branching_factor=50, tolerance=0.8)
     except ValueError as exc:
         _assert_true(
-            "butina_fp_radius" in str(exc),
-            "error must mention butina_fp_radius for negative radius",
+            "bitbirch_fp_kind" in str(exc),
+            "error must mention bitbirch_fp_kind for invalid fp_kind",
         )
     else:
-        raise AssertionError("Expected ValueError for radius < 0")
-    # Invalid fp_size
+        raise AssertionError("Expected ValueError for invalid fp_kind")
+    # fp_size <= 0
     try:
-        _validate_butina_params(cutoff=0.65, radius=2, fp_size=100)
+        _validate_bitbirch_params(threshold=0.3, fp_kind="ecfp4", fp_size=-1, branching_factor=50, tolerance=0.8)
     except ValueError as exc:
         _assert_true(
-            "butina_fp_size" in str(exc),
-            "error must mention butina_fp_size for invalid fp_size",
+            "bitbirch_fp_size" in str(exc),
+            "error must mention bitbirch_fp_size for non-positive fp_size",
         )
     else:
-        raise AssertionError("Expected ValueError for invalid fp_size")
+        raise AssertionError("Expected ValueError for fp_size <= 0")
+    try:
+        _validate_bitbirch_params(threshold=0.3, fp_kind="ecfp4", fp_size=0, branching_factor=50, tolerance=0.8)
+    except ValueError as exc:
+        _assert_true(
+            "bitbirch_fp_size" in str(exc),
+            "error must mention bitbirch_fp_size for zero fp_size",
+        )
+    else:
+        raise AssertionError("Expected ValueError for fp_size == 0")
+    # branching_factor <= 0
+    try:
+        _validate_bitbirch_params(threshold=0.3, fp_kind="ecfp4", fp_size=2048, branching_factor=0, tolerance=0.8)
+    except ValueError as exc:
+        _assert_true(
+            "bitbirch_branching_factor" in str(exc),
+            "error must mention bitbirch_branching_factor for non-positive branching_factor",
+        )
+    else:
+        raise AssertionError("Expected ValueError for branching_factor == 0")
+    try:
+        _validate_bitbirch_params(threshold=0.3, fp_kind="ecfp4", fp_size=2048, branching_factor=-5, tolerance=0.8)
+    except ValueError as exc:
+        _assert_true(
+            "bitbirch_branching_factor" in str(exc),
+            "error must mention bitbirch_branching_factor for negative branching_factor",
+        )
+    else:
+        raise AssertionError("Expected ValueError for branching_factor < 0")
+    # tolerance out of [0, 1]
+    try:
+        _validate_bitbirch_params(threshold=0.3, fp_kind="ecfp4", fp_size=2048, branching_factor=50, tolerance=1.5)
+    except ValueError as exc:
+        _assert_true(
+            "bitbirch_tolerance" in str(exc),
+            "error must mention bitbirch_tolerance for out-of-range tolerance",
+        )
+    else:
+        raise AssertionError("Expected ValueError for tolerance > 1")
+    try:
+        _validate_bitbirch_params(threshold=0.3, fp_kind="ecfp4", fp_size=2048, branching_factor=50, tolerance=-0.1)
+    except ValueError as exc:
+        _assert_true(
+            "bitbirch_tolerance" in str(exc),
+            "error must mention bitbirch_tolerance for negative tolerance",
+        )
+    else:
+        raise AssertionError("Expected ValueError for tolerance < 0")
     # Valid params should not raise
-    _validate_butina_params(cutoff=0.65, radius=2, fp_size=2048)
-    _validate_butina_params(cutoff=0.0, radius=3, fp_size=512)
-    _validate_butina_params(cutoff=1.0, radius=0, fp_size=128)
-    print("  PASS: test_validate_butina_params")
+    _validate_bitbirch_params(threshold=0.3, fp_kind="ecfp4", fp_size=2048, branching_factor=50, tolerance=0.8)
+    _validate_bitbirch_params(threshold=0.65, fp_kind="rdkit", fp_size=1024, branching_factor=8, tolerance=0.0)
+    print("  PASS: test_validate_bitbirch_params")
 
 
-def test_missing_columns_butina() -> None:
+def test_missing_columns_bitbirch() -> None:
     """ValueError lists missing columns."""
     bad = pl.DataFrame({
         "base_inchikey": ["A", "B"],
         "smiles": ["CCO", "CCC"],
     })
     try:
-        split_by_butina_stratified(bad, random_seed=42)
+        split_by_bitbirch_stratified(bad, random_seed=42)
     except ValueError as exc:
         msg = str(exc)
         _assert_true(
             "universal_all_classes" in msg,
             f"error message must mention 'universal_all_classes'; got: {msg!r}",
         )
-    except RuntimeError:
-        # GPU not available — that's fine, test passes structurally
-        pass
     else:
         raise AssertionError(
             "Expected ValueError when 'universal_all_classes' is missing"
         )
-    print("  PASS: test_missing_columns_butina")
+    print("  PASS: test_missing_columns_bitbirch")
 
 
-def test_empty_frame_butina() -> None:
+def test_empty_frame_bitbirch() -> None:
     """Empty frame returns empty splits (with and without val)."""
     empty = pl.DataFrame({
         "base_inchikey": pl.Series([], dtype=pl.Utf8),
         "smiles": pl.Series([], dtype=pl.Utf8),
         "universal_all_classes": pl.Series([], dtype=pl.Array(pl.Float32, (4,))),
     })
-    train, val, test = split_by_butina_stratified(empty, random_seed=42)
+    train, val, test = split_by_bitbirch_stratified(empty, random_seed=42)
     _assert_equal(train.height, 0, "train should be empty for empty input")
     _assert_equal(
         0 if val is None else val.height, 0,
@@ -706,13 +733,13 @@ def test_empty_frame_butina() -> None:
     )
     _assert_equal(test.height, 0, "test should be empty for empty input")
 
-    train2, val2, test2 = split_by_butina_stratified(
+    train2, val2, test2 = split_by_bitbirch_stratified(
         empty, validate_fraction=0.0, random_seed=42
     )
     _assert_equal(train2.height, 0, "train should be empty for empty input (val=0)")
     _assert_true(val2 is None, "val should be None for empty input (val=0)")
     _assert_equal(test2.height, 0, "test should be empty for empty input (val=0)")
-    print("  PASS: test_empty_frame_butina")
+    print("  PASS: test_empty_frame_bitbirch")
 
 
 def test_random_assign() -> None:
@@ -746,65 +773,168 @@ def test_random_assign() -> None:
     print("  PASS: test_random_assign")
 
 
+def test_bitbirch_single_cluster_fallback_random() -> None:
+    """Identical-SMILES positive subset: all groups have same SMILES,
+    BitBirch yields 1 cluster at every threshold → fallback to _random_assign.
+    Assert: no crash, all molecules assigned to exactly one split, output non-empty."""
+    rows: list[dict] = []
+    # 10 groups with identical SMILES "CCO", all class 0 (positive).
+    # Using 10 groups so random assignment to 3 splits is meaningful.
+    for i in range(10):
+        label = np.zeros(NUM_CLASSES, dtype=np.float32)
+        label[0] = 1.0
+        rows.append({
+            "base_inchikey": f"SAME-{i:03d}",
+            "smiles": "CCO",
+            "universal_all_classes": label,
+        })
+    frame = pl.DataFrame(
+        rows,
+        schema={
+            "base_inchikey": pl.Utf8,
+            "smiles": pl.Utf8,
+            "universal_all_classes": pl.Array(inner=pl.Float32, shape=(NUM_CLASSES,)),
+        },
+    )
+    # Use defaults: threshold=0.3, fp_kind="ecfp4", fp_size=2048, ...
+    train, val, test = split_by_bitbirch_stratified(
+        frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
+    )
+    n_total = train.height + (val.height if val is not None else 0) + test.height
+    _assert_true(n_total > 0, "single-cluster fallback should produce output")
+    # All groups must appear exactly once (disjointness invariant)
+    all_keys = set(frame["base_inchikey"].to_list())
+    seen: set[str] = set()
+    for df in (train, val, test):
+        if df is None or df.height == 0:
+            continue
+        for k in set(df["base_inchikey"].to_list()):
+            _assert_true(
+                k not in seen,
+                f"group {k!r} appears in more than one split",
+            )
+            seen.add(k)
+    _assert_equal(seen, all_keys, "all groups must be assigned to a split")
+    # Random fallback should distribute across splits (not all in one).
+    # At least two of the three splits should have groups.
+    splits_with_groups = sum(
+        1 for df in (train, val, test) if df is not None and df.height > 0
+    )
+    _assert_true(
+        splits_with_groups >= 2,
+        f"expected at least 2 non-empty splits with random fallback, "
+        f"got {splits_with_groups} (train={train.height}, val={val.height if val is not None else 0}, "
+        f"test={test.height})",
+    )
+    print("  PASS: test_bitbirch_single_cluster_fallback_random")
+
+
+def test_bitbirch_single_cluster_no_fallback_for_negatives() -> None:
+    """Identical-SMILES negative subset: all groups same SMILES, no positive
+    classes. BitBirch yields 1 cluster; no threshold-increase fallback for
+    negatives; single cluster goes to _random_assign (no crash, all assigned)."""
+    rows: list[dict] = []
+    # 10 groups with identical SMILES, all-negative (class vector all zero).
+    # Using 10 so random assignment to 3 splits is meaningful.
+    for i in range(10):
+        rows.append({
+            "base_inchikey": f"NEG-SAME-{i:03d}",
+            "smiles": "CCO",
+            "universal_all_classes": np.zeros(NUM_CLASSES, dtype=np.float32),
+        })
+    frame = pl.DataFrame(
+        rows,
+        schema={
+            "base_inchikey": pl.Utf8,
+            "smiles": pl.Utf8,
+            "universal_all_classes": pl.Array(inner=pl.Float32, shape=(NUM_CLASSES,)),
+        },
+    )
+    train, val, test = split_by_bitbirch_stratified(
+        frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
+    )
+    n_total = train.height + (val.height if val is not None else 0) + test.height
+    _assert_true(n_total > 0, "single-cluster negative should produce output")
+    # All groups appear exactly once (disjointness invariant)
+    all_keys = set(frame["base_inchikey"].to_list())
+    seen: set[str] = set()
+    for df in (train, val, test):
+        if df is None or df.height == 0:
+            continue
+        for k in set(df["base_inchikey"].to_list()):
+            _assert_true(
+                k not in seen,
+                f"group {k!r} appears in more than one split",
+            )
+            seen.add(k)
+    _assert_equal(seen, all_keys, "all groups must be assigned to a split")
+    # Negative single cluster uses _random_assign (no threshold escalation).
+    # At least two splits should have groups (random distribution).
+    splits_with_groups = sum(
+        1 for df in (train, val, test) if df is not None and df.height > 0
+    )
+    _assert_true(
+        splits_with_groups >= 2,
+        f"expected at least 2 non-empty splits with random assign for negatives, "
+        f"got {splits_with_groups} (train={train.height}, val={val.height if val is not None else 0}, "
+        f"test={test.height})",
+    )
+    print("  PASS: test_bitbirch_single_cluster_no_fallback_for_negatives")
+
+
 # =============================================================================
-# Butina stratified — GPU-required tests
+# BitBirch stratified — integration tests
 # =============================================================================
 
 
-def test_butina_determinism() -> None:
-    """Same seed + same input → same split sizes and disjointness.
-
-    Note: nvmolkit's GPU kernels may exhibit non-determinism at the
-    individual-molecule level, but overall split proportions and
-    molecule-disjointness must be consistent with the same seed.
-    """
-    if _skip_if_no_cuda():
-        return
+def test_bitbirch_determinism() -> None:
+    """Same seed + same input → exact same split assignments (BitBirch is CPU-deterministic)."""
     frame = build_mixed_frame()
     test_fraction = 0.2
     validate_fraction = 0.2
 
-    train_a, val_a, test_a = split_by_butina_stratified(
+    train_a, val_a, test_a = split_by_bitbirch_stratified(
         frame,
         test_fraction=test_fraction,
         validate_fraction=validate_fraction,
         random_seed=42,
     )
-    train_b, val_b, test_b = split_by_butina_stratified(
+    train_b, val_b, test_b = split_by_bitbirch_stratified(
         frame,
         test_fraction=test_fraction,
         validate_fraction=validate_fraction,
         random_seed=42,
     )
 
-    # Same total row count
-    n_a = train_a.height + (val_a.height if val_a is not None else 0) + test_a.height
-    n_b = train_b.height + (val_b.height if val_b is not None else 0) + test_b.height
-    _assert_equal(n_a, n_b, "total row count must match across runs")
-
-    # Same number of unique keys in train
+    # Exact equality of sorted inchikey lists (BitBirch is deterministic on CPU)
     _assert_equal(
-        len(set(train_a["base_inchikey"].to_list())),
-        len(set(train_b["base_inchikey"].to_list())),
-        "number of unique train groups must match across runs",
+        sorted(train_a["base_inchikey"].to_list()),
+        sorted(train_b["base_inchikey"].to_list()),
+        "train assignments differ across runs with the same seed",
     )
-    # Same number of unique keys in test
     _assert_equal(
-        len(set(test_a["base_inchikey"].to_list())),
-        len(set(test_b["base_inchikey"].to_list())),
-        "number of unique test groups must match across runs",
+        sorted(test_a["base_inchikey"].to_list()),
+        sorted(test_b["base_inchikey"].to_list()),
+        "test assignments differ across runs with the same seed",
     )
-    # Both runs produce disjoint splits (checked by test_butina_molecule_disjoint)
-    # and fractions within tolerance (checked by test_butina_fraction_tolerance).
-    print("  PASS: test_butina_determinism")
+    if val_a is None or val_b is None:
+        _assert_true(
+            val_a is None and val_b is None,
+            "validation must be None for both runs",
+        )
+    else:
+        _assert_equal(
+            sorted(val_a["base_inchikey"].to_list()),
+            sorted(val_b["base_inchikey"].to_list()),
+            "val assignments differ across runs with the same seed",
+        )
+    print("  PASS: test_bitbirch_determinism")
 
 
-def test_butina_molecule_disjoint() -> None:
+def test_bitbirch_molecule_disjoint() -> None:
     """No base_inchikey appears in more than one split."""
-    if _skip_if_no_cuda():
-        return
     frame = build_mixed_frame()
-    train, val, test = split_by_butina_stratified(
+    train, val, test = split_by_bitbirch_stratified(
         frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
     )
 
@@ -818,19 +948,17 @@ def test_butina_molecule_disjoint() -> None:
                     f"Group {key!r} appears in both {seen[key]!r} and {split_name!r}"
                 )
             seen[key] = split_name
-    print("  PASS: test_butina_molecule_disjoint")
+    print("  PASS: test_bitbirch_molecule_disjoint")
 
 
-def test_butina_fraction_tolerance() -> None:
-    """Split sizes within ±10% of target (Butina clusters are coarse)."""
-    if _skip_if_no_cuda():
-        return
+def test_bitbirch_fraction_tolerance() -> None:
+    """Split sizes within ±10% of target (BitBirch clusters are coarse)."""
     frame = build_mixed_frame()
     test_fraction = 0.2
     validate_fraction = 0.2
     tolerance = 0.10
 
-    train, val, test = split_by_butina_stratified(
+    train, val, test = split_by_bitbirch_stratified(
         frame, test_fraction=test_fraction, validate_fraction=validate_fraction,
         random_seed=42,
     )
@@ -855,15 +983,13 @@ def test_butina_fraction_tolerance() -> None:
             actual_val_frac, validate_fraction, atol=tolerance,
             msg=f"val fraction {actual_val_frac:.3f} deviates from {validate_fraction}",
         )
-    print("  PASS: test_butina_fraction_tolerance")
+    print("  PASS: test_bitbirch_fraction_tolerance")
 
 
-def test_butina_all_positive() -> None:
+def test_bitbirch_all_positive() -> None:
     """All molecules have a positive class; no negative subset; splits produced."""
-    if _skip_if_no_cuda():
-        return
     frame = build_all_positive_frame()
-    train, val, test = split_by_butina_stratified(
+    train, val, test = split_by_bitbirch_stratified(
         frame, test_fraction=0.25, validate_fraction=0.25, random_seed=42,
     )
 
@@ -887,15 +1013,13 @@ def test_butina_all_positive() -> None:
         seen, pos_keys,
         "all-positive: every group must be assigned to a split",
     )
-    print("  PASS: test_butina_all_positive")
+    print("  PASS: test_bitbirch_all_positive")
 
 
-def test_butina_all_negative() -> None:
-    """All molecules negative; single subset; Butina runs on all."""
-    if _skip_if_no_cuda():
-        return
+def test_bitbirch_all_negative() -> None:
+    """All molecules negative; single subset; BitBirch runs on all."""
     frame = build_all_negative_frame()
-    train, val, test = split_by_butina_stratified(
+    train, val, test = split_by_bitbirch_stratified(
         frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
     )
 
@@ -919,25 +1043,21 @@ def test_butina_all_negative() -> None:
         seen, neg_keys,
         "all-negative: every group must be assigned to a split",
     )
-    print("  PASS: test_butina_all_negative")
+    print("  PASS: test_bitbirch_all_negative")
 
 
-def test_butina_no_val_split() -> None:
+def test_bitbirch_no_val_split() -> None:
     """validate_fraction=0 → val_df is None."""
-    if _skip_if_no_cuda():
-        return
     frame = build_mixed_frame()
-    _, val, _ = split_by_butina_stratified(
+    _, val, _ = split_by_bitbirch_stratified(
         frame, test_fraction=0.2, validate_fraction=0.0, random_seed=42,
     )
     _assert_true(val is None, "val must be None when validate_fraction=0")
-    print("  PASS: test_butina_no_val_split")
+    print("  PASS: test_bitbirch_no_val_split")
 
 
-def test_butina_small_subset() -> None:
+def test_bitbirch_small_subset() -> None:
     """A class with ≤2 molecules: no crash, assigned to splits."""
-    if _skip_if_no_cuda():
-        return
     # Build a frame where one class has just 1-2 molecules
     rows: list[dict] = []
     # 2 molecules of class 0, 6 molecules of class 1
@@ -965,7 +1085,7 @@ def test_butina_small_subset() -> None:
             "universal_all_classes": pl.Array(inner=pl.Float32, shape=(NUM_CLASSES,)),
         },
     )
-    train, val, test = split_by_butina_stratified(
+    train, val, test = split_by_bitbirch_stratified(
         frame, test_fraction=0.2, validate_fraction=0.2, random_seed=42,
     )
     _assert_true(
@@ -985,14 +1105,12 @@ def test_butina_small_subset() -> None:
             )
             seen.add(k)
     _assert_equal(seen, all_keys, "all groups must be assigned to a split")
-    print("  PASS: test_butina_small_subset")
+    print("  PASS: test_bitbirch_small_subset")
 
 
-def test_butina_invalid_smiles() -> None:
+def test_bitbirch_invalid_smiles() -> None:
     """ValueError with offending SMILES + group key."""
-    if _skip_if_no_cuda():
-        return
-    # Need >=3 molecules in the same class to trigger the Butina GPU path
+    # Need >=3 molecules in the same class to trigger the BitBirch path
     # (M <= 2 uses random_assign which skips SMILES validation).
     rows = [
         {
@@ -1020,7 +1138,7 @@ def test_butina_invalid_smiles() -> None:
         },
     )
     try:
-        split_by_butina_stratified(frame, random_seed=42)
+        split_by_bitbirch_stratified(frame, random_seed=42)
     except ValueError as exc:
         msg = str(exc)
         _assert_true(
@@ -1031,12 +1149,9 @@ def test_butina_invalid_smiles() -> None:
             "BAD-001" in msg,
             f"error must mention offending group key; got: {msg!r}",
         )
-    except RuntimeError:
-        # If CUDA not available (skip already passed, but defensive)
-        raise
     else:
         raise AssertionError("Expected ValueError for invalid SMILES")
-    print("  PASS: test_butina_invalid_smiles")
+    print("  PASS: test_bitbirch_invalid_smiles")
 
 
 # ---------------------------------------------------------------------------
@@ -1050,22 +1165,24 @@ ALL_TESTS = [
     test_all_positive_edge_case,
     test_all_negative_edge_case,
     test_missing_column_raises_verbose_error,
-    # Butina stratified — CPU-only
+    # BitBirch stratified — CPU-only tests
     test_group_primary_class,
     test_assign_clusters_to_splits,
-    test_validate_butina_params,
-    test_missing_columns_butina,
-    test_empty_frame_butina,
+    test_validate_bitbirch_params,
+    test_missing_columns_bitbirch,
+    test_empty_frame_bitbirch,
     test_random_assign,
-    # Butina stratified — GPU-required
-    test_butina_determinism,
-    test_butina_molecule_disjoint,
-    test_butina_fraction_tolerance,
-    test_butina_all_positive,
-    test_butina_all_negative,
-    test_butina_no_val_split,
-    test_butina_small_subset,
-    test_butina_invalid_smiles,
+    test_bitbirch_single_cluster_fallback_random,
+    test_bitbirch_single_cluster_no_fallback_for_negatives,
+    # BitBirch stratified — integration tests
+    test_bitbirch_determinism,
+    test_bitbirch_molecule_disjoint,
+    test_bitbirch_fraction_tolerance,
+    test_bitbirch_all_positive,
+    test_bitbirch_all_negative,
+    test_bitbirch_no_val_split,
+    test_bitbirch_small_subset,
+    test_bitbirch_invalid_smiles,
 ]
 
 

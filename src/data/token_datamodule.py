@@ -27,14 +27,14 @@ import polars as pl
 from torch.utils.data import DataLoader
 
 from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
-from .batch_utils import MoleculeExclusiveSampler
+from .batch_utils import MoleculeExclusiveSampler, MoleculeGroupingBatchSampler
 from .cache_validation import validate_existing_token_data
 from .data_preprocessing import (
     _make_mol_label_from_base_inchikey,
     prepare_spectral_library,
 )
 from .dataset_splitting import (
-    split_by_butina_stratified,
+    split_by_bitbirch_stratified,
     split_by_given_column_balanced_positives,
     split_by_given_column_multilabel_stratified,
     split_by_mces,
@@ -93,6 +93,7 @@ class TokenDataSpec:
     val_fraction: float = 0.1
     batch_size: int = 32
     barlow_exclusive_batches: bool = False
+    pooling_strategy: Optional[str] = None
     lmdb_base_dir: Path = Path("data/lmdb_splits")
 
     # populated by the engine
@@ -138,6 +139,7 @@ class TokenDataEngine:
         self.val_fraction = spec.val_fraction
         self.batch_size = spec.batch_size
         self.barlow_exclusive_batches = spec.barlow_exclusive_batches
+        self.pooling_strategy = spec.pooling_strategy
 
         # Choose or create run directory (uuid'd) based on args fingerprint.
         with log_call(
@@ -865,17 +867,19 @@ class TokenDataEngine:
                 min_distinction_threshold=self.data_config.mces_min_threshold,
                 min_ratio=self.data_config.mces_min_ratio,
             )
-        elif self.data_config.splitting_method == "butina_stratified":
-            train_df, val_df, test_df = split_by_butina_stratified(
+        elif self.data_config.splitting_method == "bitbirch_stratified":
+            train_df, val_df, test_df = split_by_bitbirch_stratified(
                 df,
                 column=self.split_column,
                 test_fraction=self.test_fraction,
                 validate_fraction=self.val_fraction,
                 positive_column="universal_all_classes",
                 random_seed=self.data_config.splitting_seed,
-                butina_cutoff=self.data_config.butina_cutoff,
-                butina_fp_radius=self.data_config.butina_fp_radius,
-                butina_fp_size=self.data_config.butina_fp_size,
+                bitbirch_threshold=self.data_config.bitbirch_threshold,
+                bitbirch_fp_kind=self.data_config.bitbirch_fp_kind,
+                bitbirch_fp_size=self.data_config.bitbirch_fp_size,
+                bitbirch_branching_factor=self.data_config.bitbirch_branching_factor,
+                bitbirch_tolerance=self.data_config.bitbirch_tolerance,
             )
         else:
             train_df, val_df, test_df = split_by_given_column_balanced_positives(
@@ -980,6 +984,8 @@ class TokenDataEngine:
             f"[TokenDataEngine] setup: Loaded featurizer metadata from {meta_path}"
         )
 
+        require_mol_label = self.pooling_strategy is not None
+
         for split in ["train", "val", "test"]:
             print(
                 f"[TokenDataEngine] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}"
@@ -1011,6 +1017,8 @@ class TokenDataEngine:
                 ann_cols = ["spectrum_id"] + [
                     annotation_column_name(t) for t in self.multi_target
                 ]
+                if require_mol_label:
+                    ann_cols.append("mol_label")
                 missing_cols = [
                     c for c in ann_cols[1:] if c not in annotation_df.columns
                 ]
@@ -1035,7 +1043,10 @@ class TokenDataEngine:
                         f"Available annotation-like columns: {available_cols}. "
                         f"Please run prepare_data() first or check your data configuration."
                     )
-                annotation_selection = annotation_df.select(["spectrum_id", ann_col])
+                sel_cols = ["spectrum_id", ann_col]
+                if require_mol_label:
+                    sel_cols.append("mol_label")
+                annotation_selection = annotation_df.select(sel_cols)
 
             # Load possible_targets if available for this split
             possible_targets_df = None
@@ -1070,6 +1081,7 @@ class TokenDataEngine:
                     flat_classes=FLAT_CLASSES
                     if self.train_annotation == "all_classes"
                     else None,
+                    require_mol_label=require_mol_label,
                 )
             else:
                 dataset = AnnotatedLMDBTokenDataset(
@@ -1081,6 +1093,7 @@ class TokenDataEngine:
                     flat_classes=FLAT_CLASSES
                     if self.train_annotation == "all_classes"
                     else None,
+                    require_mol_label=require_mol_label,
                 )
 
             self.datasets[split] = dataset
@@ -1222,8 +1235,28 @@ class TokenDataEngine:
             f"[TokenDataEngine] train_dataloader: requested batch_size={effective_batch_size}"
         )
 
+        # Use molecule-grouping sampler for pooling strategies
+        if self.pooling_strategy is not None:
+            train_parquet_path = self.lmdb_dir / "train.parquet"
+            train_df = pl.read_parquet(train_parquet_path)
+            mol_labels = train_df["mol_label"].to_list()
+            sampler = MoleculeGroupingBatchSampler(
+                mol_labels,
+                max_spectra_per_batch=effective_batch_size,
+                shuffle=True,
+            )
+            dl = DataLoader(
+                self.datasets["train"],
+                batch_sampler=sampler,
+                collate_fn=self.datasets["train"].collate,
+                num_workers=4,
+                prefetch_factor=4,
+                persistent_workers=True,
+                pin_memory=True,
+                multiprocessing_context="forkserver",
+            )
         # Use molecule-exclusive sampler for Barlow Twins if requested
-        if self.barlow_exclusive_batches:
+        elif self.barlow_exclusive_batches:
             print(
                 "[TokenDataEngine] train_dataloader: Using MoleculeExclusiveSampler for Barlow Twins"
             )
@@ -1287,14 +1320,31 @@ class TokenDataEngine:
         print(
             f"[TokenDataEngine] val_dataloader: requested batch_size={effective_batch_size}"
         )
-        dl = DataLoader(
-            self.datasets["val"],
-            batch_size=effective_batch_size,
-            shuffle=False,
-            collate_fn=self.datasets["val"].collate,
-            num_workers=0,
-            persistent_workers=False,
-        )
+        if self.pooling_strategy is not None:
+            val_parquet_path = self.lmdb_dir / "val.parquet"
+            val_df = pl.read_parquet(val_parquet_path)
+            mol_labels = val_df["mol_label"].to_list()
+            sampler = MoleculeGroupingBatchSampler(
+                mol_labels,
+                max_spectra_per_batch=effective_batch_size,
+                shuffle=False,
+            )
+            dl = DataLoader(
+                self.datasets["val"],
+                batch_sampler=sampler,
+                collate_fn=self.datasets["val"].collate,
+                num_workers=0,
+                persistent_workers=False,
+            )
+        else:
+            dl = DataLoader(
+                self.datasets["val"],
+                batch_size=effective_batch_size,
+                shuffle=False,
+                collate_fn=self.datasets["val"].collate,
+                num_workers=0,
+                persistent_workers=False,
+            )
         elapsed = perf_counter() - t0
         print(
             f"[TokenDataEngine] val_dataloader: returning dataloader — took {elapsed:.3f}s"
@@ -1309,14 +1359,31 @@ class TokenDataEngine:
         print(
             f"[TokenDataEngine] test_dataloader: requested batch_size={effective_batch_size}"
         )
-        dl = DataLoader(
-            self.datasets["test"],
-            batch_size=effective_batch_size,
-            shuffle=False,
-            collate_fn=self.datasets["test"].collate,
-            num_workers=0,
-            persistent_workers=False,
-        )
+        if self.pooling_strategy is not None:
+            test_parquet_path = self.lmdb_dir / "test.parquet"
+            test_df = pl.read_parquet(test_parquet_path)
+            mol_labels = test_df["mol_label"].to_list()
+            sampler = MoleculeGroupingBatchSampler(
+                mol_labels,
+                max_spectra_per_batch=effective_batch_size,
+                shuffle=False,
+            )
+            dl = DataLoader(
+                self.datasets["test"],
+                batch_sampler=sampler,
+                collate_fn=self.datasets["test"].collate,
+                num_workers=0,
+                persistent_workers=False,
+            )
+        else:
+            dl = DataLoader(
+                self.datasets["test"],
+                batch_size=effective_batch_size,
+                shuffle=False,
+                collate_fn=self.datasets["test"].collate,
+                num_workers=0,
+                persistent_workers=False,
+            )
         elapsed = perf_counter() - t0
         print(
             f"[TokenDataEngine] test_dataloader: returning dataloader — took {elapsed:.3f}s"

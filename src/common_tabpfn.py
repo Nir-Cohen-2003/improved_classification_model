@@ -1137,6 +1137,7 @@ def fit_and_evaluate(
     eval_splits: List[str],
     predict_batch_size: int,
     backend_kwargs: Optional[Dict[str, Any]] = None,
+    checkpoint_path: Optional[str] = None,
 ) -> Tuple[dict, dict]:
     try:
         X_ctx, y_ctx, ctx_pos, ctx_neg = build_balanced_context(
@@ -1148,18 +1149,18 @@ def fit_and_evaluate(
     if backend == "tabpfn":
         from tabpfn import TabPFNClassifier
 
-        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True)
+        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True, model_path=checkpoint_path)
         ext = "tabpfn_fit"
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
 
-        clf = TabICLClassifier(kv_cache=True, device=device)
+        clf = TabICLClassifier(kv_cache=True, device=device, model_path=checkpoint_path)
         ext = "pkl"
     elif backend == "tabfm":
         from tabfm import TabFMClassifier
         from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
 
-        model = tabfm_backend.load()
+        model = tabfm_backend.load(checkpoint_path=checkpoint_path)
         if hasattr(model, "to"):
             model = model.to(device)
         bk = backend_kwargs or {}
@@ -1256,6 +1257,7 @@ def fit_and_evaluate_ensemble(
     ensemble_predictions_dir: Path,
     X_train_predict: Optional[np.ndarray] = None,
     backend_kwargs: Optional[Dict[str, Any]] = None,
+    checkpoint_path: Optional[str] = None,
 ) -> Tuple[dict, dict]:
     """Fit an ensemble of classifiers on chunks of negatives and average predictions.
 
@@ -1326,18 +1328,18 @@ def fit_and_evaluate_ensemble(
     if backend == "tabpfn":
         from tabpfn import TabPFNClassifier
 
-        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True)
+        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True, model_path=checkpoint_path)
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
 
-        clf = TabICLClassifier(kv_cache=True, device=device)
+        clf = TabICLClassifier(kv_cache=True, device=device, model_path=checkpoint_path)
         # Monkey-patch _load_model so the checkpoint is only loaded on the first fit()
         clf._load_model = _LoadModelOnce(clf, clf._load_model)
     elif backend == "tabfm":
         from tabfm import TabFMClassifier
         from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
 
-        model = tabfm_backend.load()
+        model = tabfm_backend.load(checkpoint_path=checkpoint_path)
         if hasattr(model, "to"):
             model = model.to(device)
         bk = backend_kwargs or {}
@@ -1600,6 +1602,7 @@ def fit_and_evaluate_hard_negative_ensemble(
     X_train_ground_truth: Optional[np.ndarray] = None,
     hard_negative_cap_ratio: float = 5.0,
     backend_kwargs: Optional[Dict[str, Any]] = None,
+    checkpoint_path: Optional[str] = None,
 ) -> Tuple[dict, dict]:
     """Fit an ensemble with hard negative mining.
 
@@ -1728,18 +1731,18 @@ def fit_and_evaluate_hard_negative_ensemble(
     if backend == "tabpfn":
         from tabpfn import TabPFNClassifier
 
-        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True)
+        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True, model_path=checkpoint_path)
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
 
-        clf = TabICLClassifier(kv_cache=True, device=device)
+        clf = TabICLClassifier(kv_cache=True, device=device, model_path=checkpoint_path)
         # Monkey-patch _load_model so the checkpoint is only loaded on the first fit()
         clf._load_model = _LoadModelOnce(clf, clf._load_model)
     elif backend == "tabfm":
         from tabfm import TabFMClassifier
         from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
 
-        model = tabfm_backend.load()
+        model = tabfm_backend.load(checkpoint_path=checkpoint_path)
         if hasattr(model, "to"):
             model = model.to(device)
         bk = backend_kwargs or {}

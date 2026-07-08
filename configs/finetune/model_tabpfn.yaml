@@ -28,9 +28,19 @@ model_config:
   classifier:
     classifier_type: tabpfn
     embedding_source: last_hidden_layer
-    tabicl_params: {}
+    tabpfn_params: {}
+    local_checkpoint: models/tabpfn-v3-classifier-v3_default.ckpt  # .ckpt file for TabPFN
+    # Molecule-level pooling: aggregate spectra of the same molecule into one
+    # embedding before the classifier. One of: mean, median, density, robust,
+    # cluster. Omit / null for per-spectrum (current behavior). For MLP, this
+    # auto-enables MoleculeGroupingBatchSampler (batch_size becomes max spectra
+    # per batch; no molecule is split across batches).
+    # IMPORTANT: when pooling is enabled, metrics are computed per-molecule,
+    # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
+    # metrics from prior runs.
+    pooling_strategy: mean
     # Ensemble parameters (specific to tabpfn / tabicl)
     max_context_size: 250000
     negatives_per_instance: 200000
-    predict_batch_size: 4096
+    predict_batch_size: 32768
     ensemble_seed: 42

@@ -673,6 +673,7 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
             eval_splits=["train", "val", "test"],
             predict_batch_size=predict_batch_size,
             ensemble_predictions_dir=ensemble_predictions_dir,
+            checkpoint_path=self._checkpoint_path,
         )
         return predictions, result
 
@@ -859,6 +860,7 @@ class TabICLClassifierBackend(EnsembleClassifierBackend):
             eval_splits=["train", "val", "test"],
             predict_batch_size=predict_batch_size,
             ensemble_predictions_dir=ensemble_predictions_dir,
+            checkpoint_path=self._checkpoint_path,
         )
         return predictions, result
 
@@ -911,6 +913,7 @@ class TabFMClassifierBackend(EnsembleClassifierBackend):
         self.tabfm_kwargs = tabfm_kwargs
         self.model: Optional[Any] = None
         self.clf: Optional[Any] = None
+        self._checkpoint_path = checkpoint_path
 
         # If a local directory is provided, ensure the expected .bin checkpoint
         # exists — the tabfm library only probes for pytorch_model.bin, but the
@@ -1051,6 +1054,7 @@ class TabFMClassifierBackend(EnsembleClassifierBackend):
             predict_batch_size=predict_batch_size,
             ensemble_predictions_dir=ensemble_predictions_dir,
             backend_kwargs=self.tabfm_kwargs,
+            checkpoint_path=self._checkpoint_path,
         )
         return predictions, result
 
@@ -1127,6 +1131,7 @@ def create_classifier_backend(
     tabfm_params: Optional[Dict[str, Any]] = None,
     macau_params: Optional[Dict[str, Any]] = None,
     device: str = "cuda",
+    local_checkpoint: Optional[str] = None,
 ) -> ClassifierBackend:
     """Factory function that instantiates the requested classifier backend.
 
@@ -1151,6 +1156,40 @@ def create_classifier_backend(
     Raises:
         ValueError: If ``classifier_type`` is unknown or required config is missing.
     """
+    if local_checkpoint is not None:
+        local_checkpoint = os.path.expanduser(local_checkpoint)
+        if not os.path.exists(local_checkpoint):
+            raise ValueError(
+                f"local_checkpoint path does not exist: {local_checkpoint!r}. "
+                f"Provide a '.ckpt' file path for TabPFN/TabICL or a directory "
+                f"containing model weights for TabFM."
+            )
+        is_ckpt = local_checkpoint.endswith(".ckpt") and os.path.isfile(local_checkpoint)
+        is_dir = os.path.isdir(local_checkpoint)
+        if is_ckpt:
+            detected_format = "tabpfn"   # .ckpt format
+        elif is_dir:
+            detected_format = "tabfm"    # directory format
+        else:
+            raise ValueError(
+                f"Cannot auto-detect checkpoint format from path "
+                f"{local_checkpoint!r}. Expected a '.ckpt' file (for "
+                f"TabPFN/TabICL) or a directory (for TabFM). Got: "
+                f"is_file={os.path.isfile(local_checkpoint)}, "
+                f"is_dir={os.path.isdir(local_checkpoint)}."
+            )
+        # .ckpt format is compatible with tabpfn and tabicl (both use .ckpt files).
+        # directory format is compatible with tabfm (uses a directory with weights).
+        ckpt_compatible = {"tabpfn", "tabicl"}
+        dir_compatible = {"tabfm"}
+        compatible_set = ckpt_compatible if detected_format == "tabpfn" else dir_compatible
+        if classifier_type.lower() not in compatible_set:
+            raise ValueError(
+                f"local_checkpoint format {detected_format!r} (from path "
+                f"{local_checkpoint!r}) is incompatible with classifier_type "
+                f"{classifier_type!r}. Expected classifier_type in {compatible_set}."
+            )
+
     ctype = classifier_type.lower()
     if ctype not in BACKEND_REGISTRY:
         raise ValueError(
@@ -1176,13 +1215,19 @@ def create_classifier_backend(
         return RandomForestClassifierBackend(params=random_forest_params)
 
     if ctype == "tabpfn":
-        return TabPFNClassifierBackend(device=device, **(tabpfn_params or {}))
+        return TabPFNClassifierBackend(
+            device=device, checkpoint_path=local_checkpoint, **(tabpfn_params or {})
+        )
 
     if ctype == "tabicl":
-        return TabICLClassifierBackend(device=device, **(tabicl_params or {}))
+        return TabICLClassifierBackend(
+            device=device, checkpoint_path=local_checkpoint, **(tabicl_params or {})
+        )
 
     if ctype == "tabfm":
-        return TabFMClassifierBackend(device=device, **(tabfm_params or {}))
+        return TabFMClassifierBackend(
+            device=device, checkpoint_path=local_checkpoint, **(tabfm_params or {})
+        )
 
     if ctype == "macau":
         return MacauClassifierBackend(params=macau_params)

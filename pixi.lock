@@ -547,10 +547,12 @@ environments:
       - conda: https://prefix.dev/nir-cohen/linux-64/fast_mces_lower_bound-1.1.0-py312h2078e5b_0.conda
       - conda: https://prefix.dev/nir-cohen/linux-64/hrms_utils-0.9.0-hb0f4dca_0.conda
       - conda: https://prefix.dev/nir-cohen/noarch/mces_splitting-0.4.0-pyh4616a5c_0.conda
-      - conda_source: mol-embed-service[8d641cbd] @ ../mol_embed_service
-      - conda_source: parallel_rdkit[e67a88c3] @ ../parallel_rdkit
-      - conda_source: token_loader[2356aa04] @ rust/token_loader
+      - conda_source: mol-embed-service[12061d24] @ ../mol_embed_service
+      - conda_source: parallel_rdkit[3ae60930] @ ../parallel_rdkit
+      - conda_source: token_loader[a043d60e] @ rust/token_loader
       - pypi: git+https://github.com/google-research/tabfm.git#65aeeed690b6e7c29dedb9bb21696f9786287533
+      - pypi: https://files.pythonhosted.org/packages/1b/24/e95471ae93c08d3606c9c7343cf65d490f154daa88b50581957a0aa780f4/colorcet-3.2.1-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/1e/d3/26bf1008eb3d2daa8ef4cacc7f3bfdc11818d111f7e2d0201bc6e3b49d45/annotated_doc-0.0.4-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/20/7a/1c6e3562dfd8950adbb11ffbc65d21e7c89d01a6e4f137fa981056de25c5/gitpython-3.1.50-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/23/9b/2f31fa1d95dbe4e16522d76ec4d6db7f05ae7fb2c59f40bac414203aa0f8/onnxruntime_gpu-1.27.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/26/81/24dd9b31b0fb912ee19ca53ac1c9764bfd79d58a2ccef564eb693be831a5/onnxruntime-1.27.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -558,14 +560,18 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/53/25/cbd81f2b50877b599d481d17265b92adabd9f6f5fcebe28fa0be3d539888/h5sparse_tensor-0.2.4-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/60/d3/f6eadcef58322b1b0253df1c17d9230db9934274f52e0d952458f6c6ab41/tabicl-2.1.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/61/56/e5bf918ac7227b3d8a9a29f415d38baa83ab79d7336702007850c7704610/smirk-0.2.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/70/b8/0f757c94ea08ce907beaa223be700bdf2ea0378563326489aa7b2c2f7dc9/opentsne-1.0.4-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/80/87/b9fd69c92c6102a066e1b86a35243f53e70bd4c709f2a26d9f4fee4f4dc0/typer-0.26.8-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8d/96/04e7b441807b26b794da5b11e59ed7f83b2cf8af202bd7eba8ad2fa6046e/wadler_lindig-0.1.7-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9a/bb/d43e5c75054e53efce310e79d63df0ac3f25e34c926be5dffb7d283fb2a8/typeguard-2.13.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9e/e9/1a19e42cd43cc1365e127db6aae85e1c671da1d9a5d746f4d34a50edb577/h5py-3.16.0-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/a0/61/5c78b91c3143ed5c14207f463aecfc8f9dbb5092fb2869baf37c273b2705/gitdb-4.0.12-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/a9/c5/97c6f622497c809645a978135647270b2d08a6053db1e9fa3dca11818ac3/cddd_onnx-0.1.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/b8/90/159360ce47346e4e0676d0177eae25b5c99bdfcf87c612d574c0fdfa6b66/bblean-0.10.3-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/c1/d4/59e74daffcb57a07668852eeeb6035af9f32cbfd7a1d2511f17d2fe6a738/smmap-5.0.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d8/5d/1385ce3c219cb5bd30d4027687e3f8d25969c7dfd09adad1cbd5080e1a72/wandb-0.28.0-py3-none-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/db/7e/da7b57a1f3af7303a0f3c8594d820fc0d3a9bbe3810a357eb21eb166e76b/jaxtyping-0.2.38-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/e0/f9/0595336914c5619e5f28a1fb793285925a8cd4b432c9da0a987836c7f822/shellingham-1.5.4-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/e1/28/6e9db7fe0525b5bb608fdf140c4722c857435a10232da41cad26b7a385e2/smurff-1.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/e8/2d/d2a548598be01649e2d46231d151a6c56d10b964d94043a335ae56ea2d92/flatbuffers-25.12.19-py2.py3-none-any.whl
 packages:
@@ -5890,18 +5896,18 @@ packages:
   - pkg:pypi/unicodedata2?source=hash-mapping
   size: 410641
   timestamp: 1770909099497
-- conda: http://prefix.dev/conda-forge/linux-64/uv-0.11.26-h26efc2c_0.conda
-  sha256: fc2567e4507d436c247e0d175991c5929011a3141f4a0fabff515ce6328bb3a0
-  md5: f34a1bce60a945c8dac9784ebb495d62
+- conda: http://prefix.dev/conda-forge/linux-64/uv-0.11.27-h26efc2c_0.conda
+  sha256: cf0b84f1b16be454cff42166e021cdf73d033416ac0fecf93ff5750c884ec3a8
+  md5: 6957a13b5edaa9c5a14d15b46c23c92c
   depends:
-  - libgcc >=14
   - libstdcxx >=14
+  - libgcc >=14
   - __glibc >=2.17,<3.0.a0
   constrains:
   - __glibc >=2.17
   license: Apache-2.0 OR MIT
-  size: 20530051
-  timestamp: 1782834625037
+  size: 20472272
+  timestamp: 1783378826586
 - conda: http://prefix.dev/conda-forge/linux-64/wayland-1.25.0-hd6090a7_0.conda
   sha256: ea374d57a8fcda281a0a89af0ee49a2c2e99cc4ac97cf2e2db7064e74e764bdb
   md5: 996583ea9c796e5b915f7d7580b51ea6
@@ -6567,6 +6573,14 @@ packages:
   - pkg:pypi/charset-normalizer?source=hash-mapping
   size: 58872
   timestamp: 1775127203018
+- conda: http://prefix.dev/conda-forge/noarch/charset-normalizer-3.4.8-pyhd8ed1ab_0.conda
+  sha256: a51c9aed4a0f364fe72f4730a19daef7370446b107cd5dd9a5d7ad6d00895de1
+  md5: b2e6755844f4c74239dff62f1cb4adda
+  depends:
+  - python >=3.10
+  license: MIT
+  size: 61278
+  timestamp: 1783374645872
 - conda: http://prefix.dev/conda-forge/noarch/chemprop-2.2.4-pyhd8ed1ab_0.conda
   sha256: de7399397a4d49f87b6ca632f43a8deea948600cfeb5c7f84a9baafd7e075d19
   md5: dfec28740cb18c10cc757f92e0551972
@@ -8233,9 +8247,9 @@ packages:
   license_family: MIT
   size: 36549071
   timestamp: 1782996135825
-- conda: http://prefix.dev/conda-forge/noarch/scikit-build-core-0.12.2-pyh04d0eab_0.conda
-  sha256: 56eec6250bb291c8a34c52217eb2e263e43c77b9b2cfc94e825be727d8d618e6
-  md5: 10bff9a6299a8b4e1eb8a9c70101e87a
+- conda: http://prefix.dev/conda-forge/noarch/scikit-build-core-1.0.0-pyh04d0eab_0.conda
+  sha256: e794965b31addd44796609d1250903a399af86c32a941bb29aed1551b52a5e76
+  md5: 475eeca8655503275630c53fc333915e
   depends:
   - python >=3.8
   - exceptiongroup >=1.0
@@ -8246,9 +8260,8 @@ packages:
   - typing_extensions >=4
   - python
   license: Apache-2.0
-  license_family: APACHE
-  size: 223984
-  timestamp: 1781724892851
+  size: 333755
+  timestamp: 1783394040215
 - conda: http://prefix.dev/conda-forge/noarch/seaborn-0.13.2-hd8ed1ab_3.conda
   noarch: python
   sha256: ea29a69b14dd6be5cdeeaa551bf50d78cafeaf0351e271e358f9b820fcab4cb0
@@ -8809,7 +8822,7 @@ packages:
   - python *
   size: 14466
   timestamp: 1760027620091
-- conda_source: mol-embed-service[8d641cbd] @ ../mol_embed_service
+- conda_source: mol-embed-service[12061d24] @ ../mol_embed_service
   variants:
     target_platform: noarch
   depends:
@@ -8842,7 +8855,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/linux-64/python-3.14.6-habeac84_100_cp314.conda
   - conda: http://prefix.dev/conda-forge/linux-64/readline-8.3-h853b02a_0.conda
   - conda: http://prefix.dev/conda-forge/linux-64/tk-8.6.13-noxft_h366c992_103.conda
-  - conda: http://prefix.dev/conda-forge/linux-64/uv-0.11.26-h26efc2c_0.conda
+  - conda: http://prefix.dev/conda-forge/linux-64/uv-0.11.27-h26efc2c_0.conda
   - conda: http://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_6.conda
   - conda: http://prefix.dev/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/packaging-26.2-pyhc364b38_0.conda
@@ -8850,7 +8863,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/noarch/setuptools-82.0.1-pyh332efcf_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/tzdata-2025c-hc9c84f9_1.conda
   - conda: http://prefix.dev/conda-forge/noarch/wheel-0.47.0-pyhd8ed1ab_0.conda
-- conda_source: parallel_rdkit[e67a88c3] @ ../parallel_rdkit
+- conda_source: parallel_rdkit[3ae60930] @ ../parallel_rdkit
   variants:
     python: '3.12'
     rdkit: '2025.03'
@@ -8976,7 +8989,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/linux-64/zlib-ng-2.3.3-hceb46e0_1.conda
   - conda: http://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_6.conda
   - conda: http://prefix.dev/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
-  - conda: http://prefix.dev/conda-forge/noarch/charset-normalizer-3.4.7-pyhd8ed1ab_0.conda
+  - conda: http://prefix.dev/conda-forge/noarch/charset-normalizer-3.4.8-pyhd8ed1ab_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/colorama-0.4.6-pyhd8ed1ab_1.conda
   - conda: http://prefix.dev/conda-forge/noarch/cycler-0.12.1-pyhcf101f3_2.conda
   - conda: http://prefix.dev/conda-forge/noarch/exceptiongroup-1.3.1-pyhd8ed1ab_0.conda
@@ -9005,7 +9018,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/noarch/python_abi-3.12-8_cp312.conda
   - conda: http://prefix.dev/conda-forge/noarch/reportlab-5.0.0-pyhc364b38_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/rlpycairo-0.4.0-pyh6c17108_0.conda
-  - conda: http://prefix.dev/conda-forge/noarch/scikit-build-core-0.12.2-pyh04d0eab_0.conda
+  - conda: http://prefix.dev/conda-forge/noarch/scikit-build-core-1.0.0-pyh04d0eab_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/setuptools-82.0.1-pyh332efcf_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/six-1.17.0-pyhe01879c_1.conda
   - conda: http://prefix.dev/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
@@ -9118,7 +9131,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/linux-64/zlib-ng-2.3.3-hceb46e0_1.conda
   - conda: http://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_6.conda
   - conda: http://prefix.dev/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
-  - conda: http://prefix.dev/conda-forge/noarch/charset-normalizer-3.4.7-pyhd8ed1ab_0.conda
+  - conda: http://prefix.dev/conda-forge/noarch/charset-normalizer-3.4.8-pyhd8ed1ab_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/colorama-0.4.6-pyhd8ed1ab_1.conda
   - conda: http://prefix.dev/conda-forge/noarch/cycler-0.12.1-pyhcf101f3_2.conda
   - conda: http://prefix.dev/conda-forge/noarch/exceptiongroup-1.3.1-pyhd8ed1ab_0.conda
@@ -9144,7 +9157,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/noarch/python_abi-3.12-8_cp312.conda
   - conda: http://prefix.dev/conda-forge/noarch/reportlab-5.0.0-pyhc364b38_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/rlpycairo-0.4.0-pyh6c17108_0.conda
-  - conda: http://prefix.dev/conda-forge/noarch/scikit-build-core-0.12.2-pyh04d0eab_0.conda
+  - conda: http://prefix.dev/conda-forge/noarch/scikit-build-core-1.0.0-pyh04d0eab_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/setuptools-82.0.1-pyh332efcf_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/six-1.17.0-pyhe01879c_1.conda
   - conda: http://prefix.dev/conda-forge/noarch/tomli-2.4.1-pyhcf101f3_0.conda
@@ -9153,7 +9166,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/noarch/tzdata-2025c-hc9c84f9_1.conda
   - conda: http://prefix.dev/conda-forge/noarch/wheel-0.47.0-pyhd8ed1ab_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
-- conda_source: token_loader[2356aa04] @ rust/token_loader
+- conda_source: token_loader[a043d60e] @ rust/token_loader
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
@@ -9209,7 +9222,7 @@ packages:
   - conda: http://prefix.dev/conda-forge/linux-64/python-3.12.13-hd63d673_0_cpython.conda
   - conda: http://prefix.dev/conda-forge/linux-64/readline-8.3-h853b02a_0.conda
   - conda: http://prefix.dev/conda-forge/linux-64/tk-8.6.13-noxft_h366c992_103.conda
-  - conda: http://prefix.dev/conda-forge/linux-64/uv-0.11.26-h26efc2c_0.conda
+  - conda: http://prefix.dev/conda-forge/linux-64/uv-0.11.27-h26efc2c_0.conda
   - conda: http://prefix.dev/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_6.conda
   - conda: http://prefix.dev/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
   - conda: http://prefix.dev/conda-forge/noarch/tomli-2.4.1-pyhcf101f3_0.conda
@@ -9241,6 +9254,36 @@ packages:
   - orbax-checkpoint ; extra == 'jax'
   - torch ; extra == 'pytorch'
   requires_python: '>=3.11'
+- pypi: https://files.pythonhosted.org/packages/1b/24/e95471ae93c08d3606c9c7343cf65d490f154daa88b50581957a0aa780f4/colorcet-3.2.1-py3-none-any.whl
+  name: colorcet
+  version: 3.2.1
+  sha256: 3f6fde13cef2169222dd5fe2a2bf847c02d644470fdf167ed566f6421df470f7
+  requires_dist:
+  - pre-commit ; extra == 'tests'
+  - pytest>=2.8.5 ; extra == 'tests'
+  - pytest-cov ; extra == 'tests'
+  - packaging ; extra == 'tests'
+  - colorcet[tests] ; extra == 'tests-extra'
+  - pytest-mpl ; extra == 'tests-extra'
+  - numpy ; extra == 'examples'
+  - holoviews ; extra == 'examples'
+  - matplotlib ; extra == 'examples'
+  - bokeh ; extra == 'examples'
+  - colorcet[examples] ; extra == 'tests-examples'
+  - nbval ; extra == 'tests-examples'
+  - colorcet[examples] ; extra == 'doc'
+  - nbsite>=0.8.4 ; extra == 'doc'
+  - sphinx-copybutton ; extra == 'doc'
+  - colorcet[tests] ; extra == 'all'
+  - colorcet[tests-extra] ; extra == 'all'
+  - colorcet[examples] ; extra == 'all'
+  - colorcet[doc] ; extra == 'all'
+  requires_python: '>=3.10'
+- pypi: https://files.pythonhosted.org/packages/1e/d3/26bf1008eb3d2daa8ef4cacc7f3bfdc11818d111f7e2d0201bc6e3b49d45/annotated_doc-0.0.4-py3-none-any.whl
+  name: annotated-doc
+  version: 0.0.4
+  sha256: 571ac1dc6991c450b25a9c2d84a3705e2ae7a53467b5d111c24fa8baabbed320
+  requires_python: '>=3.8'
 - pypi: https://files.pythonhosted.org/packages/20/7a/1c6e3562dfd8950adbb11ffbc65d21e7c89d01a6e4f137fa981056de25c5/gitpython-3.1.50-py3-none-any.whl
   name: gitpython
   version: 3.1.50
@@ -9426,6 +9469,27 @@ packages:
   requires_dist:
   - transformers>=4.40,<5
   requires_python: '>=3.9'
+- pypi: https://files.pythonhosted.org/packages/70/b8/0f757c94ea08ce907beaa223be700bdf2ea0378563326489aa7b2c2f7dc9/opentsne-1.0.4-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
+  name: opentsne
+  version: 1.0.4
+  sha256: 610626be6ff6062b96e1b122ff219fbeb34957578a0f0f420aa3cc3505ab3547
+  requires_dist:
+  - numpy>=1.16.6
+  - scikit-learn>=0.20
+  - scipy
+  - hnswlib~=0.4.0 ; extra == 'hnsw'
+  - pynndescent~=0.5.0 ; extra == 'pynndescent'
+  requires_python: '>=3.9'
+- pypi: https://files.pythonhosted.org/packages/80/87/b9fd69c92c6102a066e1b86a35243f53e70bd4c709f2a26d9f4fee4f4dc0/typer-0.26.8-py3-none-any.whl
+  name: typer
+  version: 0.26.8
+  sha256: 3512ca79ac5c11113414b36e80281b872884477722440691c89d1112e321a49c
+  requires_dist:
+  - shellingham>=1.3.0
+  - rich>=13.8.0
+  - annotated-doc>=0.0.2
+  - colorama ; sys_platform == 'win32'
+  requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/8d/96/04e7b441807b26b794da5b11e59ed7f83b2cf8af202bd7eba8ad2fa6046e/wadler_lindig-0.1.7-py3-none-any.whl
   name: wadler-lindig
   version: 0.1.7
@@ -9481,6 +9545,27 @@ packages:
   - pytest ; extra == 'dev'
   - pytest-cov ; extra == 'dev'
   requires_python: '>=3.8'
+- pypi: https://files.pythonhosted.org/packages/b8/90/159360ce47346e4e0676d0177eae25b5c99bdfcf87c612d574c0fdfa6b66/bblean-0.10.3-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
+  name: bblean
+  version: 0.10.3
+  sha256: 9380162d039d5ce1975803f6ce1aab3436575ecbaabe83fd9a44bb4fcc83dfff
+  requires_dist:
+  - scipy
+  - rdkit
+  - numpy>=2.0
+  - pandas
+  - psutil
+  - matplotlib
+  - colorcet
+  - seaborn
+  - scikit-learn
+  - rich
+  - typer
+  - typing-extensions
+  - opentsne
+  - umap-learn
+  - pynndescent
+  requires_python: '>=3.11'
 - pypi: https://files.pythonhosted.org/packages/c1/d4/59e74daffcb57a07668852eeeb6035af9f32cbfd7a1d2511f17d2fe6a738/smmap-5.0.3-py3-none-any.whl
   name: smmap
   version: 5.0.3
@@ -9556,6 +9641,11 @@ packages:
   requires_dist:
   - wadler-lindig>=0.1.3
   requires_python: '>=3.10'
+- pypi: https://files.pythonhosted.org/packages/e0/f9/0595336914c5619e5f28a1fb793285925a8cd4b432c9da0a987836c7f822/shellingham-1.5.4-py2.py3-none-any.whl
+  name: shellingham
+  version: 1.5.4
+  sha256: 7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686
+  requires_python: '>=3.7'
 - pypi: https://files.pythonhosted.org/packages/e1/28/6e9db7fe0525b5bb608fdf140c4722c857435a10232da41cad26b7a385e2/smurff-1.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   name: smurff
   version: '1.1'

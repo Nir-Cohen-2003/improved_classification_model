@@ -34,7 +34,7 @@ data_config:
   #   to retain spectra with null collision energy (filled with 0.0 in Rust builder).
 
   # Data splitting
-  splitting_method: multilabel_stratified
+  splitting_method: bitbirch_stratified
   splitting_seed: 42
   test_fraction: 0.1
   val_fraction: 0.1

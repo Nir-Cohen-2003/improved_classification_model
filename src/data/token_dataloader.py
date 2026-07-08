@@ -42,6 +42,7 @@ class TokenBatch:
     position_ids: torch.Tensor     # [T]
     lengths: torch.Tensor          # [B]  fragment counts (no CLS)
     spectrum_id: torch.Tensor      # [B]
+    mol_label: Optional[torch.Tensor] = None   # [B] int64, molecule id per spectrum
     y: Optional[torch.Tensor] = None
     multi_y: Optional[Dict[str, torch.Tensor]] = None
     possible_targets: Optional[torch.Tensor] = None
@@ -57,6 +58,7 @@ class TokenBatch:
             "position_ids",
             "lengths",
             "spectrum_id",
+            "mol_label",
             "y",
             "possible_targets",
         ):
@@ -137,6 +139,7 @@ class AnnotatedLMDBTokenDataset(Dataset):
         target_classes: list[str] | None = None,
         flat_classes: list[str] | None = None,
         annotation_types: Optional[List[str]] = None,
+        require_mol_label: bool = False,
     ):
         self.lmdb_dataset = lmdb_dataset
         self.annotation_type = annotation_type
@@ -202,6 +205,24 @@ class AnnotatedLMDBTokenDataset(Dataset):
                     sid = int(row["spectrum_id"])
                     self._possible_targets_lookup[sid] = _to_float_array(row["possible_targets"])
 
+        # --- mol_label lookup (for molecule-level pooling) ---
+        if require_mol_label:
+            if "mol_label" not in annotation_df.columns:
+                raise ValueError(
+                    f"annotation_df missing 'mol_label' column required for pooling. "
+                    f"Available columns: {annotation_df.columns}. "
+                    f"mol_label is assigned in _prepare_base_tokens "
+                    f"(_make_mol_label_from_base_inchikey) and kept in split parquets "
+                    f"(token_datamodule.py:565). Ensure 'mol_label' is included in "
+                    f"annotation_selection when require_mol_label=True."
+                )
+            self._mol_label_lookup: dict[int, int] | None = {
+                int(row["spectrum_id"]): int(row["mol_label"])
+                for row in annotation_df.iter_rows(named=True)
+            }
+        else:
+            self._mol_label_lookup = None
+
     def __len__(self) -> int:
         return len(self.lmdb_dataset)
 
@@ -219,6 +240,13 @@ class AnnotatedLMDBTokenDataset(Dataset):
             per_sample_targets: List[Dict[str, np.ndarray]] = []
             for sample in samples:
                 sid_int = int(sample["spectrum_id"])
+                # Inject mol_label when lookup is available.
+                if self._mol_label_lookup is not None:
+                    if sid_int not in self._mol_label_lookup:
+                        raise KeyError(
+                            f"Spectrum ID {sid_int} not found in mol_label lookup."
+                        )
+                    sample["mol_label"] = self._mol_label_lookup[sid_int]
                 target_dict: Dict[str, np.ndarray] = {}
                 for target in self.annotation_types:
                     if sid_int not in self._lookups[target]:
@@ -248,6 +276,13 @@ class AnnotatedLMDBTokenDataset(Dataset):
         # --- Single-target mode (existing behavior) ---
         for sample in samples:
             sid_int = int(sample["spectrum_id"])
+            # Inject mol_label when lookup is available.
+            if self._mol_label_lookup is not None:
+                if sid_int not in self._mol_label_lookup:
+                    raise KeyError(
+                        f"Spectrum ID {sid_int} not found in mol_label lookup."
+                    )
+                sample["mol_label"] = self._mol_label_lookup[sid_int]
             if sid_int not in self._lookup:
                 raise KeyError(
                     f"Spectrum ID {sid_int} not found in annotation lookup "
@@ -320,6 +355,7 @@ def pack_samples(samples: list[dict[str, Any]], with_labels: bool) -> TokenBatch
     cls_conts: list[np.ndarray] = []
     lengths_list: list[int] = []
     spectrum_ids: list[int] = []
+    mol_labels: list[int] = []
     ys: list[np.ndarray] = []
     possible_targets_list: list[np.ndarray] = []
 
@@ -338,6 +374,8 @@ def pack_samples(samples: list[dict[str, Any]], with_labels: bool) -> TokenBatch
         cls_conts.append(cls_cont)
         lengths_list.append(l)
         spectrum_ids.append(int(sample["spectrum_id"]))
+        if "mol_label" in sample:
+            mol_labels.append(int(sample["mol_label"]))
 
         if with_labels:
             ys.append(sample["y"])
@@ -355,10 +393,13 @@ def pack_samples(samples: list[dict[str, Any]], with_labels: bool) -> TokenBatch
 
     y: torch.Tensor | None = None
     possible_targets: torch.Tensor | None = None
+    mol_label_t: torch.Tensor | None = None
     if with_labels:
         y = torch.from_numpy(np.stack(ys, axis=0))
         if possible_targets_list:
             possible_targets = torch.from_numpy(np.stack(possible_targets_list, axis=0))
+    if mol_labels:
+        mol_label_t = torch.tensor(mol_labels, dtype=torch.int64)
 
     return TokenBatch(
         formula=torch.from_numpy(all_formula),
@@ -368,6 +409,7 @@ def pack_samples(samples: list[dict[str, Any]], with_labels: bool) -> TokenBatch
         position_ids=torch.from_numpy(position_ids),
         lengths=torch.from_numpy(np.array(lengths_list, dtype=np.int64)),
         spectrum_id=torch.from_numpy(np.array(spectrum_ids, dtype=np.int64)),
+        mol_label=mol_label_t,
         y=y,
         possible_targets=possible_targets,
     )

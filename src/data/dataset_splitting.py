@@ -5,16 +5,8 @@ from typing import Optional, Iterable, Set, Literal, List, Dict
 
 from .logging_utils import log_call, log_function
 
-import torch
 from rdkit import Chem
-from nvmolkit.fingerprints import MorganFingerprintGenerator
-from nvmolkit.similarity import crossTanimotoSimilarity
-from nvmolkit.clustering import butina
-
-# Butina requires an O(N^2) distance matrix in float64.
-# N=50000 -> 50000^2 * 8 bytes = 20 GB. Above this limit, raise an error
-# directing the user to fused_butina (which avoids materializing the matrix).
-_BUTINA_MAX_SUBSET_SIZE = 50_000
+import bblean
 
 
 def split_by_given_column(
@@ -737,11 +729,11 @@ def split_by_mces_stratified(
 
 
 # =============================================================================
-# Butina stratified splitting helpers
+# BitBirch stratified splitting helpers
 # =============================================================================
 
 
-_VALID_FP_SIZES = {128, 256, 512, 1024, 2048}
+_VALID_BITBIRCH_FP_KINDS = {"rdkit", "ecfp4", "ecfp6", "topological", "ap"}
 
 
 def _group_primary_class(annotations) -> Optional[int]:
@@ -820,22 +812,6 @@ def _assign_clusters_to_splits(
     return assignment
 
 
-def _validate_butina_params(cutoff: float, radius: int, fp_size: int) -> None:
-    """Validate butina splitting parameters, raising verbose errors on failure."""
-    if not (0.0 <= cutoff <= 1.0):
-        raise ValueError(
-            f"butina_cutoff must be in [0, 1], got {cutoff}. "
-            f"(0.65 = Tanimoto similarity 0.35, standard for diverse splitting.)"
-        )
-    if radius < 0:
-        raise ValueError(f"butina_fp_radius must be >= 0, got {radius}.")
-    if fp_size not in _VALID_FP_SIZES:
-        raise ValueError(
-            f"butina_fp_size must be in {sorted(_VALID_FP_SIZES)}, "
-            f"got {fp_size}. (nvmolkit constraint.)"
-        )
-
-
 def _random_assign(
     M: int,
     spectra_counts: np.ndarray,
@@ -863,21 +839,57 @@ def _random_assign(
     return assignment
 
 
+def _validate_bitbirch_params(
+    threshold: float,
+    fp_kind: str,
+    fp_size: int,
+    branching_factor: int,
+    tolerance: float,
+) -> None:
+    """Validate bitbirch splitting parameters, raising verbose errors on failure."""
+    if not (0.0 <= threshold <= 1.0):
+        raise ValueError(
+            f"bitbirch_threshold must be in [0, 1], got {threshold}. "
+            f"(Jaccard-Tanimoto similarity threshold; 0.3 is recommended for ECFP4.)"
+        )
+    if fp_kind not in _VALID_BITBIRCH_FP_KINDS:
+        raise ValueError(
+            f"bitbirch_fp_kind must be one of {sorted(_VALID_BITBIRCH_FP_KINDS)}, "
+            f"got {fp_kind!r}. (bblean fps_from_smiles constraint.)"
+        )
+    if fp_size <= 0:
+        raise ValueError(
+            f"bitbirch_fp_size must be a positive integer, got {fp_size}."
+        )
+    if branching_factor <= 0:
+        raise ValueError(
+            f"bitbirch_branching_factor must be a positive integer, "
+            f"got {branching_factor}."
+        )
+    if not (0.0 <= tolerance <= 1.0):
+        raise ValueError(
+            f"bitbirch_tolerance must be in [0, 1], got {tolerance}. "
+            f"(Slack for the tolerance-diameter merge criterion.)"
+        )
+
+
 @log_function
-def split_by_butina_stratified(
+def split_by_bitbirch_stratified(
     frame: pl.DataFrame,
     column: str = "base_inchikey",
     test_fraction: float = 0.1,
     validate_fraction: float = 0.1,
     positive_column: str = "universal_all_classes",
     random_seed: int = 42,
-    butina_cutoff: float = 0.65,
-    butina_fp_radius: int = 2,
-    butina_fp_size: int = 2048,
+    bitbirch_threshold: float = 0.3,
+    bitbirch_fp_kind: str = "ecfp4",
+    bitbirch_fp_size: int = 2048,
+    bitbirch_branching_factor: int = 50,
+    bitbirch_tolerance: float = 0.8,
 ) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
     """
     Structurally-aware, class-stratified, molecule-disjoint split using
-    Butina clustering on Morgan fingerprints (Tanimoto distance) via nvmolkit.
+    BitBirch clustering on ECFP4 packed fingerprints (bblean, CPU-only).
 
     Algorithm:
       1. Group by *column* (base_inchikey). Each group = one molecule.
@@ -887,12 +899,13 @@ def split_by_butina_stratified(
       3. Partition groups into N+1 subsets (one per positive class + negatives).
       4. For each non-empty subset:
          a. Pick one representative SMILES per group (first sorted non-null).
-         b. Convert SMILES -> RDKit Mol (Chem.MolFromSmiles). Fail on invalid.
-         c. Generate Morgan fingerprints (nvmolkit, GPU).
-         d. Compute pairwise Tanimoto similarity -> distance (1 - sim), float64.
-         e. Run butina(distances, cutoff) -> cluster IDs.
+         b. Pre-validate SMILES with Chem.MolFromSmiles (fails with group key).
+         c. Compute packed ECFP4 fingerprints ONCE via bblean.fps_from_smiles.
+         d. Build BitBirch tree and cluster.
+         e. Single-cluster fallback for positive-class subsets
+            (threshold escalation 0.30 -> 0.45 -> 0.60 -> 0.75).
          f. Assign clusters to train/val/test (greedy deficit-based).
-         Edge case: <= 2 molecules -> skip GPU, random assignment by seed.
+         Edge case: <= 2 molecules -> random assignment by seed.
       5. Map per-molecule split assignment back to all spectra in each group.
       6. Concatenate across all subsets into final train/val/test.
     """
@@ -901,7 +914,7 @@ def split_by_butina_stratified(
     missing = sorted(required - set(frame.columns))
     if missing:
         raise ValueError(
-            f"split_by_butina_stratified: required column(s) {missing} "
+            f"split_by_bitbirch_stratified: required column(s) {missing} "
             f"missing from input. Available: {sorted(frame.columns)}"
         )
     if frame.height == 0:
@@ -909,15 +922,10 @@ def split_by_butina_stratified(
             return pl.DataFrame(), None, pl.DataFrame()
         return pl.DataFrame(), pl.DataFrame(), pl.DataFrame()
 
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "split_by_butina_stratified requires CUDA (nvmolkit is GPU-only). "
-            f"Available devices: {torch.cuda.device_count()}. "
-            "Use a different splitting_method (e.g. multilabel_stratified) "
-            "on CPU-only environments."
-        )
-
-    _validate_butina_params(butina_cutoff, butina_fp_radius, butina_fp_size)
+    _validate_bitbirch_params(
+        bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+        bitbirch_branching_factor, bitbirch_tolerance,
+    )
 
     pl.set_random_seed(random_seed)
     rnd = random.Random(random_seed)
@@ -942,20 +950,15 @@ def split_by_butina_stratified(
         smiles_list = [s for s in grp["smiles"].to_list() if s is not None]
         if not smiles_list:
             raise ValueError(
-                f"split_by_butina_stratified: group {scalar_key!r} has no "
+                f"split_by_bitbirch_stratified: group {scalar_key!r} has no "
                 f"non-null SMILES. Cannot generate fingerprints."
             )
         group_smiles[scalar_key] = sorted(smiles_list)[0]
 
-    print(f"[split_by_butina_stratified] {len(groups_raw)} groups in "
+    print(f"[split_by_bitbirch_stratified] {len(groups_raw)} groups in "
           f"{len(subsets)} subsets (classes + negatives).")
 
-    # --- 3. Create fingerprint generator once (reused across subsets) ---
-    fp_gen = MorganFingerprintGenerator(
-        radius=butina_fp_radius, fpSize=butina_fp_size
-    )
-
-    # --- 4. Process each subset ---
+    # --- 3. Process each subset ---
     train_pieces, val_pieces, test_pieces = [], [], []
 
     for subset_key, group_list in subsets.items():
@@ -968,58 +971,92 @@ def split_by_butina_stratified(
         M = len(group_list)
 
         if M <= 2:
-            # Edge case: too few molecules for Butina. Random assignment.
+            # Edge case: too few molecules for BitBirch. Random assignment.
             split_ids = _random_assign(
                 M, spectra_counts, test_fraction, validate_fraction, rnd
             )
         else:
-            # --- GPU path: fingerprint -> similarity -> butina ---
+            # --- BitBirch path: fingerprint -> cluster -> assign ---
             smiles_in_subset = [group_smiles[k] for k in keys_in_subset]
 
-            # SMILES -> Mol (strict validation, no silent dropping)
-            mols = []
+            # Pre-validate SMILES (fail fast with group key)
             for smi, k in zip(smiles_in_subset, keys_in_subset):
                 mol = Chem.MolFromSmiles(smi)
                 if mol is None:
                     raise ValueError(
-                        f"split_by_butina_stratified: failed to parse SMILES "
+                        f"split_by_bitbirch_stratified: failed to parse SMILES "
                         f"{smi!r} for group {k!r} (subset={label}). "
                         f"Fix the data or use a different splitting_method."
                     )
-                mols.append(mol)
 
-            # Memory guard
-            if M > _BUTINA_MAX_SUBSET_SIZE:
-                raise RuntimeError(
-                    f"split_by_butina_stratified: subset {label!r} has {M} "
-                    f"molecules, exceeding the O(N^2) memory guard "
-                    f"({_BUTINA_MAX_SUBSET_SIZE}). Distance matrix would be "
-                    f"{M * M * 8 / 1e9:.1f} GB (float64). "
-                    f"Consider using fused_butina or reducing the subset."
-                )
-
-            # Fingerprints (GPU)
-            packed_fps = fp_gen.GetFingerprints(mols, num_threads=0)
-
-            # Tanimoto similarity -> distance (float64, required by butina)
-            similarities = crossTanimotoSimilarity(packed_fps).torch()
-            distances = (1.0 - similarities).to(torch.float64)
-
-            # Synchronise CUDA for determinism across GPU runs
-            torch.cuda.synchronize()
-
-            # Butina clustering
-            cluster_ids = butina(distances, butina_cutoff).torch()
-            cluster_ids_np = cluster_ids.cpu().numpy()
-
-            # Free GPU memory before next subset
-            del packed_fps, similarities, distances, cluster_ids
-            torch.cuda.empty_cache()
-
-            # Assign clusters to splits
-            split_ids = _assign_clusters_to_splits(
-                cluster_ids_np, spectra_counts, test_fraction, validate_fraction
+            # Compute packed fingerprints ONCE (reused across retries)
+            fps = bblean.fps_from_smiles(
+                smiles_in_subset,
+                kind=bitbirch_fp_kind,
+                n_features=bitbirch_fp_size,
+                pack=True,
             )
+
+            # Data-boundary check: must be a packed NDArray (not tuple)
+            assert isinstance(fps, np.ndarray), (
+                f"split_by_bitbirch_stratified: expected ndarray from "
+                f"fps_from_smiles, got {type(fps).__name__}: {fps!r}"
+            )
+            assert fps.shape[0] == M, (
+                f"split_by_bitbirch_stratified: fps_from_smiles returned "
+                f"{fps.shape[0]} fingerprints for {M} SMILES "
+                f"(subset={label})."
+            )
+
+            # Cluster with single-cluster fallback (positives only)
+            is_positive = subset_key is not None
+            threshold = bitbirch_threshold
+
+            while True:
+                tree = bblean.BitBirch(
+                    threshold=threshold,
+                    branching_factor=bitbirch_branching_factor,
+                    merge_criterion="tolerance-diameter",
+                    tolerance=bitbirch_tolerance,
+                )
+                tree.fit(fps, input_is_packed=True, n_features=bitbirch_fp_size)
+                clusters = tree.get_cluster_mol_ids(sort=True)
+
+                # Integrity: clusters must partition all M indices exactly once.
+                total_assigned = sum(len(c) for c in clusters)
+                if total_assigned != M:
+                    raise RuntimeError(
+                        f"split_by_bitbirch_stratified: bblean returned "
+                        f"{len(clusters)} clusters covering {total_assigned} "
+                        f"indices, expected {M} (subset={label}). "
+                        f"This indicates a bblean behaviour change — investigate."
+                    )
+
+                n_clusters = len(clusters)
+
+                if n_clusters > 1:
+                    # Success: build (M,) cluster-id array and assign to splits.
+                    cluster_ids = np.empty(M, dtype=np.int32)
+                    for cid, mol_indices in enumerate(clusters):
+                        cluster_ids[mol_indices] = cid
+                    split_ids = _assign_clusters_to_splits(
+                        cluster_ids, spectra_counts,
+                        test_fraction, validate_fraction,
+                    )
+                    break
+
+                # Single cluster (n_clusters == 1)
+                if is_positive and threshold < 0.7:
+                    # Retry with a higher threshold (more, smaller clusters).
+                    threshold += 0.15
+                    continue
+
+                # Either negative subset (no fallback by design) OR threshold
+                # >= 0.7 and still a single cluster -> random assignment.
+                split_ids = _random_assign(
+                    M, spectra_counts, test_fraction, validate_fraction, rnd
+                )
+                break
 
         # Map split assignment back to group DataFrames
         for (k, grp_df), sid in zip(group_list, split_ids):
@@ -1037,7 +1074,7 @@ def split_by_butina_stratified(
         print(f"  [{label}] M={M} molecules, "
               f"train={n_train} val={n_val} test={n_test} spectra")
 
-    # --- 5. Concatenate ---
+    # --- 4. Concatenate ---
     def _safe_concat(pieces):
         non_empty = [p for p in pieces if p is not None and p.height > 0]
         return pl.concat(non_empty) if non_empty else pl.DataFrame()
@@ -1050,9 +1087,9 @@ def split_by_butina_stratified(
     else:
         val_df = None
 
-    # --- 6. Final summary ---
+    # --- 5. Final summary ---
     val_rows = val_df.height if val_df is not None else 0
-    print(f"[split_by_butina_stratified] Final: train={train_df.height}, "
+    print(f"[split_by_bitbirch_stratified] Final: train={train_df.height}, "
           f"val={val_rows}, test={test_df.height} "
           f"(input={frame.height}, "
           f"output={train_df.height + val_rows + test_df.height})")

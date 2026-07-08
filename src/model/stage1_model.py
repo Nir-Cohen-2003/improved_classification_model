@@ -23,6 +23,7 @@ class SpectralTokenRegressor(nn.Module):
         use_projection_head: bool = False,
     ):
         super().__init__()
+        self.config = config
         self.encoder = SpectralTokenEncoder(
             config,
             norm_vec_formula_elements,
@@ -76,6 +77,19 @@ class SpectralTokenRegressor(nn.Module):
         logits tensor.
         """
         x = self.encoder(batch)
+
+        # Molecule-level pooling before heads (same pattern as SimpleTokenClassifier)
+        strat = self.config.pooling_strategy
+        if strat is not None:
+            assert batch.mol_label is not None, (
+                "pooling_strategy is set but batch.mol_label is None. "
+                "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "
+                "are enabled when pooling_strategy is not None."
+            )
+            from src.model.pooling import pool_embeddings_torch
+
+            x = pool_embeddings_torch(x, batch.mol_label, strat)  # [M, d]
+
         if self.is_multi_target:
             head_outputs = {name: head(x) for name, head in self.target_heads.items()}
         else:

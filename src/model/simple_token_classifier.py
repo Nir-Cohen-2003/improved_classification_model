@@ -122,7 +122,16 @@ class SimpleTokenClassifier(nn.Module):
                 x = self.pretraining_head.get_last_hidden_layer(x)
 
         if self.classifier is not None:
-            return self.classifier(x)
+            strat = self.config.classifier.pooling_strategy
+            if strat is not None:
+                assert batch.mol_label is not None, (
+                    "pooling_strategy is set but batch.mol_label is None. "
+                    "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "
+                    "are enabled when pooling_strategy is not None."
+                )
+                from src.model.pooling import pool_embeddings_torch
+                x = pool_embeddings_torch(x, batch.mol_label, strat)  # [M, d]
+            return self.classifier(x)   # [M, num_classes] when pooling, [B, num_classes] otherwise
 
         # For non-MLP backends, return the embedding vector
         return x

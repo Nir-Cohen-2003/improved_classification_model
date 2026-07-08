@@ -1,9 +1,13 @@
 """
-Batch utilities for creating molecule-exclusive batches.
+Batch utilities for creating molecule-exclusive batches and molecule-grouped batches.
 """
-from typing import List, Optional
+import logging
+from typing import Iterator, List, Optional
+
 import torch
 from torch.utils.data import Dataset, Sampler
+
+logger = logging.getLogger(__name__)
 
 
 class MoleculeExclusiveSampler(Sampler):
@@ -184,3 +188,114 @@ def create_molecule_exclusive_batch(
         batches.append(batch)
     
     return batches
+
+
+class MoleculeGroupingBatchSampler(Sampler[list[int]]):
+    """Yield batches containing ALL spectra of each molecule, packed up to
+    max_spectra_per_batch. No molecule is split across batches. Molecules
+    larger than max_spectra_per_batch form their own (oversized) batch with
+    a one-time warning.
+
+    Uses first-fit-decreasing bin-packing: molecules are sorted by spectrum
+    count descending, then each molecule's full index set is added to the
+    current batch until max_spectra_per_batch would be exceeded.
+
+    Args:
+        mol_labels: List of molecule labels aligned with dataset indices
+            (same length as the dataset). Index ``i`` in the dataset has
+            molecule label ``mol_labels[i]``.
+        max_spectra_per_batch: Maximum number of spectra in a batch.
+        shuffle: Whether to shuffle molecule order before bin-packing.
+            Does not shuffle within-molecule index order (order within a
+            molecule does not affect pooling).
+        seed: Random seed for shuffling.
+    """
+
+    def __init__(
+        self,
+        mol_labels: list[int],
+        max_spectra_per_batch: int,
+        shuffle: bool = True,
+        seed: int = 0,
+    ):
+        if max_spectra_per_batch < 1:
+            raise ValueError(
+                f"max_spectra_per_batch must be >= 1, got {max_spectra_per_batch}"
+            )
+
+        # Build mol_to_indices: group dataset indices by molecule label.
+        self.mol_to_indices: dict[int, list[int]] = {}
+        for idx, ml in enumerate(mol_labels):
+            ml_int = int(ml)
+            if ml_int not in self.mol_to_indices:
+                self.mol_to_indices[ml_int] = []
+            self.mol_to_indices[ml_int].append(idx)
+
+        self.max_spectra_per_batch = max_spectra_per_batch
+        self.shuffle = shuffle
+        self.seed = seed
+
+        # Pre-compute batches using first-fit-decreasing bin-packing.
+        self._oversized_warned = False
+        self._batches: list[list[int]] = self._build_batches()
+
+    def _build_batches(self) -> list[list[int]]:
+        """Run first-fit-decreasing bin-packing and return list of batches."""
+        # Get mol_labels sorted by descending spectrum count.
+        mol_order = list(self.mol_to_indices.keys())
+        if self.shuffle:
+            import random
+
+            rng = random.Random(self.seed)
+            rng.shuffle(mol_order)
+            # After shuffling, sort by size descending (stable in Python).
+            mol_order.sort(
+                key=lambda ml: len(self.mol_to_indices[ml]), reverse=True
+            )
+        else:
+            mol_order.sort(
+                key=lambda ml: len(self.mol_to_indices[ml]), reverse=True
+            )
+
+        batches: list[list[int]] = []
+        current_batch: list[int] = []
+        current_size = 0
+
+        for ml in mol_order:
+            indices = self.mol_to_indices[ml]
+            mol_size = len(indices)
+
+            if mol_size > self.max_spectra_per_batch:
+                # Oversized molecule: emit a one-time warning, then give it
+                # its own batch (will exceed max_spectra_per_batch).
+                if not self._oversized_warned:
+                    logger.warning(
+                        "Molecule %s has %d spectra, exceeding max_spectra_per_batch=%d. "
+                        "It will be placed in its own (oversized) batch.",
+                        ml, mol_size, self.max_spectra_per_batch,
+                    )
+                    self._oversized_warned = True
+                batches.append(indices)
+                continue
+
+            # First-fit: try to add to current batch.
+            if current_size + mol_size <= self.max_spectra_per_batch:
+                current_batch.extend(indices)
+                current_size += mol_size
+            else:
+                # Start a new batch.
+                if current_batch:
+                    batches.append(current_batch)
+                current_batch = list(indices)
+                current_size = mol_size
+
+        if current_batch:
+            batches.append(current_batch)
+
+        return batches
+
+    def __iter__(self) -> Iterator[list[int]]:
+        return iter(self._batches)
+
+    def __len__(self) -> int:
+        return len(self._batches)

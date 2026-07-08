@@ -199,6 +199,13 @@ class ClassifierConfig:
     # TabFM-specific parameters (forwarded to TabFMClassifier)
     tabfm_params: Dict[str, Any] = field(default_factory=dict)
 
+    # Optional path to a local model checkpoint. Auto-detected from suffix:
+    #   ".ckpt" file  -> TabPFN / TabICL (passed as model_path)
+    #   directory     -> TabFM (passed as checkpoint_path to tabfm.load)
+    # When None, the backend downloads from HuggingFace (default behavior).
+    # Fails fast if the path format is incompatible with classifier_type.
+    local_checkpoint: Optional[str] = None
+
     # Macau/SMURFF-specific parameters (forwarded to smurff.TrainSession)
     macau_params: Dict[str, Any] = field(default_factory=dict)
 
@@ -208,6 +215,19 @@ class ClassifierConfig:
     # "last_hidden_layer"  = activation after the last hidden layer of the
     #                        pretraining head (before the target projection)
     embedding_source: Literal["encoder", "head", "last_hidden_layer"] = "encoder"
+
+    # Molecule-level embedding pooling strategy. When set, all spectra sharing the
+    # same mol_label are aggregated into a single embedding before the classifier.
+    #   None      — no pooling (per-spectrum, current behavior, backward compatible)
+    #   "mean"    — arithmetic mean
+    #   "median"  — geometric median (Weiszfeld's algorithm)
+    #   "density" — Gaussian-kernel density-weighted mean
+    #   "robust"  — iteratively reweighted mean
+    #   "cluster" — keep most-central fraction, mean of those
+    # When enabled: for MLP path, pooling is differentiable and
+    # MoleculeGroupingBatchSampler is auto-enabled. For non-MLP backends, pooling
+    # runs on numpy arrays after embedding extraction. Metrics are per-molecule.
+    pooling_strategy: Optional[Literal["mean", "median", "density", "robust", "cluster"]] = None
 
     # ------------------------------------------------------------------
     # Ensemble parameters (used by tabpfn / tabicl / tabfm backends)
@@ -295,7 +315,7 @@ class EncoderPretrainDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "butina_stratified"] = "random"
+    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "bitbirch_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -308,14 +328,19 @@ class EncoderPretrainDataConfig:
     mces_min_threshold: int = 2
     mces_min_ratio: float = 0.7
 
-    # Butina stratified splitting configuration
-    # Tanimoto *distance* cutoff for butina() (similarity = 1 - cutoff).
-    # 0.65 = Tanimoto similarity 0.35 — standard for diverse splitting.
-    butina_cutoff: float = 0.65
-    # Morgan fingerprint radius (2 = ECFP4, 3 = ECFP6).
-    butina_fp_radius: int = 2
-    # Morgan fingerprint bit size. Must be in {128, 256, 512, 1024, 2048}.
-    butina_fp_size: int = 2048
+    # BitBirch stratified splitting configuration (CPU-only, via bblean).
+    # Jaccard-Tanimoto similarity threshold for cluster merging.
+    # 0.3 is recommended for ECFP4 fingerprints (bblean docs).
+    bitbirch_threshold: float = 0.3
+    # Fingerprint kind passed to bblean.fps_from_smiles.
+    # Must be one of: "rdkit", "ecfp4", "ecfp6", "topological", "ap".
+    bitbirch_fp_kind: str = "ecfp4"
+    # Fingerprint bit count (n_features for bblean).
+    bitbirch_fp_size: int = 2048
+    # Max subclusters per BIRCH node.
+    bitbirch_branching_factor: int = 50
+    # Slack for the tolerance-diameter merge criterion.
+    bitbirch_tolerance: float = 0.8
 
     # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
@@ -364,6 +389,14 @@ class PretrainEncoderConfig:
     # Fingerprint prediction head
     fingerprint_dim: int = 2048
     fingerprint_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
+
+    # Molecule-level pooling strategy for aggregating per-spectrum embeddings
+    # before prediction heads. When set, spectra from the same molecule are
+    # pooled together, producing one prediction per molecule instead of per
+    # spectrum. Requires MoleculeGroupingBatchSampler in the datamodule.
+    # Options: "mean", "median", "density", "robust", "cluster".
+    # None (default) disables pooling for backward compatibility.
+    pooling_strategy: Optional[Literal["mean", "median", "density", "robust", "cluster"]] = None
 
     use_collision_energy: Literal["always", "never", "when_available"] = "always"
     # Controls how the encoder consumes the 5-D cls_cont vector
@@ -808,7 +841,7 @@ class FinetuneDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "butina_stratified"] = "random"
+    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "bitbirch_stratified"] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -821,14 +854,19 @@ class FinetuneDataConfig:
     mces_min_threshold: int = 2
     mces_min_ratio: float = 0.7
 
-    # Butina stratified splitting configuration
-    # Tanimoto *distance* cutoff for butina() (similarity = 1 - cutoff).
-    # 0.65 = Tanimoto similarity 0.35 — standard for diverse splitting.
-    butina_cutoff: float = 0.65
-    # Morgan fingerprint radius (2 = ECFP4, 3 = ECFP6).
-    butina_fp_radius: int = 2
-    # Morgan fingerprint bit size. Must be in {128, 256, 512, 1024, 2048}.
-    butina_fp_size: int = 2048
+    # BitBirch stratified splitting configuration (CPU-only, via bblean).
+    # Jaccard-Tanimoto similarity threshold for cluster merging.
+    # 0.3 is recommended for ECFP4 fingerprints (bblean docs).
+    bitbirch_threshold: float = 0.3
+    # Fingerprint kind passed to bblean.fps_from_smiles.
+    # Must be one of: "rdkit", "ecfp4", "ecfp6", "topological", "ap".
+    bitbirch_fp_kind: str = "ecfp4"
+    # Fingerprint bit count (n_features for bblean).
+    bitbirch_fp_size: int = 2048
+    # Max subclusters per BIRCH node.
+    bitbirch_branching_factor: int = 50
+    # Slack for the tolerance-diameter merge criterion.
+    bitbirch_tolerance: float = 0.8
 
     # Local additions (preserved from original config.py)
     existing_split_dir: Optional[str] = None

@@ -740,6 +740,17 @@ class Stage1LitModule(L.LightningModule):
             # Just single forward pass for fingerprint prediction
             fp_pred_1, _ = self.model(batch)
 
+        # --- Row-wise reduction by molecule when pooling is on ---
+        pooling_strategy = self.model_config.pooling_strategy
+        mol_label_for_pooling = None
+        if pooling_strategy is not None:
+            assert batch.mol_label is not None, (
+                "pooling_strategy is set but batch.mol_label is None. "
+                "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "
+                "are enabled when pooling_strategy is not None."
+            )
+            mol_label_for_pooling = batch.mol_label
+
         # --- Multi-target loss computation ---
         if self.is_multi_target:
             target_logits = fp_pred_1  # dict from model forward
@@ -760,9 +771,24 @@ class Stage1LitModule(L.LightningModule):
                     f"Available in batch.multi_y: {list(batch.multi_y.keys())}"
                 )
 
+            # Determine molecule count for batch_size logging (M when pooling, B otherwise)
+            bs_for_multi = batch_size
+            if pooling_strategy is not None:
+                # Use first target's logits shape to get molecule count M
+                first_target = self.target_names[0]
+                bs_for_multi = target_logits[first_target].shape[0]
+
             for target in self.target_names:
                 logits = target_logits[target]
                 targets = batch.multi_y[target]
+
+                # Row-wise reduction by molecule when pooling is on
+                if mol_label_for_pooling is not None:
+                    from src.model.pooling import reduce_labels_by_mol_torch
+
+                    targets, _, _ = reduce_labels_by_mol_torch(
+                        targets, None, mol_label_for_pooling
+                    )
 
                 if logits.shape != targets.shape:
                     raise RuntimeError(
@@ -793,7 +819,7 @@ class Stage1LitModule(L.LightningModule):
                 self.log(
                     f"train/loss_{target}",
                     loss_t,
-                    batch_size=batch_size,
+                    batch_size=bs_for_multi,
                     on_step=True,
                     on_epoch=True,
                 )
@@ -809,10 +835,10 @@ class Stage1LitModule(L.LightningModule):
 
                 # Accumulate running sum for epoch-end normalization
                 self._epoch_target_loss_sum[target] = (
-                    self._epoch_target_loss_sum[target] + loss_t.detach().item() * batch_size
+                    self._epoch_target_loss_sum[target] + loss_t.detach().item() * bs_for_multi
                 )
 
-            self._epoch_target_count += batch_size
+            self._epoch_target_count += bs_for_multi
 
             if not total_loss.requires_grad:
                 ssl_active = (
@@ -832,7 +858,7 @@ class Stage1LitModule(L.LightningModule):
             self.log(
                 "train/loss",
                 total_loss,
-                batch_size=batch_size,
+                batch_size=bs_for_multi,
                 on_step=True,
                 on_epoch=True,
             )
@@ -850,6 +876,15 @@ class Stage1LitModule(L.LightningModule):
                 f"Batch is missing targets (batch.y is None) during pretraining. "
                 f"train_annotation={self.training_config.train_annotation}"
             )
+
+        # Row-wise reduction by molecule when pooling is on
+        if mol_label_for_pooling is not None:
+            from src.model.pooling import reduce_labels_by_mol_torch
+
+            targets, _, _ = reduce_labels_by_mol_torch(
+                targets, None, mol_label_for_pooling
+            )
+
         if targets.shape != fp_pred_1.shape:
             raise RuntimeError(
                 f"Target shape mismatch in training_step. "
@@ -872,10 +907,11 @@ class Stage1LitModule(L.LightningModule):
                 f"is_embedding_target={self.is_embedding_target}, "
                 f"fp_pred_1 shape={list(fp_pred_1.shape)}, targets shape={list(targets.shape)}"
             )
+        bs_for_log = fp_pred_1.shape[0] if pooling_strategy is not None else batch_size
         self.log(
             "train/loss_fp",
             loss_fp,
-            batch_size=batch_size,
+            batch_size=bs_for_log,
             on_step=True,
             on_epoch=True,
             prog_bar=True,
@@ -903,7 +939,7 @@ class Stage1LitModule(L.LightningModule):
         self.log(
             "train/loss",
             total_loss,
-            batch_size=batch_size,
+            batch_size=bs_for_log,
             on_step=True,
             on_epoch=True,
         )
@@ -924,12 +960,28 @@ class Stage1LitModule(L.LightningModule):
     def _log_fp_metrics(self, batch: TokenBatch, prefix: str):
         torch.compiler.cudagraph_mark_step_begin()
         batch_size = len(batch)
+        pooling_strategy = self.model_config.pooling_strategy
+
+        # Determine mol_label for pooling reduction
+        mol_label_for_pooling = None
+        if pooling_strategy is not None:
+            assert batch.mol_label is not None, (
+                "pooling_strategy is set but batch.mol_label is None in _log_fp_metrics. "
+                "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "
+                "are enabled when pooling_strategy is not None."
+            )
+            mol_label_for_pooling = batch.mol_label
 
         if self.is_multi_target:
             target_logits, _ = self.model(batch)
             if batch.multi_y is None:
                 # No multi-target data available; skip silently
                 return
+
+            # Determine molecule count for batch_size logging
+            bs_for_metrics = batch_size
+            if pooling_strategy is not None and self.target_names:
+                bs_for_metrics = target_logits[self.target_names[0]].shape[0]
 
             for target in self.target_names:
                 if target not in batch.multi_y:
@@ -938,13 +990,21 @@ class Stage1LitModule(L.LightningModule):
                 targets = batch.multi_y[target]
                 pred = target_logits[target]
 
+                # Row-wise reduction by molecule when pooling is on
+                if mol_label_for_pooling is not None:
+                    from src.model.pooling import reduce_labels_by_mol_torch
+
+                    targets, _, _ = reduce_labels_by_mol_torch(
+                        targets, None, mol_label_for_pooling
+                    )
+
                 if target in EMBEDDING_DIMS:
                     # Embedding metrics: raw predictions (no sigmoid)
                     mse = F.mse_loss(pred, targets.float())
                     self.log(
                         f"{prefix}/{target}/mse",
                         mse,
-                        batch_size=batch_size,
+                        batch_size=bs_for_metrics,
                         on_epoch=True,
                         prog_bar=False,
                     )
@@ -953,7 +1013,7 @@ class Stage1LitModule(L.LightningModule):
                     self.log(
                         f"{prefix}/{target}/cosine_sim",
                         cos_sim,
-                        batch_size=batch_size,
+                        batch_size=bs_for_metrics,
                         on_epoch=True,
                         prog_bar=False,
                     )
@@ -962,7 +1022,7 @@ class Stage1LitModule(L.LightningModule):
                     self.log(
                         f"{prefix}/{target}/loss_fp",
                         loss_fp,
-                        batch_size=batch_size,
+                        batch_size=bs_for_metrics,
                         on_epoch=True,
                     )
                 else:
@@ -973,7 +1033,7 @@ class Stage1LitModule(L.LightningModule):
                     self.log(
                         f"{prefix}/{target}/cosine_sim",
                         cos_sim,
-                        batch_size=batch_size,
+                        batch_size=bs_for_metrics,
                         on_epoch=True,
                         prog_bar=False,
                     )
@@ -990,7 +1050,7 @@ class Stage1LitModule(L.LightningModule):
                     self.log(
                         f"{prefix}/{target}/tanimoto_sim",
                         tanimoto.mean(),
-                        batch_size=batch_size,
+                        batch_size=bs_for_metrics,
                         on_epoch=True,
                         prog_bar=False,
                     )
@@ -999,7 +1059,7 @@ class Stage1LitModule(L.LightningModule):
                     self.log(
                         f"{prefix}/{target}/loss_fp",
                         loss_fp,
-                        batch_size=batch_size,
+                        batch_size=bs_for_metrics,
                         on_epoch=True,
                     )
             return
@@ -1012,6 +1072,15 @@ class Stage1LitModule(L.LightningModule):
         if self.is_embedding_target:
             # Embedding targets: raw predictions (no sigmoid)
             fp_pred, _ = self.model(batch)
+
+            # Row-wise reduction by molecule when pooling is on
+            if mol_label_for_pooling is not None:
+                from src.model.pooling import reduce_labels_by_mol_torch
+
+                targets, _, _ = reduce_labels_by_mol_torch(
+                    targets, None, mol_label_for_pooling
+                )
+
             if targets.shape != fp_pred.shape:
                 logger.warning(
                     f"Skipping embedding metrics: shape mismatch. "
@@ -1019,12 +1088,14 @@ class Stage1LitModule(L.LightningModule):
                 )
                 return
 
+            bs_for_metrics = fp_pred.shape[0] if pooling_strategy is not None else batch_size
+
             # MSE
             mse = F.mse_loss(fp_pred, targets.float())
             self.log(
                 f"{prefix}/mse",
                 mse,
-                batch_size=batch_size,
+                batch_size=bs_for_metrics,
                 on_epoch=True,
                 prog_bar=True,
             )
@@ -1034,18 +1105,27 @@ class Stage1LitModule(L.LightningModule):
             self.log(
                 f"{prefix}/cosine_sim",
                 cos_sim,
-                batch_size=batch_size,
+                batch_size=bs_for_metrics,
                 on_epoch=True,
             )
 
             # Loss (same as training)
             loss_fp = self.fp_criterion(fp_pred, targets.float())
             self.log(
-                f"{prefix}/loss_fp", loss_fp, batch_size=batch_size, on_epoch=True
+                f"{prefix}/loss_fp", loss_fp, batch_size=bs_for_metrics, on_epoch=True
             )
         else:
             # Fingerprint targets: sigmoid + bit-based metrics
             fp_probs = self.model.predict(batch)
+
+            # Row-wise reduction by molecule when pooling is on
+            if mol_label_for_pooling is not None:
+                from src.model.pooling import reduce_labels_by_mol_torch
+
+                targets, _, _ = reduce_labels_by_mol_torch(
+                    targets, None, mol_label_for_pooling
+                )
+
             if targets.shape != fp_probs.shape:
                 logger.warning(
                     f"Skipping fingerprint metrics: shape mismatch. "
@@ -1053,12 +1133,14 @@ class Stage1LitModule(L.LightningModule):
                 )
                 return
 
+            bs_for_metrics = fp_probs.shape[0] if pooling_strategy is not None else batch_size
+
             # Cosine Similarity (continuous)
             cos_sim = F.cosine_similarity(fp_probs, targets.float(), dim=1).mean()
             self.log(
                 f"{prefix}/cosine_sim",
                 cos_sim,
-                batch_size=batch_size,
+                batch_size=bs_for_metrics,
                 on_epoch=True,
             )
 
@@ -1074,7 +1156,7 @@ class Stage1LitModule(L.LightningModule):
             self.log(
                 f"{prefix}/tanimoto_sim",
                 tanimoto.mean(),
-                batch_size=batch_size,
+                batch_size=bs_for_metrics,
                 on_epoch=True,
                 prog_bar=True,
             )
@@ -1083,7 +1165,7 @@ class Stage1LitModule(L.LightningModule):
             fp_logits, _ = self.model(batch)
             loss_fp = self.fp_criterion(fp_logits, targets.float())
             self.log(
-                f"{prefix}/loss_fp", loss_fp, batch_size=batch_size, on_epoch=True
+                f"{prefix}/loss_fp", loss_fp, batch_size=bs_for_metrics, on_epoch=True
             )
 
     def validation_step(self, batch, batch_idx):

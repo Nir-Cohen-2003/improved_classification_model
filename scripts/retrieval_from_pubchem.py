@@ -67,6 +67,12 @@ from src.data.token_dataloader import (
     LMDBTokenDataset,
     TokenBatch,
 )
+from src.utils.pooling import (
+    cluster_consensus as _cluster_consensus,
+    density_weighted_mean as _density_weighted_mean,
+    geometric_median as _geometric_median,
+    robust_center as _robust_center,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -259,134 +265,6 @@ def run_inference(
     pred_arr = np.concatenate(all_preds).astype(np.float32)
     ids_arr = np.concatenate(all_ids).astype(np.int64)
     return pred_arr, ids_arr
-
-
-def _geometric_median(
-    embeddings: np.ndarray, eps: float = 1e-5, max_iter: int = 100
-) -> np.ndarray:
-    """Compute geometric median via Weiszfeld's algorithm.
-
-    Args:
-        embeddings: Array of shape (n, d).
-        eps: Small constant to avoid division by zero.
-        max_iter: Maximum number of iterations.
-
-    Returns:
-        Array of shape (d,) representing the geometric median.
-    """
-    if embeddings.shape[0] == 0:
-        raise ValueError(
-            f"Cannot compute geometric median on empty array with shape {embeddings.shape}."
-        )
-    median = np.median(embeddings, axis=0)
-    for _ in range(max_iter):
-        distances = np.linalg.norm(embeddings - median, axis=1)
-        weights = 1.0 / (distances + eps)
-        new_median = np.sum(embeddings * weights[:, np.newaxis], axis=0) / np.sum(
-            weights
-        )
-        if np.linalg.norm(new_median - median) < eps:
-            break
-        median = new_median
-    return median
-
-
-def _density_weighted_mean(
-    embeddings: np.ndarray, gamma: Optional[float] = None
-) -> np.ndarray:
-    """Compute density-weighted mean of embeddings.
-
-    Args:
-        embeddings: Array of shape (n, d).
-        gamma: Bandwidth parameter for the Gaussian kernel. If None, computed from
-            the median pairwise squared distance.
-
-    Returns:
-        Array of shape (d,) representing the density-weighted mean.
-    """
-    n = embeddings.shape[0]
-    if n == 0:
-        raise ValueError(
-            f"Cannot compute density-weighted mean on empty array with shape {embeddings.shape}."
-        )
-    if n == 1:
-        return embeddings[0].copy()
-
-    # Pairwise squared Euclidean distances
-    diff = embeddings[:, np.newaxis, :] - embeddings[np.newaxis, :, :]
-    dists_sq = np.sum(diff**2, axis=2)
-
-    # Median pairwise distance (upper triangle only, excluding diagonal)
-    triu_idx = np.triu_indices(n, k=1)
-    pairwise_dists_sq = dists_sq[triu_idx]
-
-    if len(pairwise_dists_sq) == 0:
-        return embeddings.mean(axis=0)
-
-    median_pairwise_dist_sq = float(np.median(pairwise_dists_sq))
-    if median_pairwise_dist_sq == 0.0:
-        # All identical
-        return embeddings.mean(axis=0)
-
-    if gamma is None:
-        gamma = 1.0 / (2.0 * median_pairwise_dist_sq)
-
-    # Gaussian kernel
-    K = np.exp(-gamma * dists_sq)
-    rho = K.sum(axis=1)
-    weights = rho / rho.sum()
-    return np.sum(embeddings * weights[:, np.newaxis], axis=0)
-
-
-def _robust_center(
-    embeddings: np.ndarray, eps: float = 1e-6, max_iter: int = 5
-) -> np.ndarray:
-    """Compute robust center via iteratively reweighted mean.
-
-    Args:
-        embeddings: Array of shape (n, d).
-        eps: Small constant to avoid division by zero.
-        max_iter: Maximum number of iterations.
-
-    Returns:
-        Array of shape (d,) representing the robust center.
-    """
-    if embeddings.shape[0] == 0:
-        raise ValueError(
-            f"Cannot compute robust center on empty array with shape {embeddings.shape}."
-        )
-    center = embeddings.mean(axis=0)
-    for _ in range(max_iter):
-        distances = np.linalg.norm(embeddings - center, axis=1)
-        weights = 1.0 / (distances + eps)
-        center = np.sum(embeddings * weights[:, np.newaxis], axis=0) / np.sum(weights)
-    return center
-
-
-def _cluster_consensus(
-    embeddings: np.ndarray, keep_frac: float = 0.6
-) -> np.ndarray:
-    """Compute cluster consensus by keeping the most central fraction of embeddings.
-
-    Args:
-        embeddings: Array of shape (n, d).
-        keep_frac: Fraction of embeddings to keep based on centrality.
-
-    Returns:
-        Array of shape (d,) representing the mean of the kept embeddings.
-    """
-    n = embeddings.shape[0]
-    if n <= 2:
-        return embeddings.mean(axis=0)
-
-    # Pairwise distances
-    diff = embeddings[:, np.newaxis, :] - embeddings[np.newaxis, :, :]
-    dists = np.linalg.norm(diff, axis=2)
-
-    mean_dists = dists.mean(axis=1)
-    n_keep = max(1, min(n, int(np.ceil(n * keep_frac))))
-    keep_idx = np.argsort(mean_dists)[:n_keep]
-    return embeddings[keep_idx].mean(axis=0)
 
 
 def build_molecule_df(

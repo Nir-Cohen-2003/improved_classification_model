@@ -20,6 +20,8 @@ from time import perf_counter
 
 import lightning as pl_lightning
 
+from typing import Optional
+
 from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
 from .logging_utils import log_function
 from .token_datamodule import TokenDataEngine, TokenDataSpec
@@ -42,8 +44,10 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         train_annotation: str | None = None,
         target_classes: list[str] | None = None,
         multi_target: list[str] | None = None,
+        pooling_strategy: Optional[str] = None,
     ):
         super().__init__()
+        self.pooling_strategy = pooling_strategy
 
         # Annotation configuration for graph/target separation
         # Priority: 1) explicit train_annotation, 2) first item from annotations_to_generate
@@ -72,6 +76,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             val_fraction=val_fraction,
             batch_size=batch_size,
             barlow_exclusive_batches=barlow_exclusive_batches,
+            pooling_strategy=pooling_strategy,
             lmdb_base_dir=Path(lmdb_dir),
         )
         self.engine = TokenDataEngine(spec)

@@ -1,0 +1,26 @@
+# Test data configuration for 1000-spectra smoke test (chemeleon encoder path).
+# Mirrors the pretrain_encoder data config but points to a 1000-row subset.
+
+data_config:
+  formula_length: 7
+  token_feature_spec:
+    version: 2
+    fields: [formula, dbe, intensity, mz]
+    formula_layout: reduced_7
+    cont_order: [dbe, intensity, mz]
+    cls_cont_order: [precursor_mz, energy, ion_mode_0, ion_mode_1, has_energy]
+
+  annotations_to_generate:
+    - chemeleon
+
+  embedding_batch_size: 4096
+  embedding_device: cuda
+
+  filter_collision_energy: false
+
+  splitting_method: multilabel_stratified
+  splitting_seed: 42
+  test_fraction: 0.1
+  val_fraction: 0.1
+
+  spectral_library_path: test_1000.parquet
