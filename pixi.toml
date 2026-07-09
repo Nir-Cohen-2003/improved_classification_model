@@ -197,6 +197,15 @@ args = [
 
 
 # =============================================================================
+# Stage C: Ensemble Stage (Gated Precision-Refinement with Tabular FMs)
+# =============================================================================
+[tasks.train-ensemble]
+cmd = "python -m src.training.main --stage ensemble --config configs/ensemble/default.yaml"
+args = [
+  { "arg" = "config", "default" = "configs/ensemble/default.yaml" },
+]
+
+# =============================================================================
 # TabPFN / TabICL Chromatogram Inference with Pre-Fitted Classifiers
 # =============================================================================
 [tasks.tabpfn-chromatogram]

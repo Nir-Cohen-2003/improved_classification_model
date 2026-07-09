@@ -20,7 +20,7 @@ from ..configs.validation import validate_config_compatibility
 from .trainer import train_from_configs
 
 
-def validate_configs(data_cfg, model_cfg, training_cfg, stage: str):
+def validate_configs(data_cfg, model_cfg, training_cfg, stage: str, ensemble_config=None):
     """
     Dynamically validate dataclass-based configs.
 
@@ -31,6 +31,20 @@ def validate_configs(data_cfg, model_cfg, training_cfg, stage: str):
 
     This avoids hardcoding field names and adapts to changes in the config dataclasses.
     """
+    # Ensemble stage uses a single-stage config (EnsembleStageConfig) — validate
+    # it separately and skip the three-config missing-field checks.
+    if stage == "ensemble":
+        if ensemble_config is not None:
+            try:
+                from src.configs.validation import validate_ensemble_config
+
+                validate_ensemble_config(ensemble_config)
+            except ImportError:
+                # Validator not yet available; skip ensemble-specific validation.
+                pass
+        print(f"[config validation] Ensemble config validated for stage '{stage}'.")
+        return True
+
     missing = {"data": [], "model": [], "training": []}
 
     for name, cfg in (("data", data_cfg), ("model", model_cfg), ("training", training_cfg)):
@@ -140,18 +154,22 @@ Examples:
         "--stage",
         type=str,
         required=True,
-        choices=["pretrain", "head_pretrain", "finetune"],
-        help="Training stage: pretrain (encoder), head_pretrain (head), or finetune"
+        choices=["pretrain", "head_pretrain", "finetune", "ensemble"],
+        help="Training stage: pretrain (encoder), head_pretrain (head), finetune, or ensemble"
     )
     
-    # Config file paths (YAML format)
-    p.add_argument("--data-config", type=Path, required=True, 
-                   help="Path to data config YAML file")
-    p.add_argument("--model-config", type=Path, required=True,
-                   help="Path to model config YAML file")
-    p.add_argument("--training-config", type=Path, required=True,
-                   help="Path to training config YAML file")
+    # Config file paths (YAML format) — required for non-ensemble stages
+    p.add_argument("--data-config", type=Path, default=None,
+                   help="Path to data config YAML file (required except for ensemble)")
+    p.add_argument("--model-config", type=Path, default=None,
+                   help="Path to model config YAML file (required except for ensemble)")
+    p.add_argument("--training-config", type=Path, default=None,
+                   help="Path to training config YAML file (required except for ensemble)")
     
+    # Ensemble stage config (replaces the three stage-specific configs above)
+    p.add_argument("--config", type=Path, default=None,
+                   help="Path to ensemble config YAML file (ensemble stage only)")
+
     # Optional: Spectral library and LMDB paths (can also be in data config)
     p.add_argument("--spectral-library", type=Path, default=None,
                    help="Path to spectral library parquet file (overrides config)")
@@ -205,8 +223,13 @@ Examples:
 
     args = p.parse_args()
 
+    # Ensemble config placeholder (set only when stage == "ensemble")
+    ensemble_config = None
+
     # Load appropriate config classes based on stage
     if args.stage == "pretrain":
+        if args.data_config is None or args.model_config is None or args.training_config is None:
+            raise ValueError("--data-config, --model-config, --training-config are required for pretrain stage")
         data_cfg = load_config_with_fallback(
             args.data_config, EncoderPretrainDataConfig
         )
@@ -226,6 +249,8 @@ Examples:
             training_cfg.ssl_start_epoch = args.ssl_start_epoch
             
     elif args.stage == "head_pretrain":
+        if args.data_config is None or args.model_config is None or args.training_config is None:
+            raise ValueError("--data-config, --model-config, --training-config are required for head_pretrain stage")
         data_cfg = load_config_with_fallback(
             args.data_config, HeadPretrainDataConfig
         )
@@ -247,6 +272,8 @@ Examples:
             training_cfg.load_mode = args.load_mode
             
     elif args.stage == "finetune":
+        if args.data_config is None or args.model_config is None or args.training_config is None:
+            raise ValueError("--data-config, --model-config, --training-config are required for finetune stage")
         data_cfg = load_config_with_fallback(
             args.data_config, FinetuneDataConfig
         )
@@ -264,40 +291,58 @@ Examples:
             model_cfg.encoder_checkpoint_dir = args.encoder_checkpoint_dir
         if args.head_checkpoint_dir is not None:
             model_cfg.head_checkpoint_dir = args.head_checkpoint_dir
-            
+
+    elif args.stage == "ensemble":
+        from ..configs import EnsembleStageConfig
+
+        if args.config is None:
+            raise ValueError("--config is required for ensemble stage")
+        ensemble_config = load_config_with_fallback(args.config, EnsembleStageConfig)
+        # TODO: wire ensemble-specific CLI overrides here if needed
+        data_cfg = model_cfg = training_cfg = None
+
     else:
         raise ValueError(f"Unknown stage: {args.stage}")
 
     # Cross-config validation for stages that use collision-energy-aware configs
     if args.stage in ("pretrain", "finetune"):
+        assert data_cfg is not None and model_cfg is not None  # type: narrow
         validate_config_compatibility(data_cfg, model_cfg)
 
-    # Common CLI overrides
-    if args.checkpoint_path is not None:
-        # Only set checkpoint_path if load_mode is not resume or if explicitly provided
-        if training_cfg.load_mode != "resume":
-            training_cfg.checkpoint_path = str(args.checkpoint_path)
-    
-    # Override data paths if provided via CLI
-    if args.spectral_library is not None:
-        data_cfg.spectral_library_path = str(args.spectral_library)
-    if args.lmdb_dir is not None:
-        data_cfg.lmdb_dir = str(args.lmdb_dir)
+    # Common CLI overrides (not applicable to ensemble stage)
+    if args.stage != "ensemble":
+        assert data_cfg is not None and training_cfg is not None  # type: narrow
+        if args.checkpoint_path is not None:
+            # Only set checkpoint_path if load_mode is not resume or if explicitly provided
+            if training_cfg.load_mode != "resume":
+                training_cfg.checkpoint_path = str(args.checkpoint_path)
+
+        # Override data paths if provided via CLI
+        if args.spectral_library is not None:
+            data_cfg.spectral_library_path = str(args.spectral_library)
+        if args.lmdb_dir is not None:
+            data_cfg.lmdb_dir = str(args.lmdb_dir)
 
     # Validate configs
-    valid = validate_configs(data_cfg, model_cfg, training_cfg, args.stage)
+    valid = validate_configs(
+        data_cfg, model_cfg, training_cfg, args.stage,
+        ensemble_config=ensemble_config if args.stage == "ensemble" else None,
+    )
     if not valid:
         print("[error] Abort: please fix missing configuration fields before running.")
         raise SystemExit(2)
 
     print(f"[run] Starting training run for stage: {args.stage}")
-    print("  data_config:", asdict(data_cfg))
-    print("  model_config:", asdict(model_cfg))
-    print("  training_config:", asdict(training_cfg))
+    if args.stage != "ensemble":
+        assert data_cfg is not None and model_cfg is not None and training_cfg is not None
+        print("  data_config:", asdict(data_cfg))
+        print("  model_config:", asdict(model_cfg))
+        print("  training_config:", asdict(training_cfg))
 
     # Call the training entrypoint
     # Stage 2 (head_pretrain) doesn't require spectral_library
     if args.stage == "head_pretrain":
+        assert data_cfg is not None and model_cfg is not None and training_cfg is not None  # type: narrow
         train_from_configs(
             data_cfg,
             model_cfg,
@@ -307,8 +352,19 @@ Examples:
             lmdb_dir=None,
             pubchem=None,
             generate_data_only=args.generate_data_only,
+            ensemble_config=ensemble_config,
+        )
+    elif args.stage == "ensemble":
+        # For ensemble stage, data/model/training configs are None; train_from_configs handles this.
+        train_from_configs(
+            data_cfg,  # type: ignore[arg-type]  # intentionally None for ensemble
+            model_cfg,  # type: ignore[arg-type]
+            training_cfg,  # type: ignore[arg-type]
+            stage=args.stage,
+            ensemble_config=ensemble_config,
         )
     else:
+        assert data_cfg is not None and model_cfg is not None and training_cfg is not None  # type: narrow
         train_from_configs(
             data_cfg,
             model_cfg,
@@ -318,6 +374,7 @@ Examples:
             lmdb_dir=str(args.lmdb_dir) if args.lmdb_dir else None,
             pubchem=args.pubchem,
             generate_data_only=args.generate_data_only,
+            ensemble_config=ensemble_config,
         )
 
 

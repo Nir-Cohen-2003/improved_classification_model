@@ -3149,6 +3149,7 @@ def train_from_configs(
     pubchem: Optional[Path] = None,
     lmdb_dir: Optional[str] = None,
     generate_data_only: bool = False,
+    ensemble_config=None,  # EnsembleStageConfig, for stage="ensemble"
 ) -> Tuple[
     Optional[ptl.Trainer],
     Optional[ptl.LightningModule],
@@ -3157,6 +3158,14 @@ def train_from_configs(
     """
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
     """
+    # Early return for ensemble stage — delegates to a separate execution path
+    # that does not use PyTorch Lightning.
+    if stage == "ensemble":
+        from .ensemble_stage import run_ensemble_stage
+
+        run_ensemble_stage(ensemble_config)
+        return None, None, None
+
     # Determine spectral library path
     if spectral_library is None:
         if (

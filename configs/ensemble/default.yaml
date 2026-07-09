@@ -1,0 +1,73 @@
+# Stage C Ensemble: Gated precision-refinement with tabular foundation models
+#
+# Usage:
+#   pixi run train-ensemble --config configs/ensemble/default.yaml
+#
+# This stage takes an MLP finetune checkpoint (Stage B) and trains a per-class
+# tabular foundation model (TabPFN / TabICL / TabFM) on the MLP-positive subset,
+# then combines tabular scores with MLP predictions via optimized thresholds.
+
+ensemble_config:
+  stage: ensemble
+  # REQUIRED: Path to Stage B MLP finetune checkpoint directory
+  # Must contain best_model.ckpt, configs_used.json, featurizer_meta.json
+  mlp_checkpoint_dir: logs/finetune_mlp/run_001
+  # encoder_checkpoint_dir: null  # Inferred from mlp_checkpoint_dir automatically
+
+  # Interchangeable tabular backend: tabpfn | tabicl | tabfm
+  tabular_backend: tabicl
+  tabular_backend_config:
+    max_context_size: 10000
+    negatives_per_instance: 5000
+    n_estimators: 8
+    kv_cache: true
+
+  # Feature configuration for tabular models
+  feature_config:
+    include_encoder_embedding: true
+    # embedding_source: null  # Inherits from MLP checkpoint's ClassifierConfig.embedding_source
+    pooling_strategy: mean
+    include_raw_metadata: true
+    metadata_columns:
+      - precursor_mz
+      - collision_energy_NCE
+      - ion_mode_P
+      - ion_mode_N
+      - has_energy
+    include_mlp_logits: false  # Keep false — preserves ensemble independence assumption
+
+  # Filter/gate configuration
+  filter_config:
+    filter_mode: gated            # gated | full_coverage | embedding_extraction
+    target_recall: 0.95           # Tune tau_filter to hit this recall on val
+    # tau_filter: null            # Auto-tuned from target_recall
+    # tau_gate: null              # Defaults to tau_filter (context consistency)
+    min_negatives_per_class: 10   # Below this → degenerate fallback (MLP-only)
+    # min_precision_to_skip: null # Uncomment to skip classes where MLP val precision exceeds
+                                  # this threshold (e.g., 0.95 → skip tabular for precise classes)
+
+  # Score combination
+  combination_config:
+    method: weighted_average      # weighted_average (MVP) | meta_classifier (Phase 4)
+    w_mlp: 0.5
+    w_tab: 0.5
+    auto_tune_weights: false      # Grid search on val
+
+  # Threshold optimization
+  threshold_config:
+    metric: fbeta
+    beta: 2.0                     # F2: recall-weighted (minimizes false negatives)
+    per_class: true
+    grid_points: 101
+    smoothing: true               # Parzen window for stability
+
+  # Cross-validation (opt-in, disabled by default per cost constraint)
+  cv_config:
+    enabled: false
+    k_folds: 5
+    full: false                   # If true, retrain encoder per fold (expensive)
+    encoder_epochs: null
+    splitting_method: multilabel_stratified
+
+  # Imbalance correction
+  imbalance_correction: true      # TabPFN balance_probabilities / DistPFN for others

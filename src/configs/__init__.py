@@ -38,6 +38,11 @@ from .definitions import (
     FinetuneTrainingConfig,
 )
 
+# Stage C: Ensemble
+from .definitions import (
+    EnsembleStageConfig,
+)
+
 # Shared configs
 from .definitions import (
     ClassifierConfig,
@@ -67,6 +72,8 @@ __all__ = [
     "FinetuneDataConfig",
     "FinetuneModelConfig",
     "FinetuneTrainingConfig",
+    # Stage C
+    "EnsembleStageConfig",
     # Shared
     "ClassifierConfig",
     "EncoderArchitectureConfig",

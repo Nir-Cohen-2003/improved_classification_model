@@ -1115,6 +1115,88 @@ class TuningConfig:
 
 
 # =============================================================================
+# Stage C: Ensemble Configs
+# =============================================================================
+
+
+@dataclass
+class EnsembleFeatureConfig:
+    """Feature configuration for Stage C ensemble tabular models."""
+
+    include_encoder_embedding: bool = True
+    # None -> inherit from MLP checkpoint's ClassifierConfig.embedding_source
+    embedding_source: Optional[str] = None
+    pooling_strategy: str = "mean"  # mean|median|density|robust|cluster
+    include_raw_metadata: bool = True
+    metadata_columns: List[str] = field(default_factory=lambda: [
+        "precursor_mz", "collision_energy_NCE",
+        "ion_mode_P", "ion_mode_N", "has_energy",
+    ])
+    include_mlp_logits: bool = False  # opt-in, breaks interchangeability assumption
+
+
+@dataclass
+class EnsembleFilterConfig:
+    """Filter/gate configuration for Stage C gated ensemble."""
+
+    filter_mode: str = "gated"  # gated|full_coverage|embedding_extraction
+    target_recall: float = 0.95  # tune tau_filter to hit this on val
+    tau_filter: Optional[float] = None  # if set, override target_recall tuning
+    tau_gate: Optional[float] = None  # if None, == tau_filter
+    min_negatives_per_class: int = 10  # below this -> degenerate fallback
+    min_precision_to_skip: Optional[float] = None  # if MLP val precision >= this, skip tabular for that class
+
+
+@dataclass
+class EnsembleCombinationConfig:
+    """Score combination configuration."""
+
+    method: str = "weighted_average"  # weighted_average (MVP); meta_classifier (Phase 4)
+    w_mlp: float = 0.5
+    w_tab: float = 0.5
+    auto_tune_weights: bool = False  # grid search on val
+
+
+@dataclass
+class EnsembleThresholdConfig:
+    """Threshold optimization configuration."""
+
+    metric: str = "fbeta"
+    beta: float = 2.0  # recall-weighted
+    per_class: bool = True
+    grid_points: int = 101
+    smoothing: bool = True  # Parzen window on F-beta curve
+
+
+@dataclass
+class EnsembleCVConfig:
+    """Cross-validation configuration."""
+
+    enabled: bool = False  # opt-in per cost constraint
+    k_folds: int = 5
+    full: bool = False  # retrain encoder per fold
+    encoder_epochs: Optional[int] = None  # limit encoder epochs in full CV
+    splitting_method: str = "multilabel_stratified"
+
+
+@dataclass
+class EnsembleStageConfig:
+    """Stage C ensemble: gated precision-refinement with tabular foundation models."""
+
+    stage: str = "ensemble"
+    mlp_checkpoint_dir: Optional[str] = None  # REQUIRED - Stage B output
+    encoder_checkpoint_dir: Optional[str] = None  # for embedding extraction; inferred from mlp if None
+    tabular_backend: str = "tabicl"  # tabpfn|tabicl|tabfm (interchangeable)
+    tabular_backend_config: Dict[str, Any] = field(default_factory=dict)  # passthrough to ClassifierConfig params
+    feature_config: EnsembleFeatureConfig = field(default_factory=EnsembleFeatureConfig)
+    filter_config: EnsembleFilterConfig = field(default_factory=EnsembleFilterConfig)
+    combination_config: EnsembleCombinationConfig = field(default_factory=EnsembleCombinationConfig)
+    threshold_config: EnsembleThresholdConfig = field(default_factory=EnsembleThresholdConfig)
+    cv_config: EnsembleCVConfig = field(default_factory=EnsembleCVConfig)
+    imbalance_correction: bool = True  # TabPFN balance_probabilities / DistPFN for others
+
+
+# =============================================================================
 # Config Loading Utilities
 # =============================================================================
 
@@ -1183,6 +1265,8 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
         EncoderArchitectureConfig: "architecture",
         MLPHeadConfig: "head",
         ClassifierConfig: "classifier",
+        # Stage C
+        EnsembleStageConfig: "ensemble_config",
     }
 
     if cls in key_map and key_map[cls] in data:
@@ -1212,6 +1296,7 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
                 "projection_head",
                 "fingerprint_head",
                 "encoder_architecture",
+                "ensemble_config",
             }
             if k not in known_siblings:
                 print(
