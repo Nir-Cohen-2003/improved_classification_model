@@ -2,6 +2,7 @@
 Batch utilities for creating molecule-exclusive batches and molecule-grouped batches.
 """
 import logging
+import random
 from typing import Iterator, List, Optional
 
 import torch
@@ -244,8 +245,6 @@ class MoleculeGroupingBatchSampler(Sampler[list[int]]):
         # Get mol_labels sorted by descending spectrum count.
         mol_order = list(self.mol_to_indices.keys())
         if self.shuffle:
-            import random
-
             rng = random.Random(self.seed)
             rng.shuffle(mol_order)
             # After shuffling, sort by size descending (stable in Python).
@@ -266,16 +265,35 @@ class MoleculeGroupingBatchSampler(Sampler[list[int]]):
             mol_size = len(indices)
 
             if mol_size > self.max_spectra_per_batch:
-                # Oversized molecule: emit a one-time warning, then give it
-                # its own batch (will exceed max_spectra_per_batch).
+                # Oversized molecule: subsample to max_spectra_per_batch.
+                # With shuffle=True, a different random subset is drawn each
+                # epoch, so the model still sees all spectra over training.
                 if not self._oversized_warned:
                     logger.warning(
                         "Molecule %s has %d spectra, exceeding max_spectra_per_batch=%d. "
-                        "It will be placed in its own (oversized) batch.",
-                        ml, mol_size, self.max_spectra_per_batch,
+                        "Subsampling to %d spectra per batch.",
+                        ml, mol_size, self.max_spectra_per_batch, self.max_spectra_per_batch,
                     )
                     self._oversized_warned = True
-                batches.append(indices)
+
+                # Determine RNG: for deterministic subsampling per molecule
+                # across calls (val/test reproducibility), seed with
+                # molecule id.  For shuffle-based randomness each epoch,
+                # add the shuffle seed.  Both give different subsets per
+                # epoch but same subset for a given epoch+batch.
+                rng = random.Random(self.seed + ml)
+                subsampled = rng.sample(indices, self.max_spectra_per_batch)
+                # Use first-fit-decreasing bin-packing for the subsampled
+                # indices — if they fit in current batch, extend; otherwise
+                # start a new batch.
+                if current_size + self.max_spectra_per_batch <= self.max_spectra_per_batch:
+                    current_batch.extend(subsampled)
+                    current_size += self.max_spectra_per_batch
+                else:
+                    if current_batch:
+                        batches.append(current_batch)
+                    current_batch = list(subsampled)
+                    current_size = self.max_spectra_per_batch
                 continue
 
             # First-fit: try to add to current batch.

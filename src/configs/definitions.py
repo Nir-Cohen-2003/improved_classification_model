@@ -126,6 +126,22 @@ class EncoderArchitectureConfig:
     # "TRITON_DECODE" for the Triton decode kernel.
     flex_attention_backend: Literal["AUTO", "TRITON", "FLASH", "TRITON_DECODE"] = "TRITON"
 
+    # Whether to compile flex_attention with Inductor (fused Triton kernels).
+    # True (default): the flex_attention wrapper is decorated with
+    #   @torch.compiler.disable (graph break isolating flex_attention from the
+    #   q/k/v projections — workaround for PyTorch #158212: compiled flex_attention
+    #   can corrupt v_proj/k_proj gradients), and inside that disabled region
+    #   torch.compile(flex_attention, dynamic=True) is called.  Inductor lowers the
+    #   flex_attention HOP to a fused flash-attention-style Triton kernel.  This
+    #   reduces attention memory from O(T²) to O(T × BLOCK) and is REQUIRED for
+    #   large packed sequences (T > ~10k) to avoid CUDA OOM during
+    #   sdpa_dense_backward (which materialises 5 full [1,H,T,T] fp32 matrices when
+    #   running unfused).
+    # False: runs flex_attention fully eager via @torch.compiler.disable (unfused,
+    #   O(T²) memory).  Use ONLY for debugging suspected gradient corruption;
+    #   will OOM on large batches.  See reports/lib-flex-attention-oom.md.
+    flex_attention_compile: bool = True
+
     # CLS layer concatenation: when True, the encoder collects the CLS token
     # from every transformer layer output (and optionally the pre-transformer
     # input) and concatenates them into a single pooled vector of size

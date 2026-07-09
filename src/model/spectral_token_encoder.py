@@ -22,13 +22,59 @@ import torch.nn.functional as F
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 
-# PyTorch #158212: compiled flex_attention can corrupt v_proj/k_proj gradients
-# in the backward pass. Force a graph break around the flex_attention call so
-# the rest of the encoder can still be compiled, but attention runs eagerly.
+# --- Flex Attention compilation strategy (hybrid: Direction B+) ---
+#
+# PyTorch #158212: when flex_attention is compiled together with the q/k/v
+# projections in a single Dynamo graph, the backward pass can corrupt
+# v_proj/k_proj gradients.  We must isolate flex_attention into its own
+# compilation graph.
+#
+# Previous approach: @torch.compiler.disable on the wrapper → graph break,
+# but flex_attention ran FULLY EAGER (the public API's internal
+# setup_compilation_env selects the "eager" backend, not Inductor).  The
+# eager backend dispatches to sdpa_dense / sdpa_dense_backward, which
+# materialise the full [1, H, T, T] scores matrix in fp32.  With T ≈ 34k
+# (oversized molecule batch: 923 spectra × ~37 fragments), a single scores
+# matrix is ~17.5 GiB and the backward keeps ~5 alive simultaneously → CUDA OOM.
+#
+# Current approach (hybrid): @torch.compiler.disable on the wrapper (proven
+# graph break, in production since commit 2388ea6) + torch.compile(
+# flex_attention, dynamic=True) called INSIDE the disabled region.  The
+# @torch.compiler.disable guarantees the graph break that isolates
+# flex_attention from the q/k/v projections (#158212 workaround).  The inner
+# torch.compile starts its own independent Dynamo session and Inductor lowers
+# the flex_attention HOP to a fused Triton kernel (flash-attention style,
+# online softmax, O(T × BLOCK) memory).
+#
+# See reports/lib-flex-attention-oom.md (Direction B) for full rationale.
+_compiled_flex_attention = torch.compile(flex_attention, dynamic=True)
+
+# Module-level graph-break decorator (proven mechanism for #158212 isolation).
+# Reused by both _hybrid_flex_attention (primary) and _eager_flex_attention
+# (fallback) — defined once here, NOT re-defined elsewhere.
 if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
     _flex_disable = torch.compiler.disable
 else:
     _flex_disable = torch._dynamo.disable
+
+
+@_flex_disable
+def _hybrid_flex_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_mask: Any,
+    kernel_options: dict,
+) -> torch.Tensor:
+    """Primary path (flex_attention_compile=True).
+
+    Proven graph break (@_flex_disable isolates from q/k/v projections →
+    #158212 workaround) + fused Triton kernel (inner torch.compile lowers
+    flex_attention HOP via Inductor).  O(T × BLOCK) memory.
+    """
+    return _compiled_flex_attention(
+        q, k, v, block_mask=block_mask, kernel_options=kernel_options
+    )
 
 
 @_flex_disable
@@ -39,6 +85,12 @@ def _eager_flex_attention(
     block_mask: Any,
     kernel_options: dict,
 ) -> torch.Tensor:
+    """Fallback path (flex_attention_compile=False).
+
+    Fully eager, unfused, O(T²) memory.  Debugging/rollback only — will OOM
+    on large batches.  Also serves as the known-correct reference for the
+    Phase 4 gradient fidelity test.
+    """
     return flex_attention(q, k, v, block_mask=block_mask, kernel_options=kernel_options)
 
 from ..configs import FinetuneModelConfig, PretrainEncoderConfig
@@ -133,6 +185,7 @@ class FlexTransformerEncoderLayer(nn.Module):
         layer_norm_eps: float = 1e-5,
         norm_first: bool = False,
         flex_attention_backend: str = "AUTO",
+        flex_attention_compile: bool = True,
     ):
         super().__init__()
         self.d_model = d_model
@@ -140,6 +193,7 @@ class FlexTransformerEncoderLayer(nn.Module):
         self.head_dim = d_model // nhead
         self.norm_first = norm_first
         self.flex_attention_backend = flex_attention_backend
+        self.flex_attention_compile = flex_attention_compile
 
         if d_model % nhead != 0:
             raise ValueError(
@@ -191,13 +245,19 @@ class FlexTransformerEncoderLayer(nn.Module):
         # dispatch to a FlashAttention kernel when ``flash_attn`` is installed
         # and the mask pattern is supported, otherwise it falls back to the
         # Triton Flex kernel.
-        out = _eager_flex_attention(
-            q,
-            k,
-            v,
-            block_mask=block_mask,
-            kernel_options={"BACKEND": self.flex_attention_backend},
-        )  # (1, nhead, T, head_dim)
+        kernel_options = {"BACKEND": self.flex_attention_backend}
+        if self.flex_attention_compile:
+            # Primary: proven graph break (@_flex_disable) + fused Triton kernel
+            # via Inductor.  O(T × BLOCK) memory.  See _hybrid_flex_attention.
+            out = _hybrid_flex_attention(
+                q, k, v, block_mask=block_mask, kernel_options=kernel_options
+            )
+        else:
+            # Fallback: fully eager, unfused, O(T²) memory.  Debugging/rollback.
+            out = _eager_flex_attention(
+                q, k, v, block_mask=block_mask, kernel_options=kernel_options
+            )
+        # out: (1, nhead, T, head_dim)
         out = out.squeeze(0).transpose(0, 1).reshape(T, self.d_model)
         return self.dropout3(self.out_proj(out))
 
@@ -270,6 +330,7 @@ class SpectralTokenEncoder(nn.Module):
         self.dropout = arch.dropout
         self.pooling = arch.pooling
         self.flex_attention_backend = arch.flex_attention_backend
+        self.flex_attention_compile = arch.flex_attention_compile
         self.cls_layer_concat = arch.cls_layer_concat
         self.cls_concat_include_input = arch.cls_concat_include_input
         self.use_collision_energy = config.use_collision_energy
@@ -334,6 +395,7 @@ class SpectralTokenEncoder(nn.Module):
             activation=F.relu,
             norm_first=True,
             flex_attention_backend=self.flex_attention_backend,
+            flex_attention_compile=self.flex_attention_compile,
         )
         self.transformer = FlexTransformerEncoder(encoder_layer, num_layers=self.depth)
 
@@ -411,6 +473,7 @@ class SpectralTokenEncoder(nn.Module):
             Q_LEN=T,
             KV_LEN=T,
             device=device,
+            _compile=True,
         )
 
     @staticmethod
@@ -547,6 +610,7 @@ class SpectralTokenEncoder(nn.Module):
                 Q_LEN=T,
                 KV_LEN=T,
                 device=device,
+                _compile=True,
             )
         else:
             block_mask = self._build_block_mask(formula, offsets, position_ids)

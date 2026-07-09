@@ -15,6 +15,8 @@ model_config:
     pooling: cls
     dropout: 0.1
     heads: 16
+    flex_attention_backend: TRITON
+    flex_attention_compile: true
 
   # NEW: classifier backend configuration
   classifier:

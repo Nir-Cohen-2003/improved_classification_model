@@ -21,6 +21,7 @@ model_config:
     # select the experimental FLASH path, which is currently less stable for this
     # use case. Set to FLASH only if you want to force flash-attn explicitly.
     flex_attention_backend: TRITON
+    flex_attention_compile: true
 
   # Projection head for SSL (contrastive learning)
   projection_dim: 128
