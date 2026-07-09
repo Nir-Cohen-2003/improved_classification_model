@@ -451,6 +451,13 @@ class SpectralTokenEncoder(nn.Module):
             lengths_with_cls.long(),
         )
 
+        # Pre-split formula into per-dimension 1-D tensors (captured by the closure).
+        # Each is a column view of `formula` (shape [T]); indexing with a scalar
+        # tensor yields a 0-dim scalar — a purely pointwise gather, which is the
+        # only kind of op allowed inside flex_attention's pointwise mask subgraph.
+        formula_dims = [formula[:, d] for d in range(formula.shape[1])]
+        n_dims = len(formula_dims)  # Python int (= F=7 from config); static at trace time
+
         def mask_mod(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
             same_doc = document_id[q_idx] == document_id[kv_idx]
 
@@ -460,9 +467,19 @@ class SpectralTokenEncoder(nn.Module):
             cls_allowed = q_is_cls | kv_is_cls
 
             # Fragment-fragment pairwise rule using raw formula counts.
-            f_q = formula[q_idx]
-            f_kv = formula[kv_idx]
-            pairwise = ((f_q >= f_kv).all() | (f_kv >= f_q).all())
+            # Original: ((f_q >= f_kv).all() | (f_kv >= f_q).all())  — .all() is a
+            # reduction and cannot be lowered in flex_attention's pointwise mask
+            # subgraph (PyTorch #141627). Decompose the AND-over-dims into a loop
+            # of scalar comparisons so every op stays pointwise. `n_dims` is a
+            # Python int, so Dynamo unrolls this loop at trace time.
+            all_q_dominates = True   # Python bool seed; True & tensor -> tensor (pointwise)
+            all_kv_dominates = True
+            for d in range(n_dims):
+                f_q_d = formula_dims[d][q_idx]      # 0-dim scalar tensor
+                f_kv_d = formula_dims[d][kv_idx]    # 0-dim scalar tensor
+                all_q_dominates = all_q_dominates & (f_q_d >= f_kv_d)
+                all_kv_dominates = all_kv_dominates & (f_kv_d >= f_q_d)
+            pairwise = all_q_dominates | all_kv_dominates
 
             return same_doc & (cls_allowed | pairwise)
 
