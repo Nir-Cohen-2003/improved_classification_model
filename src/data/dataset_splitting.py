@@ -1349,9 +1349,12 @@ def split_by_bitbirch_ood(
         else:
             subset_roles[subset_key] = "remaining"
 
-    # C.2 — Multi-positive reassignment: move groups from ood_trainval
-    #       subsets to ood_test subsets if they have any positive bit
-    #       matching an ood_test class.
+    # C.2 — Multi-positive reassignment: if a molecule is positive for
+    #       both class A (train+val) and class B (test), put the overlap
+    #       with class B (test).  This ensures no B-positive molecule leaks
+    #       into training, keeping the OOD experiment clean.  These
+    #       molecules are excluded from OOD scoring (ood_is_pure=False)
+    #       because they're trivially positive for A.
     reassigned_count = 0
     for a_idx in ood_trainval_indices:
         if a_idx not in subsets:
