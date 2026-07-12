@@ -34,6 +34,8 @@ from .data_preprocessing import (
     prepare_spectral_library,
 )
 from .dataset_splitting import (
+    _resolve_ood_pairs,
+    split_by_bitbirch_ood,
     split_by_bitbirch_stratified,
     split_by_given_column_balanced_positives,
     split_by_given_column_multilabel_stratified,
@@ -60,6 +62,7 @@ from .run_dir_manager import select_or_create_run_dir
 from .target_generation import (
     add_annotation,
     calculate_and_save_bounds,
+    compute_and_save_classes_json,
     restrict_negatives_to_positive_bounds,
 )
 from .token_dataloader import AnnotatedLMDBTokenDataset, LMDBTokenDataset
@@ -161,6 +164,7 @@ class TokenDataEngine:
         self.graph_dir = spec.graph_dir
         self.split_dir = spec.split_dir
         self.lmdb_dir = spec.lmdb_dir
+        self.ood_meta = None
 
         self.lmdb_paths = {
             "train": self.split_dir / "train.lmdb",
@@ -562,6 +566,16 @@ class TokenDataEngine:
         val_df = splits["val"]
         test_df = splits["test"]
 
+        # --- classes.json: per-class per-split spectra/molecule/negatives_in_bounds stats ---
+        if self.train_annotation in ("class", "all_classes"):
+            classes_json_path = self.lmdb_dir / "classes.json"
+            compute_and_save_classes_json(
+                splits=splits,
+                train_annotation=self.train_annotation,
+                target_class=self.data_config.target_class,
+                output_path=classes_json_path,
+            )
+
         # Drop large unnecessary columns, keep only spectrum_id, smiles, mol_label,
         # possible_targets, and requested annotations.
         cols_to_keep = ["spectrum_id", "smiles", "mol_label"]
@@ -836,6 +850,27 @@ class TokenDataEngine:
             train_df = get_split_from_existing("train")
             val_df = get_split_from_existing("val")
             test_df = get_split_from_existing("test")
+
+            # Load OOD metadata from existing split dir if present
+            ood_meta_path = existing_dir / "ood_meta.json"
+            if ood_meta_path.exists():
+                with log_call("json.load", path=str(ood_meta_path)):
+                    with open(ood_meta_path) as f:
+                        self.ood_meta = json.load(f)
+                print(f"[TokenDataEngine] Loaded OOD metadata from {ood_meta_path}: "
+                      f"{len(self.ood_meta.get('pairs', []))} OOD pairs.")
+            else:
+                self.ood_meta = None
+
+            # Validate OOD metadata against config if both present
+            if self.ood_meta is not None and getattr(self.data_config, "ood_class_pairs", None):
+                existing_pairs = [p["pair"] for p in self.ood_meta.get("pairs", [])]
+                if existing_pairs != self.data_config.ood_class_pairs:
+                    raise ValueError(
+                        f"ood_class_pairs mismatch: config has {self.data_config.ood_class_pairs}, "
+                        f"but existing_split_dir OOD metadata has {existing_pairs}. "
+                        f"Either align the config or remove ood_class_pairs from the finetune config."
+                    )
         elif self.data_config.splitting_method == "multilabel_stratified":
             train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
                 df,
@@ -881,6 +916,21 @@ class TokenDataEngine:
                 bitbirch_branching_factor=self.data_config.bitbirch_branching_factor,
                 bitbirch_tolerance=self.data_config.bitbirch_tolerance,
             )
+        elif self.data_config.splitting_method == "bitbirch_ood":
+            train_df, val_df, test_df = split_by_bitbirch_ood(
+                df,
+                column=self.split_column,
+                test_fraction=self.test_fraction,
+                validate_fraction=self.val_fraction,
+                positive_column="universal_all_classes",
+                random_seed=self.data_config.splitting_seed,
+                bitbirch_threshold=self.data_config.bitbirch_threshold,
+                bitbirch_fp_kind=self.data_config.bitbirch_fp_kind,
+                bitbirch_fp_size=self.data_config.bitbirch_fp_size,
+                bitbirch_branching_factor=self.data_config.bitbirch_branching_factor,
+                bitbirch_tolerance=self.data_config.bitbirch_tolerance,
+                ood_class_pairs=self.data_config.ood_class_pairs,
+            )
         else:
             train_df, val_df, test_df = split_by_given_column_balanced_positives(
                 df,
@@ -914,6 +964,116 @@ class TokenDataEngine:
                     shape=(test_df.height, test_df.width),
                 ):
                     test_df.write_parquet(self.split_dir / "test_base.parquet")
+
+            # --- OOD-specific outputs for bitbirch_ood ---
+            if (
+                self.data_config.splitting_method == "bitbirch_ood"
+                and getattr(self.data_config, "ood_class_pairs", None)
+            ):
+                ood_trainval_indices, ood_test_indices, ood_pair_specs = _resolve_ood_pairs(
+                    self.data_config.ood_class_pairs,
+                )
+
+                # Build ood_meta
+                ood_meta_pairs = []
+                ood_test_pieces = []
+
+                for pair_idx, (a_idx, b_idx, a_name, b_name) in enumerate(ood_pair_specs):
+                    # --- Count OOD test molecules/spectra ---
+                    ood_test_subset = test_df.filter(
+                        pl.col("universal_all_classes").list.get(b_idx) > 0.5
+                    )
+                    n_test_mol = ood_test_subset.select(self.split_column).unique().height
+                    n_test_spec = ood_test_subset.height
+
+                    # --- Count OOD trainval molecules/spectra ---
+                    tv_train = train_df.filter(
+                        pl.col("universal_all_classes").list.get(a_idx) > 0.5
+                    )
+                    n_tv_mol = tv_train.select(self.split_column).unique().height
+                    n_tv_spec = tv_train.height
+                    if val_df is not None:
+                        tv_val = val_df.filter(
+                            pl.col("universal_all_classes").list.get(a_idx) > 0.5
+                        )
+                        n_tv_mol += tv_val.select(self.split_column).unique().height
+                        n_tv_spec += tv_val.height
+
+                    ood_meta_pairs.append({
+                        "pair": [a_name, b_name],
+                        "a_class": a_name,
+                        "a_index": a_idx,
+                        "b_class": b_name,
+                        "b_index": b_idx,
+                        "n_ood_test_molecules": n_test_mol,
+                        "n_ood_test_spectra": n_test_spec,
+                        "n_ood_trainval_molecules": n_tv_mol,
+                        "n_ood_trainval_spectra": n_tv_spec,
+                    })
+
+                    # --- Build ood_test_base rows ---
+                    ood_rows = ood_test_subset.clone()
+                    n_rows = ood_rows.height
+                    ood_rows = ood_rows.with_columns([
+                        pl.lit(pair_idx, dtype=pl.Int32).alias("ood_pair_id"),
+                        pl.lit(b_name, dtype=pl.Utf8).alias("ood_source_class"),
+                        pl.lit(a_name, dtype=pl.Utf8).alias("ood_target_class"),
+                    ])
+
+                    # Compute ood_is_pure: for each spectrum, check if its molecule-level
+                    # OR'd class vector is positive for b AND negative for a.
+                    # We compute per-molecule (per-base_inchikey) OR'd vectors by
+                    # iterating all rows and accumulating bitwise OR in a dict.
+                    group_vectors: dict = {}
+                    n_class_dims = len(ood_rows["universal_all_classes"][0])
+                    for row in ood_rows.iter_rows(named=True):
+                        gk = row[self.split_column]
+                        vec = row["universal_all_classes"]
+                        if gk not in group_vectors:
+                            group_vectors[gk] = [0.0] * n_class_dims
+                        gv = group_vectors[gk]
+                        for i in range(n_class_dims):
+                            if vec[i] > 0.5:
+                                gv[i] = 1.0
+
+                    mol_purity = {
+                        gk: (gv[b_idx] > 0.5 and gv[a_idx] <= 0.5)
+                        for gk, gv in group_vectors.items()
+                    }
+                    purity_flags = [
+                        mol_purity.get(row[self.split_column], False)
+                        for row in ood_rows.iter_rows(named=True)
+                    ]
+                    ood_rows = ood_rows.with_columns([
+                        pl.Series("ood_is_pure", purity_flags),
+                    ])
+
+                    ood_test_pieces.append(ood_rows)
+
+                # Save ood_meta.json
+                self.ood_meta = {
+                    "splitting_method": "bitbirch_ood",
+                    "ood_class_pairs": self.data_config.ood_class_pairs,
+                    "pairs": ood_meta_pairs,
+                }
+                ood_meta_path = self.split_dir / "ood_meta.json"
+                with log_call("json.dump", path=str(ood_meta_path)):
+                    with open(ood_meta_path, "w") as f:
+                        json.dump(self.ood_meta, f, indent=2)
+                print(f"[TokenDataEngine] Saved OOD metadata to {ood_meta_path}")
+
+                # Save ood_test_base.parquet
+                if ood_test_pieces:
+                    ood_test_df = pl.concat(ood_test_pieces)
+                    ood_test_path = self.split_dir / "ood_test_base.parquet"
+                    with log_call(
+                        "df.write_parquet",
+                        path=str(ood_test_path),
+                        shape=(ood_test_df.height, ood_test_df.width),
+                    ):
+                        ood_test_df.write_parquet(ood_test_path)
+                    print(f"[TokenDataEngine] Saved OOD test base to {ood_test_path} "
+                          f"({ood_test_df.height} spectra)")
         else:
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Using existing split, skipping base split save."

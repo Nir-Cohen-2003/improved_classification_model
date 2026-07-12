@@ -137,6 +137,8 @@ def annotation_column_name(annotation_type: str) -> str:
         return "mol_annotation_fingerprint"
     elif annotation_type == "all_classes":
         return "mol_annotation_all_classes"
+    elif annotation_type == "class":
+        return "mol_annotation_class"
     elif annotation_type.startswith("class_"):
         class_name = annotation_type[6:]  # Remove "class_" prefix
         return f"mol_annotation_class_{class_name}"

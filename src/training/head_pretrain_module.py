@@ -596,8 +596,8 @@ class HeadPretrainLitModule(ptl.LightningModule):
             return
         
         # Concatenate all test outputs
-        all_logits = torch.cat([x["logits"] for x in self.test_step_outputs])
-        all_y = torch.cat([x["y"] for x in self.test_step_outputs])
+        all_logits = torch.cat([x["logits"] for x in self.test_step_outputs]).float()
+        all_y = torch.cat([x["y"] for x in self.test_step_outputs]).float()
         
         # Compute predictions
         if self.is_multilabel:

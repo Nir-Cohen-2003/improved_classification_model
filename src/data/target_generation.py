@@ -398,15 +398,6 @@ def restrict_negatives_to_positive_bounds(
         ann_col = annotation_column_name(train_annotation)
         filtered_df = df
 
-        for i, class_name in enumerate(FLAT_CLASSES):
-            pos_count = filtered_df.filter(pl.col(ann_col).arr.get(i) == 1.0).height
-            in_bounds = filtered_df.filter(
-                pl.col("possible_targets").arr.get(i) == 1.0
-            ).height
-            print(
-                f"  Class {class_name}: {pos_count} positive, {in_bounds} in bounds"
-            )
-
         elapsed = perf_counter() - t0
         print(
             f"[target_generation] restrict_negatives_to_positive_bounds: END (no rows dropped, computing mask only) — took {elapsed:.3f}s"
@@ -419,3 +410,110 @@ def restrict_negatives_to_positive_bounds(
         f"Expected one of: 'fingerprint', 'class', 'all_classes'. "
         f"This function only supports filtering for class-based annotations."
     )
+
+
+@log_function
+def compute_and_save_classes_json(
+    splits: dict[str, pl.DataFrame | None],
+    train_annotation: str,
+    target_class: str | None,
+    output_path: Path,
+) -> dict:
+    assert train_annotation in ("class", "all_classes"), (
+        f"train_annotation must be 'class' or 'all_classes', got '{train_annotation}'."
+    )
+
+    # Determine class entries based on annotation mode
+    if train_annotation == "all_classes":
+        if target_class is not None:
+            print(
+                f"[target_generation] Warning: target_class='{target_class}' provided "
+                f"but train_annotation='all_classes'; ignoring target_class."
+            )
+        class_entries = list(enumerate(FLAT_CLASSES))
+    elif train_annotation == "class":
+        if target_class is None:
+            raise ValueError(
+                f"train_annotation='class' requires a non-None target_class, "
+                f"but got target_class=None."
+            )
+        class_entries = [(0, target_class)]
+
+    ann_col = annotation_column_name(train_annotation)
+
+    result: dict = {
+        "train_annotation": train_annotation,
+        "classes": [name for _, name in class_entries],
+        "splits": {},
+    }
+
+    for split_name in ("train", "val", "test"):
+        df = splits.get(split_name)
+        if df is None:
+            # Key not emitted for this split
+            continue
+
+        # Required-column check
+        required_cols = ["mol_label", ann_col, "possible_targets"]
+        missing = [c for c in required_cols if c not in df.columns]
+        if missing:
+            raise KeyError(
+                f"Split '{split_name}' is missing required columns: {missing}. "
+                f"Present columns: {list(df.columns)}. "
+                f"train_annotation={train_annotation}, ann_col={ann_col}."
+            )
+
+        # Empty-split guard
+        if df.height == 0:
+            stats = {
+                name: {"spectra": 0, "molecules": 0, "negatives_in_bounds": 0}
+                for _, name in class_entries
+            }
+            result["splits"][split_name] = stats
+            continue
+
+        # Single merged select for positive spectra and negatives_in_bounds
+        pos_exprs = []
+        nib_exprs = []
+        for idx, _ in class_entries:
+            is_pos = pl.col(ann_col).arr.get(idx) == 1.0
+            is_in_bounds = pl.col("possible_targets").arr.get(idx) == 1.0
+            pos_exprs.append(is_pos.cast(pl.Int64).sum())
+            nib_exprs.append((~is_pos & is_in_bounds).cast(pl.Int64).sum())
+
+        row = df.select(pos_exprs + nib_exprs).row(0)
+        n = len(class_entries)
+        pos_row = row[:n]
+        nib_row = row[n:]
+
+        # Compute per-molecule positives via group_by("mol_label")
+        wide = df.select("mol_label", ann_col).with_columns(
+            [pl.col(ann_col).arr.get(idx).alias(f"cls_{idx}") for idx, _ in class_entries]
+        )
+        per_mol = wide.group_by("mol_label").agg(
+            [pl.col(f"cls_{idx}").max() for idx, _ in class_entries]
+        )
+        mol_row = per_mol.select(
+            [(pl.col(f"cls_{idx}") > 0.0).cast(pl.Int64).sum() for idx, _ in class_entries]
+        ).row(0)
+
+        # Assemble per-class stats
+        stats = {}
+        for j, (idx, name) in enumerate(class_entries):
+            stats[name] = {
+                "spectra": int(pos_row[j]),
+                "molecules": int(mol_row[j]),
+                "negatives_in_bounds": int(nib_row[j]),
+            }
+        result["splits"][split_name] = stats
+
+    # Write output
+    with open(output_path, "w") as f:
+        json.dump(result, f, indent=2)
+
+    print(
+        f"[target_generation] Saved classes JSON to {output_path} — "
+        f"{len(result['classes'])} classes, "
+        f"splits: {list(result['splits'].keys())}"
+    )
+    return result

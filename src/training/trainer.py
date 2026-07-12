@@ -872,8 +872,8 @@ class GNNLitModule(ptl.LightningModule):
         if not self.test_step_outputs:
             return
 
-        all_logits = torch.cat([x["logits"] for x in self.test_step_outputs])
-        all_y = torch.cat([x["y"] for x in self.test_step_outputs])
+        all_logits = torch.cat([x["logits"] for x in self.test_step_outputs]).float()
+        all_y = torch.cat([x["y"] for x in self.test_step_outputs]).float()
 
         # Determine if pooling was used — check for "mol_labels" key
         strat = self.model.config.classifier.pooling_strategy

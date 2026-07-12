@@ -6,39 +6,16 @@ training_config:
   epochs: 50
   lr: 0.0005
   optimizer: muon
-  batch_size: 128
-  precision: 32-true
+  batch_size: 64
+  precision: bf16-mixed
 
   # Early stopping
-  early_stop_patience: 20
+  early_stop_patience: 10
   min_delta: 0
-
-  # Train annotation mode
-  # Options:
-  #   - "all_classes": Use all 24 classes (default multi-label)
-  #   - "fingerprint": Use molecular fingerprint (not class-based)
-  #   - "class_<name>": Train on a single specific class
-  train_annotation: all_classes
-
-  # Target classes for multi-label classification
-  # Set to null (or omit) to train on ALL classes when train_annotation is "all_classes"
-  # Set to a list to train on only specific classes (subset of the 24 available)
-  # target_classes: null
-  #
-  # Example - Train on only stimulant-like classes:
-  # target_classes:
-  #   - amphetamine
-  #   - cathinone
-  #   - phenmetrazine_common
-  #   - phenidate_common
-  #
-  # Example - Train on only opioid-like classes:
-  # target_classes:
-  #   - fentanyl_common
-  #   - nitazene
-  #   - orphine_common
-
-  # Available train annotations (commented out for reference):
+  use_asl: true
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
   target_classes:
     - amphetamine
     # - aminoindane
@@ -74,6 +51,9 @@ training_config:
     - utipioiod_phenyl
     - utipioiod_benzyl
 
+  train_annotation: all_classes
+
+
   # Class imbalance handling
   false_negative_penalty_factor: 1.5
   positive_threshold: 0.5
@@ -86,15 +66,6 @@ training_config:
 
   # Focal loss
   use_focal_loss: false
-  start_focal_loss: 25
-  focal_gamma: 2.0
-
-  # Asymmetric Loss
-  use_asl: true
-  asl_gamma_neg: 4.0
-  asl_gamma_pos: 0.0
-  asl_clip: 0.05
-  # fbeta_loss_alpha: 0.0                   # Weight of the continuous Soft F-Beta loss (0 = disabled)
 
   # Checkpoint loading (from_scratch = train entire model from scratch)
   load_mode: from_scratch

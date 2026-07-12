@@ -8,6 +8,8 @@ from .logging_utils import log_call, log_function
 from rdkit import Chem
 import bblean
 
+from .mol_annotation import FLAT_CLASSES
+
 
 def split_by_given_column(
     frame: pl.DataFrame, 
@@ -873,6 +875,142 @@ def _validate_bitbirch_params(
         )
 
 
+def _safe_concat(pieces: list) -> pl.DataFrame:
+    """Concatenate non-empty DataFrames, returning empty DataFrame if all empty."""
+    non_empty = [p for p in pieces if p is not None and p.height > 0]
+    return pl.concat(non_empty) if non_empty else pl.DataFrame()
+
+
+def _cluster_and_assign_subset(
+    subset_key,  # int | None
+    group_list: list,
+    group_smiles: dict,
+    spectra_counts: np.ndarray,
+    test_fraction: float,
+    validate_fraction: float,
+    bitbirch_threshold: float,
+    bitbirch_fp_kind: str,
+    bitbirch_fp_size: int,
+    bitbirch_branching_factor: int,
+    bitbirch_tolerance: float,
+    rnd: random.Random,
+) -> np.ndarray:
+    """
+    BitBirch cluster a subset of molecules and assign each to a split.
+
+    Parameters
+    ----------
+    subset_key :
+        Class index (int) for positive subsets, or None for the negative subset.
+    group_list :
+        List of (scalar_key, group_df) tuples for this subset.
+    group_smiles :
+        Mapping from scalar_key to representative SMILES.
+    spectra_counts :
+        Array of spectra counts per group.
+    test_fraction, validate_fraction :
+        Target fractions for test and validation splits.
+    bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size :
+        BitBirch fingerprint parameters (forwarded to bblean).
+    bitbirch_branching_factor, bitbirch_tolerance :
+        BitBirch tree parameters.
+    rnd :
+        Seeded random instance for fallback random assignment.
+
+    Returns
+    -------
+    split_ids : np.ndarray of int (0=train, 1=val, 2=test), shape (M,).
+    """
+    keys_in_subset = [k for k, _ in group_list]
+    M = len(group_list)
+
+    if M <= 2:
+        # Edge case: too few molecules for BitBirch. Random assignment.
+        return _random_assign(
+            M, spectra_counts, test_fraction, validate_fraction, rnd
+        )
+
+    # --- BitBirch path: fingerprint -> cluster -> assign ---
+    smiles_in_subset = [group_smiles[k] for k in keys_in_subset]
+
+    # Pre-validate SMILES (fail fast with group key)
+    for smi, k in zip(smiles_in_subset, keys_in_subset):
+        mol = Chem.MolFromSmiles(smi)
+        if mol is None:
+            raise ValueError(
+                f"_cluster_and_assign_subset: failed to parse SMILES "
+                f"{smi!r} for group {k!r} (subset_key={subset_key}). "
+                f"Fix the data or use a different splitting_method."
+            )
+
+    # Compute packed fingerprints ONCE (reused across retries)
+    fps = bblean.fps_from_smiles(
+        smiles_in_subset,
+        kind=bitbirch_fp_kind,
+        n_features=bitbirch_fp_size,
+        pack=True,
+    )
+
+    # Data-boundary check: must be a packed NDArray (not tuple)
+    assert isinstance(fps, np.ndarray), (
+        f"_cluster_and_assign_subset: expected ndarray from "
+        f"fps_from_smiles, got {type(fps).__name__}: {fps!r}"
+    )
+    assert fps.shape[0] == M, (
+        f"_cluster_and_assign_subset: fps_from_smiles returned "
+        f"{fps.shape[0]} fingerprints for {M} SMILES "
+        f"(subset_key={subset_key})."
+    )
+
+    # Cluster with single-cluster fallback (positives only)
+    is_positive = subset_key is not None
+    threshold = bitbirch_threshold
+
+    while True:
+        tree = bblean.BitBirch(
+            threshold=threshold,
+            branching_factor=bitbirch_branching_factor,
+            merge_criterion="tolerance-diameter",
+            tolerance=bitbirch_tolerance,
+        )
+        tree.fit(fps, input_is_packed=True, n_features=bitbirch_fp_size)
+        clusters = tree.get_cluster_mol_ids(sort=True)
+
+        # Integrity: clusters must partition all M indices exactly once.
+        total_assigned = sum(len(c) for c in clusters)
+        if total_assigned != M:
+            raise RuntimeError(
+                f"_cluster_and_assign_subset: bblean returned "
+                f"{len(clusters)} clusters covering {total_assigned} "
+                f"indices, expected {M} (subset_key={subset_key}). "
+                f"This indicates a bblean behaviour change — investigate."
+            )
+
+        n_clusters = len(clusters)
+
+        if n_clusters > 1:
+            # Success: build (M,) cluster-id array and assign to splits.
+            cluster_ids = np.empty(M, dtype=np.int32)
+            for cid, mol_indices in enumerate(clusters):
+                cluster_ids[mol_indices] = cid
+            return _assign_clusters_to_splits(
+                cluster_ids, spectra_counts,
+                test_fraction, validate_fraction,
+            )
+
+        # Single cluster (n_clusters == 1)
+        if is_positive and threshold < 0.7:
+            # Retry with a higher threshold (more, smaller clusters).
+            threshold += 0.15
+            continue
+
+        # Either negative subset (no fallback by design) OR threshold
+        # >= 0.7 and still a single cluster -> random assignment.
+        return _random_assign(
+            M, spectra_counts, test_fraction, validate_fraction, rnd
+        )
+
+
 @log_function
 def split_by_bitbirch_stratified(
     frame: pl.DataFrame,
@@ -964,99 +1102,17 @@ def split_by_bitbirch_stratified(
     for subset_key, group_list in subsets.items():
         label = f"class_{subset_key}" if subset_key is not None else "negative"
 
-        keys_in_subset = [k for k, _ in group_list]
         spectra_counts = np.array(
             [g.height for _, g in group_list], dtype=np.int64
         )
         M = len(group_list)
 
-        if M <= 2:
-            # Edge case: too few molecules for BitBirch. Random assignment.
-            split_ids = _random_assign(
-                M, spectra_counts, test_fraction, validate_fraction, rnd
-            )
-        else:
-            # --- BitBirch path: fingerprint -> cluster -> assign ---
-            smiles_in_subset = [group_smiles[k] for k in keys_in_subset]
-
-            # Pre-validate SMILES (fail fast with group key)
-            for smi, k in zip(smiles_in_subset, keys_in_subset):
-                mol = Chem.MolFromSmiles(smi)
-                if mol is None:
-                    raise ValueError(
-                        f"split_by_bitbirch_stratified: failed to parse SMILES "
-                        f"{smi!r} for group {k!r} (subset={label}). "
-                        f"Fix the data or use a different splitting_method."
-                    )
-
-            # Compute packed fingerprints ONCE (reused across retries)
-            fps = bblean.fps_from_smiles(
-                smiles_in_subset,
-                kind=bitbirch_fp_kind,
-                n_features=bitbirch_fp_size,
-                pack=True,
-            )
-
-            # Data-boundary check: must be a packed NDArray (not tuple)
-            assert isinstance(fps, np.ndarray), (
-                f"split_by_bitbirch_stratified: expected ndarray from "
-                f"fps_from_smiles, got {type(fps).__name__}: {fps!r}"
-            )
-            assert fps.shape[0] == M, (
-                f"split_by_bitbirch_stratified: fps_from_smiles returned "
-                f"{fps.shape[0]} fingerprints for {M} SMILES "
-                f"(subset={label})."
-            )
-
-            # Cluster with single-cluster fallback (positives only)
-            is_positive = subset_key is not None
-            threshold = bitbirch_threshold
-
-            while True:
-                tree = bblean.BitBirch(
-                    threshold=threshold,
-                    branching_factor=bitbirch_branching_factor,
-                    merge_criterion="tolerance-diameter",
-                    tolerance=bitbirch_tolerance,
-                )
-                tree.fit(fps, input_is_packed=True, n_features=bitbirch_fp_size)
-                clusters = tree.get_cluster_mol_ids(sort=True)
-
-                # Integrity: clusters must partition all M indices exactly once.
-                total_assigned = sum(len(c) for c in clusters)
-                if total_assigned != M:
-                    raise RuntimeError(
-                        f"split_by_bitbirch_stratified: bblean returned "
-                        f"{len(clusters)} clusters covering {total_assigned} "
-                        f"indices, expected {M} (subset={label}). "
-                        f"This indicates a bblean behaviour change — investigate."
-                    )
-
-                n_clusters = len(clusters)
-
-                if n_clusters > 1:
-                    # Success: build (M,) cluster-id array and assign to splits.
-                    cluster_ids = np.empty(M, dtype=np.int32)
-                    for cid, mol_indices in enumerate(clusters):
-                        cluster_ids[mol_indices] = cid
-                    split_ids = _assign_clusters_to_splits(
-                        cluster_ids, spectra_counts,
-                        test_fraction, validate_fraction,
-                    )
-                    break
-
-                # Single cluster (n_clusters == 1)
-                if is_positive and threshold < 0.7:
-                    # Retry with a higher threshold (more, smaller clusters).
-                    threshold += 0.15
-                    continue
-
-                # Either negative subset (no fallback by design) OR threshold
-                # >= 0.7 and still a single cluster -> random assignment.
-                split_ids = _random_assign(
-                    M, spectra_counts, test_fraction, validate_fraction, rnd
-                )
-                break
+        split_ids = _cluster_and_assign_subset(
+            subset_key, group_list, group_smiles, spectra_counts,
+            test_fraction, validate_fraction,
+            bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+            bitbirch_branching_factor, bitbirch_tolerance, rnd,
+        )
 
         # Map split assignment back to group DataFrames
         for (k, grp_df), sid in zip(group_list, split_ids):
@@ -1075,10 +1131,6 @@ def split_by_bitbirch_stratified(
               f"train={n_train} val={n_val} test={n_test} spectra")
 
     # --- 4. Concatenate ---
-    def _safe_concat(pieces):
-        non_empty = [p for p in pieces if p is not None and p.height > 0]
-        return pl.concat(non_empty) if non_empty else pl.DataFrame()
-
     train_df = _safe_concat(train_pieces)
     test_df = _safe_concat(test_pieces)
 
@@ -1090,6 +1142,394 @@ def split_by_bitbirch_stratified(
     # --- 5. Final summary ---
     val_rows = val_df.height if val_df is not None else 0
     print(f"[split_by_bitbirch_stratified] Final: train={train_df.height}, "
+          f"val={val_rows}, test={test_df.height} "
+          f"(input={frame.height}, "
+          f"output={train_df.height + val_rows + test_df.height})")
+
+    return train_df, val_df, test_df
+
+
+def _resolve_ood_pairs(
+    ood_class_pairs: list,
+) -> tuple[list, list, list]:
+    """
+    Resolve OOD class pairs from config (class names) to class indices.
+
+    Args:
+        ood_class_pairs: List of [trainval_class_name, test_class_name] pairs.
+
+    Returns:
+        ood_trainval_indices: sorted list of class indices for `a` classes.
+        ood_test_indices: sorted list of class indices for `b` classes.
+        ood_pair_specs: list of (a_idx, b_idx, a_name, b_name) tuples.
+
+    Raises:
+        ValueError: on invalid class names, duplicate classes, or class appearing
+          as both `a` and `b`.
+    """
+    ood_trainval_indices: list[int] = []
+    ood_test_indices: list[int] = []
+    ood_pair_specs: list[tuple] = []
+    seen_classes: set[str] = set()
+
+    for i, pair in enumerate(ood_class_pairs):
+        if len(pair) != 2:
+            raise ValueError(
+                f"ood_class_pairs[{i}]: expected [trainval_class, test_class] "
+                f"pair of length 2, got {pair!r} (length {len(pair)})."
+            )
+        a_name, b_name = pair
+
+        for j, name in enumerate((a_name, b_name)):
+            if name not in FLAT_CLASSES:
+                raise ValueError(
+                    f"ood_class_pairs: class name {name!r} at pair index {i} "
+                    f"position {j} is not in FLAT_CLASSES "
+                    f"({len(FLAT_CLASSES)} classes). "
+                    f"Valid names: {FLAT_CLASSES}."
+                )
+            if name in seen_classes:
+                raise ValueError(
+                    f"ood_class_pairs: class name {name!r} at pair index {i} "
+                    f"position {j} appears in more than one pair. "
+                    f"Already seen classes: {sorted(seen_classes)}."
+                )
+            seen_classes.add(name)
+
+        a_idx = FLAT_CLASSES.index(a_name)
+        b_idx = FLAT_CLASSES.index(b_name)
+        ood_trainval_indices.append(a_idx)
+        ood_test_indices.append(b_idx)
+        ood_pair_specs.append((a_idx, b_idx, a_name, b_name))
+
+    # Validate that no class appears as both `a` and `b`
+    for a_idx in ood_trainval_indices:
+        if a_idx in ood_test_indices:
+            a_name = FLAT_CLASSES[a_idx]
+            raise ValueError(
+                f"ood_class_pairs: class {a_name!r} (index {a_idx}) appears "
+                f"as both a trainval class and a test class. "
+                f"A class cannot be in both roles."
+            )
+
+    return sorted(ood_trainval_indices), sorted(ood_test_indices), ood_pair_specs
+
+
+@log_function
+def split_by_bitbirch_ood(
+    frame: pl.DataFrame,
+    column: str = "base_inchikey",
+    test_fraction: float = 0.1,
+    validate_fraction: float = 0.1,
+    positive_column: str = "universal_all_classes",
+    random_seed: int = 42,
+    bitbirch_threshold: float = 0.3,
+    bitbirch_fp_kind: str = "ecfp4",
+    bitbirch_fp_size: int = 2048,
+    bitbirch_branching_factor: int = 50,
+    bitbirch_tolerance: float = 0.8,
+    ood_class_pairs: Optional[List[List[str]]] = None,
+) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
+    """
+    OOD (Out-of-Distribution) split with BitBirch clustering.
+
+    Splits molecules so that entire chemical classes are held out as test
+    (OOD) sets while training on the remaining classes.  Each element of
+    *ood_class_pairs* is a pair ``[trainval_class, test_class]`` — molecules
+    whose primary class is *trainval_class* go to train/val, while molecules
+    whose primary class is *test_class* go entirely to test.
+
+    Molecules whose primary class is *trainval_class* but also contain a
+    substructure from the paired *test_class* are **reassigned** to the test
+    split (multi-positive guarding).
+
+    All remaining molecules (negatives + unpaired positive classes) are
+    split via the standard BitBirch stratified procedure with the global
+    *test_fraction* and *validate_fraction*.
+
+    Parameters
+    ----------
+    frame :
+        Input DataFrame.  Must contain *column*, *positive_column*, and
+        ``smiles``.
+    column :
+        Grouping key (defaults to ``base_inchikey``).
+    test_fraction, validate_fraction :
+        Target fractions for the "remaining" subset.
+    positive_column :
+        Column of binary class vectors (e.g. ``universal_all_classes``).
+    random_seed :
+        Random seed.
+    bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size :
+        BitBirch fingerprint parameters.
+    bitbirch_branching_factor, bitbirch_tolerance :
+        BitBirch tree parameters.
+    ood_class_pairs :
+        List of [trainval_class_name, test_class_name] pairs.  Class names
+        must be in ``FLAT_CLASSES``.
+
+    Returns
+    -------
+    (train_df, val_df_or_None, test_df)
+    """
+    # -------------------------------------------------------------------------
+    # Phase A — Validation & OOD pair resolution
+    # -------------------------------------------------------------------------
+    required = {column, positive_column, "smiles"}
+    missing = sorted(required - set(frame.columns))
+    if missing:
+        raise ValueError(
+            f"split_by_bitbirch_ood: required column(s) {missing} "
+            f"missing from input. Available: {sorted(frame.columns)}"
+        )
+
+    if frame.height == 0:
+        if validate_fraction <= 0:
+            return pl.DataFrame(), None, pl.DataFrame()
+        return pl.DataFrame(), pl.DataFrame(), pl.DataFrame()
+
+    _validate_bitbirch_params(
+        bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+        bitbirch_branching_factor, bitbirch_tolerance,
+    )
+
+    if ood_class_pairs is None or len(ood_class_pairs) == 0:
+        raise ValueError(
+            f"split_by_bitbirch_ood: ood_class_pairs must be a non-empty "
+            f"list of [trainval_class, test_class] pairs, "
+            f"got {ood_class_pairs!r}."
+        )
+
+    ood_trainval_indices, ood_test_indices, ood_pair_specs = (
+        _resolve_ood_pairs(ood_class_pairs)
+    )
+
+    pl.set_random_seed(random_seed)
+    rnd = random.Random(random_seed)
+
+    # -------------------------------------------------------------------------
+    # Phase B — Group & classify (same logic as split_by_bitbirch_stratified)
+    # -------------------------------------------------------------------------
+    groups_raw = list(frame.group_by(column).__iter__())
+    groups_raw.sort(key=lambda x: str(x[0]))
+
+    # subset_key: int (class index) or None (negative)
+    subsets: Dict[object, List[tuple]] = {}
+    group_smiles: Dict[object, str] = {}
+
+    for key, grp in groups_raw:
+        scalar_key = key[0] if isinstance(key, tuple) else key
+        primary_class = _group_primary_class(grp[positive_column])
+        subsets.setdefault(primary_class, []).append((scalar_key, grp))
+
+        smiles_list = [s for s in grp["smiles"].to_list() if s is not None]
+        if not smiles_list:
+            raise ValueError(
+                f"split_by_bitbirch_ood: group {scalar_key!r} has no "
+                f"non-null SMILES. Cannot generate fingerprints."
+            )
+        group_smiles[scalar_key] = sorted(smiles_list)[0]
+
+    print(f"[split_by_bitbirch_ood] {len(groups_raw)} groups in "
+          f"{len(subsets)} subsets (classes + negatives).")
+
+    # -------------------------------------------------------------------------
+    # Phase C — Classify subsets into roles
+    # -------------------------------------------------------------------------
+    # C.1 — Initial role assignment
+    subset_roles: Dict[object, str] = {}  # subset_key -> role string
+    ood_trainval_keys: set = set(ood_trainval_indices)
+    ood_test_keys: set = set(ood_test_indices)
+
+    for subset_key in subsets:
+        if subset_key is not None and subset_key in ood_test_keys:
+            subset_roles[subset_key] = "ood_test"
+        elif subset_key is not None and subset_key in ood_trainval_keys:
+            subset_roles[subset_key] = "ood_trainval"
+        else:
+            subset_roles[subset_key] = "remaining"
+
+    # C.2 — Multi-positive reassignment: move groups from ood_trainval
+    #       subsets to ood_test subsets if they have any positive bit
+    #       matching an ood_test class.
+    reassigned_count = 0
+    for a_idx in ood_trainval_indices:
+        if a_idx not in subsets:
+            continue
+        group_list = subsets[a_idx]
+        kept_groups = []
+        for key, grp_df in group_list:
+            # OR all class vectors in this group
+            # Determine vector length from the first non-null annotation
+            # (using FLAT_CLASSES length would fail when data uses a subset)
+            vec_len = None
+            for ann in grp_df[positive_column]:
+                if ann is not None:
+                    vec_len = len(np.array(ann, dtype=np.float32))
+                    break
+            if vec_len is None:
+                raise ValueError(
+                    f"split_by_bitbirch_ood: group {key!r} has no non-null "
+                    f"annotations in column {positive_column!r}."
+                )
+            or_vector = np.zeros(vec_len, dtype=np.float32)
+            for ann in grp_df[positive_column]:
+                if ann is not None:
+                    arr = np.array(ann, dtype=np.float32)
+                    or_vector = np.maximum(or_vector, arr)
+
+            # Check if any ood_test bit is positive
+            matched_b_idx = None
+            for b_idx in ood_test_indices:
+                if or_vector[b_idx] > 0.5:
+                    matched_b_idx = b_idx
+                    break
+
+            if matched_b_idx is not None:
+                # Move group to the corresponding ood_test subset
+                subsets.setdefault(matched_b_idx, []).append((key, grp_df))
+                subset_roles[matched_b_idx] = "ood_test"
+                reassigned_count += 1
+            else:
+                kept_groups.append((key, grp_df))
+
+        if kept_groups:
+            subsets[a_idx] = kept_groups
+        else:
+            del subsets[a_idx]
+            del subset_roles[a_idx]
+
+    if reassigned_count > 0:
+        print(f"[split_by_bitbirch_ood] Reassigned {reassigned_count} "
+              f"multi-positive groups from ood_trainval to ood_test.")
+
+    # VALIDATION: each OOD class must have a non-empty subset
+    for a_idx in ood_trainval_indices:
+        if a_idx not in subsets:
+            a_name = FLAT_CLASSES[a_idx]
+            raise ValueError(
+                f"split_by_bitbirch_ood: OOD trainval class {a_name!r} "
+                f"(index {a_idx}) has no molecules after multi-positive "
+                f"reassignment."
+            )
+    for b_idx in ood_test_indices:
+        if b_idx not in subsets:
+            b_name = FLAT_CLASSES[b_idx]
+            raise ValueError(
+                f"split_by_bitbirch_ood: OOD test class {b_name!r} "
+                f"(index {b_idx}) has no molecules. "
+                f"Check that ood_class_pairs references valid classes "
+                f"present in the data."
+            )
+
+    # Warn if any OOD-trainval class has very few molecules
+    for a_idx in ood_trainval_indices:
+        if a_idx in subsets:
+            total_mols = len(subsets[a_idx])
+            if total_mols <= 5:
+                a_name = FLAT_CLASSES[a_idx]
+                print(f"[split_by_bitbirch_ood] WARNING: OOD trainval class "
+                      f"{a_name!r} (index {a_idx}) only has {total_mols} "
+                      f"molecules — split quality may be poor.")
+
+    # Build a mapping from ood_test index to class name for logging
+    ood_test_names = {b_idx: b_name for (_, b_idx, _, b_name) in ood_pair_specs}
+    ood_trainval_names = {a_idx: a_name for (a_idx, _, a_name, _) in ood_pair_specs}
+
+    # -------------------------------------------------------------------------
+    # Phase D — Process each subset by role
+    # -------------------------------------------------------------------------
+    train_pieces, val_pieces, test_pieces = [], [], []
+
+    for subset_key, group_list in subsets.items():
+        role = subset_roles[subset_key]
+        label = f"class_{subset_key}" if subset_key is not None else "negative"
+
+        spectra_counts = np.array(
+            [g.height for _, g in group_list], dtype=np.int64
+        )
+        M = len(group_list)
+
+        if role == "ood_test":
+            # All molecules go to test — skip BitBirch entirely
+            b_name = ood_test_names.get(
+                subset_key,
+                (subset_key if subset_key is not None else "?")
+            )
+            split_ids = np.full(M, 2, dtype=np.int32)  # all test
+            n_spectra = int(spectra_counts.sum())
+            print(f"  [ood_test:{b_name}] M={M} molecules "
+                  f"\u2192 all test ({n_spectra} spectra)")
+
+        elif role == "ood_trainval":
+            a_name = ood_trainval_names.get(
+                subset_key,
+                (subset_key if subset_key is not None else "?")
+            )
+            if M <= 2:
+                split_ids = _random_assign(
+                    M, spectra_counts,
+                    0.0, validate_fraction, rnd,
+                )
+            else:
+                split_ids = _cluster_and_assign_subset(
+                    subset_key, group_list, group_smiles, spectra_counts,
+                    0.0, validate_fraction,
+                    bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+                    bitbirch_branching_factor, bitbirch_tolerance, rnd,
+                )
+            n_train = int(sum(spectra_counts[i] for i in range(M)
+                              if split_ids[i] == 0))
+            n_val = int(sum(spectra_counts[i] for i in range(M)
+                            if split_ids[i] == 1))
+            print(f"  [ood_trainval:{a_name}] M={M} molecules, "
+                  f"train={n_train} val={n_val} test=0 spectra")
+
+        else:  # role == "remaining"
+            if M <= 2:
+                split_ids = _random_assign(
+                    M, spectra_counts,
+                    test_fraction, validate_fraction, rnd,
+                )
+            else:
+                split_ids = _cluster_and_assign_subset(
+                    subset_key, group_list, group_smiles, spectra_counts,
+                    test_fraction, validate_fraction,
+                    bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+                    bitbirch_branching_factor, bitbirch_tolerance, rnd,
+                )
+            n_train = int(sum(spectra_counts[i] for i in range(M)
+                              if split_ids[i] == 0))
+            n_val = int(sum(spectra_counts[i] for i in range(M)
+                            if split_ids[i] == 1))
+            n_test = int(sum(spectra_counts[i] for i in range(M)
+                             if split_ids[i] == 2))
+            print(f"  [remaining:{label}] M={M} molecules, "
+                  f"train={n_train} val={n_val} test={n_test} spectra")
+
+        # Map split assignment back to group DataFrames
+        for (k, grp_df), sid in zip(group_list, split_ids):
+            if sid == 0:
+                train_pieces.append(grp_df)
+            elif sid == 1:
+                val_pieces.append(grp_df)
+            else:
+                test_pieces.append(grp_df)
+
+    # -------------------------------------------------------------------------
+    # Phase E — Concatenate
+    # -------------------------------------------------------------------------
+    train_df = _safe_concat(train_pieces)
+    test_df = _safe_concat(test_pieces)
+
+    if validate_fraction > 0 and val_pieces:
+        val_df = _safe_concat(val_pieces)
+    else:
+        val_df = None
+
+    # --- Final summary ---
+    val_rows = val_df.height if val_df is not None else 0
+    print(f"[split_by_bitbirch_ood] Final: train={train_df.height}, "
           f"val={val_rows}, test={test_df.height} "
           f"(input={frame.height}, "
           f"output={train_df.height + val_rows + test_df.height})")

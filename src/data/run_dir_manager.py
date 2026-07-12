@@ -46,7 +46,20 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     """Compute the splitting subdirectory name (named, not hashed)."""
     method = data_config.splitting_method
     seed = data_config.splitting_seed
-    return f"{method}_{test_fraction}_{val_fraction}_{seed}"
+    base = f"{method}_{test_fraction}_{val_fraction}_{seed}"
+    if method == "bitbirch_ood" and getattr(data_config, "ood_class_pairs", None):
+        # Hash the OOD pairs to distinguish configurations with the same seed.
+        # NOTE: sort_keys=True only sorts dict keys, not list elements, so we must
+        # explicitly sort each pair (as a tuple) before serializing. This ensures
+        # that pair order within the list and element order within a pair do not
+        # create different directories for the same logical configuration.
+        pairs_key = json.dumps(
+            sorted(tuple(sorted(p)) for p in data_config.ood_class_pairs),
+            sort_keys=True,
+        )
+        ood_hash = hashlib.md5(pairs_key.encode()).hexdigest()[:8]
+        return f"{base}_{ood_hash}"
+    return base
 
 
 @log_function

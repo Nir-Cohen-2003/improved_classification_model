@@ -40,15 +40,20 @@ import numpy as np  # noqa: E402
 import polars as pl  # noqa: E402
 
 from data.dataset_splitting import (  # noqa: E402
+    split_by_bitbirch_ood,
     split_by_bitbirch_stratified,
     split_by_given_column_multilabel_stratified,
     split_by_mces,
     split_by_mces_stratified,
-    _group_primary_class,
     _assign_clusters_to_splits,
-    _validate_bitbirch_params,
+    _cluster_and_assign_subset,
+    _group_primary_class,
     _random_assign,
+    _resolve_ood_pairs,
+    _validate_bitbirch_params,
 )
+
+from data.mol_annotation import FLAT_CLASSES  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Tiny assertion helpers (mirror test_data_validation_safety.py).
@@ -224,6 +229,67 @@ def build_all_negative_frame(n_rows_per_group: int = 2) -> pl.DataFrame:
             "smiles": pl.Utf8,
             "universal_all_classes": pl.Array(
                 inner=pl.Float32, shape=(NUM_CLASSES,)
+            ),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# OOD split test helpers
+# ---------------------------------------------------------------------------
+
+
+def build_ood_frame(
+    n_mols_per_class: int = 5,
+    n_negatives: int = 3,
+    n_rows_per_mol: int = 2,
+    random_seed: int = 0,
+    n_classes: int = 4,
+) -> pl.DataFrame:
+    """Build a synthetic DataFrame for OOD split testing.
+
+    Classes 0 .. *n_classes* - 1 correspond to
+    ``FLAT_CLASSES[0 .. n_classes - 1]``.  Each molecule in class *i* has a
+    one-hot class vector with bit *i* set.  Negative molecules have an
+    all-zero class vector.
+    """
+    rng = np.random.default_rng(random_seed)
+    rows: list[dict] = []
+
+    for class_idx in range(n_classes):
+        for mol_idx in range(n_mols_per_class):
+            smi = POSITIVE_SMILES[mol_idx % len(POSITIVE_SMILES)]
+            label = np.zeros(n_classes, dtype=np.float32)
+            label[class_idx] = 1.0
+            for _ in range(n_rows_per_mol):
+                rows.append(
+                    {
+                        "base_inchikey": f"OOD-C{class_idx}-{mol_idx:03d}",
+                        "smiles": smi,
+                        "universal_all_classes": label,
+                    }
+                )
+
+    for mol_idx in range(n_negatives):
+        smi = NEGATIVE_SMILES[mol_idx % len(NEGATIVE_SMILES)]
+        label = np.zeros(n_classes, dtype=np.float32)
+        for _ in range(n_rows_per_mol):
+            rows.append(
+                {
+                    "base_inchikey": f"OOD-NEG-{mol_idx:03d}",
+                    "smiles": smi,
+                    "universal_all_classes": label,
+                }
+            )
+
+    rng.shuffle(rows)
+    return pl.DataFrame(
+        rows,
+        schema={
+            "base_inchikey": pl.Utf8,
+            "smiles": pl.Utf8,
+            "universal_all_classes": pl.Array(
+                inner=pl.Float32, shape=(n_classes,)
             ),
         },
     )
@@ -1154,6 +1220,416 @@ def test_bitbirch_invalid_smiles() -> None:
     print("  PASS: test_bitbirch_invalid_smiles")
 
 
+# =============================================================================
+# OOD (Out-of-Distribution) BitBirch splitting tests
+# =============================================================================
+
+#: Short alias for the first 4 FLAT_CLASSES names used by the OOD tests.
+FLATS = FLAT_CLASSES[:4]
+
+
+def test_resolve_ood_pairs_valid() -> None:
+    """_resolve_ood_pairs resolves valid class name pairs correctly."""
+    # 2 pairs using the first 4 flat class names
+    pairs = [[FLATS[0], FLATS[2]], [FLATS[1], FLATS[3]]]
+    trainval_indices, test_indices, specs = _resolve_ood_pairs(pairs)
+
+    _assert_equal(
+        trainval_indices,
+        sorted([0, 1]),
+        "ood_trainval_indices should be sorted class indices of `a` sides",
+    )
+    _assert_equal(
+        test_indices,
+        sorted([2, 3]),
+        "ood_test_indices should be sorted class indices of `b` sides",
+    )
+    _assert_equal(len(specs), 2, "should have 2 pair specs")
+    for idx, (a_idx, b_idx, a_name, b_name) in enumerate(specs):
+        _assert_equal(
+            a_name, pairs[idx][0],
+            f"spec[{idx}] a_name mismatch",
+        )
+        _assert_equal(
+            b_name, pairs[idx][1],
+            f"spec[{idx}] b_name mismatch",
+        )
+        _assert_equal(
+            FLAT_CLASSES[a_idx], a_name,
+            f"spec[{idx}] a_idx back-ref mismatch",
+        )
+        _assert_equal(
+            FLAT_CLASSES[b_idx], b_name,
+            f"spec[{idx}] b_idx back-ref mismatch",
+        )
+    print("  PASS: test_resolve_ood_pairs_valid")
+
+
+def test_resolve_ood_pairs_invalid_class() -> None:
+    """Passing a non-existent class name raises ValueError containing the name."""
+    pairs = [[FLATS[0], "does_not_exist_42"]]
+    try:
+        _resolve_ood_pairs(pairs)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            "does_not_exist_42" in msg,
+            f"error message must mention invalid class name; got: {msg!r}",
+        )
+    else:
+        raise AssertionError("Expected ValueError for non-existent class name")
+    print("  PASS: test_resolve_ood_pairs_invalid_class")
+
+
+def test_resolve_ood_pairs_duplicate_class() -> None:
+    """Using the same class in two different pairs raises ValueError."""
+    pairs = [[FLATS[0], FLATS[1]], [FLATS[0], FLATS[2]]]
+    try:
+        _resolve_ood_pairs(pairs)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            FLATS[0] in msg,
+            f"error message must mention duplicate class; got: {msg!r}",
+        )
+    else:
+        raise AssertionError("Expected ValueError for duplicate class in two pairs")
+    print("  PASS: test_resolve_ood_pairs_duplicate_class")
+
+
+def test_resolve_ood_pairs_cross_role() -> None:
+    """Using a class as both `a` in one pair and `b` in another raises ValueError."""
+    pairs = [[FLATS[0], FLATS[1]], [FLATS[2], FLATS[0]]]
+    try:
+        _resolve_ood_pairs(pairs)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            FLATS[0] in msg,
+            f"error message must mention the cross-role class; got: {msg!r}",
+        )
+    else:
+        raise AssertionError("Expected ValueError for class in both roles")
+    print("  PASS: test_resolve_ood_pairs_cross_role")
+
+
+def test_split_by_bitbirch_ood_basic() -> None:
+    """OOD split enforces that the test class goes entirely to test and the
+    trainval class never appears in test."""
+    n_mols = 5
+    frame = build_ood_frame(n_mols_per_class=n_mols, n_negatives=3)
+    flats = FLATS
+
+    # OOD pair: class 0 → train/val, class 2 → test
+    ood_pairs = [[flats[0], flats[2]]]
+    train, val, test = split_by_bitbirch_ood(
+        frame,
+        test_fraction=0.1,
+        validate_fraction=0.2,
+        random_seed=42,
+        ood_class_pairs=ood_pairs,
+    )
+
+    # Check return type
+    _assert_true(isinstance(train, pl.DataFrame), "train must be a DataFrame")
+    _assert_true(
+        val is None or isinstance(val, pl.DataFrame),
+        "val must be DataFrame or None",
+    )
+    _assert_true(isinstance(test, pl.DataFrame), "test must be a DataFrame")
+
+    # Class 2 molecules (OOD test class) must ALL be in test
+    test_class_keys = {f"OOD-C2-{i:03d}" for i in range(n_mols)}
+    for key in test_class_keys:
+        in_train = key in set(train["base_inchikey"].to_list())
+        in_val = key in set(val["base_inchikey"].to_list()) if val is not None else False
+        in_test = key in set(test["base_inchikey"].to_list())
+        _assert_true(
+            in_test,
+            f"OOD test class molecule {key!r} must be in test",
+        )
+        _assert_true(
+            not in_train and not in_val,
+            f"OOD test class molecule {key!r} must NOT be in train or val",
+        )
+
+    # Class 0 molecules (OOD trainval class) must be in train+val, NOT test
+    trainval_class_keys = {f"OOD-C0-{i:03d}" for i in range(n_mols)}
+    for key in trainval_class_keys:
+        in_train = key in set(train["base_inchikey"].to_list())
+        in_val = key in set(val["base_inchikey"].to_list()) if val is not None else False
+        in_test = key in set(test["base_inchikey"].to_list())
+        _assert_true(
+            in_train or in_val,
+            f"OOD trainval class molecule {key!r} must be in train or val",
+        )
+        _assert_true(
+            not in_test,
+            f"OOD trainval class molecule {key!r} must NOT be in test",
+        )
+
+    # Remaining classes (1, 3) and negatives: some should be in train,
+    # and we just verify at least one non-OOD group exists in train/val/test
+    total_groups = 4 * n_mols + 3  # 4 classes + 3 negatives
+    train_groups = set(train["base_inchikey"].to_list())
+    val_groups = set(val["base_inchikey"].to_list()) if val is not None else set()
+    test_groups = set(test["base_inchikey"].to_list())
+    all_seen = train_groups | val_groups | test_groups
+    _assert_equal(
+        len(all_seen), total_groups,
+        "every input group must appear in exactly one split",
+    )
+    # Each of the remaining classes must have at least one molecule in one split
+    for class_idx in (1, 3):
+        remaining_keys = {f"OOD-C{class_idx}-{i:03d}" for i in range(n_mols)}
+        seen_remaining = remaining_keys & all_seen
+        _assert_equal(
+            len(seen_remaining), n_mols,
+            f"all class {class_idx} molecules must appear in some split",
+        )
+
+    print("  PASS: test_split_by_bitbirch_ood_basic")
+
+
+def test_split_by_bitbirch_ood_molecule_disjoint() -> None:
+    """No base_inchikey appears in more than one split when using OOD split."""
+    frame = build_ood_frame()
+    flats = FLATS
+    ood_pairs = [[flats[0], flats[2]]]
+    train, val, test = split_by_bitbirch_ood(
+        frame,
+        test_fraction=0.1,
+        validate_fraction=0.2,
+        random_seed=42,
+        ood_class_pairs=ood_pairs,
+    )
+
+    seen: dict[str, str] = {}
+    for split_name, split_df in [("train", train), ("val", val), ("test", test)]:
+        if split_df is None or split_df.height == 0:
+            continue
+        for key in set(split_df["base_inchikey"].to_list()):
+            if key in seen:
+                raise AssertionError(
+                    f"Group {key!r} appears in both {seen[key]!r} "
+                    f"and {split_name!r}"
+                )
+            seen[key] = split_name
+
+    # All groups must be accounted for
+    total_groups = 4 * 5 + 3  # 4 classes × 5 molecules + 3 negatives
+    _assert_equal(
+        len(seen), total_groups,
+        "all input groups must be assigned to a split",
+    )
+    print("  PASS: test_split_by_bitbirch_ood_molecule_disjoint")
+
+
+def test_split_by_bitbirch_ood_no_pairs_fails() -> None:
+    """Passing ood_class_pairs=None raises ValueError."""
+    frame = build_ood_frame()
+    flats = FLATS
+    try:
+        split_by_bitbirch_ood(
+            frame,
+            test_fraction=0.1,
+            validate_fraction=0.2,
+            random_seed=42,
+            ood_class_pairs=None,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            "ood_class_pairs" in msg,
+            f"error message must mention ood_class_pairs; got: {msg!r}",
+        )
+    else:
+        raise AssertionError("Expected ValueError when ood_class_pairs is None")
+    print("  PASS: test_split_by_bitbirch_ood_no_pairs_fails")
+
+
+def test_split_by_bitbirch_ood_empty_test_class_fails() -> None:
+    """Raises ValueError when a class named in an OOD pair has no molecules."""
+    # Build data with only classes 0, 1, 3 (class 2 has no molecules)
+    rng = np.random.default_rng(0)
+    rows: list[dict] = []
+    n_mols_per_class = 4
+    active_classes = [0, 1, 3]  # skip class 2
+    for class_idx in active_classes:
+        for mol_idx in range(n_mols_per_class):
+            smi = POSITIVE_SMILES[mol_idx % len(POSITIVE_SMILES)]
+            label = np.zeros(4, dtype=np.float32)
+            label[class_idx] = 1.0
+            rows.append(
+                {
+                    "base_inchikey": f"OOD-C{class_idx}-{mol_idx:03d}",
+                    "smiles": smi,
+                    "universal_all_classes": label,
+                }
+            )
+    # No negative molecules needed for this test
+    rng.shuffle(rows)
+    frame = pl.DataFrame(
+        rows,
+        schema={
+            "base_inchikey": pl.Utf8,
+            "smiles": pl.Utf8,
+            "universal_all_classes": pl.Array(inner=pl.Float32, shape=(4,)),
+        },
+    )
+
+    flats = FLATS
+    # Pair [class 0, class 2] — class 2 has no molecules → should fail
+    try:
+        split_by_bitbirch_ood(
+            frame,
+            test_fraction=0.1,
+            validate_fraction=0.2,
+            random_seed=42,
+            ood_class_pairs=[[flats[0], flats[2]]],
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            flats[2] in msg,
+            f"error message must mention the empty OOD class; got: {msg!r}",
+        )
+    else:
+        raise AssertionError(
+            "Expected ValueError for OOD test class with no molecules"
+        )
+    print("  PASS: test_split_by_bitbirch_ood_empty_test_class_fails")
+
+
+def test_split_by_bitbirch_ood_deterministic() -> None:
+    """Same seed produces identical split assignments."""
+    frame = build_ood_frame()
+    flats = FLATS
+    ood_pairs = [[flats[0], flats[2]]]
+
+    train_a, val_a, test_a = split_by_bitbirch_ood(
+        frame,
+        test_fraction=0.1,
+        validate_fraction=0.2,
+        random_seed=42,
+        ood_class_pairs=ood_pairs,
+    )
+    train_b, val_b, test_b = split_by_bitbirch_ood(
+        frame,
+        test_fraction=0.1,
+        validate_fraction=0.2,
+        random_seed=42,
+        ood_class_pairs=ood_pairs,
+    )
+
+    _assert_equal(
+        sorted(train_a["base_inchikey"].to_list()),
+        sorted(train_b["base_inchikey"].to_list()),
+        "train assignments differ across runs with same seed",
+    )
+    _assert_equal(
+        sorted(test_a["base_inchikey"].to_list()),
+        sorted(test_b["base_inchikey"].to_list()),
+        "test assignments differ across runs with same seed",
+    )
+    if val_a is None or val_b is None:
+        _assert_true(
+            val_a is None and val_b is None,
+            "validation must be None for both runs",
+        )
+    else:
+        _assert_equal(
+            sorted(val_a["base_inchikey"].to_list()),
+            sorted(val_b["base_inchikey"].to_list()),
+            "val assignments differ across runs with same seed",
+        )
+    print("  PASS: test_split_by_bitbirch_ood_deterministic")
+
+
+def test_cluster_and_assign_subset_regression() -> None:
+    """_cluster_and_assign_subset produces valid, consistent assignments
+    matching the inline call inside split_by_bitbirch_stratified."""
+    # Build a frame with enough molecules per class for BitBirch
+    # Use build_mixed_frame which exercises multi-class scenarios
+    frame = build_mixed_frame()
+
+    # ---- 1. Run the full splitter to capture output -------------------------
+    train_a, val_a, test_a = split_by_bitbirch_stratified(
+        frame,
+        test_fraction=0.2,
+        validate_fraction=0.2,
+        random_seed=42,
+    )
+
+    # ---- 2. Manually replicate the subset extraction and call
+    #       _cluster_and_assign_subset for each subset -------------------------
+    groups_raw = list(frame.group_by("base_inchikey").__iter__())
+    groups_raw.sort(key=lambda x: str(x[0]))
+
+    subsets: dict = {}
+    group_smiles: dict = {}
+
+    for key, grp in groups_raw:
+        scalar_key = key[0] if isinstance(key, tuple) else key
+        # Replicate _group_primary_class logic
+        primary_class = _group_primary_class(grp["universal_all_classes"])
+        subsets.setdefault(primary_class, []).append((scalar_key, grp))
+        smiles_list = [s for s in grp["smiles"].to_list() if s is not None]
+        group_smiles[scalar_key] = sorted(smiles_list)[0]
+
+    rnd = random.Random(42)
+    manual_train_keys: set = set()
+    manual_val_keys: set = set()
+    manual_test_keys: set = set()
+
+    for subset_key, group_list in subsets.items():
+        spectra_counts = np.array(
+            [g.height for _, g in group_list], dtype=np.int64
+        )
+        M = len(group_list)
+        if M <= 2:
+            split_ids = _random_assign(
+                M, spectra_counts, 0.2, 0.2, rnd,
+            )
+        else:
+            split_ids = _cluster_and_assign_subset(
+                subset_key, group_list, group_smiles, spectra_counts,
+                0.2, 0.2, 0.3, "ecfp4", 2048, 50, 0.8, rnd,
+            )
+
+        for (k, _), sid in zip(group_list, split_ids):
+            if sid == 0:
+                manual_train_keys.add(k)
+            elif sid == 1:
+                manual_val_keys.add(k)
+            else:
+                manual_test_keys.add(k)
+
+    # ---- 3. Compare manual assignments with full splitter output -------------
+    actual_train_keys = set(train_a["base_inchikey"].to_list())
+    actual_val_keys = (
+        set(val_a["base_inchikey"].to_list()) if val_a is not None else set()
+    )
+    actual_test_keys = set(test_a["base_inchikey"].to_list())
+
+    _assert_equal(
+        sorted(manual_train_keys),
+        sorted(actual_train_keys),
+        "train keys from _cluster_and_assign_subset must match full splitter",
+    )
+    _assert_equal(
+        sorted(manual_test_keys),
+        sorted(actual_test_keys),
+        "test keys from _cluster_and_assign_subset must match full splitter",
+    )
+    _assert_equal(
+        sorted(manual_val_keys),
+        sorted(actual_val_keys),
+        "val keys from _cluster_and_assign_subset must match full splitter",
+    )
+    print("  PASS: test_cluster_and_assign_subset_regression")
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
@@ -1183,6 +1659,17 @@ ALL_TESTS = [
     test_bitbirch_no_val_split,
     test_bitbirch_small_subset,
     test_bitbirch_invalid_smiles,
+    # OOD BitBirch splitting tests
+    test_resolve_ood_pairs_valid,
+    test_resolve_ood_pairs_invalid_class,
+    test_resolve_ood_pairs_duplicate_class,
+    test_resolve_ood_pairs_cross_role,
+    test_split_by_bitbirch_ood_basic,
+    test_split_by_bitbirch_ood_molecule_disjoint,
+    test_split_by_bitbirch_ood_no_pairs_fails,
+    test_split_by_bitbirch_ood_empty_test_class_fails,
+    test_split_by_bitbirch_ood_deterministic,
+    test_cluster_and_assign_subset_regression,
 ]
 
 

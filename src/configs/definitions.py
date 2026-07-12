@@ -331,7 +331,10 @@ class EncoderPretrainDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "bitbirch_stratified"] = "random"
+    splitting_method: Literal[
+        "random", "mces", "mces_stratified", "multilabel_stratified",
+        "bitbirch_stratified", "bitbirch_ood",
+    ] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -357,6 +360,14 @@ class EncoderPretrainDataConfig:
     bitbirch_branching_factor: int = 50
     # Slack for the tolerance-diameter merge criterion.
     bitbirch_tolerance: float = 0.8
+
+    # OOD class pairs for bitbirch_ood splitting.
+    # Each pair is [trainval_class_name, test_class_name] — both must be in FLAT_CLASSES.
+    # Class `a` (first) goes entirely to train+val; class `b` (second) goes entirely to test.
+    # When splitting_method != "bitbirch_ood", this field is ignored (and must be None).
+    # When splitting_method == "bitbirch_ood", this field is REQUIRED (fail fast if None/empty).
+    # No class may appear in more than one pair, and no class may appear as both `a` and `b`.
+    ood_class_pairs: Optional[List[List[str]]] = None
 
     # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
@@ -387,6 +398,32 @@ class EncoderPretrainDataConfig:
                 "EncoderPretrainDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
             )
+        if self.splitting_method == "bitbirch_ood":
+            if not self.ood_class_pairs:
+                raise ValueError(
+                    f"ood_class_pairs is required when splitting_method='bitbirch_ood', "
+                    f"got {self.ood_class_pairs!r}. Set it to a list of "
+                    f"[trainval_class, test_class] pairs."
+                )
+            # Validate structure: each pair must be [str, str]
+            for i, pair in enumerate(self.ood_class_pairs):
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise ValueError(
+                        f"ood_class_pairs[{i}] must be a 2-element list [a, b], "
+                        f"got {pair!r} (type={type(pair).__name__}, len={len(pair) if hasattr(pair, '__len__') else 'N/A'})."
+                    )
+                if not all(isinstance(x, str) for x in pair):
+                    raise ValueError(
+                        f"ood_class_pairs[{i}] elements must be strings, "
+                        f"got {[type(x).__name__ for x in pair]}."
+                    )
+        else:
+            if self.ood_class_pairs is not None:
+                raise ValueError(
+                    f"ood_class_pairs is set ({self.ood_class_pairs!r}) but "
+                    f"splitting_method={self.splitting_method!r} != 'bitbirch_ood'. "
+                    f"Either set splitting_method='bitbirch_ood' or remove ood_class_pairs."
+                )
 
 
 @dataclass
@@ -857,7 +894,10 @@ class FinetuneDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["random", "mces", "mces_stratified", "multilabel_stratified", "bitbirch_stratified"] = "random"
+    splitting_method: Literal[
+        "random", "mces", "mces_stratified", "multilabel_stratified",
+        "bitbirch_stratified", "bitbirch_ood",
+    ] = "random"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -883,6 +923,14 @@ class FinetuneDataConfig:
     bitbirch_branching_factor: int = 50
     # Slack for the tolerance-diameter merge criterion.
     bitbirch_tolerance: float = 0.8
+
+    # OOD class pairs for bitbirch_ood splitting.
+    # Each pair is [trainval_class_name, test_class_name] — both must be in FLAT_CLASSES.
+    # Class `a` (first) goes entirely to train+val; class `b` (second) goes entirely to test.
+    # When splitting_method != "bitbirch_ood", this field is ignored (and must be None).
+    # When splitting_method == "bitbirch_ood", this field is REQUIRED (fail fast if None/empty).
+    # No class may appear in more than one pair, and no class may appear as both `a` and `b`.
+    ood_class_pairs: Optional[List[List[str]]] = None
 
     # Local additions (preserved from original config.py)
     existing_split_dir: Optional[str] = None
@@ -910,6 +958,32 @@ class FinetuneDataConfig:
                 "FinetuneDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
             )
+        if self.splitting_method == "bitbirch_ood":
+            if not self.ood_class_pairs:
+                raise ValueError(
+                    f"ood_class_pairs is required when splitting_method='bitbirch_ood', "
+                    f"got {self.ood_class_pairs!r}. Set it to a list of "
+                    f"[trainval_class, test_class] pairs."
+                )
+            # Validate structure: each pair must be [str, str]
+            for i, pair in enumerate(self.ood_class_pairs):
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise ValueError(
+                        f"ood_class_pairs[{i}] must be a 2-element list [a, b], "
+                        f"got {pair!r} (type={type(pair).__name__}, len={len(pair) if hasattr(pair, '__len__') else 'N/A'})."
+                    )
+                if not all(isinstance(x, str) for x in pair):
+                    raise ValueError(
+                        f"ood_class_pairs[{i}] elements must be strings, "
+                        f"got {[type(x).__name__ for x in pair]}."
+                    )
+        else:
+            if self.ood_class_pairs is not None:
+                raise ValueError(
+                    f"ood_class_pairs is set ({self.ood_class_pairs!r}) but "
+                    f"splitting_method={self.splitting_method!r} != 'bitbirch_ood'. "
+                    f"Either set splitting_method='bitbirch_ood' or remove ood_class_pairs."
+                )
 
 
 @dataclass
