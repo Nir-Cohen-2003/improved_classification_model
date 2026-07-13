@@ -48,13 +48,15 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     seed = data_config.splitting_seed
     base = f"{method}_{test_fraction}_{val_fraction}_{seed}"
     if method == "bitbirch_ood" and getattr(data_config, "ood_class_pairs", None):
-        # Hash the OOD pairs to distinguish configurations with the same seed.
-        # NOTE: sort_keys=True only sorts dict keys, not list elements, so we must
-        # explicitly sort each pair (as a tuple) before serializing. This ensures
-        # that pair order within the list and element order within a pair do not
-        # create different directories for the same logical configuration.
+        # Hash the exact ordered directed OOD pair list to distinguish configurations.
+        # The pair order determines per-pair indices and metadata/output ordering
+        # even when the set of role classes is unchanged, so the hash must preserve
+        # direction, outer order, and exact duplicate occurrences (no sorting or
+        # deduplication). The schema version field allows deliberate breaking changes
+        # to the identity definition.
         pairs_key = json.dumps(
-            sorted(tuple(sorted(p)) for p in data_config.ood_class_pairs),
+            {"schema": "directed-ordered-ood-pairs-v2",
+             "pairs": data_config.ood_class_pairs},
             sort_keys=True,
         )
         ood_hash = hashlib.md5(pairs_key.encode()).hexdigest()[:8]

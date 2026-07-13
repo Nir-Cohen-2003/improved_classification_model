@@ -36,7 +36,8 @@ EMBEDDING_MODELS = list(EMBEDDING_DIMS.keys())
 # Define nested SMARTS patterns for supported classes and subclasses
 NESTED_PATTERNS = {
     "amphetamine": {
-        "general": "[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccccc1",
+        "common": "[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccccc1",
+        "MDA":"[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccc2c(c1)OCO2",
     },
     "aminoindane": {
         "general": "[CH2]1[CH]([NH,NH2])[CH2](c2ccccc21)",
@@ -80,7 +81,7 @@ NESTED_PATTERNS = {
     "nitazene": {"general": "CCN([H,C])[CH2][CH2]N1c2ccccc2N=C1[CH,CH2]c3ccccc3"},
     "fentanyl": {
         "common": "CC(N(c1ccccc1)[CH]2CCN([CH2,CH][CH2,CH](c3ccccc3))CC2)=O",
-        "all_tails": "CC(N(c1ccccc1)[CH]2CCN([CH2,CH][CH2,CH])CC2)=O",
+        "weird_tails": "CC(N(c1ccccc1)[CH;!$([CH]2CCN([CH2,CH][CH2,CH](c3ccccc3))CC2)]2CCN([CH2,CH][CH2,CH])CC2)=O",
         "car_oct_remi": "CC(N(c1ccccc1)C([C])2CCN([CH2,CH][CH2,CH])CC2)=O",
         "benzyl": "CC(N(c1ccccc1)C2CCN([CH2,CH](c3ccccc3))CC2)=O",
     },

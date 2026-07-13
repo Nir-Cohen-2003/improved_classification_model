@@ -1151,26 +1151,34 @@ def split_by_bitbirch_stratified(
 
 def _resolve_ood_pairs(
     ood_class_pairs: list,
-) -> tuple[list, list, list]:
+) -> tuple[list[int], list[int], list[tuple]]:
     """
     Resolve OOD class pairs from config (class names) to class indices.
+
+    Same-role repetition is allowed (a class may appear as A in any number of
+    pairs, and likewise for B).  Cross-role membership — the same class as both
+    A and B, including ``A == B`` within a single pair — is rejected.
 
     Args:
         ood_class_pairs: List of [trainval_class_name, test_class_name] pairs.
 
     Returns:
-        ood_trainval_indices: sorted list of class indices for `a` classes.
-        ood_test_indices: sorted list of class indices for `b` classes.
-        ood_pair_specs: list of (a_idx, b_idx, a_name, b_name) tuples.
+        ood_trainval_indices: sorted *unique* class indices for `a` classes.
+        ood_test_indices: sorted *unique* class indices for `b` classes.
+        ood_pair_specs: list of (a_idx, b_idx, a_name, b_name) tuples,
+          preserving every configured pair occurrence in exact input order
+          (may contain repeated entries for duplicate directed pairs).
 
     Raises:
-        ValueError: on invalid class names, duplicate classes, or class appearing
-          as both `a` and `b`.
+        ValueError: on invalid class names, cross-role membership,
+          or same-pair A == B.
     """
     ood_trainval_indices: list[int] = []
     ood_test_indices: list[int] = []
     ood_pair_specs: list[tuple] = []
-    seen_classes: set[str] = set()
+    # Maps from class name to first pair index where it was seen in each role.
+    seen_a: dict[str, int] = {}
+    seen_b: dict[str, int] = {}
 
     for i, pair in enumerate(ood_class_pairs):
         if len(pair) != 2:
@@ -1188,13 +1196,40 @@ def _resolve_ood_pairs(
                     f"({len(FLAT_CLASSES)} classes). "
                     f"Valid names: {FLAT_CLASSES}."
                 )
-            if name in seen_classes:
-                raise ValueError(
-                    f"ood_class_pairs: class name {name!r} at pair index {i} "
-                    f"position {j} appears in more than one pair. "
-                    f"Already seen classes: {sorted(seen_classes)}."
-                )
-            seen_classes.add(name)
+
+        # Reject A == B in the same pair
+        if a_name == b_name:
+            raise ValueError(
+                f"ood_class_pairs[{i}]: class {a_name!r} appears as both "
+                f"trainval and test in the same pair {pair!r}. "
+                f"A class cannot be in both roles."
+            )
+
+        # Reject cross-role: a_name was previously a B class
+        if a_name in seen_b:
+            prev_idx = seen_b[a_name]
+            raise ValueError(
+                f"ood_class_pairs: class {a_name!r} at pair index {i} "
+                f"position 0 (A) was previously used as a B class "
+                f"at pair index {prev_idx}. "
+                f"A class cannot be in both roles. Current pair: {pair!r}."
+            )
+
+        # Reject cross-role: b_name was previously an A class
+        if b_name in seen_a:
+            prev_idx = seen_a[b_name]
+            raise ValueError(
+                f"ood_class_pairs: class {b_name!r} at pair index {i} "
+                f"position 1 (B) was previously used as an A class "
+                f"at pair index {prev_idx}. "
+                f"A class cannot be in both roles. Current pair: {pair!r}."
+            )
+
+        # Track role membership (allow same-role repetition)
+        if a_name not in seen_a:
+            seen_a[a_name] = i
+        if b_name not in seen_b:
+            seen_b[b_name] = i
 
         a_idx = FLAT_CLASSES.index(a_name)
         b_idx = FLAT_CLASSES.index(b_name)
@@ -1202,17 +1237,7 @@ def _resolve_ood_pairs(
         ood_test_indices.append(b_idx)
         ood_pair_specs.append((a_idx, b_idx, a_name, b_name))
 
-    # Validate that no class appears as both `a` and `b`
-    for a_idx in ood_trainval_indices:
-        if a_idx in ood_test_indices:
-            a_name = FLAT_CLASSES[a_idx]
-            raise ValueError(
-                f"ood_class_pairs: class {a_name!r} (index {a_idx}) appears "
-                f"as both a trainval class and a test class. "
-                f"A class cannot be in both roles."
-            )
-
-    return sorted(ood_trainval_indices), sorted(ood_test_indices), ood_pair_specs
+    return sorted(set(ood_trainval_indices)), sorted(set(ood_test_indices)), ood_pair_specs
 
 
 @log_function
@@ -1246,6 +1271,18 @@ def split_by_bitbirch_ood(
     All remaining molecules (negatives + unpaired positive classes) are
     split via the standard BitBirch stratified procedure with the global
     *test_fraction* and *validate_fraction*.
+
+    .. note::
+       The holdout is based on each molecule's **primary class** (first
+       positive bit in FLAT_CLASSES order).  A molecule whose *primary*
+       class is a configured ``B`` class is guaranteed to be in test.
+       A molecule whose primary class is a configured ``A`` class is
+       guaranteed to be in train/validation (unless it is also positive
+       for any ``B`` class — see multi-positive reassignment above).
+       A molecule whose primary class is unrelated to any OOD pair is
+       **not** guaranteed to be held out of train/validation even if a
+       non-primary label bit is positive for a ``B`` class; it follows
+       the standard remaining-class split.
 
     Parameters
     ----------

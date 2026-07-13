@@ -35,7 +35,7 @@ model_config:
   # spectrum. Options: "mean", "median", "density", "robust", "cluster".
   # Requires MoleculeGroupingBatchSampler (auto-enabled when set).
   # Uncomment to enable:
-  pooling_strategy: mean
+  # pooling_strategy: mean
 
   # Fingerprint prediction head
   fingerprint_dim: 2048

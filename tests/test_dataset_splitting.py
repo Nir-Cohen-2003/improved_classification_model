@@ -1281,20 +1281,18 @@ def test_resolve_ood_pairs_invalid_class() -> None:
     print("  PASS: test_resolve_ood_pairs_invalid_class")
 
 
-def test_resolve_ood_pairs_duplicate_class() -> None:
-    """Using the same class in two different pairs raises ValueError."""
-    pairs = [[FLATS[0], FLATS[1]], [FLATS[0], FLATS[2]]]
-    try:
-        _resolve_ood_pairs(pairs)
-    except ValueError as exc:
-        msg = str(exc)
-        _assert_true(
-            FLATS[0] in msg,
-            f"error message must mention duplicate class; got: {msg!r}",
-        )
-    else:
-        raise AssertionError("Expected ValueError for duplicate class in two pairs")
-    print("  PASS: test_resolve_ood_pairs_duplicate_class")
+def test_resolve_ood_pairs_repeated_source_allowed() -> None:
+    """Same class A in multiple pairs is now permitted (duplicate source)."""
+    pairs = [[FLATS[0], FLATS[2]], [FLATS[0], FLATS[3]]]
+    trainval_indices, test_indices, specs = _resolve_ood_pairs(pairs)
+    _assert_equal(trainval_indices, [0], "A indices: unique class 0")
+    _assert_equal(test_indices, sorted([2, 3]), "B indices: classes 2 and 3")
+    _assert_equal(len(specs), 2, "two pair specs preserved")
+    _assert_equal(specs[0], (0, 2, FLATS[0], FLATS[2]),
+                  "spec[0] matches first pair")
+    _assert_equal(specs[1], (0, 3, FLATS[0], FLATS[3]),
+                  "spec[1] matches second pair")
+    print("  PASS: test_resolve_ood_pairs_repeated_source_allowed")
 
 
 def test_resolve_ood_pairs_cross_role() -> None:
@@ -1311,6 +1309,106 @@ def test_resolve_ood_pairs_cross_role() -> None:
     else:
         raise AssertionError("Expected ValueError for class in both roles")
     print("  PASS: test_resolve_ood_pairs_cross_role")
+
+
+def test_resolve_ood_pairs_repeated_target_allowed() -> None:
+    """Same class B in multiple pairs is now permitted (duplicate target)."""
+    pairs = [[FLATS[0], FLATS[2]], [FLATS[1], FLATS[2]]]
+    trainval_indices, test_indices, specs = _resolve_ood_pairs(pairs)
+    _assert_equal(trainval_indices, sorted([0, 1]),
+                  "A indices: classes 0 and 1")
+    _assert_equal(test_indices, [2], "B indices: unique class 2")
+    _assert_equal(len(specs), 2, "two pair specs preserved")
+    print("  PASS: test_resolve_ood_pairs_repeated_target_allowed")
+
+
+def test_resolve_ood_pairs_shuffled_many_to_many() -> None:
+    """Many-to-many pairs with shuffled order: role indices are unique,
+    pair specs preserve input order and multiplicity."""
+    pairs = [
+        [FLATS[0], FLATS[3]],
+        [FLATS[1], FLATS[2]],
+        [FLATS[0], FLATS[2]],
+        [FLATS[1], FLATS[3]],
+    ]
+    trainval_indices, test_indices, specs = _resolve_ood_pairs(pairs)
+    _assert_equal(trainval_indices, sorted([0, 1]),
+                  "unique A indices: classes 0 and 1")
+    _assert_equal(test_indices, sorted([2, 3]),
+                  "unique B indices: classes 2 and 3")
+    _assert_equal(len(specs), 4, "four pair specs preserved")
+    _assert_equal(specs, [
+        (0, 3, FLATS[0], FLATS[3]),
+        (1, 2, FLATS[1], FLATS[2]),
+        (0, 2, FLATS[0], FLATS[2]),
+        (1, 3, FLATS[1], FLATS[3]),
+    ], "pair specs in exact input order")
+    print("  PASS: test_resolve_ood_pairs_shuffled_many_to_many")
+
+
+def test_resolve_ood_pairs_exact_duplicate_allowed() -> None:
+    """Exact duplicate [A, B] directed pair is permitted."""
+    pairs = [[FLATS[0], FLATS[2]], [FLATS[0], FLATS[2]]]
+    trainval_indices, test_indices, specs = _resolve_ood_pairs(pairs)
+    _assert_equal(trainval_indices, [0], "unique A: only class 0")
+    _assert_equal(test_indices, [2], "unique B: only class 2")
+    _assert_equal(len(specs), 2, "two pair specs (both occurrences)")
+    _assert_equal(specs[0], specs[1], "both specs are identical")
+    print("  PASS: test_resolve_ood_pairs_exact_duplicate_allowed")
+
+
+def test_resolve_ood_pairs_cross_role_a_then_b() -> None:
+    """Using a class as A then later as B raises ValueError."""
+    pairs = [[FLATS[0], FLATS[1]], [FLATS[2], FLATS[0]]]
+    try:
+        _resolve_ood_pairs(pairs)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            FLATS[0] in msg,
+            f"error must mention cross-role class; got: {msg!r}",
+        )
+    else:
+        raise AssertionError(
+            "Expected ValueError for cross-role (A then B)")
+    print("  PASS: test_resolve_ood_pairs_cross_role_a_then_b")
+
+
+def test_resolve_ood_pairs_cross_role_b_then_a() -> None:
+    """Using a class as B then later as A raises ValueError."""
+    pairs = [[FLATS[0], FLATS[1]], [FLATS[1], FLATS[2]]]
+    try:
+        _resolve_ood_pairs(pairs)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            FLATS[1] in msg,
+            f"error must mention cross-role class; got: {msg!r}",
+        )
+    else:
+        raise AssertionError(
+            "Expected ValueError for cross-role (B then A)")
+    print("  PASS: test_resolve_ood_pairs_cross_role_b_then_a")
+
+
+def test_resolve_ood_pairs_self_pair() -> None:
+    """A pair where A == B raises ValueError."""
+    pairs = [[FLATS[0], FLATS[0]]]
+    try:
+        _resolve_ood_pairs(pairs)
+    except ValueError as exc:
+        msg = str(exc)
+        _assert_true(
+            FLATS[0] in msg,
+            f"error must mention the self-pair class; got: {msg!r}",
+        )
+        _assert_true(
+            "same pair" in msg.lower(),
+            f"error must mention same-pair context; got: {msg!r}",
+        )
+    else:
+        raise AssertionError("Expected ValueError for A == B in same pair")
+    print("  PASS: test_resolve_ood_pairs_self_pair")
 
 
 def test_split_by_bitbirch_ood_basic() -> None:
@@ -1546,6 +1644,219 @@ def test_split_by_bitbirch_ood_deterministic() -> None:
     print("  PASS: test_split_by_bitbirch_ood_deterministic")
 
 
+def test_split_by_bitbirch_ood_many_to_many() -> None:
+    """Many-to-many OOD pairs produce correct train/val/test assignments."""
+    n_mols = 5
+    frame = build_ood_frame(n_mols_per_class=n_mols, n_negatives=3)
+    flats = FLATS
+
+    # Shuffled many-to-many: A={0,1}, B={2,3}
+    ood_pairs = [
+        [flats[0], flats[3]],
+        [flats[1], flats[2]],
+        [flats[0], flats[2]],
+        [flats[1], flats[3]],
+    ]
+    train, val, test = split_by_bitbirch_ood(
+        frame,
+        test_fraction=0.1,
+        validate_fraction=0.2,
+        random_seed=42,
+        ood_class_pairs=ood_pairs,
+    )
+
+    # A-class molecules (0, 1) must NOT be in test
+    for a_idx in (0, 1):
+        a_keys = {f"OOD-C{a_idx}-{i:03d}" for i in range(n_mols)}
+        for key in a_keys:
+            _assert_true(
+                key not in set(test["base_inchikey"].to_list()),
+                f"A-class {a_idx} molecule {key!r} must NOT be in test",
+            )
+
+    # B-class molecules (2, 3) must ALL be in test
+    for b_idx in (2, 3):
+        b_keys = {f"OOD-C{b_idx}-{i:03d}" for i in range(n_mols)}
+        for key in b_keys:
+            _assert_true(
+                key in set(test["base_inchikey"].to_list()),
+                f"B-class {b_idx} molecule {key!r} must be in test",
+            )
+
+    # Complete coverage: every group appears exactly once
+    all_keys: set = set()
+    for split_name, split_df in [("train", train), ("val", val), ("test", test)]:
+        if split_df is not None and split_df.height > 0:
+            for key in set(split_df["base_inchikey"].to_list()):
+                _assert_true(
+                    key not in all_keys,
+                    f"Group {key!r} appears in multiple splits",
+                )
+                all_keys.add(key)
+
+    total_input = 4 * n_mols + 3  # 4 classes + 3 negatives
+    _assert_equal(
+        len(all_keys), total_input,
+        "all input groups are covered exactly once",
+    )
+    print("  PASS: test_split_by_bitbirch_ood_many_to_many")
+
+
+def test_split_by_bitbirch_ood_primary_class_semantics() -> None:
+    """Verify the bounded primary-class guarantee for multilabel molecules.
+
+    Molecules whose primary class is B go to test.
+    Molecules whose primary class is A go to train/val (unless also B-positive).
+    Molecules with unrelated primary class and B-positive label are NOT forced
+    to test (primary-class semantics, not strict label holdout).
+    """
+    n_classes = 6
+    flats = FLAT_CLASSES
+    rng = np.random.default_rng(42)
+    rows: list[dict] = []
+
+    def _label(active: list[int] | None) -> np.ndarray:
+        arr = np.zeros(n_classes, dtype=np.float32)
+        if active is not None:
+            for idx in active:
+                arr[idx] = 1.0
+        return arr
+
+    # Scenario 1: Primary A (index 2), B-negative → train/val
+    rows.append({
+        "base_inchikey": "MOL-A-ONLY",
+        "smiles": "CCO",
+        "universal_all_classes": _label([2]),
+    })
+
+    # Scenario 2: Primary A (index 2), B-positive (index 4) → test
+    rows.append({
+        "base_inchikey": "MOL-A-BOTH",
+        "smiles": "c1ccccc1",
+        "universal_all_classes": _label([2, 4]),
+    })
+
+    # Scenario 3: Primary B (index 4) → test
+    rows.append({
+        "base_inchikey": "MOL-B-ONLY",
+        "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+        "universal_all_classes": _label([4]),
+    })
+
+    # Scenario 4: Unrelated primary (index 1), B-positive (index 4)
+    # → NOT forced to test (remaining split behavior)
+    rows.append({
+        "base_inchikey": "MOL-UNREL-B",
+        "smiles": "CN1C=NC2=C1C(=O)N(C(=O)N2C)C",
+        "universal_all_classes": _label([1, 4]),
+    })
+
+    # Scenario 5: Unrelated primary (index 5), A-positive (index 2)
+    # → remaining split behavior (not forced to train/val)
+    rows.append({
+        "base_inchikey": "MOL-UNREL-A",
+        "smiles": "CCCCO",
+        "universal_all_classes": _label([2, 5]),
+    })
+
+    # Scenario 6: Negative molecule
+    rows.append({
+        "base_inchikey": "MOL-NEG",
+        "smiles": "CC(C)CO",
+        "universal_all_classes": _label(None),
+    })
+
+    rng.shuffle(rows)
+    frame = pl.DataFrame(
+        rows,
+        schema={
+            "base_inchikey": pl.Utf8,
+            "smiles": pl.Utf8,
+            "universal_all_classes": pl.Array(
+                inner=pl.Float32, shape=(n_classes,),
+            ),
+        },
+    )
+
+    ood_pairs = [[flats[2], flats[4]]]
+    train, val, test = split_by_bitbirch_ood(
+        frame,
+        test_fraction=0.1,
+        validate_fraction=0.2,
+        random_seed=42,
+        ood_class_pairs=ood_pairs,
+    )
+
+    train_keys = (
+        set(train["base_inchikey"].to_list())
+        if train is not None else set()
+    )
+    val_keys = (
+        set(val["base_inchikey"].to_list())
+        if val is not None else set()
+    )
+    test_keys = set(test["base_inchikey"].to_list())
+    trainval_keys = train_keys | val_keys
+
+    # Scenario 1: Primary A, B-negative → train/val
+    _assert_true(
+        "MOL-A-ONLY" in trainval_keys,
+        "Primary-A/B-negative must be in train/val",
+    )
+    _assert_true(
+        "MOL-A-ONLY" not in test_keys,
+        "Primary-A/B-negative must NOT be in test",
+    )
+
+    # Scenario 2: Primary A, B-positive → test (reassigned)
+    _assert_true(
+        "MOL-A-BOTH" in test_keys,
+        "Primary-A/B-positive must be reassigned to test",
+    )
+
+    # Scenario 3: Primary B → test
+    _assert_true(
+        "MOL-B-ONLY" in test_keys,
+        "Primary-B molecule must be in test",
+    )
+
+    # Scenario 4: Unrelated primary, B-positive → NOT forced to test
+    # (follows remaining-class split — may be in train, val, or test)
+    _assert_true(
+        "MOL-UNREL-B" in trainval_keys or "MOL-UNREL-B" in test_keys,
+        "Unrelated-primary/B-positive must appear in some split",
+    )
+
+    # Scenario 5: Unrelated primary, A-positive → remaining split behavior
+    _assert_true(
+        "MOL-UNREL-A" in trainval_keys or "MOL-UNREL-A" in test_keys,
+        "Unrelated-primary/A-positive must appear in some split",
+    )
+
+    # Scenario 6: Negative → some split
+    _assert_true(
+        "MOL-NEG" in trainval_keys or "MOL-NEG" in test_keys,
+        "Negative molecule must appear in some split",
+    )
+
+    # Complete coverage: all 6 molecules are accounted for exactly once
+    all_seen: set = set()
+    for split_name, split_df in [("train", train), ("val", val), ("test", test)]:
+        if split_df is not None and split_df.height > 0:
+            for key in set(split_df["base_inchikey"].to_list()):
+                _assert_true(
+                    key not in all_seen,
+                    f"Group {key!r} appears in multiple splits",
+                )
+                all_seen.add(key)
+    _assert_equal(
+        len(all_seen), 6,
+        "all 6 input molecules must be present exactly once",
+    )
+
+    print("  PASS: test_split_by_bitbirch_ood_primary_class_semantics")
+
+
 def test_cluster_and_assign_subset_regression() -> None:
     """_cluster_and_assign_subset produces valid, consistent assignments
     matching the inline call inside split_by_bitbirch_stratified."""
@@ -1659,16 +1970,25 @@ ALL_TESTS = [
     test_bitbirch_no_val_split,
     test_bitbirch_small_subset,
     test_bitbirch_invalid_smiles,
-    # OOD BitBirch splitting tests
+    # OOD BitBirch splitting tests — resolver
     test_resolve_ood_pairs_valid,
     test_resolve_ood_pairs_invalid_class,
-    test_resolve_ood_pairs_duplicate_class,
+    test_resolve_ood_pairs_repeated_source_allowed,
     test_resolve_ood_pairs_cross_role,
+    test_resolve_ood_pairs_repeated_target_allowed,
+    test_resolve_ood_pairs_shuffled_many_to_many,
+    test_resolve_ood_pairs_exact_duplicate_allowed,
+    test_resolve_ood_pairs_cross_role_a_then_b,
+    test_resolve_ood_pairs_cross_role_b_then_a,
+    test_resolve_ood_pairs_self_pair,
+    # OOD BitBirch splitting tests — integrated
     test_split_by_bitbirch_ood_basic,
     test_split_by_bitbirch_ood_molecule_disjoint,
     test_split_by_bitbirch_ood_no_pairs_fails,
     test_split_by_bitbirch_ood_empty_test_class_fails,
     test_split_by_bitbirch_ood_deterministic,
+    test_split_by_bitbirch_ood_many_to_many,
+    test_split_by_bitbirch_ood_primary_class_semantics,
     test_cluster_and_assign_subset_regression,
 ]
 

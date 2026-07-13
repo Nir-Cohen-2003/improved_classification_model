@@ -108,6 +108,93 @@ class TokenDataSpec:
 
 
 # ---------------------------------------------------------------------------
+# OOD metadata compatibility helper
+# ---------------------------------------------------------------------------
+
+
+def _validate_existing_ood_pair_metadata(
+    meta_path: Path,
+    metadata: dict,
+    expected_pairs: list[list[str]],
+) -> None:
+    """Validate that persisted OOD metadata exactly matches the active config.
+
+    Args:
+        meta_path: Path to ood_meta.json (included in error messages).
+        metadata: Parsed ood_meta.json content.
+        expected_pairs: Active config ood_class_pairs list.
+
+    Raises:
+        ValueError: If metadata is missing required keys, has structurally
+            invalid pair entries, or the ordered pair list does not match.
+        FileNotFoundError: (not raised here — caller handles).
+    """
+    # Require top-level ood_class_pairs
+    if "ood_class_pairs" not in metadata:
+        raise ValueError(
+            f"OOD metadata {meta_path} is missing top-level 'ood_class_pairs'. "
+            f"Expected ordered pairs: {expected_pairs}. "
+            f"Available keys: {sorted(metadata.keys())}."
+        )
+
+    persisted_top = metadata["ood_class_pairs"]
+    if not isinstance(persisted_top, list):
+        raise ValueError(
+            f"OOD metadata {meta_path} 'ood_class_pairs' must be a list, "
+            f"got {type(persisted_top).__name__}: {persisted_top!r}. "
+            f"Expected: {expected_pairs}."
+        )
+
+    # Compare top-level list with exact sequence equality
+    if persisted_top != expected_pairs:
+        raise ValueError(
+            f"OOD metadata mismatch at {meta_path}: "
+            f"persisted ood_class_pairs={persisted_top} "
+            f"does not match active config ood_class_pairs={expected_pairs}. "
+            f"Direction reversal, pair reordering, duplicate addition/removal, "
+            f"or endpoint changes require regenerating the split."
+        )
+
+    # Require detailed pairs list
+    if "pairs" not in metadata:
+        raise ValueError(
+            f"OOD metadata {meta_path} is missing 'pairs' list. "
+            f"Expected {len(expected_pairs)} detailed pair entries. "
+            f"Available keys: {sorted(metadata.keys())}."
+        )
+
+    persisted_pairs = metadata["pairs"]
+    if not isinstance(persisted_pairs, list):
+        raise ValueError(
+            f"OOD metadata {meta_path} 'pairs' must be a list, "
+            f"got {type(persisted_pairs).__name__}."
+        )
+
+    # Extract ordered pair values from detailed entries
+    observed_detailed: list[list[str]] = []
+    for i, entry in enumerate(persisted_pairs):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"OOD metadata {meta_path} 'pairs[{i}]' must be a dict, "
+                f"got {type(entry).__name__}: {entry!r}."
+            )
+        if "pair" not in entry:
+            raise ValueError(
+                f"OOD metadata {meta_path} 'pairs[{i}]' is missing 'pair' key. "
+                f"Available keys: {sorted(entry.keys())}."
+            )
+        observed_detailed.append(entry["pair"])
+
+    # Detailed pairs must exactly mirror the top-level list
+    if observed_detailed != persisted_top:
+        raise ValueError(
+            f"OOD metadata {meta_path}: detailed entry 'pair' values "
+            f"{observed_detailed} do not match top-level ood_class_pairs "
+            f"{persisted_top}. Metadata is internally inconsistent."
+        )
+
+
+# ---------------------------------------------------------------------------
 # TokenDataEngine
 # ---------------------------------------------------------------------------
 
@@ -851,26 +938,37 @@ class TokenDataEngine:
             val_df = get_split_from_existing("val")
             test_df = get_split_from_existing("test")
 
-            # Load OOD metadata from existing split dir if present
+            # Load and validate OOD metadata from existing split dir
             ood_meta_path = existing_dir / "ood_meta.json"
-            if ood_meta_path.exists():
+            if self.data_config.splitting_method == "bitbirch_ood":
+                if not ood_meta_path.exists():
+                    raise FileNotFoundError(
+                        f"existing_split_dir {existing_dir} is missing required "
+                        f"ood_meta.json for splitting_method='bitbirch_ood'. "
+                        f"Cannot reuse this split directory."
+                    )
                 with log_call("json.load", path=str(ood_meta_path)):
                     with open(ood_meta_path) as f:
                         self.ood_meta = json.load(f)
                 print(f"[TokenDataEngine] Loaded OOD metadata from {ood_meta_path}: "
                       f"{len(self.ood_meta.get('pairs', []))} OOD pairs.")
+                # Persisted metadata must exactly match the active config's ordered
+                # directed pair list. Direction reversal, reordering, duplicate
+                # addition/removal, or endpoint changes produce incompatible
+                # per-pair indices and output — reject before reuse.
+                _validate_existing_ood_pair_metadata(
+                    ood_meta_path,
+                    self.ood_meta,
+                    self.data_config.ood_class_pairs,
+                )
             else:
-                self.ood_meta = None
-
-            # Validate OOD metadata against config if both present
-            if self.ood_meta is not None and getattr(self.data_config, "ood_class_pairs", None):
-                existing_pairs = [p["pair"] for p in self.ood_meta.get("pairs", [])]
-                if existing_pairs != self.data_config.ood_class_pairs:
-                    raise ValueError(
-                        f"ood_class_pairs mismatch: config has {self.data_config.ood_class_pairs}, "
-                        f"but existing_split_dir OOD metadata has {existing_pairs}. "
-                        f"Either align the config or remove ood_class_pairs from the finetune config."
-                    )
+                # Non-OOD methods: load metadata if present but do not require it.
+                if ood_meta_path.exists():
+                    with log_call("json.load", path=str(ood_meta_path)):
+                        with open(ood_meta_path) as f:
+                            self.ood_meta = json.load(f)
+                else:
+                    self.ood_meta = None
         elif self.data_config.splitting_method == "multilabel_stratified":
             train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
                 df,

@@ -19,6 +19,8 @@ test-graphs = {   cmd = "PYTHONPATH=. python tests/test_graph_correctness.py"}
 test-token-masks = {   cmd = "python -m pytest tests/test_token_mask_builders.py -v"}
 test-validation-safety = {   cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py"}
 test-dataset-splitting = {   cmd = "PYTHONPATH=. python tests/test_dataset_splitting.py"}
+test-ood-cache-reuse = { cmd = "PYTHONPATH=. python tests/test_ood_cache_reuse.py" }
+
 # Fast end-to-end smoke test using a 50k-row subset of the spectral library.
 create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
 

@@ -363,10 +363,17 @@ class EncoderPretrainDataConfig:
 
     # OOD class pairs for bitbirch_ood splitting.
     # Each pair is [trainval_class_name, test_class_name] — both must be in FLAT_CLASSES.
-    # Class `a` (first) goes entirely to train+val; class `b` (second) goes entirely to test.
+    # Directed semantic: the first element (A, trainval role) goes primarily to train+val;
+    # the second element (B, test role) goes entirely to test.
+    # A class may appear as endpoint A in any number of pairs (same-role repetition allowed).
+    # A class may appear as endpoint B in any number of pairs (same-role repetition allowed).
+    # An exact directed [A, B] pair may appear more than once.
+    # A class must NOT appear as both A (trainval) and B (test) across any pairs,
+    # including within a single pair (A == B is rejected).
+    # The split is based on each molecule's primary (majority) class; see
+    # split_by_bitbirch_ood docstring for the full primary-class guarantee.
     # When splitting_method != "bitbirch_ood", this field is ignored (and must be None).
     # When splitting_method == "bitbirch_ood", this field is REQUIRED (fail fast if None/empty).
-    # No class may appear in more than one pair, and no class may appear as both `a` and `b`.
     ood_class_pairs: Optional[List[List[str]]] = None
 
     # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
@@ -926,10 +933,17 @@ class FinetuneDataConfig:
 
     # OOD class pairs for bitbirch_ood splitting.
     # Each pair is [trainval_class_name, test_class_name] — both must be in FLAT_CLASSES.
-    # Class `a` (first) goes entirely to train+val; class `b` (second) goes entirely to test.
+    # Directed semantic: the first element (A, trainval role) goes primarily to train+val;
+    # the second element (B, test role) goes entirely to test.
+    # A class may appear as endpoint A in any number of pairs (same-role repetition allowed).
+    # A class may appear as endpoint B in any number of pairs (same-role repetition allowed).
+    # An exact directed [A, B] pair may appear more than once.
+    # A class must NOT appear as both A (trainval) and B (test) across any pairs,
+    # including within a single pair (A == B is rejected).
+    # The split is based on each molecule's primary (majority) class; see
+    # split_by_bitbirch_ood docstring for the full primary-class guarantee.
     # When splitting_method != "bitbirch_ood", this field is ignored (and must be None).
     # When splitting_method == "bitbirch_ood", this field is REQUIRED (fail fast if None/empty).
-    # No class may appear in more than one pair, and no class may appear as both `a` and `b`.
     ood_class_pairs: Optional[List[List[str]]] = None
 
     # Local additions (preserved from original config.py)
