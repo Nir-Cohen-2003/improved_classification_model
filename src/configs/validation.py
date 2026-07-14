@@ -130,6 +130,18 @@ def validate_ensemble_config(config: EnsembleStageConfig) -> None:
             f"a directory."
         )
 
+    # ------------------------------------------------------------------
+    # 11. encoder_checkpoint_dir must exist if explicitly set (non-None)
+    # ------------------------------------------------------------------
+    if config.encoder_checkpoint_dir is not None:
+        enc_path = Path(config.encoder_checkpoint_dir)
+        if not enc_path.is_dir():
+            raise ValueError(
+                f"EnsembleStageConfig.encoder_checkpoint_dir must point to an existing "
+                f"directory when set, got {str(enc_path)!r} which does not exist or is not "
+                f"a directory. Set to null to inherit from mlp_checkpoint_dir."
+            )
+
 
 def validate_config_compatibility(data_config, model_config) -> None:
     """

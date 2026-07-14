@@ -25,14 +25,14 @@ data_config:
   annotations_to_generate:
     # - all_classes
     # - fingerprint
-    - chemberta-v3
+    # - chemberta-v3
     # - chemberta-v2
     # - chemberta-v1
     # - molformer
     # - cddd
     - chemeleon
     # - mist-1.8B
-    - mist-28M
+    # - mist-28M
   embedding_batch_size: 4096
   # Fingerprint parameters for molecular representation
   # fingerprint_params:

@@ -12,7 +12,9 @@ ensemble_config:
   # REQUIRED: Path to Stage B MLP finetune checkpoint directory
   # Must contain best_model.ckpt, configs_used.json, featurizer_meta.json
   mlp_checkpoint_dir: logs/finetune_mlp/run_001
-  # encoder_checkpoint_dir: null  # Inferred from mlp_checkpoint_dir automatically
+  # Path to a pretrained/non-finetuned encoder checkpoint for embedding extraction.
+  # If null, falls back to mlp_checkpoint_dir (legacy single-checkpoint behavior).
+  encoder_checkpoint_dir: null
 
   # Interchangeable tabular backend: tabpfn | tabicl | tabfm
   tabular_backend: tabicl

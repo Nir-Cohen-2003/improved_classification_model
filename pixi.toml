@@ -66,6 +66,9 @@ cmd = "cd rust/token_loader && PYO3_PYTHON=/data/nirc/dev/improved_classificatio
 # =============================================================================
 [tasks.train-pretrain-encoder]
 cmd = "python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml"
+[tasks.train-pretrain-encoder-ood]
+cmd = "python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data_ood.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml"
+
 
 
 [tasks.tune-pretrain-encoder]
@@ -200,7 +203,37 @@ args = [
 
 
 # =============================================================================
-# Stage C: Ensemble Stage (Gated Precision-Refinement with Tabular FMs)
+# Stage D: Build fold manifests (Phase 1 — prerequisite for the two modes below)
+# =============================================================================
+[tasks.pretrained-encoder-ensemble-build-manifests]
+args = [{ arg = "config" }]
+cmd = "python -m src.training.pretrained_encoder_ensemble_manifests --config {{ config }}"
+
+[tasks.test-pretrained-encoder-ensemble]
+cmd = "python -m pytest tests/test_pretrained_encoder_ensemble -v"
+
+# =============================================================================
+# Stage D: Single-checkpoint validation-stacking (Phase 2)
+#   Uses two pre-trained checkpoints: finetuned classifier gate +
+#   distinct pretrained encoder. TabPFN fits on held-out validation.
+#   config= path to a strict-mode YAML with mode='single_checkpoint'.
+# =============================================================================
+[tasks.pretrained-encoder-ensemble-infer]
+args = [{ arg = "config" }]
+cmd = "python -m src.training.main --stage pretrained_encoder_ensemble --config {{ config }}"
+
+# =============================================================================
+# Stage D: Full cross-validation (Phase 3)
+#   Consumes Phase 1 fold manifests, drives per-fold retraining, accumulates
+#   OOF gated positives for TabPFN context, emits score-only test predictions.
+#   config= path to a strict-mode YAML with mode='full_cross_validation'.
+# =============================================================================
+[tasks.pretrained-encoder-ensemble-cv]
+args = [{ arg = "config" }]
+cmd = "python -m src.training.main --stage pretrained_encoder_ensemble --config {{ config }}"
+
+# =============================================================================
+# Stage C: Ensemble Stage (DEPRECATED — use pretrained_encoder_ensemble instead)
 # =============================================================================
 [tasks.train-ensemble]
 cmd = "python -m src.training.main --stage ensemble --config configs/ensemble/default.yaml"

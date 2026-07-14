@@ -19,10 +19,10 @@ data_config:
   # # Data splitting
   splitting_method: bitbirch_ood
   ood_class_pairs:
-    - ["benzodiazepine_1,4", "benzodiazepine_1,5"]
-    - ["benzodiazepine_1,4", "benzodiazepine_2,3"]
-    - ["benzodiazepine_thein", "benzodiazepine_1,5"]
-    - ["benzodiazepine_thein", "benzodiazepine_2,3"]
+    # - ["benzodiazepine_1,4", "benzodiazepine_1,5"]
+    # - ["benzodiazepine_1,4", "benzodiazepine_2,3"]
+    # - ["benzodiazepine_thein", "benzodiazepine_1,5"]
+    # - ["benzodiazepine_thein", "benzodiazepine_2,3"]
     - ["fentanyl_common", "fentanyl_benzyl"]
     - ["fentanyl_common", "fentanyl_weird_tails"]
     - ["fentanyl_common", "fentanyl_car_oct_remi"]
@@ -39,9 +39,9 @@ data_config:
     # - chemberta-v1
     # - molformer
     # - cddd
-    - chemeleon
+    # - chemeleon
     # - mist-1.8B
-    - mist-28M
+    # - mist-28M
   embedding_batch_size: 4096
   # Fingerprint parameters for molecular representation
   # fingerprint_params:

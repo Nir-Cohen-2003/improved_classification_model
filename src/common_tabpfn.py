@@ -241,6 +241,13 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         model_type = "finetuned"
 
         if embedding_source == "encoder":
+            if model.encoder is None:
+                raise ValueError(
+                    f"Encoder is None in checkpoint {ckpt_path}. "
+                    f"Expected model.encoder to be a non-None submodule when "
+                    f"embedding_source='encoder'. The checkpoint may be missing "
+                    f"the encoder weights or was not saved correctly."
+                )
             extract_fn = lambda batch: model.encoder(batch)
             embed_dim = model.encoder.output_dim
         elif embedding_source == "head":
@@ -314,6 +321,12 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         model_type = "pretrain"
 
         if embedding_source == "encoder":
+            if model.encoder is None:
+                raise ValueError(
+                    f"Encoder is None in checkpoint {ckpt_path}. "
+                    f"Expected model.encoder to be a non-None submodule when "
+                    f"embedding_source='encoder'."
+                )
             extract_fn = lambda batch: model.encoder(batch)
             embed_dim = model.encoder.output_dim
         elif embedding_source == "head":
@@ -566,21 +579,70 @@ def _build_data_config_for_lmdb(
 def extract_embeddings(
     extract_fn: Callable,
     split_dir: Path,
-    annotation_dir: Path,
+    annotation_dir: Optional[Path],
     split: str,
-    target_names: List[str],
+    target_names: Optional[List[str]],
     batch_size: int,
     device: str,
     annotation_type: Optional[str] = None,
     data_config: Optional[Union[EncoderPretrainDataConfig, FinetuneDataConfig]] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    score_only: bool = False,
+) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], np.ndarray]:
     lmdb_path = split_dir / f"{split}.lmdb"
-    parquet_path = annotation_dir / f"{split}.parquet"
 
     if not lmdb_path.exists():
         raise FileNotFoundError(
             f"LMDB split not found: {lmdb_path}. Expected {split}.lmdb in {split_dir}."
         )
+
+    if data_config is None:
+        raise ValueError(
+            "extract_embeddings requires a token data_config (FinetuneDataConfig "
+            "or EncoderPretrainDataConfig) to open the token LMDB. Pass it via "
+            "the data_config kwarg (callers typically obtain it from "
+            "load_configs_from_checkpoint)."
+        )
+
+    if score_only:
+        # Score-only mode: load ONLY embeddings from the LMDB, no annotation
+        # parquet, no labels, no possible_targets.  Reject any annotation_dir
+        # or annotation_type or target_names that is non-None (mode conflict).
+        if annotation_dir is not None or annotation_type is not None or target_names is not None:
+            raise ValueError(
+                f"score_only=True but got non-None annotation_dir={annotation_dir!r}, "
+                f"annotation_type={annotation_type!r}, target_names={target_names!r}. "
+                f"In score-only mode no annotation parquet is opened. "
+                f"Pass these as None to confirm the intent."
+            )
+        lmdb_ds = LMDBTokenDataset(str(lmdb_path), data_config)
+        if len(lmdb_ds) == 0:
+            raise ValueError(f"Split '{split}' has 0 samples in LMDB at {lmdb_path}.")
+
+        loader = DataLoader(
+            lmdb_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=lmdb_ds.collate,
+        )
+        all_X: List[np.ndarray] = []
+        all_ids: List[np.ndarray] = []
+        with torch.no_grad():
+            for batch in loader:
+                assert isinstance(batch, TokenBatch)
+                batch = batch.to(device)
+                emb = extract_fn(batch)
+                all_X.append(emb.cpu().numpy())
+                all_ids.append(batch.spectrum_id.cpu().numpy())
+        X = np.concatenate(all_X).astype(np.float32)
+        ids = np.concatenate(all_ids).astype(np.int64)
+        return X, None, None, ids
+
+    # --- Labeled mode (score_only=False, default) ---
+    assert annotation_dir is not None, (
+        "annotation_dir must be non-None in labeled mode (score_only=False)."
+    )
+    parquet_path = annotation_dir / f"{split}.parquet"
     if not parquet_path.exists():
         raise FileNotFoundError(
             f"Split parquet not found: {parquet_path}. Expected {split}.parquet in {annotation_dir}."
@@ -620,14 +682,6 @@ def extract_embeddings(
         annotation_df if "possible_targets" in annotation_df.columns else None
     )
 
-    if data_config is None:
-        raise ValueError(
-            "extract_embeddings requires a token data_config (FinetuneDataConfig "
-            "or EncoderPretrainDataConfig) to open the token LMDB. Pass it via "
-            "the data_config kwarg (callers typically obtain it from "
-            "load_configs_from_checkpoint)."
-        )
-
     lmdb_ds = LMDBTokenDataset(str(lmdb_path), data_config)
     annotated = AnnotatedLMDBTokenDataset(
         lmdb_dataset=lmdb_ds,
@@ -641,9 +695,6 @@ def extract_embeddings(
     if len(annotated) == 0:
         raise ValueError(f"Split '{split}' has 0 samples in LMDB at {lmdb_path}.")
 
-    # Plain torch DataLoader with collate_fn=annotated.collate. Because the
-    # underlying LMDB dataset returns bare indices, a default collate would
-    # not produce a TokenBatch — explicit collate is required.
     loader = DataLoader(
         annotated,
         batch_size=batch_size,

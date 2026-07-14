@@ -1,8 +1,11 @@
 import argparse
+import logging
 import warnings
 from pathlib import Path
 from dataclasses import asdict, is_dataclass, fields as dataclass_fields, MISSING as DATACLASS_MISSING, Field
 from typing import get_origin, get_args, Union
+
+logger = logging.getLogger(__name__)
 
 from ..configs import (
     EncoderPretrainDataConfig,
@@ -31,18 +34,17 @@ def validate_configs(data_cfg, model_cfg, training_cfg, stage: str, ensemble_con
 
     This avoids hardcoding field names and adapts to changes in the config dataclasses.
     """
-    # Ensemble stage uses a single-stage config (EnsembleStageConfig) — validate
-    # it separately and skip the three-config missing-field checks.
-    if stage == "ensemble":
-        if ensemble_config is not None:
+    # Ensemble stages use a single-stage config — validate separately and
+    # skip the three-config missing-field checks.
+    if stage in ("ensemble", "pretrained_encoder_ensemble"):
+        if ensemble_config is not None and stage == "ensemble":
             try:
                 from src.configs.validation import validate_ensemble_config
 
                 validate_ensemble_config(ensemble_config)
             except ImportError:
-                # Validator not yet available; skip ensemble-specific validation.
                 pass
-        print(f"[config validation] Ensemble config validated for stage '{stage}'.")
+        print(f"[config validation] Single-stage config validated for stage '{stage}'.")
         return True
 
     missing = {"data": [], "model": [], "training": []}
@@ -154,8 +156,8 @@ Examples:
         "--stage",
         type=str,
         required=True,
-        choices=["pretrain", "head_pretrain", "finetune", "ensemble"],
-        help="Training stage: pretrain (encoder), head_pretrain (head), finetune, or ensemble"
+    choices=["pretrain", "head_pretrain", "finetune", "ensemble", "pretrained_encoder_ensemble"],
+    help="Training stage: pretrain (encoder), head_pretrain (head), finetune, ensemble (legacy Stage C), or pretrained_encoder_ensemble (Stage D)"
     )
     
     # Config file paths (YAML format) — required for non-ensemble stages
@@ -198,6 +200,14 @@ Examples:
     p.add_argument("--generate-data-only", action="store_true",
                    help="Only generate data, do not train")
     
+    # Fold-isolated training overrides (for Stage D cross-validation subprocess)
+    p.add_argument("--fold-id", type=int, default=None,
+                   help="Fold index for fold-isolated training (0-based, Stage D CV only)")
+    p.add_argument("--output-dir-override", type=str, default=None,
+                   help="Override output directory for fold-isolated training")
+    p.add_argument("--checkpoint-path-override", type=str, default=None,
+                   help="Override checkpoint path for fold-local init (Stage D CV)")
+
     # Stage 2 specific arguments
     group_stage2 = p.add_argument_group("Stage 2: Head Pretraining")
     group_stage2.add_argument(
@@ -298,7 +308,19 @@ Examples:
         if args.config is None:
             raise ValueError("--config is required for ensemble stage")
         ensemble_config = load_config_with_fallback(args.config, EnsembleStageConfig)
-        # TODO: wire ensemble-specific CLI overrides here if needed
+        logger.warning(
+            "[DEPRECATED] Stage C ensemble (stage='ensemble') is deprecated. "
+            "Use stage='pretrained_encoder_ensemble' for the new gated ensemble."
+        )
+        data_cfg = model_cfg = training_cfg = None
+
+    elif args.stage == "pretrained_encoder_ensemble":
+        if args.config is None:
+            raise ValueError("--config is required for pretrained_encoder_ensemble stage")
+        from ..configs import PretrainedEncoderEnsembleConfig
+        ensemble_config = load_yaml_to_dataclass(
+            args.config, PretrainedEncoderEnsembleConfig, strict=True,
+        )
         data_cfg = model_cfg = training_cfg = None
 
     else:
@@ -309,13 +331,21 @@ Examples:
         assert data_cfg is not None and model_cfg is not None  # type: narrow
         validate_config_compatibility(data_cfg, model_cfg)
 
-    # Common CLI overrides (not applicable to ensemble stage)
-    if args.stage != "ensemble":
+    # Common CLI overrides (not applicable to ensemble stages)
+    if args.stage not in ("ensemble", "pretrained_encoder_ensemble"):
         assert data_cfg is not None and training_cfg is not None  # type: narrow
         if args.checkpoint_path is not None:
             # Only set checkpoint_path if load_mode is not resume or if explicitly provided
             if training_cfg.load_mode != "resume":
                 training_cfg.checkpoint_path = str(args.checkpoint_path)
+
+        # Fold-indexed overrides for Stage D CV subprocess
+        if args.fold_id is not None:
+            training_cfg.fold_id = args.fold_id
+        if args.output_dir_override is not None:
+            training_cfg.output_dir_override = str(args.output_dir_override)
+        if args.checkpoint_path_override is not None:
+            training_cfg.checkpoint_path_override = str(args.checkpoint_path_override)
 
         # Override data paths if provided via CLI
         if args.spectral_library is not None:
@@ -326,14 +356,14 @@ Examples:
     # Validate configs
     valid = validate_configs(
         data_cfg, model_cfg, training_cfg, args.stage,
-        ensemble_config=ensemble_config if args.stage == "ensemble" else None,
+        ensemble_config=ensemble_config if args.stage in ("ensemble", "pretrained_encoder_ensemble") else None,
     )
     if not valid:
         print("[error] Abort: please fix missing configuration fields before running.")
         raise SystemExit(2)
 
     print(f"[run] Starting training run for stage: {args.stage}")
-    if args.stage != "ensemble":
+    if args.stage not in ("ensemble", "pretrained_encoder_ensemble"):
         assert data_cfg is not None and model_cfg is not None and training_cfg is not None
         print("  data_config:", asdict(data_cfg))
         print("  model_config:", asdict(model_cfg))
@@ -354,10 +384,11 @@ Examples:
             generate_data_only=args.generate_data_only,
             ensemble_config=ensemble_config,
         )
-    elif args.stage == "ensemble":
-        # For ensemble stage, data/model/training configs are None; train_from_configs handles this.
+    elif args.stage in ("ensemble", "pretrained_encoder_ensemble"):
+        # For ensemble stages, data/model/training configs are None;
+        # train_from_configs handles dispatching.
         train_from_configs(
-            data_cfg,  # type: ignore[arg-type]  # intentionally None for ensemble
+            data_cfg,  # type: ignore[arg-type]  # intentionally None
             model_cfg,  # type: ignore[arg-type]
             training_cfg,  # type: ignore[arg-type]
             stage=args.stage,

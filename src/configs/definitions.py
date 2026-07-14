@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
@@ -1219,6 +1220,14 @@ class TuningConfig:
 
 
 # =============================================================================
+# Stage D: Pretrained Encoder Ensemble Config (forward reference for key_map)
+# =============================================================================
+# Import is safe — pretrained_encoder_ensemble.py only uses stdlib types.
+# =============================================================================
+from .pretrained_encoder_ensemble import PretrainedEncoderEnsembleConfig
+
+
+# =============================================================================
 # Stage C: Ensemble Configs
 # =============================================================================
 
@@ -1289,7 +1298,7 @@ class EnsembleStageConfig:
 
     stage: str = "ensemble"
     mlp_checkpoint_dir: Optional[str] = None  # REQUIRED - Stage B output
-    encoder_checkpoint_dir: Optional[str] = None  # for embedding extraction; inferred from mlp if None
+    encoder_checkpoint_dir: Optional[str] = None  # for embedding extraction (wired); inferred from mlp if None (backward compat)
     tabular_backend: str = "tabicl"  # tabpfn|tabicl|tabfm (interchangeable)
     tabular_backend_config: Dict[str, Any] = field(default_factory=dict)  # passthrough to ClassifierConfig params
     feature_config: EnsembleFeatureConfig = field(default_factory=EnsembleFeatureConfig)
@@ -1309,6 +1318,14 @@ T = TypeVar("T")
 
 def _unwrap_optional_dataclass(field_type: Any) -> Any:
     """Return the dataclass type if ``field_type`` is a dataclass or ``Optional[dataclass]``."""
+    # Handle string annotations from from __future__ import annotations (PEP 563)
+    import typing
+    if isinstance(field_type, str):
+        try:
+            # Resolve the string using get_type_hints on a dummy
+            field_type = typing.get_type_hints(type("_T", (), {"_f": field_type}))["_f"]
+        except Exception:
+            return None
     if is_dataclass(field_type):
         return field_type
     origin = get_origin(field_type)
@@ -1327,14 +1344,177 @@ def _coerce_value(value: Any, field_type: Any) -> Any:
     return value
 
 
-def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
+def _strict_build_dataclass(
+    data: Any,
+    cls: Type[T],
+    path_str: str,
+    dotted: str = "",
+) -> T:
+    """Recursively build a dataclass from a dict, hard-failing on unknown keys.
+
+    Accepts only mapping (dict) inputs at every dataclass level.
+    Rejects ``None``, scalar, list, or other non-mapping values for dataclass
+    fields.  Reports unknown keys as ``unknown_field`` errors with dotted paths.
+    Recurses into nested dataclass fields, ``Optional[SomeDataclass]``,
+    ``List[SomeDataclass]``, and ``Dict[str, SomeDataclass]``.
+    """
+    if data is None:
+        raise TypeError(
+            f"Expected a mapping for {cls.__name__} at {dotted or 'root'}, "
+            f"got None. Config path: {path_str}"
+        )
+    if not isinstance(data, dict):
+        raise TypeError(
+            f"Expected a mapping for {cls.__name__} at {dotted or 'root'}, "
+            f"got {type(data).__name__}. Config path: {path_str}"
+        )
+
+    from dataclasses import fields as _dc_fields
+    from typing import get_type_hints
+    _cls_dc = cast(type, cls)  # satisfy pyrefly: dataclass type is a valid type
+    valid_keys = {f.name for f in _dc_fields(_cls_dc)}
+    field_types = get_type_hints(_cls_dc)
+    errors: list[str] = []
+    kwargs: dict[str, Any] = {}
+
+    for k, v in data.items():
+        if k not in valid_keys:
+            fp = f"{dotted}.{k}" if dotted else k
+            errors.append(f"Unknown field {fp!r} in {cls.__name__}")
+            continue
+        ft = field_types[k]
+        kwargs[k] = _strict_coerce(v, ft, cls, k, path_str, dotted)
+
+    if errors:
+        raise ValueError(
+            f"Strict config validation failed for {cls.__name__} "
+            f"(config: {path_str}):\n"
+            + "\n".join(f"  - {e}" for e in errors)
+        )
+
+    try:
+        return cast(T, cls(**kwargs))
+    except Exception as exc:
+        raise TypeError(
+            f"Failed to construct {cls.__name__} at {dotted or 'root'} "
+            f"(config: {path_str}): {exc}"
+        ) from exc
+
+
+def _strict_coerce(
+    value: Any,
+    field_type: Any,
+    parent_cls: type,
+    field_name: str,
+    path_str: str,
+    parent_dotted: str,
+) -> Any:
+    """Coerce *value* to *field_type* for strict dataclass construction."""
+    origin = get_origin(field_type)
+    args = get_args(field_type)
+    dotted = f"{parent_dotted}.{field_name}" if parent_dotted else field_name
+
+    # Strip Optional wrapper
+    if origin is Union and type(None) in args:
+        non_none = [a for a in args if a is not type(None)]
+        if value is None:
+            return None
+        if len(non_none) == 1:
+            return _strict_coerce(value, non_none[0], parent_cls, field_name, path_str, parent_dotted)
+
+    # Nested dataclass
+    if is_dataclass(field_type):
+        return _strict_build_dataclass(value, field_type, path_str, dotted)
+
+    # List of dataclasses
+    if origin is list and args and is_dataclass(args[0]):
+        if not isinstance(value, list):
+            raise TypeError(
+                f"Expected a list for {dotted!r} in {parent_cls.__name__}, "
+                f"got {type(value).__name__} (config: {path_str})"
+            )
+        inner_cls = args[0]
+        return [_strict_build_dataclass(item, inner_cls, path_str, f"{dotted}[{i}]") for i, item in enumerate(value)]
+
+    # Dict[str, dataclass]
+    if origin is dict and args and is_dataclass(args[1]):
+        if not isinstance(value, dict):
+            raise TypeError(
+                f"Expected a dict for {dotted!r} in {parent_cls.__name__}, "
+                f"got {type(value).__name__} (config: {path_str})"
+            )
+        inner_cls = args[1]
+        return {k: _strict_build_dataclass(v, inner_cls, path_str, f"{dotted}.{k}") for k, v in value.items()}
+
+    # Handle lists of non-dataclass types (pass through)
+    if origin is list:
+        if not isinstance(value, list):
+            raise TypeError(
+                f"Expected a list for {dotted!r} in {parent_cls.__name__}, "
+                f"got {type(value).__name__} (config: {path_str})"
+            )
+        return value
+
+    # Bool check before int (bool is subclass of int)
+    if field_type is bool or origin is Literal:
+        return value
+
+    # Float with NaN/Inf check
+    if field_type is float:
+        if isinstance(value, bool):
+            raise TypeError(
+                f"Field {dotted!r} in {parent_cls.__name__} expected float, "
+                f"got bool {value!r} (config: {path_str})"
+            )
+        if isinstance(value, (int, float)):
+            if math.isnan(value) or math.isinf(value):
+                raise ValueError(
+                    f"Field {dotted!r} in {parent_cls.__name__} must be finite, "
+                    f"got {value!r} (config: {path_str})"
+                )
+            return float(value)
+        raise TypeError(
+            f"Field {dotted!r} in {parent_cls.__name__} expected float, "
+            f"got {type(value).__name__} {value!r} (config: {path_str})"
+        )
+
+    # Int
+    if field_type is int:
+        if isinstance(value, bool):
+            raise TypeError(
+                f"Field {dotted!r} in {parent_cls.__name__} expected int, "
+                f"got bool {value!r} (config: {path_str})"
+            )
+        if not isinstance(value, int):
+            raise TypeError(
+                f"Field {dotted!r} in {parent_cls.__name__} expected int, "
+                f"got {type(value).__name__} {value!r} (config: {path_str})"
+            )
+        return value
+
+    # str, Any, or other primitives — pass through
+    return value
+
+
+def load_yaml_to_dataclass(
+    path: Path | str | None,
+    cls: Type[T],
+    strict: bool = False,
+) -> T:
     """
     Load a YAML config and instantiate a dataclass.
+
+    When *strict* is True, the function:
+      - Rejects None, scalar, and list YAML roots.
+      - Rejects unknown keys at every nesting depth with dotted paths.
+      - Rejects NaN/Inf floats, bool-for-int/float, and non-mapping dataclass inputs.
 
     Handles both flat YAML and nested YAML where the config is under a key
     matching the dataclass name (e.g., EncoderPretrainDataConfig -> data_config).
     """
     if path is None:
+        if strict:
+            raise TypeError(f"strict=True requires a config path, got None (cls={cls.__name__})")
         return cls()
 
     path = Path(path)
@@ -1346,8 +1526,21 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
     except Exception as e:
         raise RuntimeError(f"Failed to parse YAML config {path}: {e}") from e
 
-    if data is None:
-        return cls()
+    # Strict root rejection
+    if strict:
+        if data is None:
+            raise TypeError(
+                f"Strict config root is None/null in {path}. "
+                f"Expected a mapping for {cls.__name__}."
+            )
+        if not isinstance(data, dict):
+            raise TypeError(
+                f"Strict config root must be a mapping (dict) in {path}, "
+                f"got {type(data).__name__}. Expected a YAML mapping for {cls.__name__}."
+            )
+    else:
+        if data is None:
+            return cls()
 
     # Map class to expected key in the YAML file
     key_map = {
@@ -1371,22 +1564,45 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
         ClassifierConfig: "classifier",
         # Stage C
         EnsembleStageConfig: "ensemble_config",
+        # Stage D
+        PretrainedEncoderEnsembleConfig: "pretrained_encoder_ensemble_config",
     }
 
     if cls in key_map and key_map[cls] in data:
+        # When strict and the wrapper key is used, verify no unknown sibling keys
+        if strict:
+            wrapper_key = key_map[cls]
+            # Allow only the wrapper key + common meta keys in the root
+            allowed_outer = {wrapper_key, "pretrained_encoder_ensemble_config"}
+            extra = {k for k in data if k not in allowed_outer}
+            if extra:
+                raise ValueError(
+                    f"Strict YAML root in {path} has unknown key(s): "
+                    f"{sorted(extra)}. Only the wrapper key "
+                    f"{wrapper_key!r} is permitted for {cls.__name__}."
+                )
         data = data[key_map[cls]]
 
     if not is_dataclass(cls):
         raise RuntimeError(f"{cls} is not a dataclass")
 
-    # Filter data to only include valid dataclass fields
+    if strict:
+        config = _strict_build_dataclass(data, cls, str(path))
+        # Stage D: resolve YAML-relative paths for PretrainedEncoderEnsembleConfig
+        if cls is PretrainedEncoderEnsembleConfig:
+            from .pretrained_encoder_ensemble import resolve_stage_d_paths
+            config = resolve_stage_d_paths(config, path)  # type: ignore[arg-type]
+        return config  # type: ignore[bad-return]
+
+    # ---- Non-strict path (legacy behavior) ----
     valid_keys = {f.name for f in dataclass_fields(cls)}
-    field_types = {f.name: f.type for f in dataclass_fields(cls)}
+    from typing import get_type_hints
+    field_types = get_type_hints(cls)
     filtered_data = {}
 
     for k, v in data.items():
         if k in valid_keys:
-            filtered_data[k] = _coerce_value(v, field_types[k])
+            filtered_data[k] = _coerce_value(v, field_types.get(k))
         else:
             # Warn about unknown fields (but not for known sibling keys)
             known_siblings = {
@@ -1401,13 +1617,13 @@ def load_yaml_to_dataclass(path: Path | str | None, cls: Type[T]) -> T:
                 "fingerprint_head",
                 "encoder_architecture",
                 "ensemble_config",
+                "pretrained_encoder_ensemble_config",
             }
             if k not in known_siblings:
                 print(
                     f"[warning] Unknown field in {path} for {cls.__name__}: '{k}' (ignoring)"
                 )
 
-    # Create instance with filtered data so __post_init__ runs with correct values
     return cast(T, cls(**filtered_data))
 
 
@@ -1417,12 +1633,13 @@ def load_yaml_to_dataclass_dict(data: Dict[str, Any], cls: Type[T]) -> T:
         raise RuntimeError(f"{cls} is not a dataclass")
 
     valid_keys = {f.name for f in dataclass_fields(cls)}
-    field_types = {f.name: f.type for f in dataclass_fields(cls)}
+    from typing import get_type_hints
+    field_types = get_type_hints(cls)
     filtered_data = {}
 
     for k, v in data.items():
         if k in valid_keys:
-            filtered_data[k] = _coerce_value(v, field_types[k])
+            filtered_data[k] = _coerce_value(v, field_types.get(k))
 
     return cast(T, cls(**filtered_data))
 

@@ -57,6 +57,304 @@ logger = logging.getLogger(__name__)
 
 
 # =========================================================================
+# 0.  Checkpoint compatibility and helper functions
+# =========================================================================
+
+
+def _is_pretrain_checkpoint(model_config: dict) -> bool:
+    """Detect whether *model_config* came from a pretrain (Stage 1) checkpoint.
+
+    A pretrain checkpoint has ``"architecture"`` + ``"fingerprint_dim"`` keys;
+    a finetuned checkpoint has ``"encoder_architecture"``.
+    """
+    return "architecture" in model_config and "fingerprint_dim" in model_config
+
+
+def _is_single_target_fingerprint_pretrain(
+    model_config: dict,
+    training_config: dict,
+) -> bool:
+    """Detect whether a pretrain checkpoint is a single-target fingerprint model.
+
+    Single-target fingerprint pretrain has ``train_annotation == "fingerprint"``
+    in its training config and ``fingerprint_head`` in its model config.
+    Multi-target or embedding-target pretrain checkpoints return ``False``.
+    """
+    if not _is_pretrain_checkpoint(model_config):
+        return False
+    train_ann = training_config.get("train_annotation")
+    if train_ann != "fingerprint":
+        return False
+    # Must have a fingerprint_head with last_hidden_layer_dim
+    fp_head = model_config.get("fingerprint_head")
+    if fp_head is None:
+        return False
+    return True
+
+
+def _resolve_embedding_source(
+    effective_source: str,
+    is_pretrain: bool,
+    is_single_target_fingerprint: bool = False,
+    fallback_source_description: Optional[str] = None,
+) -> None:
+    """Validate *effective_source* against the encoder checkpoint type.
+
+    For a **pretrain** encoder checkpoint:
+    - ``"encoder"`` — universally valid.
+    - ``"head"`` — raises ``ValueError`` (semantic mismatch: on a pretrain
+      SpectralTokenRegressor, ``head`` yields fingerprint predictions, not
+      class logits).  The user must explicitly set ``embedding_source="encoder"``
+      (or ``"last_hidden_layer"`` where valid).
+    - ``"last_hidden_layer"`` — valid only for single-target fingerprint
+      pretrain checkpoints (requires ``fingerprint_head``).  Raises
+      ``ValueError`` otherwise.
+
+    For a **finetuned** encoder checkpoint, all three settings retain their
+    current semantics (no guard applies).
+
+    Parameters
+    ----------
+    effective_source:
+        The resolved embedding source (after MLP-fallback resolution).
+    is_pretrain:
+        Whether the encoder checkpoint is a pretrain (Stage 1) type.
+    is_single_target_fingerprint:
+        Whether the pretrain checkpoint is single-target fingerprint.
+    fallback_source_description:
+        If the effective source was resolved via MLP fallback, a short
+        description of the fallback source (e.g. ``"MLP classifier.embedding_source"``).
+
+    Raises
+    ------
+    ValueError
+        If the combination is invalid, with a detailed message naming values,
+        paths, and the recommended fix.
+    """
+    if not is_pretrain:
+        # Finetuned encoder: all sources valid per current semantics
+        return
+
+    if effective_source == "encoder":
+        return  # universally valid for pretrain
+
+    if effective_source == "head":
+        detail = (
+            f"Cannot use embedding_source='head' with a pretrain encoder checkpoint. "
+            f"On a SpectralTokenRegressor, 'head' yields fingerprint/embedding "
+            f"predictions, not class logits (semantic mismatch). "
+        )
+        if fallback_source_description:
+            detail += (
+                f"The value 'head' was resolved via fallback from "
+                f"{fallback_source_description}. "
+            )
+        detail += (
+            f"To fix: explicitly set embedding_source='encoder' "
+            f"(or 'last_hidden_layer' for single-target fingerprint pretrain) "
+            f"in the ensemble feature config."
+        )
+        raise ValueError(detail)
+
+    if effective_source == "last_hidden_layer":
+        if not is_single_target_fingerprint:
+            raise ValueError(
+                f"Cannot use embedding_source='last_hidden_layer' with a "
+                f"non-single-target-fingerprint pretrain checkpoint. "
+                f"'last_hidden_layer' requires a single-target fingerprint "
+                f"pretrain model with a fingerprint_head. "
+                f"Use embedding_source='encoder' instead."
+            )
+        return  # valid for single-target fingerprint pretrain
+
+    raise ValueError(f"Unknown embedding_source: {effective_source!r}")
+
+
+def validate_checkpoint_pair(
+    mlp_ckpt_dir: Path,
+    encoder_ckpt_dir: Path,
+) -> None:
+    """Validate that the MLP and encoder checkpoints originate from the same
+    training hierarchy.
+
+    Loads ``configs_used.json`` from both checkpoint directories and asserts
+    equality of the §B.4 critical fields that must match for safe two-checkpoint
+    operation:
+
+    - ``splitting_seed`` (data split reproducibility)
+    - ``spectral_library_path`` (same spectral library)
+    - ``mask_logic`` (token masking strategy)
+    - ``formula_length`` (token feature layout)
+    - ``target_classes`` order and membership (classification target alignment)
+    - ``filter_collision_energy`` / ``use_collision_energy`` (energy handling)
+    - ``lmdb_dir`` (dataset location)
+
+    **Encoder output dimensions are intentionally NOT checked** — embeddings
+    feed a dimension-agnostic tabular backend that is re-fitted per run.
+
+    When ``mlp_ckpt_dir == encoder_ckpt_dir`` (single-checkpoint mode), the
+    check is skipped entirely.
+
+    Raises
+    ------
+    ValueError
+        If any critical field differs, with the field name, both values, and
+        both paths (see AGENTS.md §III — verbose assertions).
+    """
+    # Single-checkpoint mode: nothing to compare
+    if mlp_ckpt_dir == encoder_ckpt_dir:
+        logger.debug(
+            "[validate_checkpoint_pair] Same dir for MLP and encoder — skipping pair check."
+        )
+        return
+
+    logger.info(
+        "[validate_checkpoint_pair] Comparing checkpoints: MLP=%s, encoder=%s",
+        mlp_ckpt_dir, encoder_ckpt_dir,
+    )
+
+    def _load_json(path: Path) -> dict:
+        with open(path, "r") as f:
+            return json.load(f)
+
+    def _raise_mismatch(
+        field: str,
+        val_a: Any,
+        val_b: Any,
+        path_a: Path,
+        path_b: Path,
+    ) -> None:
+        raise ValueError(
+            f"Checkpoint pair mismatch for field '{field}':\n"
+            f"  MLP checkpoint ({path_a}):      {val_a!r}\n"
+            f"  Encoder checkpoint ({path_b}):  {val_b!r}\n"
+            f"The two checkpoints must share the same {field} to ensure "
+            f"compatible tokenisation and data splits."
+        )
+
+    mlp_configs = _load_json(mlp_ckpt_dir / "configs_used.json")
+    enc_configs = _load_json(encoder_ckpt_dir / "configs_used.json")
+
+    mlp_data = mlp_configs.get("data_config", {})
+    enc_data = enc_configs.get("data_config", {})
+
+    mlp_model = mlp_configs.get("model_config", {})
+    enc_model = enc_configs.get("model_config", {})
+
+    mlp_training = mlp_configs.get("training_config", {})
+    enc_training = enc_configs.get("training_config", {})
+
+    # ------------------------------------------------------------------
+    # Compare each critical field
+    # ------------------------------------------------------------------
+
+    # 1. splitting_seed
+    seed_a = mlp_data.get("splitting_seed")
+    seed_b = enc_data.get("splitting_seed")
+    if seed_a != seed_b:
+        _raise_mismatch("data_config.splitting_seed", seed_a, seed_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 2. spectral_library_path
+    lib_a = mlp_data.get("spectral_library_path")
+    lib_b = enc_data.get("spectral_library_path")
+    if lib_a != lib_b:
+        _raise_mismatch("data_config.spectral_library_path", lib_a, lib_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 3. mask_logic (from model_config)
+    mask_a = mlp_model.get("mask_logic")
+    mask_b = enc_model.get("mask_logic")
+    if mask_a != mask_b:
+        _raise_mismatch("model_config.mask_logic", mask_a, mask_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 4. formula_length
+    fl_a = mlp_data.get("formula_length")
+    fl_b = enc_data.get("formula_length")
+    if fl_a != fl_b:
+        _raise_mismatch("data_config.formula_length", fl_a, fl_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 5. target_classes (order and membership)
+    # Pretrain checkpoints typically have target_classes=None while finetune
+    # checkpoints have a concrete list.  This is expected and compatible as long
+    # as one is None (only the MLP checkpoint's target_classes are used for
+    # downstream training).  Flag only when BOTH are non-None AND differ.
+    tc_a = mlp_training.get("target_classes")
+    tc_b = enc_training.get("target_classes")
+    if tc_a is not None and tc_b is not None and tc_a != tc_b:
+        _raise_mismatch("training_config.target_classes", tc_a, tc_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 6. filter_collision_energy
+    fce_a = mlp_data.get("filter_collision_energy")
+    fce_b = enc_data.get("filter_collision_energy")
+    if fce_a != fce_b:
+        _raise_mismatch("data_config.filter_collision_energy", fce_a, fce_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 7. use_collision_energy (from model_config)
+    uce_a = mlp_model.get("use_collision_energy")
+    uce_b = enc_model.get("use_collision_energy")
+    if uce_a != uce_b:
+        _raise_mismatch("model_config.use_collision_energy", uce_a, uce_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 8. lmdb_dir
+    lmdb_a = mlp_data.get("lmdb_dir")
+    lmdb_b = enc_data.get("lmdb_dir")
+    if lmdb_a != lmdb_b:
+        _raise_mismatch("data_config.lmdb_dir", lmdb_a, lmdb_b,
+                        mlp_ckpt_dir, encoder_ckpt_dir)
+
+    logger.info(
+        "[validate_checkpoint_pair] All critical fields match — checkpoints are compatible."
+    )
+
+
+def _check_id_alignment(
+    split_name: str,
+    extracted_ids: np.ndarray,
+    predicted_ids: np.ndarray,
+) -> None:
+    """Assert that the set of spectrum IDs from embedding extraction exactly
+    matches the set from the MLP predictions parquet.
+
+    On mismatch, raises ``ValueError`` with the split name, expected/observed
+    counts, and a sample of offending IDs (first ≤10 missing and ≤10 extra).
+    """
+    extracted_set = set(int(x) for x in extracted_ids)
+    predicted_set = set(int(x) for x in predicted_ids)
+
+    if extracted_set == predicted_set:
+        return
+
+    missing = extracted_set - predicted_set
+    extra = predicted_set - extracted_set
+
+    parts = [
+        f"Split '{split_name}': spectrum-ID set mismatch between extracted embeddings "
+        f"and MLP predictions parquet.",
+        f"  Extracted embeddings: {len(extracted_ids)} IDs",
+        f"  MLP predictions:     {len(predicted_ids)} IDs",
+    ]
+    if missing:
+        sample = sorted(missing)[:10]
+        parts.append(
+            f"  IDs in embeddings but missing from predictions ({len(missing)} total): "
+            f"{sample}{'...' if len(missing) > 10 else ''}"
+        )
+    if extra:
+        sample = sorted(extra)[:10]
+        parts.append(
+            f"  IDs in predictions but missing from embeddings ({len(extra)} total): "
+            f"{sample}{'...' if len(extra) > 10 else ''}"
+        )
+    raise ValueError("\n".join(parts))
+
+
+# =========================================================================
 # 1.  Main entry point
 # =========================================================================
 
@@ -80,13 +378,42 @@ def run_ensemble_stage(config: EnsembleStageConfig) -> dict:
     # 1. Validate config
     logger.info("[run_ensemble_stage] Validating ensemble config ...")
     validate_ensemble_config(config)
-    assert config.mlp_checkpoint_dir is not None  # type: guaranteed non-None by validation
-    checkpoint_dir = Path(config.mlp_checkpoint_dir)
-    logger.info("[run_ensemble_stage] MLP checkpoint dir: %s", checkpoint_dir)
 
-    # 2. Load MLP checkpoint info
+    # ---------------------------------------------------------------
+    # B.1 — Two-checkpoint path derivation
+    # ---------------------------------------------------------------
+    # ``mlp_checkpoint_dir`` is REQUIRED; fail fast with explicit ValueError
+    # (not ``assert``, which disappears under ``python -O``).
+    if config.mlp_checkpoint_dir is None:
+        raise ValueError(
+            "EnsembleStageConfig.mlp_checkpoint_dir is required but was not set. "
+            "This field must point to the Stage B MLP output directory."
+        )
+    mlp_ckpt_dir = Path(config.mlp_checkpoint_dir)
+    encoder_ckpt_dir = (
+        Path(config.encoder_checkpoint_dir)
+        if config.encoder_checkpoint_dir
+        else mlp_ckpt_dir
+    )
+    logger.info("[run_ensemble_stage] MLP checkpoint dir: %s", mlp_ckpt_dir)
+    if encoder_ckpt_dir != mlp_ckpt_dir:
+        logger.info(
+            "[run_ensemble_stage] Encoder checkpoint dir: %s (two-checkpoint mode)",
+            encoder_ckpt_dir,
+        )
+    else:
+        logger.info(
+            "[run_ensemble_stage] Encoder checkpoint dir: same as MLP (single-checkpoint mode)"
+        )
+
+    # ---------------------------------------------------------------
+    # B.2 — Validate checkpoint pair compatibility
+    # ---------------------------------------------------------------
+    validate_checkpoint_pair(mlp_ckpt_dir, encoder_ckpt_dir)
+
+    # 2. Load MLP checkpoint info (always from MLP checkpoint dir)
     logger.info("[run_ensemble_stage] Loading MLP checkpoint ...")
-    configs_dict = load_configs_from_checkpoint(checkpoint_dir)
+    configs_dict = load_configs_from_checkpoint(mlp_ckpt_dir)
     data_cfg_dict = configs_dict.get("data_config", {})
     model_cfg_dict = configs_dict.get("model_config", {})
     training_cfg_dict = configs_dict.get("training_config", {})
@@ -96,7 +423,7 @@ def run_ensemble_stage(config: EnsembleStageConfig) -> dict:
         raise ValueError(
             f"No target_classes found in MLP checkpoint's training_config. "
             f"training_config keys: {list(training_cfg_dict.keys())}. "
-            f"configs_used.json: {checkpoint_dir / 'configs_used.json'}"
+            f"configs_used.json: {mlp_ckpt_dir / 'configs_used.json'}"
         )
     logger.info(
         "[run_ensemble_stage] Loaded %d target classes from checkpoint.",
@@ -104,8 +431,15 @@ def run_ensemble_stage(config: EnsembleStageConfig) -> dict:
     )
 
     # 3. Create datamodule + extract frozen encoder embeddings
+    #    Datamodule config sourced from MLP checkpoint (keeps spectrum-ID /
+    #    split alignment with MLP predictions).  Model loaded from encoder
+    #    checkpoint for live embedding extraction.
     logger.info("[run_ensemble_stage] Creating datamodule and extracting embeddings ...")
-    embeddings = _create_datamodule_and_extract_embeddings(checkpoint_dir, config)
+    embeddings = _create_datamodule_and_extract_embeddings(
+        mlp_checkpoint_dir=mlp_ckpt_dir,
+        encoder_checkpoint_dir=encoder_ckpt_dir,
+        config=config,
+    )
 
     # Validate all required splits exist
     for required_split in ("train", "val", "test"):
@@ -128,18 +462,18 @@ def run_ensemble_stage(config: EnsembleStageConfig) -> dict:
     # 4. Load MLP predictions and transform to long format
     logger.info(
         "[run_ensemble_stage] Loading MLP predictions from %s ...",
-        checkpoint_dir,
+        mlp_ckpt_dir,
     )
     mlp_preds = load_mlp_predictions_long(
-        predictions_dir=checkpoint_dir,
+        predictions_dir=mlp_ckpt_dir,
         class_names=class_names,
-        annotation_dir=str(checkpoint_dir),  # predictions live inside checkpoint_dir
+        annotation_dir=str(mlp_ckpt_dir),  # predictions live inside MLP checkpoint dir
     )
     for split_name in ("train", "val", "test"):
         if split_name not in mlp_preds:
             raise ValueError(
                 f"MLP predictions missing for split '{split_name}'. "
-                f"Expected {split_name}_predictions.parquet in {checkpoint_dir}. "
+                f"Expected {split_name}_predictions.parquet in {mlp_ckpt_dir}. "
                 f"Available splits in predictions: {list(mlp_preds.keys())}"
             )
         n_pred = mlp_preds[split_name].height
@@ -154,7 +488,7 @@ def run_ensemble_stage(config: EnsembleStageConfig) -> dict:
     # 5. Build tabular feature matrix X per split
     logger.info("[run_ensemble_stage] Building tabular feature matrix ...")
     lmdb_dir_str: str = data_cfg_dict.get("lmdb_dir", "data/lmdb_splits")
-    annotation_paths = _resolve_annotation_paths(checkpoint_dir, lmdb_dir_str)
+    annotation_paths = _resolve_annotation_paths(mlp_ckpt_dir, lmdb_dir_str)
     X_features = build_tabular_feature_matrix(
         embedding_dict=embeddings,
         annotation_paths=annotation_paths,
@@ -243,7 +577,7 @@ def run_ensemble_stage(config: EnsembleStageConfig) -> dict:
     )
 
     # 10. Save results
-    _save_ensemble_results(checkpoint_dir, per_class_metrics, aggregate_metrics, skip_report)
+    _save_ensemble_results(mlp_ckpt_dir, per_class_metrics, aggregate_metrics, skip_report)
 
     # 11. Print report table
     report_str = _build_report(per_class_metrics, skip_report, class_names)
@@ -265,11 +599,16 @@ def run_ensemble_stage(config: EnsembleStageConfig) -> dict:
 
 
 def _create_datamodule_and_extract_embeddings(
-    checkpoint_dir: Path,
+    mlp_checkpoint_dir: Path,
+    encoder_checkpoint_dir: Path,
     config: EnsembleStageConfig,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Create a :class:`SpectralLightningDataModule` from the MLP checkpoint's
     data config and extract frozen encoder embeddings for all splits.
+
+    The datamodule config is always sourced from *mlp_checkpoint_dir* (Option B
+    from the plan) so that tokenisation matches the MLP predictions' spectrum IDs.
+    The model for live embedding extraction is loaded from *encoder_checkpoint_dir*.
 
     Returns
     -------
@@ -277,8 +616,8 @@ def _create_datamodule_and_extract_embeddings(
         Mapping ``{split_name: (X, y, pt, ids, mol_labels)}`` — same format
         as ``_extract_embeddings_for_classifier`` in ``trainer.py``.
     """
-    # 1. Load configs from checkpoint
-    configs_dict = load_configs_from_checkpoint(checkpoint_dir)
+    # 1. Load configs from MLP checkpoint (datamodule config source)
+    configs_dict = load_configs_from_checkpoint(mlp_checkpoint_dir)
     data_cfg_dict: dict = configs_dict.get("data_config", {})
     model_cfg_dict: dict = configs_dict.get("model_config", {})
     training_cfg_dict: dict = configs_dict.get("training_config", {})
@@ -289,7 +628,7 @@ def _create_datamodule_and_extract_embeddings(
         raise ValueError(
             f"spectral_library_path not found in MLP checkpoint's data_config. "
             f"data_config keys: {list(data_cfg_dict.keys())}. "
-            f"Checkpoint dir: {checkpoint_dir}"
+            f"MLP checkpoint dir: {mlp_checkpoint_dir}"
         )
 
     # 3. Determine lmdb_dir
@@ -300,17 +639,13 @@ def _create_datamodule_and_extract_embeddings(
 
     # 5. Get mask_logic from model_config
     mask_logic_raw = configs_dict.get("mask_logic")
-    assert mask_logic_raw is not None, (
-        f"mask_logic missing from checkpoint configs_used.json. "
-        f"Keys in configs_dict: {list(configs_dict.keys())}"
-    )
-    mask_logic: str = mask_logic_raw
-    if mask_logic is None:
+    if mask_logic_raw is None:
         raise ValueError(
-            f"mask_logic is None in checkpoint. "
-            f"Expected it in model_config under configs_used.json. "
-            f"model_config keys: {list(model_cfg_dict.keys())}"
+            f"mask_logic missing from MLP checkpoint configs_used.json at "
+            f"{mlp_checkpoint_dir}. "
+            f"Keys in configs_dict: {list(configs_dict.keys())}"
         )
+    mask_logic: str = mask_logic_raw
 
     # 6. Get train_annotation
     train_annotation: str = training_cfg_dict.get("train_annotation", "all_classes")
@@ -354,21 +689,55 @@ def _create_datamodule_and_extract_embeddings(
         "present" if datamodule.test_dataset is not None else "NONE",
     )
 
-    # 11. Determine embedding_source and load the MLP model for extraction
-    embedding_source = config.feature_config.embedding_source
-    if embedding_source is None:
+    # 11. Determine embedding_source and load the EXTRACTOR model
+    #     (from encoder_checkpoint_dir, not mlp_checkpoint_dir).
+    # ---------------------------------------------------------------
+    # a. Resolve effective embedding_source:
+    #    config.features.embedding_source → MLP fallback → default "encoder"
+    effective_embedding_source = config.feature_config.embedding_source
+    fallback_source_desc: Optional[str] = None
+    if effective_embedding_source is None:
         classifier_cfg = model_cfg_dict.get("classifier", {})
-        embedding_source = classifier_cfg.get("embedding_source", "encoder")
+        effective_embedding_source = classifier_cfg.get("embedding_source", "encoder")
+        fallback_source_desc = (
+            f"EnsembleFeatureConfig.embedding_source=None with MLP "
+            f"classifier.embedding_source={effective_embedding_source!r}"
+        )
+
+    # b. Determine encoder checkpoint type from the encoder checkpoint's own
+    #    config (loaded from encoder_checkpoint_dir).
+    enc_configs_dict = load_configs_from_checkpoint(encoder_checkpoint_dir)
+    enc_model_cfg: dict = enc_configs_dict.get("model_config", {})
+    enc_training_cfg: dict = enc_configs_dict.get("training_config", {})
+    is_pretrain = _is_pretrain_checkpoint(enc_model_cfg)
+    is_single_target_fp = _is_single_target_fingerprint_pretrain(
+        enc_model_cfg, enc_training_cfg,
+    )
+
+    logger.info(
+        "[_create_datamodule] Encoder checkpoint type: %s%s",
+        "pretrain" if is_pretrain else "finetuned",
+        " (single-target fingerprint)" if is_single_target_fp else "",
+    )
+
+    # c. Validate embedding_source against encoder checkpoint type.
+    #    Raises ValueError for invalid combinations (B.5).
+    _resolve_embedding_source(
+        effective_embedding_source,
+        is_pretrain=is_pretrain,
+        is_single_target_fingerprint=is_single_target_fp,
+        fallback_source_description=fallback_source_desc,
+    )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     logger.info(
-        "[_create_datamodule] Loading model with embedding_source=%s on %s ...",
-        embedding_source, device,
+        "[_create_datamodule] Loading model (embedding_source=%s) from %s on %s ...",
+        effective_embedding_source, encoder_checkpoint_dir, device,
     )
     model, model_type, target_names, bounds, extract_fn, embed_dim = load_model(
-        checkpoint_dir=checkpoint_dir,
+        checkpoint_dir=encoder_checkpoint_dir,
         device=device,
-        embedding_source=embedding_source,
+        embedding_source=effective_embedding_source,
     )
 
     # 12. Extract embeddings for train/val/test
@@ -444,6 +813,22 @@ def _create_datamodule_and_extract_embeddings(
             logger.info(
                 "[_create_datamodule] %s: X=%s, y=%s, pt=%s, ids=%s",
                 split_name, X.shape, y.shape, pt.shape, ids.shape,
+            )
+
+    # 13. Per-split spectrum-ID alignment invariant (B.4)
+    #     Assert extracted IDs match MLP prediction parquet IDs for each split.
+    for split_name in ("train", "val", "test"):
+        extracted_ids = results[split_name][3]  # ids array
+        pred_path = mlp_checkpoint_dir / f"{split_name}_predictions.parquet"
+        if pred_path.exists():
+            pred_df = pl.read_parquet(pred_path, columns=["spectrum_id"])
+            predicted_ids = pred_df["spectrum_id"].to_numpy().astype(np.int64)
+            _check_id_alignment(split_name, extracted_ids, predicted_ids)
+        else:
+            logger.warning(
+                "[_create_datamodule] %s_predictions.parquet not found at %s — "
+                "skipping ID alignment check for this split.",
+                split_name, pred_path,
             )
 
     model.cpu()
@@ -902,8 +1287,16 @@ def _align_mlp_scores(
         pos = id_to_pos_split.get(int(sid))
         if pos is not None:
             scores[pos] = sc
-        # If sid not found in embeddings, it's silently dropped (training sample
-        # that was filtered out of the LMDB, or vice versa).
+        else:
+            # The ID alignment invariant (B.4) guarantees that every spectrum_id
+            # in the predictions parquet exists in the extracted embeddings.
+            # If we reach here, something is wrong — fail with a clear message.
+            raise ValueError(
+                f"Spectrum ID {sid} from MLP predictions not found in extracted "
+                f"embeddings. This should not happen — the per-split spectrum-ID "
+                f"alignment invariant (checked in _check_id_alignment) should have "
+                f"caught this. Available IDs: {sorted(id_to_pos_split.keys())[:20]}"
+            )
 
     return scores
 
