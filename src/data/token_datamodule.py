@@ -1079,20 +1079,20 @@ class TokenDataEngine:
                 for pair_idx, (a_idx, b_idx, a_name, b_name) in enumerate(ood_pair_specs):
                     # --- Count OOD test molecules/spectra ---
                     ood_test_subset = test_df.filter(
-                        pl.col("universal_all_classes").list.get(b_idx) > 0.5
+                        pl.col("universal_all_classes").arr.get(b_idx) > 0.5
                     )
                     n_test_mol = ood_test_subset.select(self.split_column).unique().height
                     n_test_spec = ood_test_subset.height
 
                     # --- Count OOD trainval molecules/spectra ---
                     tv_train = train_df.filter(
-                        pl.col("universal_all_classes").list.get(a_idx) > 0.5
+                        pl.col("universal_all_classes").arr.get(a_idx) > 0.5
                     )
                     n_tv_mol = tv_train.select(self.split_column).unique().height
                     n_tv_spec = tv_train.height
                     if val_df is not None:
                         tv_val = val_df.filter(
-                            pl.col("universal_all_classes").list.get(a_idx) > 0.5
+                            pl.col("universal_all_classes").arr.get(a_idx) > 0.5
                         )
                         n_tv_mol += tv_val.select(self.split_column).unique().height
                         n_tv_spec += tv_val.height
