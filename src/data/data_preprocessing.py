@@ -391,6 +391,7 @@ def reduce_formula_and_combine_halogens(
 
     Result: 7-element array [H, C, N, O, P, S, Halogen_sum]
     """
+    spectral_library=spectral_library.lazy()
     # Reduce precursor precursor_formula_array: gather and combine halogens, keep main elements
     # H(0), C(1), N(2), O(3), P(6), S(7) are the non-halogens we want to keep
     spectral_library = spectral_library.with_columns(
@@ -470,7 +471,7 @@ def reduce_formula_and_combine_halogens(
         pl.col("new_clean_spectrum_formula_array").alias("cleaned_fragment_formulas")
     )
     spectral_library = spectral_library.drop("new_clean_spectrum_formula_array")
-    return spectral_library
+    return spectral_library.collect(engine="streaming")
 
 
 @log_function

@@ -49,6 +49,7 @@ REQUIRED_BASE_COLUMNS = {
     "cleaned_normalized_intensity": pl.List(pl.Float64),  # From source data
     "cleaned_fragment_formulas": pl.List(pl.Array(pl.Int64, shape=(12,))),  # From source data
     "num_clean_peaks": pl.UInt32,
+    "exact_mass": pl.Float64,  # Neutral exact mass from spectral library (pre-computed)
 }
 
 # Columns that must be numeric (accept any Int/Float variant)

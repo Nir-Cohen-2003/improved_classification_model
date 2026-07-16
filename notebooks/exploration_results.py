@@ -76,7 +76,6 @@ def _(Path, json, pl):
                 "gamma_pos": gamma_pos,
                 "gamma_neg": gamma_neg,
                 "fn_penalty": fn_penalty,
-                "fbeta_alpha": training_config.get("fbeta_loss_alpha"),
                 "best_epoch": test_metrics.get("epoch"),
                 "test_precision": test_metrics.get("test", {}).get("precision"),
                 "test_recall": test_metrics.get("test", {}).get("recall"),

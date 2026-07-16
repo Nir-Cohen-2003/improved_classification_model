@@ -4,6 +4,7 @@ import os
 import pickle
 
 import torch
+from torch.utils.data import DataLoader
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +203,113 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
         )
         _cleanup_cuda_after_compile_failure()
         return encoder
+
+
+class _LoaderTrackerCallback(Callback):
+    """Captures the actual post-DDP-preparation runtime DataLoaders.
+
+    Lightning's ``_DataConnector._prepare_dataloader`` and
+    ``strategy.process_dataloader`` may return distinct ``DataLoader``
+    objects from the one returned by ``DataModule.train_dataloader()``
+    (e.g. wrapped with ``DistributedDataSampler``).  This callback
+    observes the materialised runtime loaders stored in the loop's
+    ``_combined_loader.flattened`` after setup but before iteration
+    begins, and registers each persistent multiprocess instance with
+    the DataModule/engine registry so its workers are deterministically
+    shut down at the terminal workflow boundary.
+
+    The callback is deliberately private and registered alongside the
+    existing Trainer callbacks.  It is never used as a standalone hook.
+    """
+
+    @staticmethod
+    def _seam_diagnostics(trainer: ptl.Trainer, phase: str) -> dict:
+        """Build a diagnostic dict describing the Lightning runtime seam.
+
+        Includes version, rank, loop type, container type, and the types of
+        every flattened element so failures are self-documenting.
+        """
+        import lightning as ptl_pkg
+
+        loop = (
+            trainer.fit_loop
+            if phase == "train"
+            else trainer.test_loop
+            if phase == "test"
+            else None
+        )
+        combined = getattr(loop, "_combined_loader", None) if loop else None
+        flattened_types: list[str] = []
+        if combined is not None:
+            flattened_types = [type(dl).__name__ for dl in combined.flattened]
+        return {
+            "lightning_version": ptl_pkg.__version__,
+            "phase": phase,
+            "rank": trainer.global_rank,
+            "loop_type": type(loop).__name__ if loop else "None",
+            "loop_has_combined_loader": combined is not None,
+            "combined_loader_type": type(combined).__name__ if combined else "None",
+            "flattened_loader_types": flattened_types,
+            "num_flattened": len(flattened_types),
+        }
+
+    def on_train_start(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule) -> None:
+        dm = getattr(trainer, "datamodule", None)
+        seam = self._seam_diagnostics(trainer, "train")
+        if dm is None:
+            raise RuntimeError(
+                f"_LoaderTrackerCallback.on_train_start: trainer has no datamodule "
+                f"(rank={seam['rank']}, lightning={seam['lightning_version']}, "
+                f"loop={seam['loop_type']}). "
+                f"The callback must be registered alongside a Trainer that has a "
+                f"SpectralLightningDataModule with register_runtime_loader."
+            )
+        if not hasattr(dm, "register_runtime_loader"):
+            raise RuntimeError(
+                f"_LoaderTrackerCallback.on_train_start: datamodule type "
+                f"{type(dm).__name__} has no register_runtime_loader method "
+                f"(rank={seam['rank']}, lightning={seam['lightning_version']})."
+            )
+        combined = getattr(trainer.fit_loop, "_combined_loader", None)
+        if combined is None:
+            raise RuntimeError(
+                f"_LoaderTrackerCallback.on_train_start: fit_loop._combined_loader is None "
+                f"(rank={seam['rank']}, lightning={seam['lightning_version']}, "
+                f"loop={seam['loop_type']}). "
+                f"The Lightning post-setup runtime loader seam is not available in "
+                f"this version.  Seam diagnostics: {seam}"
+            )
+        for dl in combined.flattened:
+            if isinstance(dl, DataLoader) and dl.num_workers > 0 and dl.persistent_workers:
+                dm.register_runtime_loader(dl, "train", trainer.global_rank)
+
+    def on_test_start(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule) -> None:
+        dm = getattr(trainer, "datamodule", None)
+        seam = self._seam_diagnostics(trainer, "test")
+        if dm is None:
+            raise RuntimeError(
+                f"_LoaderTrackerCallback.on_test_start: trainer has no datamodule "
+                f"(rank={seam['rank']}, lightning={seam['lightning_version']}, "
+                f"loop={seam['loop_type']})."
+            )
+        if not hasattr(dm, "register_runtime_loader"):
+            raise RuntimeError(
+                f"_LoaderTrackerCallback.on_test_start: datamodule type "
+                f"{type(dm).__name__} has no register_runtime_loader method "
+                f"(rank={seam['rank']}, lightning={seam['lightning_version']})."
+            )
+        combined = getattr(trainer.test_loop, "_combined_loader", None)
+        if combined is None:
+            raise RuntimeError(
+                f"_LoaderTrackerCallback.on_test_start: test_loop._combined_loader is None "
+                f"(rank={seam['rank']}, lightning={seam['lightning_version']}, "
+                f"loop={seam['loop_type']}). "
+                f"The Lightning post-setup runtime loader seam is not available in "
+                f"this version.  Seam diagnostics: {seam}"
+            )
+        for dl in combined.flattened:
+            if isinstance(dl, DataLoader) and dl.num_workers > 0 and dl.persistent_workers:
+                dm.register_runtime_loader(dl, "test", trainer.global_rank)
 
 
 class NaNGuardCallback(Callback):
@@ -517,17 +625,19 @@ class GNNLitModule(ptl.LightningModule):
                             f"ASymmetricLoss does not support per-class false_negative_penalty_factor. "
                             f"Got dict with keys {list(pos_penalty.keys())}. Use a float instead."
                         )
+                    # Request unreduced ASL when formula masking will be applied
+                    # in _compute_loss(); otherwise use the default mean reduction.
+                    asl_reduction = "none" if cfg.use_formula_to_mask_loss else "mean"
                     self.loss_fn = AsymmetricLoss(
                         gamma_neg=cfg.asl_gamma_neg,
                         gamma_pos=cfg.asl_gamma_pos,
                         clip=cfg.asl_clip,
                         pos_penalty=pos_penalty,
-                        fbeta_alpha=cfg.fbeta_loss_alpha,
-                        beta=cfg.fbeta_beta
+                        reduction=asl_reduction,
                     )
                     self._using_focal_loss = False
                     print(
-                        f"[GNNLitModule] Using AsymmetricLoss (gamma_neg={cfg.asl_gamma_neg}, gamma_pos={cfg.asl_gamma_pos}, clip={cfg.asl_clip}, pos_penalty={pos_penalty}, fbeta_alpha={cfg.fbeta_loss_alpha}, beta={cfg.fbeta_beta})"
+                        f"[GNNLitModule] Using AsymmetricLoss (gamma_neg={cfg.asl_gamma_neg}, gamma_pos={cfg.asl_gamma_pos}, clip={cfg.asl_clip}, pos_penalty={pos_penalty}, reduction={asl_reduction})"
                     )
                 else:
                     weight = self.class_weight if self.class_weight is not None else None
@@ -3725,6 +3835,10 @@ def train_from_configs(
 
     callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
 
+    # Add runtime loader tracker to capture post-DDP-preparation loaders on
+    # every rank for deterministic terminal worker shutdown.
+    callbacks.append(_LoaderTrackerCallback())
+
     # Add NaN-guard callback for pretraining (debug NaN explosions)
     if stage == "pretrain":
         callbacks.append(NaNGuardCallback())
@@ -3797,121 +3911,151 @@ def train_from_configs(
         gradient_clip_val=gradient_clip_val,
     )
 
-    trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path, weights_only=False)
+    # Outer try/finally: the terminal owner of every persistent train loader
+    # created during fit and all post-fit work (checkpoint tests, embedding
+    # exports, per-class evaluation).  The finally drains the rank-local
+    # engine registry so every live iterator's workers are shut down before
+    # the function returns, regardless of success or error.
+    try:
+        trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path, weights_only=False)
 
-    # CHANGED: run test using the best saved checkpoint
-    if ckpt_cb.best_model_path:
-        best_path = ckpt_cb.best_model_path
-        if stage == "pretrain":
-            pretrain_lit = cast(Stage1LitModule, lit)
-            print(
-                f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
-            )
-            pretrain_lit.eval_prefix = "train"
-            trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
-            train_metrics = {
-                k.replace("train/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                for k, v in trainer.callback_metrics.items()
-                if k.startswith("train/")
-            }
-
-            pretrain_lit.eval_prefix = "val"
-            trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
-            val_metrics = {
-                k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                for k, v in trainer.callback_metrics.items()
-                if k.startswith("val/")
-            }
-
-            pretrain_lit.eval_prefix = "test"
-            trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
-            test_metrics = {
-                k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                for k, v in trainer.callback_metrics.items()
-                if k.startswith("test/")
-            }
-
-            payload = {
-                "train": train_metrics,
-                "val": val_metrics,
-                "test": test_metrics,
-                "epoch": pretrain_lit.current_epoch,
-                "hparams": dict(pretrain_lit.training_config.__dict__),
-            }
-            out_path = Path(logger.log_dir) / "final_metrics.json"
-            out_path.write_text(json.dumps(payload, indent=2))
-            print(
-                f"[train_from_configs] Saved combined best-model metrics to {out_path}"
-            )
-
-            # --- Save frozen-encoder reusable embeddings ---
-            embeddings_dir = ckpt_dir / "precomputed_embeddings"
-            embeddings_dir.mkdir(parents=True, exist_ok=True)
-            for split_name, dl in [
-                ("train", dm.train_dataloader()),
-                ("val", dm.val_dataloader()),
-                ("test", dm.test_dataloader()),
-            ]:
-                pretrain_lit.save_split_embeddings(
-                    dataloader=dl,
-                    split_name=split_name,
-                    output_dir=embeddings_dir,
-                    device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
+        # CHANGED: run test using the best saved checkpoint
+        if ckpt_cb.best_model_path:
+            best_path = ckpt_cb.best_model_path
+            if stage == "pretrain":
+                pretrain_lit = cast(Stage1LitModule, lit)
+                print(
+                    f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
                 )
-            print(f"[train_from_configs] Saved precomputed embeddings to {embeddings_dir}")
+                pretrain_lit.eval_prefix = "train"
+                trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
+                train_metrics = {
+                    k.replace("train/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                    for k, v in trainer.callback_metrics.items()
+                    if k.startswith("train/")
+                }
+
+                pretrain_lit.eval_prefix = "val"
+                trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
+                val_metrics = {
+                    k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                    for k, v in trainer.callback_metrics.items()
+                    if k.startswith("val/")
+                }
+
+                pretrain_lit.eval_prefix = "test"
+                trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
+                test_metrics = {
+                    k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                    for k, v in trainer.callback_metrics.items()
+                    if k.startswith("test/")
+                }
+
+                payload = {
+                    "train": train_metrics,
+                    "val": val_metrics,
+                    "test": test_metrics,
+                    "epoch": pretrain_lit.current_epoch,
+                    "hparams": dict(pretrain_lit.training_config.__dict__),
+                }
+                out_path = Path(logger.log_dir) / "final_metrics.json"
+                out_path.write_text(json.dumps(payload, indent=2))
+                print(
+                    f"[train_from_configs] Saved combined best-model metrics to {out_path}"
+                )
+
+                # --- Save frozen-encoder reusable embeddings ---
+                embeddings_dir = ckpt_dir / "precomputed_embeddings"
+                embeddings_dir.mkdir(parents=True, exist_ok=True)
+                for split_name, dl in [
+                    ("train", dm.train_dataloader()),
+                    ("val", dm.val_dataloader()),
+                    ("test", dm.test_dataloader()),
+                ]:
+                    # Scoped finally: release the direct persistent train loader
+                    # immediately after its embedding export completes (or fails).
+                    # Zero-worker val/test loaders need only normal reference cleanup.
+                    try:
+                        pretrain_lit.save_split_embeddings(
+                            dataloader=dl,
+                            split_name=split_name,
+                            output_dir=embeddings_dir,
+                            device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
+                        )
+                    finally:
+                        if split_name == "train":
+                            dm.engine.release_persistent_train_loader(id(dl))
+                print(f"[train_from_configs] Saved precomputed embeddings to {embeddings_dir}")
+            else:
+                finetune_lit = cast(GNNLitModule, lit)
+                print(
+                    f"[train_from_configs] Saving train predictions with best model at {best_path}"
+                )
+                finetune_lit.prediction_prefix = "train"
+                finetune_lit._skip_prediction_metrics = True
+                trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
+
+                print(
+                    f"[train_from_configs] Saving val predictions with best model at {best_path}"
+                )
+                finetune_lit.prediction_prefix = "val"
+                finetune_lit._skip_prediction_metrics = True
+                trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
+                finetune_lit.prediction_prefix = "test"
+                finetune_lit._skip_prediction_metrics = False
+
+                print(
+                    f"[train_from_configs] Testing with best model at {best_path}"
+                )
+                trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
         else:
-            finetune_lit = cast(GNNLitModule, lit)
             print(
-                f"[train_from_configs] Saving train predictions with best model at {best_path}"
+                "[train_from_configs] No best checkpoint recorded; testing with current weights."
             )
-            finetune_lit.prediction_prefix = "train"
-            finetune_lit._skip_prediction_metrics = True
-            trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
+            trainer.test(lit, datamodule=dm)
 
-            print(
-                f"[train_from_configs] Saving val predictions with best model at {best_path}"
+        if stage == "finetune" and per_class_cbs:
+            print("\n[train_from_configs] Saving train/val predictions and testing per-class best models")
+            for cname, cb in per_class_cbs.items():
+                if cb.best_model_path:
+                    print(
+                        f"[train_from_configs] Saving train predictions for per-class best model {cname} at {cb.best_model_path}"
+                    )
+                    lit.test_focus_class = cname
+                    lit.prediction_prefix = "train"
+                    lit._skip_prediction_metrics = True
+                    trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
+
+                    print(
+                        f"[train_from_configs] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
+                    )
+                    lit.prediction_prefix = "val"
+                    lit._skip_prediction_metrics = True
+                    trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
+
+                    print(
+                        f"[train_from_configs] Testing per-class best model for {cname} at {cb.best_model_path}"
+                    )
+                    lit.prediction_prefix = "test"
+                    lit._skip_prediction_metrics = False
+                    trainer.test(lit, datamodule=dm, ckpt_path=cb.best_model_path, weights_only=False)
+            lit.test_focus_class = None
+    finally:
+        # Drain the rank-local persistent loader registry.  This shuts down
+        # workers for every remaining registered loader — both direct engine
+        # sources and Lightning DDP-prepared runtime loaders captured by
+        # _LoaderTrackerCallback.
+        _failures = dm.release_all_persistent_train_loaders()
+        if _failures:
+            import sys as _sys
+            _msg = f"Persistent loader shutdown failures: {_failures}"
+            # If no original exception is propagating, raise a new one so the
+            # failures are surfaced.  If an exception is already propagating,
+            # log but do not mask it.
+            if _sys.exc_info()[0] is None:
+                raise RuntimeError(_msg)
+            logger.error(
+                "Cleanup failure (suppressed due to active exception): %s", _msg
             )
-            finetune_lit.prediction_prefix = "val"
-            finetune_lit._skip_prediction_metrics = True
-            trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
-            finetune_lit.prediction_prefix = "test"
-            finetune_lit._skip_prediction_metrics = False
-
-            print(
-                f"[train_from_configs] Testing with best model at {best_path}"
-            )
-            trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
-    else:
-        print(
-            "[train_from_configs] No best checkpoint recorded; testing with current weights."
-        )
-        trainer.test(lit, datamodule=dm)
-
-    if stage == "finetune" and per_class_cbs:
-        print("\n[train_from_configs] Saving train/val predictions and testing per-class best models")
-        for cname, cb in per_class_cbs.items():
-            if cb.best_model_path:
-                print(
-                    f"[train_from_configs] Saving train predictions for per-class best model {cname} at {cb.best_model_path}"
-                )
-                lit.test_focus_class = cname
-                lit.prediction_prefix = "train"
-                lit._skip_prediction_metrics = True
-                trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
-
-                print(
-                    f"[train_from_configs] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
-                )
-                lit.prediction_prefix = "val"
-                lit._skip_prediction_metrics = True
-                trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
-
-                print(
-                    f"[train_from_configs] Testing per-class best model for {cname} at {cb.best_model_path}"
-                )
-                lit.prediction_prefix = "test"
-                lit._skip_prediction_metrics = False
-                trainer.test(lit, datamodule=dm, ckpt_path=cb.best_model_path, weights_only=False)
-        lit.test_focus_class = None
 
     return trainer, lit, dm

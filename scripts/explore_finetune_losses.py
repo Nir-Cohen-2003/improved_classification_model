@@ -26,7 +26,6 @@ BCE_PENALTIES = []  # [1.0, 1.5, 2.0]
 ASL_GAMMA_POS = [0.0, 2.0]
 ASL_GAMMA_NEG = [6.0, 10.0, 15.0]
 ASL_FN_PENALTIES = [1.0, 3.0, 5.0]
-ASL_FBETA_ALPHAS = [0.0]
 
 # =============================================================================
 # Setup Directories and Runs
@@ -52,16 +51,15 @@ def main():
             "use_focal_loss": False,
             "positive_threshold": thresh,
             "false_negative_penalty_factor": penalty,
-            "fbeta_loss_alpha": 0.0,  # disable fbeta for BCE
             "epochs": EPOCHS,
         }
         runs.append((name, updates))
 
     # Generate ASL Runs
-    for lr, g_pos, g_neg, fn_pen, alpha in itertools.product(
-        LEARNING_RATES, ASL_GAMMA_POS, ASL_GAMMA_NEG, ASL_FN_PENALTIES, ASL_FBETA_ALPHAS
+    for lr, g_pos, g_neg, fn_pen in itertools.product(
+        LEARNING_RATES, ASL_GAMMA_POS, ASL_GAMMA_NEG, ASL_FN_PENALTIES
     ):
-        name = f"asl_lr{lr}_gpos{g_pos}_gneg{g_neg}_fnpen{fn_pen}_alpha{alpha}"
+        name = f"asl_lr{lr}_gpos{g_pos}_gneg{g_neg}_fnpen{fn_pen}"
         updates = {
             "lr": lr,
             "use_asl": True,
@@ -69,7 +67,6 @@ def main():
             "asl_gamma_pos": g_pos,
             "asl_gamma_neg": g_neg,
             "false_negative_penalty_factor": fn_pen,
-            "fbeta_loss_alpha": alpha,
             "positive_threshold": 0.5,  # standard threshold for ASL metrics
             "epochs": EPOCHS,
         }

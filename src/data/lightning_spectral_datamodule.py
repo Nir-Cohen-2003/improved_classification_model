@@ -155,6 +155,38 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         print("[SpectralLightningDataModule] teardown: END")
 
     # ------------------------------------------------------------------
+    # Persistent train-loader lifecycle delegation.
+    # These are NOT called from teardown(); the terminal owner is
+    # the outer try/finally in train_from_configs or the per-trial
+    # boundary in hyperparam_tune.
+    # ------------------------------------------------------------------
+
+    def register_runtime_loader(self, loader, phase: str, rank: int) -> None:
+        """Register a Lightning runtime (post-DDP-prep) DataLoader.
+
+        Delegates to the engine's persistent loader registry with a source
+        string that identifies this as a runtime-captured loader.
+        """
+        self.engine.register_persistent_train_loader(
+            loader, f"runtime_{phase}_rank{rank}"
+        )
+
+    def release_all_persistent_train_loaders(self) -> list[dict]:
+        """Drain the rank-local persistent loader registry.
+
+        Delegates to the engine's terminal drain.  Returns the list of
+        failure diagnostics (empty on complete success).  Safe to call
+        multiple times; subsequent calls are no-ops on an already-empty
+        or failure-only registry.
+        """
+        return self.engine.release_all_persistent_train_loaders()
+
+    @property
+    def registered_loader_count(self) -> int:
+        """Number of currently registered persistent train loaders."""
+        return self.engine.registered_loader_count
+
+    # ------------------------------------------------------------------
     # Dataset properties (kept for backward compatibility).
     # ------------------------------------------------------------------
 

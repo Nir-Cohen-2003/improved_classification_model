@@ -21,6 +21,15 @@ test-validation-safety = {   cmd = "PYTHONPATH=. python tests/test_data_validati
 test-dataset-splitting = {   cmd = "PYTHONPATH=. python tests/test_dataset_splitting.py"}
 test-ood-cache-reuse = { cmd = "PYTHONPATH=. python tests/test_ood_cache_reuse.py" }
 
+# Streaming annotation pipeline tests (approved-plan.md implementation).
+test-lazy-annotation-flow = { cmd = "python -m pytest tests/test_lazy_annotation_flow.py -v" }
+
+# AsymmetricLoss reduction regression tests (approved-plan.md Phase 3).
+test-losses = { cmd = "python -m pytest tests/test_losses.py -v" }
+
+# GNNLitModule _compute_loss masking tests (approved-plan.md Phase 3).
+test-trainer-mask = { cmd = "python -m pytest tests/test_trainer.py -v" }
+
 # Fast end-to-end smoke test using a 50k-row subset of the spectral library.
 create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
 
@@ -102,7 +111,8 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 [tasks.finetune-from-encoder]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_finetune.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_only"
-
+[tasks.finetune-from-encoder-frozen]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_finetune.yaml --training-config configs/finetune/training_from_encoder_frozen.yaml --load-mode encoder_only"
 
 [tasks.finetune-from-both]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --load-mode encoder_and_head"
@@ -403,6 +413,13 @@ args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
 ]
 cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_both_training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
+
+# Worker lifecycle tests (approved-plan.md Phase 5).
+[tasks.test-worker-lifecycle]
+cmd = "python -m pytest tests/test_worker_lifecycle.py -v"
+
+[tasks.test-worker-lifecycle-ddp]
+cmd = "CUDA_VISIBLE_DEVICES=0,1 python -m pytest tests/test_worker_lifecycle.py -m ddp -v"
 
 
 [dependencies]

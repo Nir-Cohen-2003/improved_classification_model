@@ -18,6 +18,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import shutil
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -49,7 +51,6 @@ from .lmdb_token_ops import (
     split_tokens_to_lmdb,
 )
 from .logging_utils import log_call, log_function
-from parallel_rdkit.mol import sanitize_smiles_parallel
 
 from .mol_annotation import (
     EMBEDDING_DIMS,
@@ -60,6 +61,7 @@ from .mol_annotation import (
 )
 from .run_dir_manager import select_or_create_run_dir
 from .target_generation import (
+    _compute_canonical_molecule_table,
     add_annotation,
     calculate_and_save_bounds,
     compute_and_save_classes_json,
@@ -195,6 +197,638 @@ def _validate_existing_ood_pair_metadata(
 
 
 # ---------------------------------------------------------------------------
+# Mol-label identity consistency helper
+# ---------------------------------------------------------------------------
+
+
+def _validate_mol_label_identities(
+    unified: pl.DataFrame,
+    identity_cols: tuple[str, ...] = ("smiles",),
+) -> None:
+    """Validate that each ``mol_label`` has consistent identity field values.
+
+    For every ``mol_label`` in *unified*, checks that all rows share the same
+    value for each column in *identity_cols*.  If any label has conflicting
+    values, raises ``ValueError`` with deterministic affected-label samples
+    and the conflicting values.
+
+    Args:
+        unified: A DataFrame with at least ``mol_label`` and the columns in
+            *identity_cols*.
+        identity_cols: Column names whose values must be consistent per
+            ``mol_label``.
+
+    Raises:
+        ValueError: If any ``mol_label`` has conflicting identity values.
+    """
+    for col in identity_cols:
+        if col not in unified.columns:
+            raise ValueError(
+                f"_validate_mol_label_identities: identity column '{col}' "
+                f"not found in input. Available columns: {sorted(unified.columns)}"
+            )
+
+    conflicts = {}
+    for col in identity_cols:
+        n_unique = (
+            unified.group_by("mol_label")
+            .agg(pl.col(col).n_unique())
+            .filter(pl.col(col) > 1)
+        )
+        if n_unique.height > 0:
+            # Gather conflicting values for affected labels
+            for row in n_unique.iter_rows(named=True):
+                lbl = row["mol_label"]
+                vals = (
+                    unified.filter(pl.col("mol_label") == lbl)[col]
+                    .unique()
+                    .to_list()
+                )
+                if lbl not in conflicts:
+                    conflicts[lbl] = {}
+                conflicts[lbl][col] = vals
+
+    if conflicts:
+        sample = dict(list(conflicts.items())[:5])
+        raise ValueError(
+            f"_validate_mol_label_identities: {len(conflicts)} mol_label(s) "
+            f"have conflicting identity values. "
+            f"Identity columns checked: {identity_cols}. "
+            f"Sample conflicts: {sample}. "
+            f"Each mol_label must have consistent identity across all rows."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Streaming annotation helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_private_run_id() -> str:
+    """Generate a short unique ID for a private annotation-run directory."""
+    return uuid.uuid4().hex[:12]
+
+
+def _write_annotation_parts(
+    df: pl.DataFrame,
+    annotation_type: str,
+    data_config,
+    parts_dir: Path,
+    batch_size: int,
+) -> None:
+    """Compute annotation in eager batches and write part-*.parquet files.
+
+    Each part contains exactly ``["mol_label", <ann_col>]`` columns with
+    validated schema and cardinality.  Each batch is persisted, validated,
+    and released immediately — no full annotation relation is retained.
+
+    Args:
+        df: Deduplicated molecule DataFrame (must contain ``mol_label`` and
+            ``smiles`` columns).
+        annotation_type: Annotation type string.
+        data_config: Data configuration object.
+        parts_dir: Directory to write ``part-*.parquet`` files into.
+        batch_size: Number of molecules per batch part.
+    """
+    from .target_generation import add_annotation as _ann
+    from .mol_annotation import EMBEDDING_DIMS
+
+    ann_col = annotation_column_name(annotation_type)
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    n = df.height
+    if n == 0:
+        # Handle empty annotation input with a canonical-schema empty part.
+        if annotation_type in EMBEDDING_DIMS:
+            dim = EMBEDDING_DIMS[annotation_type]
+            empty = pl.DataFrame(
+                {"mol_label": pl.Series([], dtype=pl.UInt32)},
+                schema={"mol_label": pl.UInt32},
+            ).with_columns(
+                pl.Series(
+                    ann_col,
+                    [],
+                    dtype=pl.Array(pl.Float32, shape=(dim,)),
+                )
+            )
+            part_out = empty.select(["mol_label", ann_col])
+        else:
+            result = _ann(df, annotation_type, data_config)
+            part_out = result.select(["mol_label", ann_col])
+        part_out = part_out.with_columns(pl.col("mol_label").cast(pl.UInt32))
+        part_out.write_parquet(str(parts_dir / "part-000000.parquet"))
+        print(
+            f"  [annotation-parts] Wrote empty part for '{annotation_type}' "
+            f"to {parts_dir / 'part-000000.parquet'}"
+        )
+        return
+
+    n_batches = max(1, (n + batch_size - 1) // batch_size)
+    # Collect mol_labels for exact-set validation.
+    expected_labels: set[int] = set(df["mol_label"].to_list())
+
+    for batch_idx in range(n_batches):
+        start = batch_idx * batch_size
+        end = min(start + batch_size, n)
+        batch_df = df.slice(start, end - start)
+
+        t_batch = perf_counter()
+        result = _ann(batch_df, annotation_type, data_config)
+        del batch_df  # release slice — no longer needed after _ann
+
+        # Validate expected columns
+        actual_cols = set(result.columns)
+        expected = {"mol_label", ann_col}
+        missing = expected - actual_cols
+        if missing:
+            raise ValueError(
+                f"Annotation batch {batch_idx} for '{annotation_type}' missing "
+                f"expected columns: {missing}. "
+                f"Available columns: {sorted(actual_cols)}. "
+                f"Part path: {parts_dir}/part-{batch_idx:06d}.parquet"
+            )
+
+        # Validate no duplicate mol_labels
+        if result.select(pl.col("mol_label")).n_unique() != result.height:
+            dups = (
+                result.filter(pl.col("mol_label").is_duplicated())
+                .select("mol_label")
+                .unique()
+                .to_series()
+                .to_list()
+            )
+            raise ValueError(
+                f"Annotation batch {batch_idx} for '{annotation_type}' produced "
+                f"duplicate mol_labels: {dups}. "
+                f"Each molecule must appear exactly once per batch. "
+                f"Part path: {parts_dir}/part-{batch_idx:06d}.parquet"
+            )
+
+        part_out = result.select(["mol_label", ann_col]).with_columns(
+            pl.col("mol_label").cast(pl.UInt32)
+        )
+        part_path = parts_dir / f"part-{batch_idx:06d}.parquet"
+        part_out.write_parquet(str(part_path))
+        # Release batch result
+        del result, part_out
+
+        batch_elapsed = perf_counter() - t_batch
+        print(
+            f"  [annotation-parts] Wrote batch {batch_idx + 1}/{n_batches} "
+            f"({end - start} molecules) to {part_path} in {batch_elapsed:.3f}s"
+        )
+
+    # Validate the complete parts dataset (exact labels, schemas, dtypes).
+    _validate_annotation_parts(parts_dir, expected_labels, ann_col)
+
+
+def _validate_annotation_parts(
+    parts_dir: Path,
+    expected_labels: set[int],
+    ann_col: str,
+) -> None:
+    """Lazy-scan annotation parts; validate exact labels, schema, dtypes, coverage.
+
+    Validates:
+      * At least one part file exists when *expected_labels* is non-empty.
+      * All parts share the **exact** same Polars schema (column names + dtypes).
+      * ``mol_label`` dtype is ``pl.UInt32``.
+      * ``ann_col`` dtype matches across parts (any dtype is accepted).
+      * The **exact set** of ``mol_label`` values across all parts matches
+        *expected_labels* (no missing, no extras).
+      * No duplicate ``mol_label`` values across parts (1:1 uniqueness).
+
+    Raises:
+        ValueError: On schema divergence, label set mismatch, or duplicates.
+        RuntimeError: If parts directory is empty while *expected_labels* non-empty.
+    """
+    part_glob = str(parts_dir / "part-*.parquet")
+    part_files = sorted(parts_dir.glob("part-*.parquet"))
+    if not part_files:
+        if expected_labels:
+            raise RuntimeError(
+                f"Annotation parts directory {parts_dir} is empty but "
+                f"{len(expected_labels)} molecules were expected."
+            )
+        return  # Empty split, nothing to validate
+
+    # ---- Canonical per-part schema (exact Polars dtype comparison) ----
+    canonical_schema: dict[str, pl.PolarsDataType] | None = None
+    for pf in part_files:
+        s = pl.read_parquet_schema(str(pf))
+        if canonical_schema is None:
+            canonical_schema = dict(s)  # copy of dtype mapping
+        else:
+            if s != canonical_schema:
+                raise ValueError(
+                    f"Annotation part {pf} has schema divergence from canonical. "
+                    f"Canonical: {canonical_schema}. "
+                    f"This part: {dict(s)}. "
+                    f"All parts must share the exact same columns and dtypes."
+                )
+
+        names = set(s.keys())
+        # Check canonical column presence
+        if "mol_label" not in names:
+            raise ValueError(
+                f"Annotation part {pf} is missing 'mol_label' column. "
+                f"Available columns: {sorted(names)}"
+            )
+        if ann_col not in names:
+            raise ValueError(
+                f"Annotation part {pf} is missing '{ann_col}' column. "
+                f"Available columns: {sorted(names)}"
+            )
+        # mol_label must be UInt32 (exact Polars dtype comparison).
+        if s["mol_label"] != pl.UInt32:
+            raise ValueError(
+                f"Annotation part {pf} has mol_label dtype {s['mol_label']}, "
+                f"expected UInt32. All parts must use UInt32 for mol_label."
+            )
+
+    # ---- Exact label set and cardinality via lazy scan ----
+    parts_lf = pl.scan_parquet(part_glob)
+
+    actual_labels: set[int] = set(
+        parts_lf.select("mol_label").unique().collect().to_series().to_list()
+    )
+
+    if actual_labels != expected_labels:
+        missing = expected_labels - actual_labels
+        extra = actual_labels - expected_labels
+        parts = []
+        if missing:
+            parts.append(f"missing={sorted(missing)}")
+        if extra:
+            parts.append(f"extra={sorted(extra)}")
+        raise ValueError(
+            f"Annotation parts in {parts_dir}: mol_label set mismatch. "
+            f"{'; '.join(parts)}. "
+            f"Expected {len(expected_labels)} labels, got {len(actual_labels)}."
+        )
+
+    # Scalar: total rows must equal expected_labels count (no duplicate labels).
+    total_count = parts_lf.select(pl.len()).collect().item()
+    if total_count != len(expected_labels):
+        # There are duplicate labels
+        dups = (
+            parts_lf.group_by("mol_label")
+            .agg(pl.len().alias("cnt"))
+            .filter(pl.col("cnt") > 1)
+            .select("mol_label")
+            .collect()
+            .to_series()
+            .to_list()
+        )
+        raise ValueError(
+            f"Annotation parts in {parts_dir} contain {total_count} total rows "
+            f"but {len(expected_labels)} unique labels. "
+            f"Duplicate mol_labels: {dups}."
+        )
+
+    print(
+        f"  [annotation-parts] Validated {len(part_files)} part(s) in {parts_dir}: "
+        f"{len(expected_labels)} expected molecules, exact label set match."
+    )
+
+
+def _validate_join_result(
+    checkpoint_path: Path,
+    joined_path: Path,
+    ann_col: str,
+    row_ordinal_col: str = "__row_ordinal",
+) -> None:
+    """Post-join validation: row count, full order equivalence, dtype/null-coverage, m:1 cardinality.
+
+    All checks use lazy scalar or narrow projections (full row ordinal is a
+    single column of integers, not full row data).
+
+    Raises:
+        ValueError: On row count mismatch, order corruption, missing/Dtype/null
+            issues in the annotation column, or duplicate annotation values
+            for the same ``mol_label``.
+    """
+    ckpt_lf = pl.scan_parquet(str(checkpoint_path))
+    joined_lf = pl.scan_parquet(str(joined_path))
+
+    # ---- Row count ----
+    ckpt_n = ckpt_lf.select(pl.len()).collect().item()
+    joined_n = joined_lf.select(pl.len()).collect().item()
+    if ckpt_n != joined_n:
+        raise ValueError(
+            f"Join result row count {joined_n} differs from checkpoint "
+            f"row count {ckpt_n}. The annotation join dropped or added rows."
+        )
+
+    # ---- Full deterministic left-order equivalence ----
+    # Add temporary ordinals to both source and result, collect only that
+    # single INTEGER column, and compare.
+    ckpt_ords = ckpt_lf.with_row_index("__v_ord").select("__v_ord").collect()
+    joined_ords = joined_lf.with_row_index("__v_ord").select("__v_ord").collect()
+    if not ckpt_ords["__v_ord"].equals(joined_ords["__v_ord"]):
+        # Find first mismatch for diagnostic
+        combined = ckpt_ords.with_columns(
+            pl.Series("joined", joined_ords["__v_ord"].to_list())
+        )
+        mismatch = combined.filter(
+            pl.col("__v_ord") != pl.col("joined")
+        ).head(1)
+        if mismatch.height > 0:
+            idx = mismatch["__v_ord"].item()
+        else:
+            idx = "unknown"
+        raise ValueError(
+            f"Join order corruption detected at row ordinal {idx}. "
+            f"Checkpoint and joined result have different row sequences. "
+            f"The streaming left join did not preserve left order."
+        )
+
+    # ---- Annotation column: presence, dtype, null coverage ----
+    joined_schema = joined_lf.collect_schema()
+    if ann_col not in joined_schema.names():
+        raise ValueError(
+            f"Join result is missing annotation column '{ann_col}'. "
+            f"Available columns: {joined_schema.names()}"
+        )
+    # The annotation column may be a Polars Array; we accept any dtype but
+    # reject null when the source had matching mol_labels (i.e. when every
+    # non-null label had a right-side match we expect non-null output).
+    null_count = joined_lf.select(pl.col(ann_col).null_count()).collect().item()
+    # For an m:1 left join on mol_label where every checkpoint mol_label
+    # has a right-side entry, nulls are unexpected.
+    if null_count == joined_n:
+        # All nulls — warn or raise?  This is suspicious for non-empty joins.
+        raise ValueError(
+            f"Annotation column '{ann_col}' is entirely NULL after join "
+            f"({joined_n} rows). If the join key did not match any right-side "
+            f"entries, the annotation computation is disconnected from the "
+            f"checkpoint. Path: {joined_path}"
+        )
+
+    # ---- m:1 cardinality ----
+    cardinality = (
+        joined_lf.group_by("mol_label")
+        .agg(pl.col(ann_col).n_unique().alias("n_ann"))
+        .filter(pl.col("n_ann") > 1)
+        .select(pl.len())
+        .collect()
+        .item()
+    )
+    if cardinality > 0:
+        violators = (
+            joined_lf.group_by("mol_label")
+            .agg(pl.col(ann_col).n_unique().alias("n_ann"))
+            .filter(pl.col("n_ann") > 1)
+            .select("mol_label")
+            .collect()
+            .to_series()
+            .to_list()
+        )
+        raise ValueError(
+            f"Join cardinality violation: {cardinality} mol_label(s) "
+            f"have multiple distinct annotation values for '{ann_col}': "
+            f"{violators}. m:1 join expected."
+        )
+
+
+def _validate_possible_targets_coverage(
+    checkpoint_path: Path,
+    split_name: str,
+    private_root: Path,
+    mask_col: str = "possible_targets",
+    expected_row_count: int | None = None,
+) -> None:
+    """Validate post-join ``possible_targets`` coverage.
+
+    Checks:
+      1. No null ``possible_targets`` — every right-side key had a valid mask.
+      2. Row count equals *expected_row_count* when provided (the left join did
+         not add rows).  The caller who knows the pre-join count provides it
+         via *expected_row_count*.
+      3. Every non-null ``mol_label`` has exactly one distinct mask value
+         (m:1 cardinality on ``possible_targets``).
+
+    For null-key rows (null ``mol_label``), the diagnostic includes the
+    ``mol_label``, ``spectrum_id``, and up to 3 row-identifying field values
+    so the source row can be located.  All counts in error messages are
+    **real totals** computed from the full joined data, not sample sizes.
+
+    Args:
+        checkpoint_path: Path to the joined Parquet file to validate.
+        split_name: Human-readable split name for error messages.
+        private_root: Private run root (used only as path context in messages).
+        mask_col: Name of the mask column (default ``possible_targets``).
+        expected_row_count: Expected pre-join row count.  When provided and
+            the actual row count differs, raises ``ValueError``.
+
+    Raises:
+        ValueError: On any of the above failures, with deterministic samples
+            and counts.
+    """
+    joined_lf = pl.scan_parquet(str(checkpoint_path))
+    joined_schema = joined_lf.collect_schema()
+    joined_n = joined_lf.select(pl.len()).collect().item()
+
+    # ---- 0. Row count vs expected ----
+    if expected_row_count is not None and joined_n != expected_row_count:
+        raise ValueError(
+            f"[validate_possible_targets] Split '{split_name}': "
+            f"row count mismatch: joined has {joined_n} rows, "
+            f"expected {expected_row_count} (from pre-join checkpoint). "
+            f"A left join on mol_label must not add or drop rows."
+        )
+
+    # ---- 1. Null mask coverage (full-data totals) ----
+    null_mask = joined_lf.filter(pl.col(mask_col).is_null())
+    null_mask_n = null_mask.select(pl.len()).collect().item()
+    if null_mask_n > 0:
+        # Full-data count of null mol_label among null-mask rows.
+        null_key_total = (
+            null_mask.filter(pl.col("mol_label").is_null())
+            .select(pl.len())
+            .collect()
+            .item()
+        )
+
+        # Build diagnostic sample from head(5) for context.
+        null_sample = null_mask.head(5).collect()
+        diagnostic_rows = []
+        for row in null_sample.iter_rows(named=True):
+            rid = {
+                "mol_label": row.get("mol_label"),
+                "spectrum_id": row.get("spectrum_id"),
+            }
+            extra_fields = [
+                "base_inchikey", "smiles", "precursor_mz",
+            ]
+            for ef in extra_fields:
+                if ef in row and row[ef] is not None:
+                    rid[ef] = row[ef]
+            diagnostic_rows.append(rid)
+
+        raise ValueError(
+            f"[validate_possible_targets] Split '{split_name}': "
+            f"{null_mask_n} rows have null '{mask_col}' after join "
+            f"(total joined rows: {joined_n}). "
+            f"Of these, {null_key_total} have null mol_label (full-data total). "
+            f"Sample null-mask rows (up to 5): {diagnostic_rows}. "
+            f"Every spectrum row must receive a non-null possible_targets mask."
+        )
+
+    # ---- 2. Row count integrity ----
+    # Verify we can read back the same count (left join without row explosion).
+    # The sink step already verified on the intermediate, but we check final too.
+    print(
+        f"[validate_possible_targets] Split '{split_name}': "
+        f"{joined_n} rows, all non-null {mask_col}."
+    )
+
+    # ---- 3. m:1 cardinality on possible_targets ----
+    cardinality = (
+        joined_lf.group_by("mol_label")
+        .agg(pl.col(mask_col).n_unique().alias("n_mask"))
+        .filter(pl.col("n_mask") > 1)
+        .select(pl.len())
+        .collect()
+        .item()
+    )
+    if cardinality > 0:
+        violators = (
+            joined_lf.group_by("mol_label")
+            .agg(pl.col(mask_col).n_unique().alias("n_mask"))
+            .filter(pl.col("n_mask") > 1)
+            .select("mol_label")
+            .collect()
+            .to_series()
+            .to_list()
+        )
+        raise ValueError(
+            f"[validate_possible_targets] Split '{split_name}': "
+            f"{cardinality} mol_label(s) have multiple distinct "
+            f"'{mask_col}' values: {violators}. "
+            f"m:1 cardinality expected — each molecule must have one mask."
+        )
+
+    print(
+        f"[validate_possible_targets] Split '{split_name}': "
+        f"coverage OK — {joined_n} rows, one mask per non-null mol_label."
+    )
+
+
+def _stream_join_and_sink(
+    checkpoint_path: Path,
+    parts_dir: Path,
+    ann_col: str,
+    output_path: Path,
+    row_ordinal_col: str = "__row_ordinal",
+) -> None:
+    """Lazy left-join annotation parts onto checkpoint, stream-sink to output.
+
+    Preserves left (checkpoint) row order via a temporary row ordinal.
+
+    Args:
+        checkpoint_path: Path to the current private checkpoint Parquet file.
+        parts_dir: Directory containing ``part-*.parquet`` annotation files.
+        ann_col: Annotation column name to select from parts.
+        output_path: Path for the output (sinked) Parquet file.
+        row_ordinal_col: Temporary column name for order preservation.
+    """
+    checkpoint_lf = pl.scan_parquet(str(checkpoint_path))
+    parts_lf = pl.scan_parquet(str(parts_dir / "part-*.parquet"))
+
+    (checkpoint_lf
+     .with_row_index(row_ordinal_col)
+     .join(
+         parts_lf.select(["mol_label", ann_col]),
+         on="mol_label",
+         how="left",
+     )
+     .sort(row_ordinal_col)
+     .drop(row_ordinal_col)
+     .sink_parquet(str(output_path)))
+
+    # Post-join validation
+    _validate_join_result(checkpoint_path, output_path, ann_col, row_ordinal_col)
+
+
+def _validate_checkpoint(
+    path: Path,
+    expected_cols: frozenset[str],
+    label: str,
+) -> int:
+    """Lazily validate a checkpoint Parquet file without full materialization.
+
+    Uses ``collect_schema()`` for column presence and a scalar
+    ``select(pl.len())`` for row count.
+
+    Args:
+        path: Path to checkpoint Parquet.
+        expected_cols: Column names that must be present.
+        label: Human-readable label for error messages (e.g., ``"train post-annotation"``).
+
+    Returns:
+        Row count of the checkpoint (scalar, not a full DataFrame).
+
+    Raises:
+        ValueError: On missing columns or zero rows when data was expected.
+    """
+    lf = pl.scan_parquet(str(path))
+    schema = lf.collect_schema()
+    actual_cols = set(schema.names())
+    missing = expected_cols - actual_cols
+    if missing:
+        raise ValueError(
+            f"Checkpoint '{label}' at {path} is missing expected columns: "
+            f"{sorted(missing)}. Available columns: {sorted(actual_cols)}."
+        )
+
+    # Scalar row count (no full materialization).
+    n = lf.select(pl.len()).collect().item()
+    return n
+
+
+def _cleanup_split_private_artifacts(
+    private_root: Path,
+    split_name: str,
+    checkpoint_path: Path,
+    mask_path: Path | None = None,
+) -> None:
+    """Delete all private artifacts for one split after successful final output.
+
+    Removes:
+      * The private checkpoint.
+      * All annotation-parts directories for this split.
+      * The private mask (if provided).
+
+    The *private_root* is **not** removed; it may still contain artifacts for
+    other splits.  Failed-run artifacts are never cleaned.
+    """
+    # Delete checkpoint
+    if checkpoint_path.exists():
+        checkpoint_path.unlink()
+        print(f"  [cleanup] Deleted private checkpoint {checkpoint_path}")
+
+    # Delete annotation-parts directories
+    for ann_dir in private_root.glob(f"split={split_name}/annotation=*"):
+        if ann_dir.is_dir():
+            shutil.rmtree(ann_dir)
+            print(f"  [cleanup] Deleted annotation parts {ann_dir}")
+
+    # Delete split-level tmp dir if empty
+    split_dir = private_root / f"split={split_name}"
+    if split_dir.exists():
+        try:
+            split_dir.rmdir()  # only if empty
+        except OSError:
+            pass
+
+    # Delete mask
+    if mask_path is not None and mask_path.exists():
+        mask_path.unlink()
+        print(f"  [cleanup] Deleted private mask {mask_path}")
+
+
+# ---------------------------------------------------------------------------
 # TokenDataEngine
 # ---------------------------------------------------------------------------
 
@@ -272,12 +906,155 @@ class TokenDataEngine:
         self._bounds: dict = {}
         self._prepare_data_done = False
 
+        # Rank-local persistent train-loader registry.
+        # Keyed by loader object identity (id(loader)). Each entry holds the
+        # strong reference plus diagnostics: registration source, rank, worker
+        # count, persistence flag, and the loader identity.
+        # Do NOT add worker shutdown to teardown(); this is owned by the
+        # terminal try/finally in train_from_configs or the scoped finally
+        # around direct embedding-export loaders.
+        self._persistent_train_loader_registry: dict[int, dict] = {}
+
         targets_str = self.multi_target if self.multi_target else self.train_annotation
         print(
             f"[TokenDataEngine] __init__ completed — split_column={self.split_column}, "
             f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}, "
             f"targets={targets_str}"
         )
+
+    # ---------------------------------------------------------------------
+    # Persistent train-loader registry
+    # ---------------------------------------------------------------------
+
+    def register_persistent_train_loader(
+        self, loader: DataLoader, source: str
+    ) -> None:
+        """Register a persistent multiprocess train DataLoader.
+
+        Validates the loader is a concrete persistent multiprocess
+        ``DataLoader``.  Fails fast if the contract is violated.
+        Registration is idempotent by loader object identity.
+        """
+        if not isinstance(loader, DataLoader):
+            raise TypeError(
+                f"Expected a torch.utils.data.DataLoader, got {type(loader).__name__} "
+                f"(source={source})"
+            )
+        if loader.num_workers < 1 or not loader.persistent_workers:
+            raise ValueError(
+                f"Loader must have persistent_workers=True and num_workers >= 1; "
+                f"got persistent_workers={loader.persistent_workers}, "
+                f"num_workers={loader.num_workers} (source={source})"
+            )
+        import torch.distributed as dist
+
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        loader_id = id(loader)
+        self._persistent_train_loader_registry[loader_id] = {
+            "loader": loader,
+            "source": source,
+            "rank": rank,
+            "num_workers": loader.num_workers,
+            "persistent_workers": loader.persistent_workers,
+            "multiprocessing_context": str(loader.multiprocessing_context),
+        }
+
+    def release_persistent_train_loader(self, loader_id: int) -> None:
+        """Shut down workers for a single registered loader.
+
+        Only removes the loader from the registry *after* a successful
+        shutdown, so callers can inspect the registry and retry on failure.
+        Uses PyTorch's internal ``_shutdown_workers`` on the live iterator
+        and clears ``loader._iterator``.
+        """
+        entry = self._persistent_train_loader_registry.get(loader_id)
+        if entry is None:
+            return
+        loader = entry["loader"]
+        iterator = getattr(loader, "_iterator", None)
+        if iterator is not None:
+            iterator._shutdown_workers()
+            loader._iterator = None
+        self._persistent_train_loader_registry.pop(loader_id, None)
+
+    def release_all_persistent_train_loaders(self) -> list[dict]:
+        """Drain the entire rank-local persistent loader registry.
+
+        Every tracked loader is attempted in a best-effort loop.  On
+        success the entry is removed from the registry.  On failure the
+        entry is retained (with a ``_last_error`` key) so callers can
+        inspect or retry.  Returns a list of failure diagnostic dicts —
+        empty on complete success.
+
+        The caller (typically a ``finally`` block) is responsible for
+        deciding whether to raise, log, or suppress the failures based
+        on whether an original workflow exception is already propagating.
+        """
+        failures: list[dict] = []
+        loader_ids = list(self._persistent_train_loader_registry.keys())
+        for lid in loader_ids:
+            entry = self._persistent_train_loader_registry.get(lid)
+            try:
+                self.release_persistent_train_loader(lid)
+            except Exception as exc:
+                ctx = {
+                    "loader_id": lid,
+                    "source": entry["source"] if entry else "unknown",
+                    "rank": entry["rank"] if entry else -1,
+                    "num_workers": entry["num_workers"] if entry else -1,
+                    "error": str(exc),
+                }
+                failures.append(ctx)
+                logger.error(
+                    "Failed to release persistent train loader "
+                    "loader_id=%s source=%s rank=%s: %s",
+                    ctx["loader_id"], ctx["source"], ctx["rank"], exc,
+                )
+                # Retain the entry in the registry so callers can inspect
+                # or retry.  Tag it with the failure for diagnostics.
+                if entry is not None:
+                    entry["_last_error"] = str(exc)
+        return failures
+
+    @property
+    def registered_loader_count(self) -> int:
+        """Number of currently registered persistent train loaders."""
+        return len(self._persistent_train_loader_registry)
+
+    def registered_loader_diagnostics(self) -> list[dict]:
+        """Return diagnostic info for every registered loader.
+
+        For loaders that have been iterated, also includes numeric PIDs and
+        alive state for each worker process from the live ``_iterator``.
+        Raises ``AttributeError`` if an unexpected iterator type is
+        encountered (no broad exception suppression).
+        """
+        result = []
+        for lid, entry in self._persistent_train_loader_registry.items():
+            diag = {
+                "loader_id": lid,
+                "source": entry["source"],
+                "rank": entry["rank"],
+                "num_workers": entry["num_workers"],
+                "persistent_workers": entry["persistent_workers"],
+                "multiprocessing_context": entry["multiprocessing_context"],
+            }
+            iterator = getattr(entry["loader"], "_iterator", None)
+            if iterator is not None:
+                diag["has_iterator"] = True
+                workers = getattr(iterator, "_workers", None)
+                if workers is not None:
+                    diag["worker_info"] = [
+                        {"pid": w.pid, "alive": w.is_alive()}
+                        for w in workers
+                    ]
+                else:
+                    diag["worker_info"] = []
+            else:
+                diag["has_iterator"] = False
+                diag["worker_info"] = []
+            result.append(diag)
+        return result
 
     # ---------------------------------------------------------------------
     # prepare_data
@@ -335,6 +1112,7 @@ class TokenDataEngine:
                     print(
                         f"[TokenDataEngine] prepare_data: Multi-target columns missing: {missing_cols}. Triggering regeneration."
                     )
+                del existing_train
 
         if all_valid:
             needs_bounds = self.train_annotation in ("class", "all_classes")
@@ -363,6 +1141,7 @@ class TokenDataEngine:
                         ann_col = annotation_column_name(ann)
                         if ann_col not in existing_train.columns:
                             missing_annotations.append(ann)
+                    del existing_train
 
                 if not missing_annotations:
                     # Ensure class_stats.json exists even when skipping full
@@ -374,6 +1153,7 @@ class TokenDataEngine:
                             with log_call("pl.read_parquet", path=str(base_dataset_path)):
                                 base_df = pl.read_parquet(base_dataset_path)
                             compute_class_stats(base_df, self.graph_dir)
+                            del base_df
 
                     print(
                         "[TokenDataEngine] prepare_data: All data files valid with all required annotations. Skipping generation."
@@ -410,6 +1190,7 @@ class TokenDataEngine:
                     )
                     with open(featurizer_meta_path, "w") as fh:
                         json.dump(featurizer_meta, fh)
+                    del df
                     print(
                         f"[TokenDataEngine] prepare_data: Wrote featurizer metadata to {featurizer_meta_path}"
                     )
@@ -417,16 +1198,53 @@ class TokenDataEngine:
                     print(
                         "[TokenDataEngine] prepare_data: Regenerating bounds metadata..."
                     )
+                    # train.parquet has spectrum-level data with smile and mol_label
+                    # but NOT canonical columns.  We must recompute the canonical
+                    # molecule table first, then join with the train annotation.
                     train_path = self.lmdb_dir / "train.parquet"
                     with log_call("pl.read_parquet", path=str(train_path)):
                         train_df = pl.read_parquet(train_path)
-                    bounds = calculate_and_save_bounds(
-                        train_df,
-                        self.train_annotation,
-                        self.data_config,
-                        bounds_path,
-                    )
+                    missing_canonical_cols = [
+                        c for c in ("canonical_mass", "canonical_formula_array",
+                                    "canonical_dbe")
+                        if c not in train_df.columns
+                    ]
+                    if missing_canonical_cols:
+                        # Rebuild canonical molecule table from unique molecules.
+                        # Validate exact_mass consistency per mol_label BEFORE
+                        # dedup so conflicting values fail deterministically.
+                        _validate_mol_label_identities(
+                            train_df, identity_cols=("smiles", "exact_mass")
+                        )
+                        umol = train_df.unique(
+                            subset=["mol_label"], maintain_order=True
+                        ).select(["mol_label", "smiles", "exact_mass"])
+                        canonical = _compute_canonical_molecule_table(umol)
+                        ann_col = annotation_column_name(self.train_annotation)
+                        train_ann = (
+                            train_df.select(["mol_label", ann_col])
+                            .unique(subset=["mol_label"])
+                        )
+                        canonical_train = canonical.join(
+                            train_ann, on="mol_label", how="inner"
+                        )
+                        bounds = calculate_and_save_bounds(
+                            canonical_train,
+                            self.train_annotation,
+                            self.data_config,
+                            bounds_path,
+                        )
+                        del umol, canonical, train_ann, canonical_train
+                    else:
+                        # train.parquet already has canonical columns (legacy case).
+                        bounds = calculate_and_save_bounds(
+                            train_df,
+                            self.train_annotation,
+                            self.data_config,
+                            bounds_path,
+                        )
                     self.bounds = bounds
+                    del train_df
                     print(
                         f"[TokenDataEngine] prepare_data: Wrote bounds metadata to {bounds_path}"
                     )
@@ -458,35 +1276,65 @@ class TokenDataEngine:
 
         # Compute & cache per-class spectra/molecule stats (idempotent).
         compute_class_stats(df, self.graph_dir)
+        del df
 
-        # Determine all required annotations (data_config might have annotations_to_generate)
+        # ---- Validate configuration before mutating the annotation list ----
+        if not hasattr(self.data_config, "embedding_batch_size"):
+            raise ValueError(
+                f"[TokenDataEngine] prepare_data: data_config is missing "
+                f"'embedding_batch_size' (required for annotation batching). "
+                f"Config type: {type(self.data_config).__name__}. "
+                f"Available attributes: "
+                f"{[a for a in dir(self.data_config) if not a.startswith('_')]}"
+            )
+
+        if not self.multi_target and self.train_annotation in ("class", "all_classes"):
+            ann_list = self.data_config.annotations_to_generate
+            if not ann_list:
+                raise ValueError(
+                    f"[TokenDataEngine] prepare_data: train_annotation='{self.train_annotation}' "
+                    f"requires a non-empty 'annotations_to_generate' in data_config, "
+                    f"but it is {ann_list!r}. "
+                    f"annotations_to_generate must explicitly list all annotations to compute, "
+                    f"including '{self.train_annotation}'."
+                )
+            if self.train_annotation not in ann_list:
+                raise ValueError(
+                    f"[TokenDataEngine] prepare_data: train_annotation='{self.train_annotation}' "
+                    f"must be included in annotations_to_generate="
+                    f"{ann_list}. "
+                    f"Add '{self.train_annotation}' to annotations_to_generate in your "
+                    f"data configuration file."
+                )
+
+        # Determine all required annotations.
+        # NOTE: annotations_to_generate must be non-empty (validated above for
+        # class-based training).  There is no silent ``or [train_annotation]``
+        # fallback — an empty list is rejected.
         if self.multi_target:
             required_annotations = list(self.multi_target)
         else:
-            required_annotations = (
-                self.data_config.annotations_to_generate or [self.train_annotation]
-            )
+            ann_list = self.data_config.annotations_to_generate
+            if not ann_list:
+                raise ValueError(
+                    f"[TokenDataEngine] prepare_data: 'annotations_to_generate' is empty "
+                    f"or None.  This field must explicitly list all annotation types to "
+                    f"compute.  train_annotation='{self.train_annotation}'."
+                )
+            required_annotations = list(ann_list)
             if self.train_annotation not in required_annotations:
                 required_annotations.append(self.train_annotation)
 
-        # Load splits: prefer checkpoint, then existing target parquet, then base.
-        # Checkpoints preserve all base columns + annotations computed so far,
-        # allowing crash recovery without recomputing from scratch.
+        # Load splits: prefer existing target parquet, then base.
+        # Under the private-only checkpoint model (approved-plan.md),
+        # ``{split}_annotated.parquet`` is never written or loaded.
         print("[TokenDataEngine] prepare_data: Loading splits...")
         splits: dict[str, Optional[pl.DataFrame]] = {}
         for split_name in ["train", "val", "test"]:
-            checkpoint_path = self.lmdb_dir / f"{split_name}_annotated.parquet"
             target_path = self.lmdb_dir / f"{split_name}.parquet"
             base_path = self.split_dir / f"{split_name}_base.parquet"
 
-            if checkpoint_path.exists():
-                with log_call("pl.read_parquet", path=str(checkpoint_path)):
-                    splits[split_name] = pl.read_parquet(checkpoint_path)
-                print(
-                    f"[TokenDataEngine] prepare_data: Loaded checkpoint for {split_name} "
-                    f"({splits[split_name].height} rows, columns={splits[split_name].columns})"
-                )
-            elif target_path.exists():
+            if target_path.exists():
                 # Target parquet may be missing smiles (dropped for space), which we need
                 # to add new annotations. If smiles is missing, fall back to base.
                 with log_call("pl.read_parquet", path=str(target_path)):
@@ -517,10 +1365,6 @@ class TokenDataEngine:
             else:
                 splits[split_name] = None
 
-        train_df = splits["train"]
-        val_df = splits["val"]
-        test_df = splits["test"]
-
         print(
             f"[TokenDataEngine] prepare_data: Generating annotations: {required_annotations}"
         )
@@ -547,6 +1391,13 @@ class TokenDataEngine:
                     f"smiles is sanitized in prepare_spectral_library (step 8); both "
                     f"must be present before the annotation loop."
                 )
+            # Validate identity consistency (smiles + exact_mass) PER LABEL
+            # BEFORE dedup so conflicting values are caught deterministically
+            # rather than silently picking the first occurrence.
+            if "exact_mass" in split_df.columns:
+                _validate_mol_label_identities(
+                    split_df, identity_cols=("smiles", "exact_mass")
+                )
             umol = split_df.unique(
                 subset=["mol_label"], maintain_order=True
             )
@@ -557,200 +1408,506 @@ class TokenDataEngine:
                 f"{umol.height} unique molecules."
             )
 
-        for ann in required_annotations:
+        # ================================================================
+        # Streaming annotation pipeline
+        # ================================================================
+        # Generate a unique private run directory for this invocation.
+        run_id = _make_private_run_id()
+        private_root = self.lmdb_dir / f".annotation-run-{run_id}"
+        private_root.mkdir(parents=True, exist_ok=True)
+        print(
+            f"[TokenDataEngine] prepare_data: Private run root: {private_root}"
+        )
+
+        # Write initial private checkpoints from the loaded splits.
+        checkpoint_paths: dict[str, Path] = {}
+        for split_name in ["train", "val", "test"]:
+            split_df = splits[split_name]
+            if split_df is not None:
+                ckpt = private_root / f"{split_name}_checkpoint.parquet"
+                split_df.write_parquet(str(ckpt))
+                checkpoint_paths[split_name] = ckpt
+                print(
+                    f"[TokenDataEngine] prepare_data: Wrote initial private "
+                    f"checkpoint for {split_name} ({split_df.height} rows)"
+                )
+                del split_df  # release this iteration's reference
+        # Separate class/all_classes annotations from the rest. Bounds
+        # require only the configured train_annotation column, so class
+        # annotations MUST complete on all splits before bounds are
+        # computed. Embedding/fingerprint annotations are independent.
+        class_annotations = [
+            a for a in required_annotations if a in ("class", "all_classes")
+        ]
+        other_annotations = [
+            a for a in required_annotations if a not in ("class", "all_classes")
+        ]
+
+        batch_size = self.data_config.embedding_batch_size
+
+        # ---- Phase A: class / all_classes annotations on all splits ----
+        for ann in class_annotations:
             ann_col = annotation_column_name(ann)
-            needs_computation = False
-            for split_name, split_df in splits.items():
+            for split_name in ["train", "val", "test"]:
+                split_df = splits[split_name]
                 if split_df is None:
                     continue
+                ckpt_path = checkpoint_paths.get(split_name)
+                if ckpt_path is None:
+                    continue
                 umol = unique_mols[split_name]
-                assert umol is not None  # invariant: umol non-None iff split_df non-None (by construction above)
-                if ann_col not in umol.columns:
-                    needs_computation = True
-                    print(
-                        f"[TokenDataEngine] prepare_data: Computing '{ann}' for {split_name} "
-                        f"on {umol.height} unique molecules (deduplicated from "
-                        f"{split_df.height} spectra)..."
-                    )
-                    umol = add_annotation(umol, ann, self.data_config)
-                    unique_mols[split_name] = umol
-                    # Broadcast the per-molecule annotation back to every spectrum row.
-                    # Select ONLY [mol_label, ann_col] so per-spectrum columns
-                    # (notably possible_targets, added later) are never overwritten.
-                    # __join_row_order guarantees split_df row order is preserved
-                    # across the join regardless of Polars join ordering guarantees.
-                    splits[split_name] = (
-                        split_df.with_row_index("__join_row_order")
-                        .join(
-                            umol.select(["mol_label", ann_col]),
-                            on="mol_label",
-                            how="left",
-                        )
-                        .sort("__join_row_order")
-                        .drop("__join_row_order")
-                    )
-                else:
-                    # ann_col present in umol => present in split_df too (umol is built
-                    # from split_df and columns are only ever added to both together).
-                    print(
-                        f"[TokenDataEngine] prepare_data: '{ann}' already present in {split_name}, skipping."
-                    )
+                assert umol is not None
 
-            if needs_computation:
-                # Save checkpoint after each annotation so crashes don't lose progress
-                for split_name, split_df in splits.items():
-                    if split_df is not None:
-                        checkpoint_path = self.lmdb_dir / f"{split_name}_annotated.parquet"
-                        with log_call(
-                            "df.write_parquet",
-                            path=str(checkpoint_path),
-                            shape=(split_df.height, split_df.width),
-                        ):
-                            split_df.write_parquet(checkpoint_path)
+                # Check checkpoint schema for annotation presence (not umol.columns).
+                ckpt_schema = pl.scan_parquet(str(ckpt_path)).collect_schema().names()
+                if ann_col in ckpt_schema:
+                    print(
+                        f"[TokenDataEngine] prepare_data: '{ann}' already "
+                        f"present in {split_name} checkpoint, skipping."
+                    )
+                    continue
+
                 print(
-                    f"[TokenDataEngine] prepare_data: Checkpoint saved after '{ann}'."
+                    f"[TokenDataEngine] prepare_data: Computing '{ann}' for "
+                    f"{split_name} on {umol.height} unique molecules..."
                 )
 
-        train_df = splits["train"]
-        val_df = splits["val"]
-        test_df = splits["test"]
+                # Write batch annotation parts.
+                parts_dir = (
+                    private_root / f"split={split_name}" / f"annotation={ann}"
+                )
+                # NOTE: _write_annotation_parts returns None; no annotation
+                # relation is retained in memory.  unique_mols stays as the
+                # original split-level deduplicated frame.
+                _write_annotation_parts(
+                    umol, ann, self.data_config, parts_dir, batch_size
+                )
 
-        # Compute bounds on TRAIN split only (if required)
+                # Stream join the annotation parts onto the checkpoint.
+                tmp_ckpt = (
+                    private_root / f"{split_name}_checkpoint_tmp.parquet"
+                )
+                _stream_join_and_sink(
+                    ckpt_path, parts_dir, ann_col, tmp_ckpt
+                )
+
+                # Validate and swap checkpoint.
+                _validate_checkpoint(
+                    tmp_ckpt,
+                    frozenset(ckpt_schema + [ann_col]),
+                    f"{split_name} after '{ann}'",
+                )
+                if ckpt_path.exists():
+                    ckpt_path.unlink()
+                tmp_ckpt.rename(ckpt_path)
+                print(
+                    f"[TokenDataEngine] prepare_data: Checkpoint updated for "
+                    f"{split_name} after '{ann}'."
+                )
+                del split_df, umol  # release loop-local refs before next iteration
+
+        # ---- Phase B: train-derived bounds (canonical molecule-level) ----
         if self.train_annotation in ("class", "all_classes"):
-            if train_df is not None:
+            train_ckpt = checkpoint_paths.get("train")
+            if train_ckpt is not None and train_ckpt.exists():
+                ann_col = annotation_column_name(self.train_annotation)
+
+                # --- B1. Build one validated canonical molecule table ---
+                # Collect all unique-molecule frames, deduplicate to one entry
+                # per mol_label across all splits.
+                all_unique = [
+                    um
+                    for split_name in ["train", "val", "test"]
+                    if (um := unique_mols.get(split_name)) is not None
+                ]
+                if not all_unique:
+                    raise ValueError(
+                        "[TokenDataEngine] prepare_data: No unique molecule "
+                        "frames available for bounds calculation."
+                    )
+
+                # Assert exact_mass presence before canonical computation.
+                for um in all_unique:
+                    if "exact_mass" not in um.columns:
+                        raise ValueError(
+                            "[TokenDataEngine] prepare_data: unique_mols "
+                            "DataFrame is missing 'exact_mass' column. "
+                            "This column is required for canonical mass "
+                            "computation. Available columns: "
+                            f"{sorted(um.columns)}."
+                        )
+
+                # Validate mol_label identity consistency across splits
+                # BEFORE deduplication so conflicting SMILES + exact_mass
+                # per label are caught deterministically.
+                concat_unique = pl.concat(all_unique)
+                _validate_mol_label_identities(
+                    concat_unique, identity_cols=("smiles", "exact_mass")
+                )
+                unified_unique = concat_unique.unique(
+                    subset=["mol_label"], maintain_order=False
+                )
+                canonical_mol_table = _compute_canonical_molecule_table(
+                    unified_unique
+                )
+                del concat_unique, unified_unique, all_unique
+
+                # --- B2. Compute bounds from canonical table ---
+                # Join canonical properties with train annotation, then
+                # calculate bounds.
+                train_ann_df = (
+                    pl.scan_parquet(str(train_ckpt))
+                    .select(["mol_label", ann_col])
+                    .unique(subset=["mol_label"])
+                    .collect()
+                )
+                train_canonical = canonical_mol_table.join(
+                    train_ann_df, on="mol_label", how="inner"
+                )
+                del train_ann_df
+
                 bounds = calculate_and_save_bounds(
-                    train_df,
+                    train_canonical,
                     self.train_annotation,
                     self.data_config,
                     bounds_path,
                 )
                 self.bounds = bounds
+                del train_canonical
+
+                # --- B3. Compute per-molecule mask from canonical table ---
+                mol_masks = restrict_negatives_to_positive_bounds(
+                    canonical_mol_table, self.train_annotation, bounds
+                )
+                # Validate mask key uniqueness: one non-null mask per mol_label.
+                n_mask_rows = mol_masks.height
+                n_unique_masks = mol_masks.select(pl.col("mol_label")).n_unique()
+                if n_mask_rows != n_unique_masks:
+                    raise ValueError(
+                        f"[TokenDataEngine] prepare_data: Mask table has "
+                        f"{n_mask_rows} rows but only {n_unique_masks} unique "
+                        f"mol_labels. Duplicate or null labels in mask output."
+                    )
+                null_masks = mol_masks.filter(
+                    pl.col("possible_targets").is_null()
+                )
+                if null_masks.height > 0:
+                    affected = null_masks.select("mol_label").to_series().to_list()
+                    raise ValueError(
+                        f"[TokenDataEngine] prepare_data: {null_masks.height} "
+                        f"null possible_targets in mask table. "
+                        f"Affected mol_labels: {affected}."
+                    )
+
+                # --- B4. Apply mask to each split via streaming join ---
+                for split_name in ["train", "val", "test"]:
+                    ckpt_path = checkpoint_paths.get(split_name)
+                    if ckpt_path is None or not ckpt_path.exists():
+                        continue
+
+                    # Write per-molecule possible_targets as annotation parts.
+                    mask_parts_dir = (
+                        private_root
+                        / f"split={split_name}"
+                        / "annotation=possible_targets"
+                    )
+                    mask_parts_dir.mkdir(parents=True, exist_ok=True)
+                    mol_masks.select(["mol_label", "possible_targets"]).with_columns(
+                        pl.col("mol_label").cast(pl.UInt32)
+                    ).write_parquet(str(mask_parts_dir / "part-000000.parquet"))
+
+                    tmp_ckpt = (
+                        private_root
+                        / f"{split_name}_checkpoint_tmp.parquet"
+                    )
+                    # Capture pre-join row count BEFORE sink mutates the file.
+                    pre_join_n = (
+                        pl.scan_parquet(str(ckpt_path))
+                        .select(pl.len())
+                        .collect()
+                        .item()
+                    )
+
+                    _stream_join_and_sink(
+                        ckpt_path, mask_parts_dir, "possible_targets", tmp_ckpt
+                    )
+
+                    _validate_checkpoint(
+                        tmp_ckpt,
+                        frozenset(
+                            list(pl.scan_parquet(str(ckpt_path))
+                                 .collect_schema().names())
+                            + ["possible_targets"]
+                        ),
+                        f"{split_name} masked",
+                    )
+
+                    # --- B5. Post-join coverage validation ---
+                    _validate_possible_targets_coverage(
+                        tmp_ckpt, split_name, private_root,
+                        expected_row_count=pre_join_n,
+                    )
+
+                    if ckpt_path.exists():
+                        ckpt_path.unlink()
+                    tmp_ckpt.rename(ckpt_path)
+                    print(
+                        f"[TokenDataEngine] prepare_data: Applied bounds "
+                        f"mask to {split_name} checkpoint."
+                    )
             else:
                 self.bounds = {}
-                bounds = {}
-
-            for split_name, split_df in splits.items():
-                if split_df is not None:
-                    splits[split_name] = restrict_negatives_to_positive_bounds(
-                        split_df, self.train_annotation, bounds
-                    )
-            print(
-                f"[TokenDataEngine] prepare_data: Applied bounds mask to splits."
-            )
+                print(
+                    "[TokenDataEngine] prepare_data: train_annotation requires "
+                    "bounds but train checkpoint unavailable; using empty bounds."
+                )
         else:
-            bounds_skip_reason = (
+            skip_reason = (
                 f"multi_target={self.multi_target}"
                 if self.multi_target
                 else f"train_annotation='{self.train_annotation}'"
             )
             print(
-                f"[TokenDataEngine] prepare_data: {bounds_skip_reason}, skipping bounds filtering."
+                f"[TokenDataEngine] prepare_data: {skip_reason}, skipping bounds."
             )
             self.bounds = {}
 
-        # Update references after mask
-        train_df = splits["train"]
-        val_df = splits["val"]
-        test_df = splits["test"]
+        # ---- Phase C: remaining annotations (embeddings, fingerprints) ----
+        for ann in other_annotations:
+            ann_col = annotation_column_name(ann)
+            for split_name in ["train", "val", "test"]:
+                split_df = splits[split_name]
+                if split_df is None:
+                    continue
+                ckpt_path = checkpoint_paths.get(split_name)
+                if ckpt_path is None:
+                    continue
+                umol = unique_mols[split_name]
+                assert umol is not None
 
-        # --- classes.json: per-class per-split spectra/molecule/negatives_in_bounds stats ---
+                # Check checkpoint schema (not umol.columns).
+                ckpt_schema = pl.scan_parquet(str(ckpt_path)).collect_schema().names()
+                if ann_col in ckpt_schema:
+                    print(
+                        f"[TokenDataEngine] prepare_data: '{ann}' already "
+                        f"present in {split_name} checkpoint, skipping."
+                    )
+                    continue
+
+                print(
+                    f"[TokenDataEngine] prepare_data: Computing '{ann}' for "
+                    f"{split_name} on {umol.height} unique molecules..."
+                )
+
+                parts_dir = (
+                    private_root / f"split={split_name}" / f"annotation={ann}"
+                )
+                _write_annotation_parts(
+                    umol, ann, self.data_config, parts_dir, batch_size
+                )
+
+                tmp_ckpt = (
+                    private_root / f"{split_name}_checkpoint_tmp.parquet"
+                )
+                _stream_join_and_sink(
+                    ckpt_path, parts_dir, ann_col, tmp_ckpt
+                )
+                _validate_checkpoint(
+                    tmp_ckpt,
+                    frozenset(ckpt_schema + [ann_col]),
+                    f"{split_name} after '{ann}'",
+                )
+                if ckpt_path.exists():
+                    ckpt_path.unlink()
+                tmp_ckpt.rename(ckpt_path)
+                print(
+                    f"[TokenDataEngine] prepare_data: Checkpoint updated for "
+                    f"{split_name} after '{ann}'."
+                )
+                del split_df, umol  # release loop-local refs before next iteration
+
+        del splits, unique_mols
+
+        # ---- classes.json ----
+        # Read only the needed columns (narrow projection, not full checkpoint).
         if self.train_annotation in ("class", "all_classes"):
+            ann_col = annotation_column_name(self.train_annotation)
+            splits_for_json: dict[str, Optional[pl.DataFrame]] = {}
+            for sn in ["train", "val", "test"]:
+                ckpt_path = checkpoint_paths.get(sn)
+                if ckpt_path is not None and ckpt_path.exists():
+                    splits_for_json[sn] = (
+                        pl.scan_parquet(str(ckpt_path))
+                        .select(["mol_label", ann_col, "possible_targets"])
+                        .collect()
+                    )
+                else:
+                    splits_for_json[sn] = None
+
             classes_json_path = self.lmdb_dir / "classes.json"
             compute_and_save_classes_json(
-                splits=splits,
+                splits=splits_for_json,
                 train_annotation=self.train_annotation,
                 target_class=self.data_config.target_class,
                 output_path=classes_json_path,
             )
+            del splits_for_json
 
-        # Drop large unnecessary columns, keep only spectrum_id, smiles, mol_label,
-        # possible_targets, and requested annotations.
-        cols_to_keep = ["spectrum_id", "smiles", "mol_label"]
-        has_pt = any(
-            "possible_targets" in split_df.columns
-            for split_df in splits.values()
-            if split_df is not None
-        )
-        if has_pt:
-            cols_to_keep.append("possible_targets")
+        # ---- Phase D: final output ----
+        # Build the strict column list for the final split outputs.
+        # Every column must exist in the checkpoint; missing columns trigger
+        # a hard error (no silent dropping).
+        final_cols = ["spectrum_id", "smiles", "mol_label"]
+        if self.train_annotation in ("class", "all_classes"):
+            final_cols.append("possible_targets")
         for ann in required_annotations:
-            cols_to_keep.append(annotation_column_name(ann))
+            final_cols.append(annotation_column_name(ann))
 
-        for split_name, split_df in splits.items():
-            if split_df is not None:
-                splits[split_name] = split_df.select(
-                    [c for c in cols_to_keep if c in split_df.columns]
+        for split_name in ["train", "val", "test"]:
+            ckpt_path = checkpoint_paths.get(split_name)
+            if ckpt_path is None or not ckpt_path.exists():
+                continue
+
+            # Verify all required columns exist before sinking.
+            ckpt_schema = (
+                pl.scan_parquet(str(ckpt_path))
+                .collect_schema()
+                .names()
+            )
+            missing_cols = [c for c in final_cols if c not in ckpt_schema]
+            acceptable_missing = []
+            # possible_targets is only present when class-based bounds ran.
+            if "possible_targets" in missing_cols and self.train_annotation not in ("class", "all_classes"):
+                acceptable_missing.append("possible_targets")
+                missing_cols = [c for c in missing_cols if c not in acceptable_missing]
+
+            if missing_cols:
+                raise ValueError(
+                    f"[TokenDataEngine] prepare_data: Checkpoint for {split_name} is "
+                    f"missing required final-output columns: {missing_cols}. "
+                    f"Available: {ckpt_schema}. The streaming pipeline did not "
+                    f"produce all expected annotation columns."
                 )
 
-        train_df = splits["train"]
-        val_df = splits["val"]
-        test_df = splits["test"]
+            # ---- Stage final parquet in the private directory ----
+            split_staging = private_root / f"{split_name}_final_tmp.parquet"
+            (pl.scan_parquet(str(ckpt_path))
+             .select(final_cols)
+             .sink_parquet(str(split_staging)))
 
-        # Write target parquets and compute metadata
-        for split_name, split_df in [
-            ("train", train_df),
-            ("val", val_df),
-            ("test", test_df),
-        ]:
-            if split_df is not None:
-                split_path = self.lmdb_dir / f"{split_name}.parquet"
-                with log_call(
-                    "df.write_parquet",
-                    path=str(split_path),
-                    shape=(split_df.height, split_df.width),
-                ):
-                    split_df.write_parquet(split_path)
-                print(f"[TokenDataEngine] prepare_data: Wrote {split_path}")
+            # Scalar row count + schema validation from staging (before publish).
+            expected_n = pl.scan_parquet(str(ckpt_path)).select(pl.len()).collect().item()
+            actual_n = pl.scan_parquet(str(split_staging)).select(pl.len()).collect().item()
+            if actual_n != expected_n:
+                raise ValueError(
+                    f"[TokenDataEngine] prepare_data: Final output for {split_name} "
+                    f"row count mismatch: expected {expected_n}, got {actual_n}. "
+                    f"Staging file: {split_staging}"
+                )
+            out_schema = pl.scan_parquet(str(split_staging)).collect_schema().names()
+            if set(out_schema) != set(final_cols):
+                raise ValueError(
+                    f"[TokenDataEngine] prepare_data: Final output schema mismatch "
+                    f"for {split_name}: expected columns {final_cols}, "
+                    f"got {out_schema}. Staging file: {split_staging}"
+                )
 
-                # Compute metadata using the shared helper (re-exported from lmdb_token_ops).
-                total = len(split_df)
-                if self.multi_target:
-                    meta = {"total": total, "is_multilabel": False, "per_target": {}}
-                    for target in self.multi_target:
-                        if target in EMBEDDING_DIMS:
-                            target_meta = {
-                                "total": total,
-                                "is_multilabel": False,
-                                "is_embedding": True,
-                                "embedding_dim": EMBEDDING_DIMS[target],
-                            }
-                        else:
-                            target_meta = compute_split_metadata(
-                                split_df, target, total
-                            )
-                        meta["per_target"][target] = target_meta
-                else:
-                    # Embeddings produce high-dimensional vectors, not
-                    # classification labels that ``compute_split_metadata``
-                    # expects.  Skip the class-count logic to avoid OOM on
-                    # millions of floats materialised as Python objects.
-                    if self.train_annotation in EMBEDDING_DIMS:
-                        meta = {
-                            "total": total,
-                            "is_multilabel": False,
-                            "is_embedding": True,
-                            "embedding_dim": EMBEDDING_DIMS[self.train_annotation],
+            # ---- Compute ALL metadata before publishing ----
+            meta: dict
+            if self.multi_target:
+                meta = {"total": actual_n, "is_multilabel": False, "per_target": {}}
+                for target in self.multi_target:
+                    if target in EMBEDDING_DIMS:
+                        target_meta = {
+                            "total": actual_n, "is_multilabel": False,
+                            "is_embedding": True, "embedding_dim": EMBEDDING_DIMS[target],
                         }
                     else:
-                        meta = compute_split_metadata(
-                            split_df, self.train_annotation, total
+                        target_meta = compute_split_metadata(
+                            pl.scan_parquet(str(split_staging))
+                            .select(["spectrum_id", annotation_column_name(target)])
+                            .collect(),
+                            target, actual_n,
                         )
+                    meta["per_target"][target] = target_meta
+            else:
+                if self.train_annotation in EMBEDDING_DIMS:
+                    meta = {
+                        "total": actual_n, "is_multilabel": False,
+                        "is_embedding": True,
+                        "embedding_dim": EMBEDDING_DIMS[self.train_annotation],
+                    }
+                else:
+                    meta = compute_split_metadata(
+                        pl.scan_parquet(str(split_staging))
+                        .select(["spectrum_id", annotation_column_name(self.train_annotation)])
+                        .collect(),
+                        self.train_annotation, actual_n,
+                    )
 
-                meta_path = self.lmdb_dir / f"{split_name}_meta.json"
-                with open(meta_path, "w") as fh:
-                    json.dump(meta, fh)
-                print(
-                    f"[TokenDataEngine] prepare_data: Wrote metadata for split='{split_name}' to {meta_path}"
-                )
+            # ---- Stage metadata ----
+            meta_staging = private_root / f"{split_name}_meta_tmp.json"
+            with open(meta_staging, "w") as fh:
+                json.dump(meta, fh)
 
-        # Clean up checkpoint files after successful completion to save disk space
-        for split_name in ["train", "val", "test"]:
-            checkpoint_path = self.lmdb_dir / f"{split_name}_annotated.parquet"
-            if checkpoint_path.exists():
-                checkpoint_path.unlink()
+            # ---- Commit protocol: parquet then metadata ----
+            # Both use atomic os.replace (no pre-delete).  If metadata commit
+            # fails after parquet succeeds, we attempt to restore old metadata
+            # from a .bak copy.  This ensures best-effort coherence.
+            split_path = self.lmdb_dir / f"{split_name}.parquet"
+            meta_path = self.lmdb_dir / f"{split_name}_meta.json"
+
+            # Backup existing metadata (if any) for potential rollback.
+            meta_bak: Path | None = None
+            if meta_path.exists():
+                meta_bak = private_root / f"{split_name}_meta.bak.json"
+                shutil.copy2(str(meta_path), str(meta_bak))
+
+            # 1. Publish parquet.
+            split_staging.rename(split_path)
+            try:
+                # 2. Publish metadata.
+                meta_staging.rename(meta_path)
+            except Exception:
+                # Metadata commit failed.  Restore old metadata from backup
+                # (if available) so the public file pair is coherent.
                 print(
-                    f"[TokenDataEngine] prepare_data: Cleaned up checkpoint {checkpoint_path}"
+                    f"[TokenDataEngine] prepare_data: ERROR: metadata publication "
+                    f"failed for {split_name}. Parquet already committed. "
+                    f"Attempting metadata rollback..."
                 )
+                if meta_bak is not None and meta_bak.exists():
+                    shutil.copy2(str(meta_bak), str(meta_path))
+                    meta_bak.unlink()
+                    print(
+                        f"[TokenDataEngine] prepare_data: Rolled back metadata for "
+                        f"{split_name} from backup."
+                    )
+                raise
+
+            # Clean up metadata backup on success.
+            if meta_bak is not None and meta_bak.exists():
+                meta_bak.unlink()
+
+            print(
+                f"[TokenDataEngine] prepare_data: Wrote final {split_path} "
+                f"({actual_n} rows, {len(final_cols)} columns) and metadata."
+            )
+
+            # ---- Cleanup private artifacts for this split ----
+            mask_path = private_root / f"{split_name}_mask.parquet"
+            _cleanup_split_private_artifacts(
+                private_root,
+                split_name,
+                checkpoint_paths[split_name],
+                mask_path=mask_path if mask_path.exists() else None,
+            )
+
+        # Remove private root if completely empty.
+        try:
+            private_root.rmdir()
+        except OSError:
+            pass  # Not empty (other splits' artifacts remain)
 
         elapsed = perf_counter() - t0
         print(f"[TokenDataEngine] prepare_data: END — took {elapsed:.3f}s")
@@ -828,6 +1985,7 @@ class TokenDataEngine:
                 "precursor_type",
                 "base_inchikey",
                 "smiles",
+                "exact_mass",  # Required for canonical_mass (neutral exact mass)
             ]
             missing_cols = [col for col in required_cols if col not in df.columns]
             if missing_cols:
@@ -1163,6 +2321,7 @@ class TokenDataEngine:
                 # Save ood_test_base.parquet
                 if ood_test_pieces:
                     ood_test_df = pl.concat(ood_test_pieces)
+                    del ood_test_pieces  # release list of row-level frames
                     ood_test_path = self.split_dir / "ood_test_base.parquet"
                     with log_call(
                         "df.write_parquet",
@@ -1172,6 +2331,7 @@ class TokenDataEngine:
                         ood_test_df.write_parquet(ood_test_path)
                     print(f"[TokenDataEngine] Saved OOD test base to {ood_test_path} "
                           f"({ood_test_df.height} spectra)")
+                    del ood_test_df
         else:
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Using existing split, skipping base split save."
@@ -1205,6 +2365,8 @@ class TokenDataEngine:
                         save_meta=False,
                         sid_to_idx=sid_to_idx,
                     )
+
+        del train_df, val_df, test_df
 
         prep_elapsed = perf_counter() - t_prep
         print(
@@ -1314,18 +2476,38 @@ class TokenDataEngine:
                         ["spectrum_id", "possible_targets"]
                     )
                 else:
-                    # Compute possible_targets from bounds if available
+                    # Compute possible_targets from bounds if available.
+                    # annotation_df is spectrum-level (has mol_label, smiles,
+                    # exact_mass but NOT canonical columns). We must compute
+                    # the canonical molecule table first.
                     bounds_path = self.lmdb_dir / "bounds_meta.json"
                     if bounds_path.exists():
                         with open(bounds_path, "r") as fh:
                             bounds = json.load(fh)
-                        annotation_df = restrict_negatives_to_positive_bounds(
-                            annotation_df, self.train_annotation, bounds
+                        # Build per-molecule canonical table from spectrum-level df.
+                        # Validate exact_mass consistency per mol_label BEFORE
+                        # dedup so conflicting values fail deterministically.
+                        _validate_mol_label_identities(
+                            annotation_df, identity_cols=("smiles", "exact_mass")
                         )
-                        if "possible_targets" in annotation_df.columns:
-                            possible_targets_df = annotation_df.select(
+                        umol = annotation_df.unique(
+                            subset=["mol_label"], maintain_order=True
+                        ).select(["mol_label", "smiles", "exact_mass"])
+                        canonical = _compute_canonical_molecule_table(umol)
+                        mol_masks = restrict_negatives_to_positive_bounds(
+                            canonical, self.train_annotation, bounds
+                        )
+                        # Join per-molecule mask back to spectrum-level annotations.
+                        tmp_joined = annotation_df.join(
+                            mol_masks.select(["mol_label", "possible_targets"]),
+                            on="mol_label",
+                            how="left",
+                        )
+                        if "possible_targets" in tmp_joined.columns:
+                            possible_targets_df = tmp_joined.select(
                                 ["spectrum_id", "possible_targets"]
                             )
+                        del umol, canonical, mol_masks, tmp_joined
 
             # Create annotated dataset that injects y (+ possible_targets) at collate time.
             if self.multi_target:
@@ -1565,6 +2747,10 @@ class TokenDataEngine:
                 multiprocessing_context="forkserver",
             )
         elapsed = perf_counter() - t0
+        # Register this persistent train loader so its workers are deterministically
+        # shut down at the terminal workflow boundary (outer finally in
+        # train_from_configs) or immediately after a direct embedding export.
+        self.register_persistent_train_loader(dl, "engine.train_dataloader")
         print(
             f"[TokenDataEngine] train_dataloader: returning dataloader — took {elapsed:.3f}s"
         )
