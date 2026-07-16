@@ -591,11 +591,11 @@ class TestLateFailurePath:
                     # Create a persistent loader after fit (late failure)
                     dm.train_dataloader()
                     raise _DeliberateFailure("simulated late failure")
-    finally:
-        dm.release_all_persistent_train_loaders()
+            finally:
+                dm.release_all_persistent_train_loaders()
 
-    # After the with block, the finally has run and registry is drained.
-    assert dm.registered_loader_count == 0
+        # After the with block, the finally has run and registry is drained.
+        assert dm.registered_loader_count == 0
 
 
 # =========================================================================
@@ -640,6 +640,7 @@ class TestFinetuneLifecycle:
             FinetuneDataConfig,
             FinetuneModelConfig,
             FinetuneTrainingConfig,
+            MLPHeadConfig,
         )
         from src.training.trainer import train_from_configs
 
@@ -666,11 +667,11 @@ class TestFinetuneLifecycle:
             classifier=ClassifierConfig(
                 classifier_type="mlp",
                 embedding_source="encoder",
-                mlp_head={
-                    "hidden_layers_sizes": [32, 16],
-                    "use_layer_norm": False,
-                    "dropout": 0.1,
-                },
+                mlp_head=MLPHeadConfig(
+                    hidden_layers_sizes=[32, 16],
+                    use_layer_norm=False,
+                    dropout=0.1,
+                ),
             ),
         )
         training_cfg = FinetuneTrainingConfig(
@@ -738,9 +739,8 @@ class TestTwoRankDDP:
             pytest.fail(f"DDP evidence script not found: {script}")
 
         env = os.environ.copy()
+        # Ensure both GPUs are visible so torchrun can assign one per rank.
         env["CUDA_VISIBLE_DEVICES"] = "0,1"
-        # Clear any stale CUDA_VISIBLE_DEVICES that would override
-        env.pop("CUDA_VISIBLE_DEVICES", None)
 
         cmd = [
             sys.executable,
@@ -785,6 +785,24 @@ class TestTwoRankDDP:
             # --- Strategy must be DDP ---
             assert ev["strategy_type"] == "DDPStrategy", (
                 f"Rank {rank}: strategy is {ev['strategy_type']}, expected DDPStrategy"
+            )
+
+            # --- parallel_devices must contain all world_size GPUs ---
+            assert len(ev["parallel_devices"]) == ev["world_size"], (
+                f"Rank {rank}: parallel_devices has {len(ev['parallel_devices'])} entries, "
+                f"expected {ev['world_size']}"
+            )
+            assert "cuda:0" in ev["parallel_devices"], (
+                f"Rank {rank}: cuda:0 missing from parallel_devices: {ev['parallel_devices']}"
+            )
+            assert "cuda:1" in ev["parallel_devices"], (
+                f"Rank {rank}: cuda:1 missing from parallel_devices: {ev['parallel_devices']}"
+            )
+
+            # --- root_device must match this rank's local_rank ---
+            expected_root = f"cuda:{rank}"  # local_rank == rank when nproc_per_node==2
+            assert ev["root_device"] == expected_root, (
+                f"Rank {rank}: root_device is {ev['root_device']}, expected {expected_root}"
             )
 
             # --- Runtime loaders must have been captured ---

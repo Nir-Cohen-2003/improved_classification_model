@@ -6,23 +6,27 @@ Standalone DDP evidence script launched by ``torchrun`` for
 Each rank is an external rank launched by ``python -m torch.distributed.run``.
 Lightning receives the existing ``RANK`` / ``LOCAL_RANK`` / ``WORLD_SIZE`` env
 vars and does NOT attempt nested spawning because we explicitly configure
-``devices=[local_rank]`` and ``strategy="ddp"``.  This is the documented
-Lightning pattern for external-launcher DDP.
+``devices=2`` and ``strategy="ddp"`` — every rank sees both GPUs in
+``parallel_devices``, and ``DDPStrategy.root_device`` picks the correct one
+via ``parallel_devices[self.local_rank]``.  This is the documented Lightning
+pattern for external-launcher DDP.
 
 Each rank:
   1. Builds a minimal SpectralLightningDataModule + Stage1LitModule + Trainer
-     with ``_LoaderTrackerCallback`` and ``strategy="ddp", devices=[local_rank]``.
+     with ``_LoaderTrackerCallback`` and ``strategy="ddp", devices=2``.
   2. Asserts the trainer strategy is a ``DDPStrategy``.
-  3. Runs ``trainer.fit()`` and a post-fit ``dm.train_dataloader()``.
-  4. Inspects the engine registry: separates runtime (callback-captured) from
+  3. Asserts ``len(parallel_devices) == world_size`` and
+     ``root_device == cuda:{local_rank}``.
+  4. Runs ``trainer.fit()`` and a post-fit ``dm.train_dataloader()``.
+  5. Inspects the engine registry: separates runtime (callback-captured) from
      source (engine) loaders.  Asserts runtime loaders are distinct objects
      from source loaders (DDP's ``_prepare_dataloader`` injects a
      ``DistributedSampler``, producing a new ``DataLoader``).
-  5. Asserts every runtime ``DataLoader`` has a ``DistributedSampler`` on its
+  6. Asserts every runtime ``DataLoader`` has a ``DistributedSampler`` on its
      dataset.
-  6. Captures worker PIDs before drain.
-  7. Drains the registry and asserts every previously captured PID is dead.
-  8. Writes per-rank evidence JSON to ``<evidence-dir>/rank_<RANK>_evidence.json``.
+  7. Captures worker PIDs before drain.
+  8. Drains the registry and asserts every previously captured PID is dead.
+  9. Writes per-rank evidence JSON to ``<evidence-dir>/rank_<RANK>_evidence.json``.
 
 Usage:
     CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node=2 \\
@@ -76,9 +80,20 @@ def main():
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ["MASTER_PORT"] = str(args.master_port)
 
-    # IMPORTANT: Do NOT hide GPUs with CUDA_VISIBLE_DEVICES — each rank must
-    # see its GPU by LOCAL_RANK index so Lightning can use DDP properly.
-    # Instead, set the default device for this process.
+    # Both GPUs 0,1 must be visible (CUDA_VISIBLE_DEVICES=0,1 set by the
+    # pytest launcher).  Assert exact two-GPU visibility.
+    assert torch.cuda.device_count() == 2, (
+        f"Expected 2 visible GPUs, got {torch.cuda.device_count()} "
+        f"(rank={rank}, local_rank={local_rank})"
+    )
+    assert local_rank < torch.cuda.device_count(), (
+        f"local_rank={local_rank} exceeds visible GPU count "
+        f"({torch.cuda.device_count()}) — rank={rank}"
+    )
+
+    # Do NOT hide GPUs with CUDA_VISIBLE_DEVICES; each rank must see both so
+    # Lightning's DDPStrategy can resolve device indices globally.  Instead
+    # set the default CUDA device to this rank's assigned GPU.
     torch.cuda.set_device(local_rank)
 
     dist.init_process_group(backend="nccl")
@@ -174,34 +189,45 @@ def main():
     logger = CSVLogger(save_dir="logs", name=f"ddp_evidence_rank{rank}")
 
     # --- Genuine Lightning DDP under external torchrun ---
-    # accelerator="gpu", devices=[local_rank] — use exactly one GPU per
-    # process without spawning subprocesses.  strategy="ddp" — use
-    # DDPStrategy which picks up RANK/WORLD_SIZE from the environment
-    # (set by torchrun).  This is the documented Lightning pattern for
-    # external-launcher DDP.
+    # devices=2 — every rank sees both GPUs 0,1 in parallel_devices.
+    # DDPStrategy.root_device indexes parallel_devices by local_rank
+    # (parallel_devices[self.local_rank]), so parallel_devices must
+    # contain entries for every local_rank in the world — not just one.
+    # strategy="ddp" under external torchrun does NOT attempt nested
+    # spawning; it picks up RANK/LOCAL_RANK/WORLD_SIZE from the env
+    # and uses the already-initialized process group.
     trainer = ptl.Trainer(
         max_epochs=1,
         accelerator="gpu",
-        devices=[local_rank],
+        devices=2,
         strategy="ddp",
         precision="bf16-mixed",
         callbacks=[ckpt_cb, tracker],
         logger=logger,
     )
 
-    # --- Assert DDP strategy ---
+    # --- Assert DDP strategy and correct parallel_devices ---
     assert isinstance(trainer.strategy, DDPStrategy), (
         f"Expected DDPStrategy, got {type(trainer.strategy).__name__} "
         f"(rank={rank}, local_rank={local_rank}, world_size={world_size})"
     )
+    assert len(trainer.strategy.parallel_devices) == world_size, (
+        f"parallel_devices has {len(trainer.strategy.parallel_devices)} entries, "
+        f"expected {world_size} (rank={rank}, local_rank={local_rank})"
+    )
+    assert trainer.strategy.root_device == torch.device(f"cuda:{local_rank}"), (
+        f"root_device={trainer.strategy.root_device}, "
+        f"expected cuda:{local_rank} (rank={rank}, local_rank={local_rank})"
+    )
 
     evidence: dict = {}
+    pre_drain_pids: list[int] = []
     try:
         trainer.fit(lit, datamodule=dm)
 
         # Simulate post-fit: create a direct persistent train loader
         # as happens in save_split_embeddings / per-class evaluation.
-        direct_loader = dm.train_dataloader()
+        dm.train_dataloader()
 
         # --- Capture diagnostics BEFORE drain ---
         diags = dm.engine.registered_loader_diagnostics()
@@ -249,6 +275,8 @@ def main():
             "local_rank": local_rank,
             "world_size": world_size,
             "strategy_type": type(trainer.strategy).__name__,
+            "parallel_devices": [str(d) for d in trainer.strategy.parallel_devices],
+            "root_device": str(trainer.strategy.root_device),
             "runtime_loader_ids": runtime_ids,
             "source_loader_ids": source_ids,
             "runtime_and_source_ids_differ": ids_differ,

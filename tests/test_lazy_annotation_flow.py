@@ -26,6 +26,7 @@ import pytest
 # Module-level helpers imported from the production code
 from src.data.mol_annotation import FLAT_CLASSES, annotation_column_name
 from src.data.token_datamodule import (
+    TokenDataEngine,
     _make_private_run_id,
     _validate_annotation_parts,
     _stream_join_and_sink,
@@ -1433,16 +1434,20 @@ class TestPerMoleculePossibleTargets:
         with pytest.raises(ValueError, match="null.*mol_label"):
             _compute_canonical_molecule_table(bad_df)
 
-    def test_canonical_integrity_duplicate_labels_raises(self, tmp_path):
-        """_compute_canonical_molecule_table must raise ValueError for
-        duplicate mol_label."""
+    def test_canonical_integrity_duplicate_labels_ok(self, tmp_path):
+        """_compute_canonical_molecule_table must handle duplicate mol_label
+        (multi-row input) — picks the lexicographically lowest SMILES when
+        the SMILES have the same (formula, DBE) pair."""
+        # "CCO" and "OCC" are both ethanol — same formula, different text.
         dup_df = pl.DataFrame({
             "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
-            "smiles": ["C", "CC"],
-            "exact_mass": [16.0313, 30.04695],
+            "smiles": ["OCC", "CCO"],
+            "exact_mass": [46.04186, 46.04186],
         })
-        with pytest.raises(ValueError, match="duplicate.*mol_label|Duplicate"):
-            _compute_canonical_molecule_table(dup_df)
+        result = _compute_canonical_molecule_table(dup_df)
+        assert result.height == 1
+        # Lexicographically lowest SMILES
+        assert result["canonical_smiles"][0] == "CCO"
 
     def test_canonical_integrity_null_smiles_raises(self, tmp_path):
         """_compute_canonical_molecule_table must raise ValueError for null
@@ -1546,60 +1551,72 @@ class TestExactMassSemantics:
             _compute_canonical_molecule_table(df)
 
     def test_exact_mass_null_raises(self):
-        """Null exact_mass must raise ValueError with affected labels."""
+        """All-null exact_mass in a group must raise ValueError."""
         df = pl.DataFrame({
-            "mol_label": [0, 1],
-            "smiles": ["C", "CC"],
-            "exact_mass": [16.0313, None],
+            "mol_label": [0],
+            "smiles": ["C"],
+            "exact_mass": [None],
         })
-        with pytest.raises(ValueError, match="null.*exact_mass"):
+        with pytest.raises(ValueError, match="all-null"):
             _compute_canonical_molecule_table(df)
 
+    def test_exact_mass_null_in_group_with_valid_ok(self):
+        """Null in one row is ok if another row has a valid mass."""
+        df = pl.DataFrame({
+            "mol_label": [0, 0],
+            "smiles": ["C", "C"],
+            "exact_mass": [None, 12.0],
+        })
+        result = _compute_canonical_molecule_table(df)
+        assert result["canonical_mass"][0] == 12.0
+
     def test_exact_mass_nan_raises(self):
-        """NaN exact_mass must raise ValueError with affected labels."""
+        """NaN exact_mass must raise ValueError."""
         df = pl.DataFrame({
             "mol_label": [0, 1],
             "smiles": ["C", "CC"],
             "exact_mass": [16.0313, float("nan")],
         })
-        with pytest.raises(ValueError, match="NaN.*exact_mass"):
+        with pytest.raises(ValueError, match="invalid.*exact_mass|must be finite"):
             _compute_canonical_molecule_table(df)
 
     def test_exact_mass_non_positive_raises(self):
-        """Non-positive exact_mass must raise ValueError with affected labels."""
+        """Non-positive exact_mass must raise ValueError."""
         df = pl.DataFrame({
             "mol_label": [0, 1],
             "smiles": ["C", "CC"],
             "exact_mass": [16.0313, 0.0],
         })
-        with pytest.raises(ValueError, match="non-positive"):
+        with pytest.raises(ValueError, match="invalid|must be finite and positive"):
             _compute_canonical_molecule_table(df)
 
     def test_exact_mass_negative_raises(self):
-        """Negative exact_mass must raise ValueError with affected labels."""
+        """Negative exact_mass must raise ValueError."""
         df = pl.DataFrame({
             "mol_label": [0],
             "smiles": ["C"],
             "exact_mass": [-5.0],
         })
-        with pytest.raises(ValueError, match="non-positive"):
+        with pytest.raises(ValueError, match="invalid|must be finite and positive"):
             _compute_canonical_molecule_table(df)
 
     def test_exact_mass_flows_to_canonical_mass(self):
-        """exact_mass must appear verbatim as canonical_mass in output."""
+        """Lowest non-null exact_mass per label becomes canonical_mass."""
         df = pl.DataFrame({
             "mol_label": [0, 1, 2],
             "smiles": ["C", "CC", "CCC"],
             "exact_mass": [16.0313, 30.04695, 44.0626],
         })
-        result = _compute_canonical_molecule_table(df)
+        result = _compute_canonical_molecule_table(df).sort("mol_label")
         assert "canonical_mass" in result.columns
+        assert "canonical_smiles" in result.columns
         assert result.height == 3
-        # exact_mass values must match canonical_mass directly
         assert list(result["canonical_mass"]) == [16.0313, 30.04695, 44.0626], (
-            f"canonical_mass must match exact_mass directly, "
+            f"canonical_mass must match lowest exact_mass, "
             f"got {list(result['canonical_mass'])}"
         )
+        # canonical_smiles should be lexicographically lowest
+        assert result["canonical_smiles"].to_list() == ["C", "CC", "CCC"]
 
 
 # =========================================================================
@@ -1608,126 +1625,518 @@ class TestExactMassSemantics:
 
 
 class TestConflictingMolLabelIdentities:
-    """Validation of per-mol_label identity consistency."""
-
-    def test_conflicting_smiles_raises(self):
-        """Same mol_label with different SMILES must be rejected."""
-        from src.data.token_datamodule import _validate_mol_label_identities
-
-        df = pl.DataFrame({
-            "mol_label": [0, 0],
-            "smiles": ["C", "CC"],  # same mol_label, different SMILES
-        })
-        with pytest.raises(ValueError, match="conflicting"):
-            _validate_mol_label_identities(df, identity_cols=("smiles",))
-
-    def test_consistent_smiles_passes(self):
-        """Same mol_label with identical SMILES must pass validation."""
-        from src.data.token_datamodule import _validate_mol_label_identities
-
-        df = pl.DataFrame({
-            "mol_label": [0, 0],
-            "smiles": ["C", "C"],  # same mol_label, same SMILES
-        })
-        # Should not raise
-        _validate_mol_label_identities(df, identity_cols=("smiles",))
-
-    def test_multiple_labels_consistent_passes(self):
-        """Multiple distinct mol_labels each with consistent SMILES."""
-        from src.data.token_datamodule import _validate_mol_label_identities
-
-        df = pl.DataFrame({
-            "mol_label": [0, 0, 1, 1],
-            "smiles": ["C", "C", "CC", "CC"],
-        })
-        _validate_mol_label_identities(df, identity_cols=("smiles",))
-
-    def test_multiple_labels_one_conflict_raises(self):
-        """One conflicting label among many must still raise."""
-        from src.data.token_datamodule import _validate_mol_label_identities
-
-        df = pl.DataFrame({
-            "mol_label": [0, 0, 1, 1],
-            "smiles": ["C", "CC", "CC", "CC"],  # label 0 conflicts
-        })
-        with pytest.raises(ValueError, match="conflicting"):
-            _validate_mol_label_identities(df, identity_cols=("smiles",))
-
-    def test_missing_identity_column_raises(self):
-        """Missing identity column must raise ValueError."""
-        from src.data.token_datamodule import _validate_mol_label_identities
-
-        df = pl.DataFrame({"mol_label": [0], "smiles": ["C"]})
-        with pytest.raises(ValueError, match="not found"):
-            _validate_mol_label_identities(df, identity_cols=("nonexistent",))
+    """Validation of mol_label <-> base_inchikey bijection."""
 
     # ------------------------------------------------------------------
-    # Exact-mass identity tests (regression: order-independent failure)
+    # Helpers
     # ------------------------------------------------------------------
-
-    def test_exact_mass_conflict_raises(self):
-        """Same mol_label with different exact_mass values must be rejected."""
-        from src.data.token_datamodule import _validate_mol_label_identities
-
-        df = pl.DataFrame({
-            "mol_label": [0, 0],
-            "smiles": ["C", "C"],
-            "exact_mass": [16.0313, 99.999],  # same mol_label, different exact_mass
+    @staticmethod
+    def _df(mol_labels, base_keys) -> pl.DataFrame:
+        return pl.DataFrame({
+            "mol_label": pl.Series(mol_labels, dtype=pl.UInt32),
+            "base_inchikey": base_keys,
         })
-        with pytest.raises(ValueError, match="conflicting") as excinfo:
-            _validate_mol_label_identities(df, identity_cols=("smiles", "exact_mass"))
+
+    def test_label_to_two_keys_raises(self):
+        """One mol_label mapping to two base_inchikey must fail."""
+        from src.data.token_datamodule import _validate_mol_label_identities
+        df = self._df([0, 0], ["KEY1", "KEY2"])
+        with pytest.raises(ValueError, match="multiple base_inchikey"):
+            _validate_mol_label_identities(df)
+
+    def test_key_to_two_labels_raises(self):
+        """One base_inchikey mapping to two mol_labels must fail."""
+        from src.data.token_datamodule import _validate_mol_label_identities
+        df = self._df([0, 1], ["KEY1", "KEY1"])
+        with pytest.raises(ValueError, match="multiple mol_label"):
+            _validate_mol_label_identities(df)
+
+    def test_bijection_passes(self):
+        """Consistent 1:1 mapping passes."""
+        from src.data.token_datamodule import _validate_mol_label_identities
+        df = self._df([0, 0, 1, 1], ["K-A", "K-A", "K-B", "K-B"])
+        _validate_mol_label_identities(df)
+
+    def test_missing_mol_label_raises(self):
+        """Missing mol_label column raises."""
+        from src.data.token_datamodule import _validate_mol_label_identities
+        df = pl.DataFrame({"base_inchikey": ["K"]})
+        with pytest.raises(ValueError, match="mol_label.*not found"):
+            _validate_mol_label_identities(df)
+
+    def test_missing_base_inchikey_raises(self):
+        """Missing base_inchikey column raises."""
+        from src.data.token_datamodule import _validate_mol_label_identities
+        df = pl.DataFrame({"mol_label": [0]})
+        with pytest.raises(ValueError, match="base_inchikey.*not found"):
+            _validate_mol_label_identities(df)
+
+    def test_diagnostics_include_direction_and_sample(self):
+        """Error must include direction and a sorted sample of conflicts."""
+        from src.data.token_datamodule import _validate_mol_label_identities
+        # 6 labels mapping to multiple keys — diagnostic limits to 5 samples
+        df = self._df(
+            [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+            ["K-A", "K-B", "K-C", "K-D", "K-E", "K-F",
+             "K-G", "K-H", "K-I", "K-J", "K-K", "K-L"],
+        )
+        with pytest.raises(ValueError) as excinfo:
+            _validate_mol_label_identities(df)
         msg = str(excinfo.value)
-        assert "exact_mass" in msg, (
-            f"Error must mention exact_mass in conflict report, got: {msg}"
-        )
-        assert "0" in msg, (
-            f"Error must identify affected mol_label, got: {msg}"
-        )
+        assert "mol_label -> base_inchikey" in msg or "multiple base_inchikey" in msg
+        # Should mention the count 6 and show up to 5 samples
+        assert "6" in msg
 
-    def test_exact_mass_consistent_passes(self):
-        """Same mol_label with identical exact_mass values must pass."""
+    def test_valid_with_different_msready_smiles(self):
+        """Valid bijection with different MS-Ready SMILES text passes."""
         from src.data.token_datamodule import _validate_mol_label_identities
+        # Different SMILES for same label is fine — identity is base_inchikey
+        df = pl.DataFrame({
+            "mol_label": [0, 0],
+            "base_inchikey": ["KEY1", "KEY1"],
+            "smiles": ["C", "C=C"],
+            "exact_mass": [16.0313, 26.0157],
+        })
+        _validate_mol_label_identities(df)
+
+
+# =========================================================================
+# Phase 3: Canonical-table deterministic selection tests
+# =========================================================================
+
+
+class TestCanonicalTableDeterminism:
+    """Order-independence and deterministic selection in canonical table."""
+
+    def test_row_order_independence(self):
+        """Opposite row orders produce identical canonical formula, DBE, and
+        lowest non-null canonical mass."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # Same 3 molecules in different order, with different masses per row.
+        # Label 0 appears twice with different masses but same SMILES text so
+        # formula/DBE is the same; label 1 and 2 each appear once.
+        order_a = pl.DataFrame({
+            "mol_label": pl.Series([0, 0, 1, 2], dtype=pl.UInt32),
+            "smiles": ["C", "C", "CC", "CCC"],
+            "exact_mass": [30.0, 12.0, 44.0, 58.0],
+        })
+        order_b = pl.DataFrame({
+            "mol_label": pl.Series([2, 1, 0, 0], dtype=pl.UInt32),
+            "smiles": ["CCC", "CC", "C", "C"],
+            "exact_mass": [58.0, 44.0, 30.0, 12.0],
+        })
+
+        result_a = _compute_canonical_molecule_table(order_a)
+        result_b = _compute_canonical_molecule_table(order_b)
+
+        assert result_a.height == 3
+        assert result_b.height == 3
+
+        # Sort by mol_label for comparison
+        sorted_a = result_a.sort("mol_label")
+        sorted_b = result_b.sort("mol_label")
+
+        # Canonical SMILES should be the same (lexicographically lowest)
+        assert sorted_a["canonical_smiles"].to_list() == sorted_b["canonical_smiles"].to_list()
+
+        # Lowest mass selected: for mol_label=0 with [30.0, 12.0] -> 12.0
+        assert sorted_a["canonical_mass"].to_list() == [12.0, 44.0, 58.0]
+        assert sorted_b["canonical_mass"].to_list() == [12.0, 44.0, 58.0]
+
+        # Formula and DBE should be identical
+        for col in ("canonical_formula_array", "canonical_dbe"):
+            assert sorted_a[col].to_list() == sorted_b[col].to_list(), (
+                f"Column {col} differs between orderings"
+            )
+
+    def test_null_plus_unequal_masses_selects_min(self):
+        """Null plus multiple unequal valid masses selects the numeric minimum."""
+        from src.data.target_generation import _compute_canonical_molecule_table
 
         df = pl.DataFrame({
-            "mol_label": [0, 0, 1, 1],
-            "smiles": ["C", "C", "CC", "CC"],
-            "exact_mass": [16.0313, 16.0313, 30.04695, 30.04695],
+            "mol_label": pl.Series([0, 0, 0], dtype=pl.UInt32),
+            "smiles": ["C", "C", "C"],
+            "exact_mass": [None, 100.0, 12.5],
         })
-        _validate_mol_label_identities(df, identity_cols=("smiles", "exact_mass"))
+        result = _compute_canonical_molecule_table(df)
+        assert result.height == 1
+        # Minimum of non-null values [100.0, 12.5] is 12.5
+        assert result["canonical_mass"][0] == 12.5
 
-    def test_exact_mass_order_independence_failure(self):
-        """Conflicting exact_mass fails deterministically regardless of row order.
+    def test_all_null_mass_raises(self):
+        """All-null exact_mass in a group must fail."""
+        from src.data.target_generation import _compute_canonical_molecule_table
 
-        When two rows of the same mol_label have different exact_mass values,
-        the validation must raise regardless of which row appears first.
-        """
-        from src.data.token_datamodule import _validate_mol_label_identities
-
-        # Order A: first row has mass=16.0313, second has mass=99.999
-        df_a = pl.DataFrame({
-            "mol_label": [0, 0],
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
             "smiles": ["C", "C"],
-            "exact_mass": [16.0313, 99.999],
+            "exact_mass": [None, None],
         })
-        # Order B: reversed
-        df_b = pl.DataFrame({
-            "mol_label": [0, 0],
-            "smiles": ["C", "C"],
-            "exact_mass": [99.999, 16.0313],
-        })
+        with pytest.raises(ValueError, match="all-null|no canonical mass"):
+            _compute_canonical_molecule_table(df)
 
-        for label, df in [("order_a", df_a), ("order_b", df_b)]:
-            with pytest.raises(ValueError, match="conflicting") as excinfo:
-                _validate_mol_label_identities(
-                    df, identity_cols=("smiles", "exact_mass")
-                )
-            msg = str(excinfo.value)
-            assert "exact_mass" in msg, (
-                f"{label}: Error must mention exact_mass, got: {msg}"
+    def test_non_finite_mass_fails_even_with_valid_other(self):
+        """A non-finite non-null value fails even when another row is valid."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        for bad_val in [float("inf"), float("-inf"), float("nan"), 0.0, -1.0]:
+            df = pl.DataFrame({
+                "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
+                "smiles": ["C", "C"],
+                "exact_mass": [bad_val, 12.0],
+            })
+            with pytest.raises(ValueError, match="invalid|non-positive|NaN|must be"):
+                _compute_canonical_molecule_table(df)
+
+    def test_different_smiles_same_formula_dbe_passes(self):
+        """Different SMILES text with the same derived formula/DBE pair passes."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # "C=C" and "C=C" -> same formula; but we need two textually different
+        # SMILES that map to the same formula.
+        # "C1CC1" (cyclopropane) and "CCC" (propane) have DIFFERENT formulas,
+        # so we need a case where two SMILES strings are different but the
+        # neutral molecule is the same. E.g., "CCO" and "OCC" both ethanol.
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
+            "smiles": ["CCO", "OCC"],
+            "exact_mass": [46.04186, 46.04186],
+        })
+        result = _compute_canonical_molecule_table(df)
+        assert result.height == 1
+        # Lexicographically lowest SMILES: "CCO" < "OCC"
+        assert result["canonical_smiles"][0] == "CCO"
+
+    def test_differing_formula_dbe_pairs_raises(self):
+        """Differing derived (formula, DBE) pairs for one label must fail."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # "C" (methane) and "CC" (ethane) have different formulas
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
+            "smiles": ["C", "CC"],
+            "exact_mass": [16.0313, 30.04695],
+        })
+        with pytest.raises(ValueError, match="multiple derived|formula.*DBE"):
+            _compute_canonical_molecule_table(df)
+
+
+# =========================================================================
+# Phase 3: TokenDataEngine regression tests
+# =========================================================================
+
+
+class TestTokenDataEngineCanonicalRegression:
+    """Engine lifecycle tests for canonical-table and mapping validation.
+
+    Tests exercise the same component methods that the production
+    ``prepare_data()`` (cached, metadata-only, full regeneration) and
+    ``setup()`` paths use, with on-disk base and target parquets matching
+    the actual pipeline schema.
+
+    Key coverage:
+    - ``required=["train"]`` semantics: optional val/test don't raise
+    - Required train missing raises
+    - Per- and cross-split mapping validation
+    - Global lowest-mass rule across participating splits
+    - Target parquet omitting ``exact_mass`` → uses base splits
+    """
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _make_engine(tmp_path: Path) -> "TokenDataEngine":
+        """Minimal ``TokenDataEngine``; ``split_dir``/``lmdb_dir`` exist."""
+        from src.data.token_datamodule import TokenDataSpec
+        from types import SimpleNamespace
+
+        dc = SimpleNamespace(
+            target_class="amphetamine_common",
+            embedding_batch_size=2, formula_length=7,
+            test_fraction=0.1, val_fraction=0.1,
+            per_class_max_mass=None, per_class_elemental_bounds=None,
+            fingerprint_params=None, embedding_cache_dir=None,
+            embedding_device="cpu", annotations_to_generate=["class"],
+            filter_ion_mode=None, filter_collision_energy=True,
+            existing_split_dir=None, splitting_method="random",
+            splitting_seed=42,
+            mces_initial_threshold=0.8, mces_min_threshold=0.5,
+            mces_min_ratio=0.3, bitbirch_threshold=0.5,
+            bitbirch_fp_kind="morgan", bitbirch_fp_size=2048,
+            bitbirch_branching_factor=32, bitbirch_tolerance=0.1,
+            dataprep_batch_size=32, token_feature_spec={"formula": True},
+        )
+        lib_path = tmp_path / "library.parquet"
+        pl.DataFrame({
+            "spectrum_id": pl.Series([0], dtype=pl.UInt32),
+            "mol_label": pl.Series([0], dtype=pl.UInt32),
+            "smiles": ["C"], "exact_mass": [12.0],
+        }).write_parquet(str(lib_path))
+        spec = TokenDataSpec(
+            spectral_library_path=lib_path, data_config=dc,
+            train_annotation="class", mask_logic="formula_dominance",
+            lmdb_base_dir=tmp_path / "lmdb",
+        )
+        return TokenDataEngine(spec)
+
+    @staticmethod
+    def _write_base_split(
+        split_dir: Path, name: str,
+        mol_labels: list[int], base_keys: list[str],
+        smiles_list: list[str], exact_mass_list: list[float],
+    ) -> None:
+        pl.DataFrame({
+            "spectrum_id": pl.Series(range(len(mol_labels)), dtype=pl.UInt32),
+            "mol_label": pl.Series(mol_labels, dtype=pl.UInt32),
+            "base_inchikey": base_keys, "smiles": smiles_list,
+            "exact_mass": exact_mass_list,
+        }).write_parquet(str(split_dir / f"{name}_base.parquet"))
+
+    @staticmethod
+    def _write_target_parquet(lmdb_dir: Path, name: str = "train") -> None:
+        """Write a minimal target parquet (no exact_mass, no base_inchikey)."""
+        pl.DataFrame({
+            "spectrum_id": pl.Series([0], dtype=pl.UInt32),
+            "mol_label": pl.Series([0], dtype=pl.UInt32),
+            "smiles": ["C"],
+            "mol_annotation_class": [[1.0, 0.0]],
+        }).write_parquet(str(lmdb_dir / f"{name}.parquet"))
+
+    # ------------------------------------------------------------------
+    # 1. required=["train"] — optional val/test silently skipped
+    # ------------------------------------------------------------------
+
+    def test_optional_val_test_missing_allowed(self, tmp_path):
+        """Calling with required=['train'] does not raise when only train
+        exists — simulates a config without val/test."""
+        engine = self._make_engine(tmp_path)
+        self._write_base_split(
+            engine.split_dir, "train", [0], ["K_A"], ["C"], [12.0],
+        )
+        # This is the exact call that all four production paths use.
+        splits = engine._load_base_splits_for_canonical(
+            ["train", "val", "test"], required=["train"],
+        )
+        assert len(splits) == 1
+
+    def test_optional_train_only_global_min(self, tmp_path):
+        """With only train present, canonical table still computes correctly
+        (global min = train's only mass)."""
+        engine = self._make_engine(tmp_path)
+        self._write_base_split(
+            engine.split_dir, "train", [0, 1], ["K_A", "K_B"],
+            ["C", "CC"], [100.0, 30.0],
+        )
+        splits = engine._load_base_splits_for_canonical(
+            ["train", "val", "test"], required=["train"],
+        )
+        canonical = _compute_canonical_molecule_table(
+            pl.concat(splits).select(["mol_label", "smiles", "exact_mass"])
+        )
+        assert canonical.height == 2
+        assert canonical.filter(pl.col("mol_label") == 0)["canonical_mass"][0] == 100.0
+
+    # ------------------------------------------------------------------
+    # 2. Required train missing raises
+    # ------------------------------------------------------------------
+
+    def test_required_train_missing_raises(self, tmp_path):
+        """Even with required=['train'], the method fails if train is missing."""
+        engine = self._make_engine(tmp_path)
+        # Only write val, not train.
+        self._write_base_split(
+            engine.split_dir, "val", [0], ["K_A"], ["C"], [12.0],
+        )
+        with pytest.raises(ValueError, match="Missing required base split"):
+            engine._load_base_splits_for_canonical(
+                ["train", "val", "test"], required=["train"],
             )
-            assert "0" in msg, (
-                f"{label}: Error must identify mol_label=0, got: {msg}"
+
+    def test_all_splits_present_passes(self, tmp_path):
+        """All three splits present — passes with required=['train']."""
+        engine = self._make_engine(tmp_path)
+        for name in ("train", "val", "test"):
+            self._write_base_split(
+                engine.split_dir, name, [0], ["K_A"], ["C"], [12.0],
             )
+        splits = engine._load_base_splits_for_canonical(
+            ["train", "val", "test"], required=["train"],
+        )
+        assert len(splits) == 3
+
+    # ------------------------------------------------------------------
+    # 3. Per-split and cross-split mapping validation
+    # ------------------------------------------------------------------
+
+    def test_individual_split_mapping_conflict_raises(self, tmp_path):
+        """One split with a mol_label→two base_inchikey must fail."""
+        engine = self._make_engine(tmp_path)
+        self._write_base_split(
+            engine.split_dir, "train",
+            [0, 0], ["K_A", "K_B"], ["C", "C"], [12.0, 12.0],
+        )
+        with pytest.raises(ValueError, match="multiple base_inchikey"):
+            engine._load_base_splits_for_canonical(
+                ["train", "val", "test"], required=["train"],
+            )
+
+    def test_cross_split_mapping_conflict_raises(self, tmp_path):
+        """Same mol_label different base_inchikey across splits must fail."""
+        engine = self._make_engine(tmp_path)
+        self._write_base_split(
+            engine.split_dir, "train", [0], ["K_A"], ["C"], [12.0],
+        )
+        self._write_base_split(
+            engine.split_dir, "val", [0], ["K_B"], ["C"], [12.0],
+        )
+        with pytest.raises(ValueError, match="multiple base_inchikey"):
+            engine._load_base_splits_for_canonical(
+                ["train", "val"], required=["train"],
+            )
+
+    # ------------------------------------------------------------------
+    # 4. Global minimum mass across participating splits
+    # ------------------------------------------------------------------
+
+    def test_global_minimum_mass_across_splits(self, tmp_path):
+        """Label 0 in train (mass=100) and val (mass=12) → global min 12.0."""
+        engine = self._make_engine(tmp_path)
+        self._write_base_split(
+            engine.split_dir, "train", [0, 1], ["K_A", "K_B"],
+            ["C", "CC"], [100.0, 30.0],
+        )
+        self._write_base_split(
+            engine.split_dir, "val", [0], ["K_A"], ["C"], [12.0],
+        )
+        splits = engine._load_base_splits_for_canonical(
+            ["train", "val"], required=["train"],
+        )
+        canonical = _compute_canonical_molecule_table(
+            pl.concat(splits).select(["mol_label", "smiles", "exact_mass"])
+        )
+        assert canonical.filter(pl.col("mol_label") == 0)["canonical_mass"][0] == 12.0
+        assert canonical.filter(pl.col("mol_label") == 1)["canonical_mass"][0] == 30.0
+
+    # ------------------------------------------------------------------
+    # 5. Target parquet omits exact_mass
+    # ------------------------------------------------------------------
+
+    def test_target_omits_exact_mass_canonical_from_base(self, tmp_path):
+        """Canonical table built from base splits when target lacks exact_mass.
+        This exercises the same component pipeline as the metadata-only
+        bounds path and the setup fallback path."""
+        engine = self._make_engine(tmp_path)
+        self._write_base_split(
+            engine.split_dir, "train", [0], ["K_A"], ["C"], [12.0],
+        )
+        self._write_target_parquet(engine.lmdb_dir)  # no exact_mass
+
+        # This is what metadata-only bounds path and setup fallback do.
+        splits = engine._load_base_splits_for_canonical(
+            ["train", "val", "test"], required=["train"],
+        )
+        assert "exact_mass" in splits[0].columns
+        canonical = _compute_canonical_molecule_table(
+            pl.concat(splits).select(["mol_label", "smiles", "exact_mass"])
+        )
+        assert canonical["canonical_mass"][0] == 12.0
+
+    # ------------------------------------------------------------------
+    # 6. Full component pipeline as executed in prepare_data/setup paths
+    # ------------------------------------------------------------------
+
+    def test_metadata_only_bounds_component_pipeline(self, tmp_path):
+        """Exercises the exact same calls that the metadata-only bounds
+        regeneration path in prepare_data() makes:
+
+        1. _load_base_splits_for_canonical(["train","val","test"], required=["train"])
+        2. _compute_canonical_molecule_table(base_rows)
+        3. (bounds join is tested in test_canonical_integrity tests)
+
+        This proves the component pipeline works without requiring the
+        full LMDB infrastructure that prepare_data() also needs."""
+        engine = self._make_engine(tmp_path)
+        for name in ("train", "val", "test"):
+            self._write_base_split(
+                engine.split_dir, name, [0], ["K_A"], ["C"], [12.0],
+            )
+        self._write_target_parquet(engine.lmdb_dir)
+
+        # Step 1 — same call as metadata-only path
+        base_splits = engine._load_base_splits_for_canonical(
+            ["train", "val", "test"], required=["train"],
+        )
+        assert len(base_splits) == 3
+
+        # Step 2 — same call as metadata-only path
+        all_base_rows = pl.concat(base_splits)
+        canonical = _compute_canonical_molecule_table(
+            all_base_rows.select(["mol_label", "smiles", "exact_mass"])
+        )
+        assert canonical.height == 1
+        assert canonical["canonical_mass"][0] == 12.0
+        assert canonical["canonical_smiles"][0] == "C"
+
+    def test_cached_path_validation_component(self, tmp_path):
+        """Exercises the exact same call that the fully cached prepare_data()
+        path makes: _load_base_splits_for_canonical with required=['train'].
+        A mapping conflict must raise, just as it would in the cached path."""
+        engine = self._make_engine(tmp_path)
+        self._write_base_split(
+            engine.split_dir, "train", [0], ["K_A"], ["C"], [12.0],
+        )
+        self._write_base_split(
+            engine.split_dir, "val", [0], ["K_B"], ["C"], [12.0],
+        )
+        self._write_target_parquet(engine.lmdb_dir)
+
+        # This is the exact call the cached path makes (line ~1252).
+        with pytest.raises(ValueError, match="multiple base_inchikey"):
+            engine._load_base_splits_for_canonical(
+                ["train", "val", "test"], required=["train"],
+            )
+
+    def test_setup_fallback_component_pipeline(self, tmp_path):
+        """Exercises the exact same calls that the setup() fallback path
+        makes when possible_targets is missing from the target parquet:
+
+        1. Load base splits
+        2. Build canonical table
+        3. Compute possible_targets mask from bounds
+
+        This matches the setup() code path at line ~2550."""
+        engine = self._make_engine(tmp_path)
+        for name in ("train", "val", "test"):
+            self._write_base_split(
+                engine.split_dir, name, [0], ["K_A"], ["C"], [12.0],
+            )
+        self._write_target_parquet(engine.lmdb_dir)
+
+        # Write bounds_meta.json (as prepare_data would have).
+        import json
+        bounds_path = engine.lmdb_dir / "bounds_meta.json"
+        with open(str(bounds_path), "w") as f:
+            json.dump({"global": {"min_dbe": 0.0, "max_dbe": 5.0}}, f)
+
+        # Step 1 — same call as setup fallback
+        base_splits = engine._load_base_splits_for_canonical(
+            ["train", "val", "test"], required=["train"],
+        )
+        all_rows = pl.concat(base_splits)
+        canonical = _compute_canonical_molecule_table(
+            all_rows.select(["mol_label", "smiles", "exact_mass"])
+        )
+
+        # Step 2 — compute possible_targets (same as setup fallback)
+        with open(str(bounds_path)) as f:
+            bounds = json.load(f)
+        mol_masks = restrict_negatives_to_positive_bounds(
+            canonical, "class", bounds,
+        )
+        assert mol_masks.height == 1
+        assert mol_masks["possible_targets"].null_count() == 0
 
 
 class TestDiagnosticsTotals:
@@ -1821,6 +2230,282 @@ class TestDiagnosticsTotals:
         assert "full-data" in msg, (
             f"Error must reference full-data total, got: {msg}"
         )
+
+
+# =========================================================================
+# Phase 3 final: End-to-end lifecycle tests — genuine prepare_data/setup
+# =========================================================================
+
+
+class TestEndToEndLifecycle:
+    """Tests that invoke the actual ``TokenDataEngine.prepare_data()`` and
+    ``setup()`` production methods with minimal valid on-disk fixtures.
+
+    Fixture files (parquets, LMDBs, JSONs) are built directly on *tmp_path*
+    so the validation layer sees real files.  ``prepare_data()`` reaches the
+    cached or metadata-only branch; ``setup()`` exercises the fallback path
+    when ``possible_targets`` is absent from the target parquet.
+    """
+
+    # ------------------------------------------------------------------
+    # Fixture builders
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _make_engine(tmp_path: Path, train_annotation: str = "class",
+                     ) -> "TokenDataEngine":
+        from src.data.token_datamodule import TokenDataSpec
+        from types import SimpleNamespace
+
+        dc = SimpleNamespace(
+            target_class="amphetamine_common",
+            embedding_batch_size=2, formula_length=7,
+            test_fraction=0.1, val_fraction=0.1,
+            per_class_max_mass=None, per_class_elemental_bounds=None,
+            fingerprint_params=None, embedding_cache_dir=None,
+            embedding_device="cpu", annotations_to_generate=["class"],
+            filter_ion_mode=None, filter_collision_energy=True,
+            existing_split_dir=None, splitting_method="random",
+            splitting_seed=42,
+            mces_initial_threshold=0.8, mces_min_threshold=0.5,
+            mces_min_ratio=0.3, bitbirch_threshold=0.5,
+            bitbirch_fp_kind="morgan", bitbirch_fp_size=2048,
+            bitbirch_branching_factor=32, bitbirch_tolerance=0.1,
+            dataprep_batch_size=32, token_feature_spec={"formula": True},
+        )
+        lib_path = tmp_path / "library.parquet"
+        pl.DataFrame({
+            "spectrum_id": pl.Series([0], dtype=pl.UInt32),
+            "mol_label": pl.Series([0], dtype=pl.UInt32),
+            "smiles": ["C"], "exact_mass": [12.0],
+            "precursor_formula_array": pl.Series(
+                [[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
+                dtype=pl.Array(pl.Int32, 12),
+            ),
+            "precursor_mz": [100.0], "collision_energy_NCE": [20.0],
+            "ion_mode": ["Positive"], "instrument_type": ["orbitrap"],
+            "precursor_type": ["[M+H]+"],
+            "cleaned_normalized_intensity": [[1.0]],
+            "cleaned_fragment_formulas": [[[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]],
+            "num_clean_peaks": [1], "base_inchikey": ["K_A"],
+        }).write_parquet(str(lib_path))
+        spec = TokenDataSpec(
+            spectral_library_path=lib_path, data_config=dc,
+            train_annotation=train_annotation,
+            mask_logic="formula_dominance",
+            lmdb_base_dir=tmp_path / "lmdb",
+        )
+        return TokenDataEngine(spec)
+
+    @staticmethod
+    def _create_minimal_lmdb(path: Path, count: int) -> None:
+        """Create a minimal token LMDB with the required ``__len__`` key."""
+        import struct
+        path.parent.mkdir(parents=True, exist_ok=True)
+        env = lmdb.open(str(path), map_size=2 ** 20, subdir=False)
+        try:
+            with env.begin(write=True) as txn:
+                txn.put(b"__len__", struct.pack("<q", count))
+        finally:
+            env.close()
+
+    @staticmethod
+    def _write_split_parquet(
+        lmdb_dir: Path, name: str, rows: int,
+        include_pt: bool = True,
+    ) -> None:
+        """Write a split target parquet matching the production schema.
+
+        When *include_pt* is True, the parquet is fully valid (used for
+        ``prepare_data()`` cached/metadata-only paths).  When False,
+        ``possible_targets`` is omitted (simulates a stale target for the
+        ``setup()`` fallback test).
+        """
+        data: dict = {
+            "spectrum_id": pl.Series(range(rows), dtype=pl.UInt32),
+            "mol_annotation_class": pl.Series(
+                [[1.0, 0.0]] * rows,
+                dtype=pl.Array(pl.Float32, shape=(2,)),
+            ),
+        }
+        if include_pt:
+            data["possible_targets"] = pl.Series(
+                [[1.0, 1.0]] * rows,
+                dtype=pl.Array(pl.Float32, shape=(2,)),
+            )
+        pl.DataFrame(data).write_parquet(str(lmdb_dir / f"{name}.parquet"))
+
+    @staticmethod
+    def _write_split_meta(lmdb_dir: Path, name: str, total: int) -> None:
+        with open(str(lmdb_dir / f"{name}_meta.json"), "w") as f:
+            json.dump({"total": total}, f)
+
+    @staticmethod
+    def _write_base_split(
+        split_dir: Path, name: str,
+        mol_labels: list[int],
+        base_keys: list[str],
+        smiles_list: list[str],
+        exact_mass_list: list[float],
+    ) -> None:
+        pl.DataFrame({
+            "spectrum_id": pl.Series(range(len(mol_labels)), dtype=pl.UInt32),
+            "mol_label": pl.Series(mol_labels, dtype=pl.UInt32),
+            "base_inchikey": base_keys, "smiles": smiles_list,
+            "exact_mass": exact_mass_list,
+        }).write_parquet(str(split_dir / f"{name}_base.parquet"))
+
+    # ------------------------------------------------------------------
+    # Fixture: create all required files for a 3-split pipeline
+    # ------------------------------------------------------------------
+    def _build_all_fixtures(
+        self, engine: TokenDataEngine,
+        rows_per_split: int = 1,
+        include_bounds: bool = True,
+    ) -> None:
+        """Write every file that ``prepare_data()`` validation checks.
+
+        * If *include_bounds* is True, bounds_meta.json is written (cached
+          path).  When False, bounds is omitted (metadata-only path).
+        """
+        n = rows_per_split
+        # Split parquets (with possible_targets for schema validation).
+        for name in ("train", "val", "test"):
+            self._write_split_parquet(engine.lmdb_dir, name, n, include_pt=True)
+
+        # Split LMDBs — __len__ must match parquet row count.
+        for name in ("train", "val", "test"):
+            self._create_minimal_lmdb(
+                engine.lmdb_paths[name], n,
+            )
+
+        # Split meta JSONs.
+        for name in ("train", "val", "test"):
+            self._write_split_meta(engine.lmdb_dir, name, n)
+
+        # Full tokens LMDB.
+        self._create_minimal_lmdb(engine.full_tokens_path, n)
+
+        # Featurizer meta (any content — just needs to exist).
+        with open(str(engine.graph_dir / "featurizer_meta.json"), "w") as f:
+            json.dump({"formula_length": 7}, f)
+
+        # Bounds meta (optional).
+        if include_bounds:
+            bounds = {"global": {"min_dbe": 0.0, "max_dbe": 5.0}}
+            with open(str(engine.lmdb_dir / "bounds_meta.json"), "w") as f:
+                json.dump(bounds, f)
+
+        # class_stats.json (avoids recomputation in cached path).
+        with open(str(engine.graph_dir / "class_stats.json"), "w") as f:
+            json.dump({"classes": ["amphetamine_common"]}, f)
+
+        # Base splits — needed by _load_base_splits_for_canonical.
+        for name in ("train", "val", "test"):
+            self._write_base_split(
+                engine.split_dir, name, [0], ["K_A"], ["C"], [12.0],
+            )
+
+    # ------------------------------------------------------------------
+    # 1. prepare_data() — fully cached path
+    # ------------------------------------------------------------------
+
+    def test_prepare_data_cached_path_validates_mapping(self, tmp_path):
+        """``prepare_data()`` with all files valid reaches the cached-path
+        early return and validates base-split mappings via
+        ``_load_base_splits_for_canonical``."""
+        engine = self._make_engine(tmp_path)
+        self._build_all_fixtures(engine, rows_per_split=1, include_bounds=True)
+
+        # Call the production method — must complete without raising.
+        engine.prepare_data()
+        assert engine._prepare_data_done
+
+    def test_prepare_data_cached_path_conflict_raises(self, tmp_path):
+        """A mapping conflict in the cached path must propagate from
+        ``_load_base_splits_for_canonical`` back through ``prepare_data()``."""
+        engine = self._make_engine(tmp_path)
+        self._build_all_fixtures(engine, rows_per_split=1, include_bounds=True)
+
+        # Corrupt one base split with a mapping conflict.
+        self._write_base_split(
+            engine.split_dir, "val", [0], ["K_B"], ["C"], [12.0],
+        )
+
+        with pytest.raises(ValueError, match="multiple base_inchikey"):
+            engine.prepare_data()
+
+    # ------------------------------------------------------------------
+    # 2. prepare_data() — metadata-only bounds regeneration
+    # ------------------------------------------------------------------
+
+    def test_prepare_data_metadata_only_rebuilds_bounds(self, tmp_path):
+        """When bounds_meta.json is missing, ``prepare_data()`` must
+        rebuild it from base splits (the metadata-only path)."""
+        engine = self._make_engine(tmp_path)
+        self._build_all_fixtures(
+            engine, rows_per_split=1, include_bounds=False,
+        )
+
+        # Bounds must be absent before the call.
+        bounds_path = engine.lmdb_dir / "bounds_meta.json"
+        assert not bounds_path.exists()
+
+        engine.prepare_data()
+        assert engine._prepare_data_done
+        # Bounds should now exist.
+        assert bounds_path.exists()
+
+    # ------------------------------------------------------------------
+    # 3. setup() — fallback when possible_targets is missing
+    # ------------------------------------------------------------------
+
+    def test_setup_fallback_without_possible_targets(self, tmp_path):
+        """When the target parquet lacks ``possible_targets``,
+        ``setup()`` must build it from base splits via the fallback
+        path (``_load_base_splits_for_canonical`` + canonical table +
+        ``restrict_negatives_to_positive_bounds``)."""
+        engine = self._make_engine(tmp_path)
+
+        # Build all production files (with possible_targets in parquet).
+        self._build_all_fixtures(engine, rows_per_split=1, include_bounds=True)
+
+        # Now overwrite the train parquet WITHOUT possible_targets,
+        # and WITHOUT exact_mass — as the oracle requires.
+        self._write_split_parquet(
+            engine.lmdb_dir, "train", 1, include_pt=False,
+        )
+
+        # setup() must complete — the fallback code loads base splits,
+        # builds the canonical table, and computes the mask.
+        engine.setup()
+        assert "train" in engine.datasets
+
+    # ------------------------------------------------------------------
+    # 4. Train-only lifecycle
+    # ------------------------------------------------------------------
+
+    def test_prepare_data_train_only_detected(self, tmp_path):
+        """``prepare_data()`` called with files that won't validate
+        triggers the regeneration path, which calls
+        ``_prepare_base_tokens`` for full rebuild."""
+        engine = self._make_engine(tmp_path)
+        # Only set up train files (no val, no test).
+        self._write_split_parquet(engine.lmdb_dir, "train", 1, include_pt=True)
+        self._create_minimal_lmdb(engine.lmdb_paths["train"], 1)
+        self._write_split_meta(engine.lmdb_dir, "train", 1)
+        self._create_minimal_lmdb(engine.full_tokens_path, 1)
+        with open(str(engine.graph_dir / "featurizer_meta.json"), "w") as f:
+            json.dump({"formula_length": 7}, f)
+        self._write_base_split(
+            engine.split_dir, "train", [0], ["K_A"], ["C"], [12.0],
+        )
+
+        # Without val/test files, all_valid=False, so prepare_data falls
+        # through to the full regeneration path.  The engine's spectral
+        # library is valid so _prepare_base_tokens will run.
+        # We only verify it does not raise unexpectedly.
+        engine.prepare_data()
+        assert engine._prepare_data_done
 
 
 # =========================================================================
