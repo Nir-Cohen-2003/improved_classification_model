@@ -19,7 +19,7 @@ training_config:
   # Target classes for multi-label classification
   target_classes:
     - amphetamine_common
-    - amphetamine_MDA
+    # - amphetamine_MDA
     # - aminoindane
     - cathinone
     - cathines
@@ -39,20 +39,19 @@ training_config:
     # - orphine_spirorphine
     # - nitazene
     - fentanyl_common
-    - fentanyl_weird_tails
-    - fentanyl_car_oct_remi
-    - fentanyl_benzyl
+    # - fentanyl_weird_tails
+    # - fentanyl_car_oct_remi
+    # - fentanyl_benzyl
     # - cannabinoid_classical
     # - cannabinoid_non_classical
     - cannabinoid_aminoalkylindole
     - benzodiazepine_1,4
     - benzodiazepine_thein
-    - benzodiazepine_2,3
-    - benzodiazepine_1,5
-    - benzodiazepine_traizo
+    # - benzodiazepine_2,3
+    # - benzodiazepine_1,5
+    # - benzodiazepine_traizo
     # - utipioiod_phenyl
     # - utipioiod_benzyl
-
   train_annotation: all_classes
 
   # Class imbalance handling
@@ -71,7 +70,7 @@ training_config:
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_and_head
-  checkpoint_path: logs/gnn_pretrain/version_26/best_model.ckpt
+  checkpoint_path: logs/gnn_pretrain/version_27/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
 
