@@ -47,7 +47,21 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 # online softmax, O(T × BLOCK) memory).
 #
 # See reports/lib-flex-attention-oom.md (Direction B) for full rationale.
-_compiled_flex_attention = torch.compile(flex_attention, dynamic=True)
+#
+# Keep this lazy.  Inductor does not support per-head dimensions below 16, and
+# creating a compiled callable before the model configuration is known made it
+# possible for a failed compile probe to leave a callable that was invoked by a
+# later eager fallback run.
+MIN_COMPILED_FLEX_ATTENTION_HEAD_DIM = 16
+_compiled_flex_attention: Optional[Any] = None
+
+
+def _get_compiled_flex_attention() -> Any:
+    """Create the compiled Flex Attention callable on first supported use."""
+    global _compiled_flex_attention
+    if _compiled_flex_attention is None:
+        _compiled_flex_attention = torch.compile(flex_attention, dynamic=True)
+    return _compiled_flex_attention
 
 # Module-level graph-break decorator (proven mechanism for #158212 isolation).
 # Reused by both _hybrid_flex_attention (primary) and _eager_flex_attention
@@ -72,7 +86,17 @@ def _hybrid_flex_attention(
     #158212 workaround) + fused Triton kernel (inner torch.compile lowers
     flex_attention HOP via Inductor).  O(T × BLOCK) memory.
     """
-    return _compiled_flex_attention(
+    # Inductor's Flex Attention lowering requires both E and Ev >= 16.  Keep
+    # this guard here as well as in the layer dispatch so direct callers cannot
+    # trigger an unsupported compile accidentally.
+    if (
+        q.shape[-1] < MIN_COMPILED_FLEX_ATTENTION_HEAD_DIM
+        or v.shape[-1] < MIN_COMPILED_FLEX_ATTENTION_HEAD_DIM
+    ):
+        return _eager_flex_attention(
+            q, k, v, block_mask=block_mask, kernel_options=kernel_options
+        )
+    return _get_compiled_flex_attention()(
         q, k, v, block_mask=block_mask, kernel_options=kernel_options
     )
 
@@ -246,7 +270,10 @@ class FlexTransformerEncoderLayer(nn.Module):
         # and the mask pattern is supported, otherwise it falls back to the
         # Triton Flex kernel.
         kernel_options = {"BACKEND": self.flex_attention_backend}
-        if self.flex_attention_compile:
+        if (
+            self.flex_attention_compile
+            and self.head_dim >= MIN_COMPILED_FLEX_ATTENTION_HEAD_DIM
+        ):
             # Primary: proven graph break (@_flex_disable) + fused Triton kernel
             # via Inductor.  O(T × BLOCK) memory.  See _hybrid_flex_attention.
             out = _hybrid_flex_attention(

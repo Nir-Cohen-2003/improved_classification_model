@@ -876,12 +876,40 @@ class FinetuneDataConfig:
     )
 
     # What annotations to generate during data preparation
-    annotations_to_generate: List[Literal["fingerprint", "class", "all_classes"]] = (
-        field(
-            default_factory=lambda: cast(
-                List[Literal["fingerprint", "class", "all_classes"]],
-                ["all_classes"],
-            )
+    annotations_to_generate: List[
+        Literal[
+            "fingerprint",
+            "class",
+            "all_classes",
+            "chemberta-v1",
+            "chemberta-v2",
+            "chemberta-v3",
+            "cddd",
+            "chemformer",
+            "molformer",
+            "chemeleon",
+            "mist-1.8B",
+            "mist-28M",
+        ]
+    ] = field(
+        default_factory=lambda: cast(
+            List[
+                Literal[
+                    "fingerprint",
+                    "class",
+                    "all_classes",
+                    "chemberta-v1",
+                    "chemberta-v2",
+                    "chemberta-v3",
+                    "cddd",
+                    "chemformer",
+                    "molformer",
+                    "chemeleon",
+                    "mist-1.8B",
+                    "mist-28M",
+                ]
+            ],
+            ["all_classes"],
         )
     )
 
@@ -955,7 +983,8 @@ class FinetuneDataConfig:
     # LMDB directory for cached data
     lmdb_dir: Optional[str] = None
 
-    # Embedding generation settings
+    # Embedding generation settings (for mol_embed_service targets)
+    embedding_cache_dir: Optional[str] = None
     embedding_batch_size: int = 256
     embedding_device: str = "cuda"
 

@@ -118,6 +118,9 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 [tasks.finetune-from-encoder-frozen]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_finetune.yaml --training-config configs/finetune/training_from_encoder_frozen.yaml --load-mode encoder_only"
 
+[tasks.finetune-multitarget]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_multitarget.yaml --training-config configs/finetune/training_multitarget.yaml --load-mode from_scratch"
+
 [tasks.finetune-from-both]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --load-mode encoder_and_head"
 

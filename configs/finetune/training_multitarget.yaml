@@ -2,13 +2,71 @@
 training_config:
   epochs: 50
   lr: 0.0005
-  optimizer: adam
-  batch_size: 128
-  precision: 32-true
-  train_annotation: all_classes
+  optimizer: muon
+  batch_size: 64
+  precision: bf16-mixed
+
   embedding_loss: cosine_mse
   embedding_loss_fraction: 0.25
-  embedding_target: chemberta-v3
+  embedding_target: chemeleon
+  # Early stopping
+  early_stop_patience: 10
+  min_delta: 0
+  use_asl: true
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
+  target_classes:
+    - amphetamine_common
+    # - amphetamine_MDA
+    # - aminoindane
+    - cathinone
+    - cathines
+    # - tryptamine
+    # - phenethylamine
+    # - lysergamide
+    # - phenmetrazine_common
+    # - phenmetrazine_phenmetrazol_like
+    - piprazine_benzyl
+    - piprazine_phenyl
+    # - piprazine_benzoyl
+    # - phenidate_common
+    # - phenidate_piparadol_like
+    # - phencyclidine_common
+    # - phencyclidine_thio
+    # - orphine_common
+    # - orphine_spirorphine
+    # - nitazene
+    - fentanyl_common
+    # - fentanyl_weird_tails
+    # - fentanyl_car_oct_remi
+    # - fentanyl_benzyl
+    # - cannabinoid_classical
+    # - cannabinoid_non_classical
+    - cannabinoid_aminoalkylindole
+    - benzodiazepine_1,4
+    - benzodiazepine_thein
+    # - benzodiazepine_2,3
+    # - benzodiazepine_1,5
+    # - benzodiazepine_traizo
+    # - utipioiod_phenyl
+    # - utipioiod_benzyl
+
+  train_annotation: all_classes
+
+
+  # Class imbalance handling
+  false_negative_penalty_factor: 1.5
+  positive_threshold: 0.5
+
+  # F-beta score parameter
+  fbeta_beta: 3.0
+
+  # Use formula to mask loss
   use_formula_to_mask_loss: true
-  load_mode: encoder_only
-  checkpoint_path: logs/gnn_pretrain/version_0/best_model.ckpt
+
+  # Focal loss
+  use_focal_loss: false
+
+  # Checkpoint loading (from_scratch = train entire model from scratch)
+  load_mode: from_scratch

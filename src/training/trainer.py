@@ -103,6 +103,20 @@ def _cleanup_cuda_after_compile_failure() -> None:
     torch.cuda.empty_cache()
 
 
+def _disable_flex_attention_compile(encoder: torch.nn.Module) -> None:
+    """Switch this encoder to its eager Flex Attention path after probe failure.
+
+    The encoder-level compile probe can fail after the module-level Flex
+    Attention callable has been created.  Merely returning ``encoder`` then
+    leaves its layers configured to call that failed callable on the next
+    batch.  Change the runtime dispatch flag on every transformer layer so the
+    returned encoder has an explicit, known fallback path.
+    """
+    transformer = encoder.transformer
+    for layer in transformer.layers:
+        layer.flex_attention_compile = False
+
+
 def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
     """Compile the encoder submodule for faster training/inference.
 
@@ -117,6 +131,7 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
     """
     if os.environ.get("DISABLE_TORCH_COMPILE", "").lower() in ("1", "true", "yes"):
         print("[train_from_configs] DISABLE_TORCH_COMPILE is set; using uncompiled encoder.")
+        _disable_flex_attention_compile(encoder)
         return encoder
 
     try:
@@ -197,14 +212,17 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
     except InductorError as exc:
         logger.warning(
             f"torch.compile probe failed (likely missing CUDA dev headers); "
-            f"using uncompiled encoder. Error: {exc}"
+            f"using uncompiled encoder with eager Flex Attention. Error: {exc}"
         )
+        _disable_flex_attention_compile(encoder)
         _cleanup_cuda_after_compile_failure()
         return encoder
     except Exception as exc:
         logger.warning(
-            f"Failed to torch.compile encoder; proceeding with uncompiled encoder. Error: {exc}"
+            f"Failed to torch.compile encoder; proceeding with uncompiled encoder "
+            f"and eager Flex Attention. Error: {exc}"
         )
+        _disable_flex_attention_compile(encoder)
         _cleanup_cuda_after_compile_failure()
         return encoder
 
@@ -1006,8 +1024,22 @@ class GNNLitModule(ptl.LightningModule):
             sync_dist=True,
         )
         if self.joint_enabled:
-            self.log("train/class_loss", class_loss, on_step=False, on_epoch=True, sync_dist=True)
-            self.log("train/embedding_loss", embedding_loss, on_step=False, on_epoch=True, sync_dist=True)
+            self.log(
+                "train/class_loss",
+                class_loss,
+                batch_size=bs_for_log,
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+            )
+            self.log(
+                "train/embedding_loss",
+                embedding_loss,
+                batch_size=bs_for_log,
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+            )
         return loss
 
     def on_train_epoch_end(self):
@@ -1109,8 +1141,22 @@ class GNNLitModule(ptl.LightningModule):
             sync_dist=True,
         )
         if self.joint_enabled:
-            self.log("val/class_loss", class_loss, on_step=False, on_epoch=True, sync_dist=True)
-            self.log("val/embedding_loss", embedding_loss, on_step=False, on_epoch=True, sync_dist=True)
+            self.log(
+                "val/class_loss",
+                class_loss,
+                batch_size=bs_for_log,
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+            )
+            self.log(
+                "val/embedding_loss",
+                embedding_loss,
+                batch_size=bs_for_log,
+                on_step=False,
+                on_epoch=True,
+                sync_dist=True,
+            )
 
     def on_validation_epoch_end(self):
         self._finalize_epoch_split("val")
@@ -1176,8 +1222,22 @@ class GNNLitModule(ptl.LightningModule):
                 sync_dist=True,
             )
             if self.joint_enabled:
-                self.log("test/class_loss", class_loss, on_step=False, on_epoch=True, sync_dist=True)
-                self.log("test/embedding_loss", embedding_loss, on_step=False, on_epoch=True, sync_dist=True)
+                self.log(
+                    "test/class_loss",
+                    class_loss,
+                    batch_size=bs_for_log,
+                    on_step=False,
+                    on_epoch=True,
+                    sync_dist=True,
+                )
+                self.log(
+                    "test/embedding_loss",
+                    embedding_loss,
+                    batch_size=bs_for_log,
+                    on_step=False,
+                    on_epoch=True,
+                    sync_dist=True,
+                )
 
         # Store outputs: when pooling, use mol_labels_unique instead of spectrum_id
         if strat is not None:
