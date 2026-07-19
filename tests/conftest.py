@@ -17,8 +17,31 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
+def pytest_addoption(parser):
+    """Add mutually exclusive E2E training-mode switches."""
+    group = parser.getgroup("e2e")
+    group.addoption(
+        "--finetune",
+        action="store_true",
+        help="Run the E2E lifecycle with the finetune config triplet (default).",
+    )
+    group.addoption(
+        "--pretrain",
+        action="store_true",
+        help="Run the E2E lifecycle with the pretrain config triplet.",
+    )
+
+
 def pytest_configure(config):
-    """Register custom markers."""
+    """Register custom markers and validate E2E mode switches."""
     config.addinivalue_line("markers", "ddp: marks DDP multi-GPU tests (requires >=2 GPUs).")
     config.addinivalue_line("markers", "e2e: marks end-to-end tests using real temporary pipeline artifacts.")
     config.addinivalue_line("markers", "fast: marks tests suitable for the fast validation tier.")
+    if config.getoption("--finetune") and config.getoption("--pretrain"):
+        raise pytest.UsageError("--finetune and --pretrain are mutually exclusive; choose one E2E mode")
+
+
+@pytest.fixture
+def e2e_mode(request):
+    """Return the selected E2E mode, retaining finetune as the default."""
+    return "pretrain" if request.config.getoption("--pretrain") else "finetune"

@@ -9,20 +9,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import asdict
 from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 import polars as pl
 import pytest
 
 from src.configs.definitions import (
-    ClassifierConfig,
-    EncoderArchitectureConfig,
+    EncoderPretrainDataConfig,
     FinetuneDataConfig,
     FinetuneModelConfig,
     FinetuneTrainingConfig,
-    MLPHeadConfig,
+    PretrainEncoderConfig,
+    PretrainEncoderTrainingConfig,
+    load_yaml_to_dataclass,
 )
 from src.data.lightning_spectral_datamodule import SpectralLightningDataModule
 from src.training.trainer import train_from_configs
@@ -73,7 +76,7 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
         pl.col("cleaned_normalized_intensity").list.len() >= 3,
         pl.col("cleaned_fragment_formulas").list.len() >= 3,
         pl.col("is_orbitrap").fill_null(False) | pl.col("is_TOF").fill_null(False),
-    ).sample(n=1400, seed=20260705)
+    ).unique("base_inchikey").sample(n=170000, seed=20260705)
 
     # Use the production sanitizer to remove pre-existing bad source rows,
     # while preserving the original source spectrum rows and their identities.
@@ -90,7 +93,57 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
             "cannot construct the required 1,000-spectrum fixture."
         )
 
-    fixture = candidates.sample(n=1000, seed=20260706).with_row_index("spectrum_id")
+    # The production finetune split is OOD by configured classes.  Select one
+    # real source molecule for every configured OOD endpoint before filling the
+    # fixture, so a 1,000-row sample remains data-rich for that split (and for
+    # the pretrain stratified split) without changing either YAML config.
+    from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_polars
+
+    finetune_data = load_yaml_to_dataclass(Path("configs/finetune/data.yaml"), FinetuneDataConfig)
+    assert finetune_data.ood_class_pairs is not None
+    # The splitter requires every train/validation endpoint (the first item
+    # in each pair); a held-out endpoint may legitimately have no rows in a
+    # finite fixture and is therefore not required here.
+    trainval_classes = sorted({pair[0] for pair in finetune_data.ood_class_pairs})
+    test_classes = sorted({pair[1] for pair in finetune_data.ood_class_pairs})
+    test_class_indices = {FLAT_CLASSES.index(name) for name in test_classes}
+    class_vectors = np.asarray(is_all_classes_polars(candidates["smiles"]).to_list())
+    selected_indices: set[int] = set()
+    missing_classes: list[str] = []
+    for class_name in trainval_classes:
+        class_index = FLAT_CLASSES.index(class_name)
+        matches = np.flatnonzero(class_vectors[:, class_index] > 0.5)
+        # Avoid the split's multi-positive reassignment by selecting a
+        # train/validation endpoint molecule that is not also a test endpoint.
+        safe_matches = [
+            int(index)
+            for index in matches
+            if not any(class_vectors[index, test_index] > 0.5 for test_index in test_class_indices)
+        ]
+        if not safe_matches:
+            missing_classes.append(class_name)
+        else:
+            selected_indices.add(safe_matches[0])
+    for class_name in test_classes:
+        class_index = FLAT_CLASSES.index(class_name)
+        matches = np.flatnonzero(class_vectors[:, class_index] > 0.5)
+        if len(matches) == 0:
+            missing_classes.append(class_name)
+        else:
+            selected_indices.add(int(matches[0]))
+    if missing_classes:
+        pytest.fail(
+            f"Data-rich source candidate pool lacks required configured OOD classes: {missing_classes}"
+        )
+    selected = candidates.with_row_index("_fixture_index").filter(
+        pl.col("_fixture_index").is_in(sorted(selected_indices))
+    ).drop("_fixture_index")
+    remaining = candidates.with_row_index("_fixture_index").filter(
+        ~pl.col("_fixture_index").is_in(sorted(selected_indices))
+    ).drop("_fixture_index")
+    fixture = pl.concat(
+        [remaining.sample(n=1000 - selected.height, seed=20260706), selected]
+    ).with_row_index("spectrum_id")
     fixture = fixture.with_columns(
         pl.col("cleaned_normalized_intensity").list.len().alias("num_clean_peaks")
     )
@@ -149,73 +202,57 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
     return path, bad_reasons
 
 
-def _configs(source_path: Path, lmdb_path: Path):
-    data = FinetuneDataConfig(
-        formula_length=7,
-        annotations_to_generate=["all_classes"],
-        filter_ion_mode=None,
-        filter_collision_energy=False,
-        splitting_method="random",
-        splitting_seed=17,
-        test_fraction=0.1,
-        val_fraction=0.1,
-        dataprep_batch_size=256,
-        spectral_library_path=str(source_path),
-        lmdb_dir=str(lmdb_path),
-    )
-    architecture = EncoderArchitectureConfig(
-        formula_length=7,
-        hidden_dim=16,
-        depth=1,
-        heads=1,
-        pooling="cls",
-        flex_attention_compile=False,
-    )
-    model = FinetuneModelConfig(
-        encoder_architecture=architecture,
-        mask_logic="none",
-        use_collision_energy="when_available",
-        classifier=ClassifierConfig(
-            classifier_type="mlp",
-            embedding_source="encoder",
-            mlp_head=MLPHeadConfig(hidden_layers_sizes=[8], dropout=0.0),
-        ),
-    )
-    training = FinetuneTrainingConfig(
-        epochs=1,
-        lr=0.001,
-        optimizer="adam",
-        batch_size=512,
-        precision="32-true",
-        early_stop_patience=1,
-        min_delta=0.0,
-        train_annotation="all_classes",
-        target_classes=None,
-        use_asl=False,
-        use_focal_loss=False,
-        load_mode="from_scratch",
-    )
+_MODE_CONFIGS = {
+    "finetune": (
+        Path("configs/finetune/data.yaml"),
+        Path("configs/finetune/model_mlp_from_scratch.yaml"),
+        Path("configs/finetune/training_from_scratch.yaml"),
+        FinetuneDataConfig,
+        FinetuneModelConfig,
+        FinetuneTrainingConfig,
+    ),
+    "pretrain": (
+        Path("configs/pretrain_encoder/data.yaml"),
+        Path("configs/pretrain_encoder/model.yaml"),
+        Path("configs/pretrain_encoder/training.yaml"),
+        EncoderPretrainDataConfig,
+        PretrainEncoderConfig,
+        PretrainEncoderTrainingConfig,
+    ),
+}
+
+
+def _configs(mode: str, source_path: Path, lmdb_path: Path):
+    """Load the selected production triplet, changing only temporary paths."""
+    data_path, model_path, training_path, data_cls, model_cls, training_cls = _MODE_CONFIGS[mode]
+    data = load_yaml_to_dataclass(data_path, data_cls)
+    model = load_yaml_to_dataclass(model_path, model_cls)
+    training = load_yaml_to_dataclass(training_path, training_cls)
+
+    # The fixture and cache are private test artifacts; every other config value
+    # remains the value loaded from the checked-in production YAML.
+    data.spectral_library_path = str(source_path)
+    data.lmdb_dir = str(lmdb_path)
     return data, model, training
 
 
 @pytest.mark.e2e
 @pytest.mark.fast
-def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch):
-    """Run preparation, splitting, finetune, prediction, metrics, and report."""
+def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
+    """Run the selected production-config lifecycle on the 1,000-row fixture."""
     source_path, bad_reasons = _source_fixture(tmp_path)
     run_root = tmp_path / "run"
     log_root = tmp_path / "logs"
     monkeypatch.setenv("CUSTOM_LOG_DIR", str(log_root))
-    monkeypatch.setenv("CUSTOM_LOG_NAME", "e2e_finetune")
+    monkeypatch.setenv("CUSTOM_LOG_NAME", f"e2e_{e2e_mode}")
     monkeypatch.delenv("CUSTOM_LOG_VERSION", raising=False)
-    monkeypatch.setenv("DISABLE_TORCH_COMPILE", "1")
 
-    data, model, training = _configs(source_path, run_root)
+    data, model, training = _configs(e2e_mode, source_path, run_root)
     trainer, lit, dm = train_from_configs(
         data,
         model,
         training,
-        stage="finetune",
+        stage=e2e_mode,
         spectral_library=source_path,
         lmdb_dir=str(run_root),
     )
@@ -259,18 +296,38 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch):
     log_dir = Path(trainer.logger.log_dir)
     assert log_dir.is_relative_to(tmp_path)
     assert log_dir != Path("logs")
-    assert (log_dir / "final_metrics.json").exists()
-    assert (log_dir / "final_test_metrics.json").exists()
-    metrics = json.loads((log_dir / "final_test_metrics.json").read_text())
-    assert isinstance(metrics["test"], dict) and metrics["test"], metrics
 
-    prediction_paths = [log_dir / f"{split}_predictions.parquet" for split in ("train", "val", "test")]
-    assert all(path.exists() for path in prediction_paths), f"missing predictions: {prediction_paths}"
-    prediction_frames = {split: pl.read_parquet(path) for split, path in zip(("train", "val", "test"), prediction_paths)}
+    # The trainer persists the resolved dataclasses.  Comparing them with the
+    # same YAML loads used above proves that only the explicitly temporary input
+    # and cache paths differ from the production triplet.
+    config_payload = json.loads((log_dir / "configs_used.json").read_text())
+    expected_config_payload = {
+        "data_config": asdict(data),
+        "model_config": asdict(model),
+        "training_config": asdict(training),
+    }
+    assert config_payload == expected_config_payload, (
+        f"resolved configs differ from the selected production triplet: "
+        f"expected={expected_config_payload}, actual={config_payload}"
+    )
+
+    prediction_frames = {}
+    if e2e_mode == "finetune":
+        assert (log_dir / "final_metrics.json").exists()
+        assert (log_dir / "final_test_metrics.json").exists()
+        metrics = json.loads((log_dir / "final_test_metrics.json").read_text())
+        assert isinstance(metrics["test"], dict) and metrics["test"], metrics
+        prediction_paths = [log_dir / f"{split}_predictions.parquet" for split in ("train", "val", "test")]
+        assert all(path.exists() for path in prediction_paths), f"missing predictions: {prediction_paths}"
+        prediction_frames = {split: pl.read_parquet(path) for split, path in zip(("train", "val", "test"), prediction_paths)}
+    else:
+        assert (log_dir / "final_metrics.json").exists()
+        metrics = json.loads((log_dir / "final_metrics.json").read_text())
+        assert isinstance(metrics["test"], dict) and metrics["test"], metrics
 
     # Canonical DBE filtering happens after the base parquet is written.  Compute
     # its expected surviving labels independently, then require every final
-    # target parquet, LMDB, and prediction parquet to agree on rows.
+    # target parquet, LMDB, and (for finetune) prediction parquet to agree on rows.
     from src.data.target_generation import _compute_canonical_molecule_table
 
     canonical = _compute_canonical_molecule_table(
@@ -323,16 +380,13 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch):
     )
     for split in ("train", "val", "test"):
         target = target_frames[split]
-        predictions = prediction_frames[split]
         lmdb_count = len(lmdb_datasets[split])
-        assert target.height == lmdb_count == predictions.height, (
-            f"{split} row-count mismatch: target={target.height}, LMDB={lmdb_count}, "
-            f"predictions={predictions.height}; canonical_drops={canonical_drop_count}"
+        assert target.height == lmdb_count, (
+            f"{split} row-count mismatch: target={target.height}, LMDB={lmdb_count}; "
+            f"canonical_drops={canonical_drop_count}"
         )
         target_ids = target["spectrum_id"].to_list()
-        prediction_ids = predictions["spectrum_id"].to_list()
         assert len(target_ids) == len(set(target_ids)), f"{split} target spectrum IDs are not unique"
-        assert len(prediction_ids) == len(set(prediction_ids)), f"{split} prediction spectrum IDs are not unique"
         assert len(lmdb_id_lists_by_split[split]) == len(lmdb_ids_by_split[split]), (
             f"{split} LMDB spectrum IDs are not unique"
         )
@@ -344,102 +398,123 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch):
             f"{split} expected canonical survivor/LMDB spectrum IDs disagree: "
             f"expected={sorted(expected_ids_by_split[split])}, lmdb={sorted(lmdb_ids_by_split[split])}"
         )
-        assert expected_ids_by_split[split] == set(prediction_ids), (
-            f"{split} expected canonical survivor/prediction spectrum IDs disagree: "
-            f"expected={sorted(expected_ids_by_split[split])}, predictions={sorted(set(prediction_ids))}"
+        if e2e_mode == "finetune":
+            predictions = prediction_frames[split]
+            prediction_ids = predictions["spectrum_id"].to_list()
+            assert target.height == predictions.height, (
+                f"{split} target/prediction row-count mismatch: target={target.height}, "
+                f"predictions={predictions.height}; canonical_drops={canonical_drop_count}"
+            )
+            assert len(prediction_ids) == len(set(prediction_ids)), f"{split} prediction spectrum IDs are not unique"
+            assert expected_ids_by_split[split] == set(prediction_ids), (
+                f"{split} expected canonical survivor/prediction spectrum IDs disagree: "
+                f"expected={sorted(expected_ids_by_split[split])}, predictions={sorted(set(prediction_ids))}"
+            )
+
+    if e2e_mode == "pretrain":
+        embeddings_dir = log_dir / "precomputed_embeddings"
+        embedding_paths = [embeddings_dir / f"{split}_embeddings.parquet" for split in ("train", "val", "test")]
+        assert all(path.exists() for path in embedding_paths), f"missing precomputed embeddings: {embedding_paths}"
+        for split, path in zip(("train", "val", "test"), embedding_paths):
+            embeddings = pl.read_parquet(path)
+            assert embeddings.height == target_frames[split].height
+            assert set(embeddings.columns) == {"spectrum_id", "encoder_embedding", "head_output"}
+            assert set(embeddings["spectrum_id"].to_list()) == expected_ids_by_split[split]
+            assert embeddings["encoder_embedding"].list.len().min() > 0
+            assert embeddings["head_output"].list.len().min() > 0
+
+    if e2e_mode == "finetune":
+        test_predictions = prediction_frames["test"]
+        target_columns = [column for column in test_predictions.columns if column.startswith("target_")]
+        supported_classes = []
+        for target_column in target_columns:
+            positive_support = int(test_predictions[target_column].sum())
+            if positive_support > 0:
+                supported_classes.append((target_column.removeprefix("target_"), positive_support))
+        assert supported_classes, (
+            f"No report target has positive support in test predictions; target columns={target_columns}"
+        )
+        target_choice = next(
+            ((cls, support) for cls, support in supported_classes if support < test_predictions.height),
+            supported_classes[0],
+        )
+        target_class, target_support = target_choice
+        assert f"prob_{target_class}" in test_predictions.columns
+        assert f"pred_{target_class}" in test_predictions.columns
+
+        # Independently calculate the report's confusion matrix and metrics from
+        # the exported prediction rows; do not use the reporting implementation to
+        # derive these expected values.
+        y_true = [int(value) for value in test_predictions[f"target_{target_class}"].to_list()]
+        y_pred = [int(value) for value in test_predictions[f"pred_{target_class}"].to_list()]
+        tp = sum(actual == 1 and predicted == 1 for actual, predicted in zip(y_true, y_pred))
+        fp = sum(actual == 0 and predicted == 1 for actual, predicted in zip(y_true, y_pred))
+        tn = sum(actual == 0 and predicted == 0 for actual, predicted in zip(y_true, y_pred))
+        fn = sum(actual == 1 and predicted == 0 for actual, predicted in zip(y_true, y_pred))
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2.0 * precision * recall / (precision + recall) if precision + recall else 0.0
+        beta = 2.0
+        beta_squared = beta * beta
+        fbeta = (
+            (1.0 + beta_squared) * precision * recall / (beta_squared * precision + recall)
+            if beta_squared * precision + recall
+            else 0.0
         )
 
-    test_predictions = prediction_frames["test"]
-    target_columns = [column for column in test_predictions.columns if column.startswith("target_")]
-    supported_classes = []
-    for target_column in target_columns:
-        positive_support = int(test_predictions[target_column].sum())
-        if positive_support > 0:
-            supported_classes.append((target_column.removeprefix("target_"), positive_support))
-    assert supported_classes, (
-        f"No report target has positive support in test predictions; target columns={target_columns}"
-    )
-    target_choice = next(
-        ((cls, support) for cls, support in supported_classes if support < test_predictions.height),
-        supported_classes[0],
-    )
-    target_class, target_support = target_choice
-    assert f"prob_{target_class}" in test_predictions.columns
-    assert f"pred_{target_class}" in test_predictions.columns
-
-    # Independently calculate the report's confusion matrix and metrics from
-    # the exported prediction rows; do not use the reporting implementation to
-    # derive these expected values.
-    y_true = [int(value) for value in test_predictions[f"target_{target_class}"].to_list()]
-    y_pred = [int(value) for value in test_predictions[f"pred_{target_class}"].to_list()]
-    tp = sum(actual == 1 and predicted == 1 for actual, predicted in zip(y_true, y_pred))
-    fp = sum(actual == 0 and predicted == 1 for actual, predicted in zip(y_true, y_pred))
-    tn = sum(actual == 0 and predicted == 0 for actual, predicted in zip(y_true, y_pred))
-    fn = sum(actual == 1 and predicted == 0 for actual, predicted in zip(y_true, y_pred))
-    precision = tp / (tp + fp) if tp + fp else 0.0
-    recall = tp / (tp + fn) if tp + fn else 0.0
-    f1 = 2.0 * precision * recall / (precision + recall) if precision + recall else 0.0
-    beta = 2.0
-    beta_squared = beta * beta
-    fbeta = (
-        (1.0 + beta_squared) * precision * recall / (beta_squared * precision + recall)
-        if beta_squared * precision + recall
-        else 0.0
-    )
-
-    # Exercise the real reporting CLI (not only report.write_csv) against the
-    # produced test predictions and retain its machine-readable output.
-    report_config = tmp_path / "report.yaml"
-    report_config.write_text(f"target_classes:\n  - {target_class}\nfbeta_beta: 2.0\n")
-    report_path = log_dir / "test_class_metrics.csv"
-    cli = subprocess.run(
-        [
-            sys.executable,
-            str(Path("scripts/evaluate_finetuned_class_metrics.py")),
-            str(log_dir),
-            str(report_config),
-            "--split",
-            "test",
-            "--output",
-            str(report_path),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert cli.returncode == 0, f"report CLI failed (stderr={cli.stderr!r}, stdout={cli.stdout!r})"
-    assert "Wrote CSV metrics to" in cli.stdout
-    report = pl.read_csv(report_path)
-    assert report.height == 3  # class + micro + macro rows
-    assert set(report["scope"].to_list()) == {"class", "micro_all_classes", "macro_all_classes"}
-    class_report = report.filter(pl.col("scope") == "class")
-    assert class_report.height == 1 and class_report["class"][0] == target_class
-    assert int(class_report["support_positive"][0]) == target_support
-    assert int(class_report["support_negative"][0]) == test_predictions.height - target_support
-    expected_report_metrics = {
-        "tp": tp,
-        "fp": fp,
-        "tn": tn,
-        "fn": fn,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-        "fbeta_2": fbeta,
-    }
-    for scope in ("class", "micro_all_classes", "macro_all_classes"):
-        scope_report = report.filter(pl.col("scope") == scope)
-        assert scope_report.height == 1, f"expected one report row for scope={scope}: {report}"
-        for metric, expected in expected_report_metrics.items():
-            actual = scope_report[metric][0]
-            if metric in {"tp", "fp", "tn", "fn"}:
-                assert int(actual) == expected, (
-                    f"{scope} {metric} disagrees with independently calculated prediction export"
-                )
-            else:
-                assert actual == pytest.approx(expected), (
-                    f"{scope} {metric} disagrees with independently calculated prediction export"
-                )
-    assert report_path.exists() and report_path.stat().st_size > 0
+        # Exercise the real reporting CLI (not only report.write_csv) against the
+        # produced test predictions and retain its machine-readable output.
+        report_config = tmp_path / "report.yaml"
+        report_config.write_text(f"target_classes:\n  - {target_class}\nfbeta_beta: 2.0\n")
+        report_path = log_dir / "test_class_metrics.csv"
+        cli = subprocess.run(
+            [
+                sys.executable,
+                str(Path("scripts/evaluate_finetuned_class_metrics.py")),
+                str(log_dir),
+                str(report_config),
+                "--split",
+                "test",
+                "--output",
+                str(report_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert cli.returncode == 0, f"report CLI failed (stderr={cli.stderr!r}, stdout={cli.stdout!r})"
+        assert "Wrote CSV metrics to" in cli.stdout
+        report = pl.read_csv(report_path)
+        assert report.height == 3  # class + micro + macro rows
+        assert set(report["scope"].to_list()) == {"class", "micro_all_classes", "macro_all_classes"}
+        class_report = report.filter(pl.col("scope") == "class")
+        assert class_report.height == 1 and class_report["class"][0] == target_class
+        assert int(class_report["support_positive"][0]) == target_support
+        assert int(class_report["support_negative"][0]) == test_predictions.height - target_support
+        expected_report_metrics = {
+            "tp": tp,
+            "fp": fp,
+            "tn": tn,
+            "fn": fn,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "fbeta_2": fbeta,
+        }
+        for scope in ("class", "micro_all_classes", "macro_all_classes"):
+            scope_report = report.filter(pl.col("scope") == scope)
+            assert scope_report.height == 1, f"expected one report row for scope={scope}: {report}"
+            for metric, expected in expected_report_metrics.items():
+                actual = scope_report[metric][0]
+                if metric in {"tp", "fp", "tn", "fn"}:
+                    assert int(actual) == expected, (
+                        f"{scope} {metric} disagrees with independently calculated prediction export"
+                    )
+                else:
+                    assert actual == pytest.approx(expected), (
+                        f"{scope} {metric} disagrees with independently calculated prediction export"
+                    )
+        assert report_path.exists() and report_path.stat().st_size > 0
 
     # A second datamodule reuses the same private cache/split artifacts rather
     # than creating shared/global paths or a fresh split identity.  Compare both
@@ -447,18 +522,21 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch):
     split_dir_before = dm.engine.split_dir
     cache_paths = base_paths + target_paths + [dm.engine.lmdb_paths[split] for split in ("train", "val", "test")]
     cache_before = _artifact_state(cache_paths)
-    second_data, second_model, _ = _configs(source_path, run_root)
-    dm2 = SpectralLightningDataModule(
-        spectral_library_path=source_path,
-        pubchem_path=None,
-        data_config=second_data,
-        mask_logic=second_model.mask_logic,
-        test_fraction=second_data.test_fraction,
-        val_fraction=second_data.val_fraction,
-        batch_size=training.batch_size,
-        lmdb_dir=str(run_root),
-        train_annotation="all_classes",
-    )
+    second_data, second_model, second_training = _configs(e2e_mode, source_path, run_root)
+    dm2_kwargs = {
+        "spectral_library_path": source_path,
+        "pubchem_path": None,
+        "data_config": second_data,
+        "mask_logic": second_model.mask_logic,
+        "test_fraction": second_data.test_fraction,
+        "val_fraction": second_data.val_fraction,
+        "batch_size": second_training.batch_size,
+        "lmdb_dir": str(run_root),
+        "train_annotation": second_training.train_annotation,
+    }
+    if e2e_mode == "finetune":
+        dm2_kwargs["target_classes"] = second_training.target_classes
+    dm2 = SpectralLightningDataModule(**dm2_kwargs)
     dm2.prepare_data()
     dm2.setup()
     cache_after = _artifact_state(cache_paths)
@@ -491,3 +569,35 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch):
         8: "bad_sodium_formula",
         9: "bad_potassium_formula",
     }
+
+    summary = {
+        "stage": e2e_mode,
+        "prepared_rows": prepared.height,
+        "prepared_split_counts": {
+            split: frame.height for split, frame in base_frames.items()
+        },
+        "final_rows": expected_final.height,
+        "final_split_counts": {
+            split: frame.height for split, frame in target_frames.items()
+        },
+        "final_metrics": metrics["test"],
+        "temporary_paths": {"log": str(log_dir)},
+    }
+    if e2e_mode == "finetune":
+        summary["selected_target"] = {
+            "class": target_class,
+            "positive_support": target_support,
+            "negative_support": test_predictions.height - target_support,
+        }
+        summary["temporary_paths"].update(
+            {
+                "report": str(report_path),
+                "predictions": {
+                    split: str(path)
+                    for split, path in zip(("train", "val", "test"), prediction_paths)
+                },
+            }
+        )
+    else:
+        summary["temporary_paths"]["embeddings"] = str(embeddings_dir)
+    print("E2E SUCCESS " + json.dumps(summary, sort_keys=True), flush=True)

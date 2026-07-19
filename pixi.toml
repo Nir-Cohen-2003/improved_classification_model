@@ -21,8 +21,8 @@ test-validation-safety = {   cmd = "PYTHONPATH=. python tests/test_data_validati
 test-dataset-splitting = {   cmd = "PYTHONPATH=. python tests/test_dataset_splitting.py"}
 test-ood-cache-reuse = { cmd = "PYTHONPATH=. python tests/test_ood_cache_reuse.py" }
 # Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).
-test-e2e = { cmd = "python -m pytest tests/test_e2e_pipeline.py -m e2e -v" }
-test-e2e-fast = { cmd = "python -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v" }
+test-e2e = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m e2e -v -s --log-cli-level=INFO" }
+test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v -s --log-cli-level=INFO" }
 
 # Streaming annotation pipeline tests (approved-plan.md implementation).
 test-lazy-annotation-flow = { cmd = "python -m pytest tests/test_lazy_annotation_flow.py -v" }
