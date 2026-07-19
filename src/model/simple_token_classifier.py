@@ -53,6 +53,7 @@ class SimpleTokenClassifier(nn.Module):
         mask_logic: str = "formula_dominance",
         pretraining_head: Optional[nn.Module] = None,
         classifier_backend: Optional[nn.Module] = None,
+        embedding_target_dim: Optional[int] = None,
     ):
         super().__init__()
         self.config = config
@@ -107,7 +108,31 @@ class SimpleTokenClassifier(nn.Module):
             # and are applied after embedding extraction.
             self.classifier = None
 
-    def forward(self, batch) -> torch.Tensor:
+        self.embedding_head = None
+        if embedding_target_dim is not None:
+            if config.embedding_head is None:
+                raise ValueError(
+                    "embedding_target_dim was provided, but model_config.embedding_head "
+                    "is missing. Joint finetuning requires an explicit embedding_head."
+                )
+            if config.classifier.classifier_type != "mlp":
+                raise ValueError(
+                    "Joint finetuning requires classifier_type='mlp'; non-MLP backends "
+                    f"cannot optimize embedding_head (got {config.classifier.classifier_type!r})."
+                )
+            head_cfg = config.embedding_head
+            self.embedding_head = create_mlp_head(
+                input_dim=self._classifier_input_dim,
+                output_dim=embedding_target_dim,
+                hidden_layers_sizes=head_cfg.hidden_layers_sizes,
+                dropout_rate=head_cfg.dropout,
+                use_layer_norm=head_cfg.use_layer_norm,
+            )
+            self.embedding_target_dim = int(embedding_target_dim)
+        else:
+            self.embedding_target_dim = None
+
+    def forward(self, batch):
         """Forward pass.
 
         Returns encoder embeddings when a non-MLP backend is configured,
@@ -131,7 +156,10 @@ class SimpleTokenClassifier(nn.Module):
                 )
                 from src.model.pooling import pool_embeddings_torch
                 x = pool_embeddings_torch(x, batch.mol_label, strat)  # [M, d]
-            return self.classifier(x)   # [M, num_classes] when pooling, [B, num_classes] otherwise
+            class_logits = self.classifier(x)
+            if self.embedding_head is not None:
+                return {"class_logits": class_logits, "embedding_pred": self.embedding_head(x)}
+            return class_logits   # [M, num_classes] when pooling, [B, num_classes] otherwise
 
         # For non-MLP backends, return the embedding vector
         return x

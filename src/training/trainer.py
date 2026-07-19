@@ -70,7 +70,11 @@ from ..model.simple_token_classifier import SimpleTokenClassifier
 from ..model.stage1_model import SpectralTokenRegressor
 from .head_pretrain_module import HeadPretrainLitModule
 from .losses import AsymmetricLoss
-from .stage1_module import Stage1LitModule
+from .stage1_module import (
+    EmbeddingCosineLoss,
+    EmbeddingMSECosineLoss,
+    Stage1LitModule,
+)
 
 try:
     from torch._inductor.exc import InductorError
@@ -458,6 +462,30 @@ class GNNLitModule(ptl.LightningModule):
         self.model = model
         self.training_config = training_config
         self.flat_classes = flat_classes
+        self.joint_enabled = training_config.embedding_loss_fraction > 0
+        self.prev_class_loss = 1.0
+        self.prev_embedding_loss = 1.0
+        self._train_raw_loss_sums = {"class": 0.0, "embedding": 0.0}
+        self._train_raw_loss_counts = {"class": 0, "embedding": 0}
+        self._last_class_loss_count = 0
+        if self.joint_enabled:
+            if not hasattr(model, "embedding_head") or model.embedding_head is None:
+                raise ValueError(
+                    "Joint finetuning is enabled but model.embedding_head is missing."
+                )
+            loss_name = training_config.embedding_loss
+            if loss_name == "cosine":
+                self.embedding_loss_fn = EmbeddingCosineLoss()
+            elif loss_name == "mse":
+                self.embedding_loss_fn = nn.MSELoss()
+            elif loss_name == "cosine_mse":
+                self.embedding_loss_fn = EmbeddingMSECosineLoss()
+            else:
+                raise ValueError(
+                    f"Joint finetuning requires a real embedding loss, got {loss_name!r}."
+                )
+        else:
+            self.embedding_loss_fn = None
         self.test_focus_class = None
 
         if target_indices is not None:
@@ -680,6 +708,66 @@ class GNNLitModule(ptl.LightningModule):
     def forward(self, batch):
         return self.model(batch)
 
+    def _split_model_output(self, output):
+        if not self.joint_enabled:
+            return output, None
+        if not isinstance(output, dict) or "class_logits" not in output or "embedding_pred" not in output:
+            raise RuntimeError(
+                "Joint finetuning model output must be a dict with 'class_logits' and "
+                f"'embedding_pred'; got {type(output).__name__}."
+            )
+        return output["class_logits"], output["embedding_pred"]
+
+    def _embedding_loss(self, prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if prediction.shape != target.shape:
+            raise ValueError(
+                f"Embedding prediction/target shape mismatch: prediction={list(prediction.shape)}, "
+                f"target={list(target.shape)}, target_name={self.training_config.embedding_target!r}."
+            )
+        if not torch.isfinite(target).all():
+            raise ValueError(
+                f"Non-finite embedding target values: shape={list(target.shape)}, "
+                f"spectrum_ids unavailable after pooling."
+            )
+        return self.embedding_loss_fn(prediction, target)
+
+    def _joint_losses(self, logits, y, pt, embedding_pred, embedding_target):
+        class_loss, self._last_class_loss_count = self._compute_loss_with_count(logits, y, pt)
+        embedding_loss = self._embedding_loss(embedding_pred, embedding_target)
+        fraction = self.training_config.embedding_loss_fraction
+        if (1.0 - fraction) > 0 and self.prev_class_loss <= 0:
+            raise RuntimeError(
+                f"Previous class loss must be positive for joint normalization; "
+                f"got class={self.prev_class_loss}."
+            )
+        if fraction > 0 and self.prev_embedding_loss <= 0:
+            raise RuntimeError(
+                f"Previous embedding loss must be positive for joint normalization; "
+                f"got embedding={self.prev_embedding_loss}."
+            )
+        class_weight = (
+            (1.0 - fraction) / self.prev_class_loss if (1.0 - fraction) > 0 else 0.0
+        )
+        embedding_weight = fraction / self.prev_embedding_loss if fraction > 0 else 0.0
+        total = class_weight * class_loss + embedding_weight * embedding_loss
+        if not torch.isfinite(total):
+            raise RuntimeError(
+                f"Non-finite joint loss: class_loss={class_loss.item()}, embedding_loss={embedding_loss.item()}, "
+                f"previous_class_loss={self.prev_class_loss}, previous_embedding_loss={self.prev_embedding_loss}."
+            )
+        return total, class_loss, embedding_loss
+
+    def _reduce_embedding_target(self, target, mol_label, strat):
+        if strat is None:
+            return target
+        unique_labels, inverse = torch.unique(mol_label, sorted=True, return_inverse=True)
+        reduced = torch.zeros(
+            (unique_labels.numel(), target.shape[1]), device=target.device, dtype=target.dtype
+        )
+        reduced.index_add_(0, inverse, target)
+        counts = torch.bincount(inverse, minlength=unique_labels.numel()).to(target.dtype).unsqueeze(1)
+        return reduced / counts
+
     def on_save_checkpoint(self, checkpoint):
         state_dict = checkpoint.get("state_dict", {})
         loss_fn_keys = [k for k in state_dict.keys() if k.startswith("loss_fn.")]
@@ -790,33 +878,78 @@ class GNNLitModule(ptl.LightningModule):
                 prog_bar=False,
             )
 
+    def _record_joint_epoch_losses(
+        self,
+        class_loss: torch.Tensor,
+        embedding_loss: torch.Tensor,
+        class_count: int,
+        embedding_count: int,
+    ) -> None:
+        """Accumulate each raw loss with the denominator it actually uses.
+
+        Formula-masked multilabel class loss is averaged over valid label
+        elements, whereas embedding losses are averaged over output rows.
+        Keeping separate denominators makes the epoch averages exact even when
+        batches have different mask densities. The sums and counts are reduced
+        across DDP ranks in ``on_train_epoch_end``.
+        """
+        if class_count < 0 or embedding_count <= 0:
+            raise RuntimeError(
+                "Joint finetuning loss denominators must be non-negative for class "
+                f"and positive for embedding; got class={class_count}, "
+                f"embedding={embedding_count}."
+            )
+        if class_count > 0:
+            self._train_raw_loss_sums["class"] += float(class_loss.detach().item()) * class_count
+            self._train_raw_loss_counts["class"] += class_count
+        self._train_raw_loss_sums["embedding"] += float(embedding_loss.detach().item()) * embedding_count
+        self._train_raw_loss_counts["embedding"] += embedding_count
+
     def _compute_loss(self, logits, y, possible_targets=None):
+        loss, _ = self._compute_loss_with_count(logits, y, possible_targets)
+        return loss
+
+    def _compute_loss_with_count(self, logits, y, possible_targets=None):
+        """Return the reduced class loss and its scalar-term denominator.
+
+        Formula masking reduces multilabel losses over valid label elements, not
+        over output rows. Keeping that denominator with the scalar loss makes
+        the epoch average exact when batches have different mask densities.
+        """
         if self.is_multilabel:
-            loss = self._get_loss()(logits, y.float())
+            unreduced_loss = self._get_loss()(logits, y.float())
 
-            # Apply mask if enabled
             if possible_targets is not None and self.training_config.use_formula_to_mask_loss:
-                loss = loss * possible_targets.float()
-
-            # Average over non-masked elements
-            if possible_targets is not None and self.training_config.use_formula_to_mask_loss:
-                valid_elements = possible_targets.sum()
+                loss = unreduced_loss * possible_targets.float()
+                valid_elements = int(possible_targets.sum().item())
                 if valid_elements > 0:
                     loss = loss.sum() / valid_elements
                 else:
                     loss = loss.sum() * 0.0
-            else:
-                loss = loss.mean()
-            return loss
-        else:
-            return self._get_loss()(logits, y)
+                return loss, valid_elements
+
+            # ASL without formula masking is already reduced to a scalar, while
+            # BCE returns one value per label. Both represent a mean over all
+            # multilabel elements for this batch.
+            return unreduced_loss.mean(), int(y.numel())
+
+        return self._get_loss()(logits, y), int(logits.shape[0])
 
     def training_step(self, batch, batch_idx):
-        logits = self(batch)
+        logits, embedding_pred = self._split_model_output(self(batch))
         y = batch.y.to(logits.device)
         pt = batch.possible_targets
         if pt is not None:
             pt = pt.to(logits.device)
+
+        embedding_target = None
+        if self.joint_enabled:
+            if batch.multi_y is None or self.training_config.embedding_target not in batch.multi_y:
+                raise RuntimeError(
+                    f"Joint batch is missing embedding target {self.training_config.embedding_target!r}; "
+                    f"available targets={list(batch.multi_y or {})}."
+                )
+            embedding_target = batch.multi_y[self.training_config.embedding_target].to(logits.device)
 
         # Row-wise reduction by molecule when pooling is on
         strat = self.model.config.classifier.pooling_strategy
@@ -832,6 +965,8 @@ class GNNLitModule(ptl.LightningModule):
             # logits already [M, C] from forward() (pooling inside forward);
             # y, pt reduced to [M, C]
             y, pt, _ = reduce_labels_by_mol_torch(y, pt, mol_label)
+            if embedding_target is not None:
+                embedding_target = self._reduce_embedding_target(embedding_target, mol_label, strat)
 
         # Apply target slicing if configured and not already sliced by dataloader
         # Composes AFTER row reduction: pooling reduces rows [B, C] -> [M, C],
@@ -847,7 +982,18 @@ class GNNLitModule(ptl.LightningModule):
             f"Ensure pooling reduction and target slicing produce aligned tensors."
         )
 
-        loss = self._compute_loss(logits, y, pt)
+        if self.joint_enabled:
+            loss, class_loss, embedding_loss = self._joint_losses(
+                logits, y, pt, embedding_pred, embedding_target
+            )
+            self._record_joint_epoch_losses(
+                class_loss,
+                embedding_loss,
+                class_count=self._last_class_loss_count,
+                embedding_count=int(logits.shape[0]),
+            )
+        else:
+            loss = self._compute_loss(logits, y, pt)
         self._update_metrics("train", logits, y, pt)
         bs_for_log = logits.shape[0] if strat is not None else self.batch_size
         self.log(
@@ -859,17 +1005,65 @@ class GNNLitModule(ptl.LightningModule):
             batch_size=bs_for_log,
             sync_dist=True,
         )
+        if self.joint_enabled:
+            self.log("train/class_loss", class_loss, on_step=False, on_epoch=True, sync_dist=True)
+            self.log("train/embedding_loss", embedding_loss, on_step=False, on_epoch=True, sync_dist=True)
         return loss
 
     def on_train_epoch_end(self):
+        if self.joint_enabled:
+            # Reduce weighted raw-loss sums and their per-head denominators so
+            # every DDP rank freezes identical values for the following epoch.
+            reduced = torch.tensor(
+                [
+                    self._train_raw_loss_sums["class"],
+                    self._train_raw_loss_sums["embedding"],
+                    float(self._train_raw_loss_counts["class"]),
+                    float(self._train_raw_loss_counts["embedding"]),
+                ],
+                dtype=torch.float64,
+                device=self.device,
+            )
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM)
+            (
+                reduced_class_sum,
+                reduced_embedding_sum,
+                reduced_class_count,
+                reduced_embedding_count,
+            ) = reduced.tolist()
+            if reduced_class_count <= 0 or reduced_embedding_count <= 0:
+                raise RuntimeError(
+                    "Reduced joint epoch loss denominators must be positive; "
+                    f"got class={reduced_class_count}, embedding={reduced_embedding_count}."
+                )
+            self.prev_class_loss = reduced_class_sum / reduced_class_count
+            self.prev_embedding_loss = reduced_embedding_sum / reduced_embedding_count
+            if not torch.isfinite(
+                torch.tensor([self.prev_class_loss, self.prev_embedding_loss])
+            ).all():
+                raise RuntimeError(
+                    f"Non-finite previous epoch losses after distributed reduction: "
+                    f"class={self.prev_class_loss}, embedding={self.prev_embedding_loss}."
+                )
+            self._train_raw_loss_sums = {"class": 0.0, "embedding": 0.0}
+            self._train_raw_loss_counts = {"class": 0, "embedding": 0}
         self._finalize_epoch_split("train")
 
     def validation_step(self, batch, batch_idx):
-        logits = self(batch)
+        logits, embedding_pred = self._split_model_output(self(batch))
         y = batch.y.to(logits.device)
         pt = batch.possible_targets
         if pt is not None:
             pt = pt.to(logits.device)
+
+        embedding_target = None
+        if self.joint_enabled:
+            if batch.multi_y is None or self.training_config.embedding_target not in batch.multi_y:
+                raise RuntimeError(
+                    f"Validation batch is missing embedding target {self.training_config.embedding_target!r}."
+                )
+            embedding_target = batch.multi_y[self.training_config.embedding_target].to(logits.device)
 
         # Row-wise reduction by molecule when pooling is on
         strat = self.model.config.classifier.pooling_strategy
@@ -883,6 +1077,8 @@ class GNNLitModule(ptl.LightningModule):
             )
             mol_label = batch.mol_label.to(logits.device)
             y, pt, _ = reduce_labels_by_mol_torch(y, pt, mol_label)
+            if embedding_target is not None:
+                embedding_target = self._reduce_embedding_target(embedding_target, mol_label, strat)
 
         # Target slicing AFTER row reduction (orthogonal: pooling reduces rows,
         # slicing selects columns).
@@ -895,7 +1091,12 @@ class GNNLitModule(ptl.LightningModule):
             f"Shape mismatch in validation_step: logits={logits.shape}, y={y.shape}."
         )
 
-        loss = self._compute_loss(logits, y, pt)
+        if self.joint_enabled:
+            loss, class_loss, embedding_loss = self._joint_losses(
+                logits, y, pt, embedding_pred, embedding_target
+            )
+        else:
+            loss = self._compute_loss(logits, y, pt)
         self._update_metrics("val", logits, y, pt)
         bs_for_log = logits.shape[0] if strat is not None else self.batch_size
         self.log(
@@ -907,16 +1108,27 @@ class GNNLitModule(ptl.LightningModule):
             batch_size=bs_for_log,
             sync_dist=True,
         )
+        if self.joint_enabled:
+            self.log("val/class_loss", class_loss, on_step=False, on_epoch=True, sync_dist=True)
+            self.log("val/embedding_loss", embedding_loss, on_step=False, on_epoch=True, sync_dist=True)
 
     def on_validation_epoch_end(self):
         self._finalize_epoch_split("val")
 
     def test_step(self, batch, batch_idx):
-        logits = self(batch)
+        logits, embedding_pred = self._split_model_output(self(batch))
         y = batch.y.to(logits.device)
         pt = batch.possible_targets
         if pt is not None:
             pt = pt.to(logits.device)
+
+        embedding_target = None
+        if self.joint_enabled:
+            if batch.multi_y is None or self.training_config.embedding_target not in batch.multi_y:
+                raise RuntimeError(
+                    f"Test batch is missing embedding target {self.training_config.embedding_target!r}."
+                )
+            embedding_target = batch.multi_y[self.training_config.embedding_target].to(logits.device)
 
         # Row-wise reduction by molecule when pooling is on
         strat = self.model.config.classifier.pooling_strategy
@@ -931,6 +1143,8 @@ class GNNLitModule(ptl.LightningModule):
             )
             mol_label = batch.mol_label.to(logits.device)
             y, pt, mol_labels_unique = reduce_labels_by_mol_torch(y, pt, mol_label)
+            if embedding_target is not None:
+                embedding_target = self._reduce_embedding_target(embedding_target, mol_label, strat)
 
         # Target slicing AFTER row reduction (orthogonal: pooling reduces rows,
         # slicing selects columns).
@@ -943,7 +1157,12 @@ class GNNLitModule(ptl.LightningModule):
             f"Shape mismatch in test_step: logits={logits.shape}, y={y.shape}."
         )
 
-        loss = self._compute_loss(logits, y, pt)
+        if self.joint_enabled:
+            loss, class_loss, embedding_loss = self._joint_losses(
+                logits, y, pt, embedding_pred, embedding_target
+            )
+        else:
+            loss = self._compute_loss(logits, y, pt)
         if not self._skip_prediction_metrics:
             self._update_metrics("test", logits, y, pt)
             bs_for_log = logits.shape[0] if strat is not None else self.batch_size
@@ -956,6 +1175,9 @@ class GNNLitModule(ptl.LightningModule):
                 batch_size=bs_for_log,
                 sync_dist=True,
             )
+            if self.joint_enabled:
+                self.log("test/class_loss", class_loss, on_step=False, on_epoch=True, sync_dist=True)
+                self.log("test/embedding_loss", embedding_loss, on_step=False, on_epoch=True, sync_dist=True)
 
         # Store outputs: when pooling, use mol_labels_unique instead of spectrum_id
         if strat is not None:
@@ -3364,6 +3586,25 @@ def train_from_configs(
             )
         # Copy data fields into encoder architecture
         model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+        if training_cfg.embedding_loss_fraction > 0:
+            if model_cfg.classifier.classifier_type != "mlp":
+                raise ValueError(
+                    "embedding_loss_fraction > 0 requires classifier_type='mlp'; "
+                    f"got {model_cfg.classifier.classifier_type!r}."
+                )
+            if model_cfg.embedding_head is None:
+                raise ValueError(
+                    "embedding_loss_fraction > 0 requires an explicit model_config.embedding_head."
+                )
+            if model_cfg.classifier.mlp_head is None:
+                raise ValueError(
+                    "embedding_loss_fraction > 0 requires an explicit classifier.mlp_head."
+                )
+            if training_cfg.train_annotation == training_cfg.embedding_target:
+                raise ValueError(
+                    f"embedding_target must differ from train_annotation when joint training "
+                    f"is enabled; both are {training_cfg.train_annotation!r}."
+                )
         use_exclusive_batches = False
         pooling_strategy = model_cfg.classifier.pooling_strategy
     elif stage == "head_pretrain":
@@ -3409,7 +3650,11 @@ def train_from_configs(
         barlow_exclusive_batches=use_exclusive_batches,
         train_annotation=training_cfg.train_annotation,
         target_classes=training_cfg.target_classes,
-        multi_target=training_cfg.multi_target if hasattr(training_cfg, "multi_target") else None,
+        multi_target=(
+            [training_cfg.train_annotation, training_cfg.embedding_target]
+            if stage == "finetune" and training_cfg.embedding_loss_fraction > 0
+            else (training_cfg.multi_target if hasattr(training_cfg, "multi_target") else None)
+        ),
         pooling_strategy=pooling_strategy,
     )
 
@@ -3567,6 +3812,14 @@ def train_from_configs(
             num_classes = 2
 
         train_meta = dm.split_meta["train"]
+        if training_cfg.embedding_loss_fraction > 0 and dm.multi_target:
+            primary_meta = train_meta.get("per_target", {}).get(training_cfg.train_annotation)
+            if primary_meta is None:
+                raise ValueError(
+                    f"Missing class metadata for primary target {training_cfg.train_annotation!r}; "
+                    f"available per-target metadata={list(train_meta.get('per_target', {}).keys())}."
+                )
+            train_meta = primary_meta
 
         # If we have target_indices, we need to extract the specific weights for those classes
         if target_indices is not None and train_meta.get("is_multilabel"):
@@ -3586,6 +3839,33 @@ def train_from_configs(
         print(
             f"[train_from_configs] Using class weights computed from datamodule metadata (train split). Classes: {class_names}"
         )
+
+        embedding_target_dim = None
+        if training_cfg.embedding_loss_fraction > 0:
+            target = training_cfg.embedding_target
+            if target in EMBEDDING_DIMS:
+                embedding_target_dim = EMBEDDING_DIMS[target]
+            elif target == "fingerprint":
+                if data_cfg.fingerprint_params is None:
+                    raise ValueError(
+                        "embedding_target='fingerprint' requires data_cfg.fingerprint_params "
+                        "with a positive fpSize."
+                    )
+                embedding_target_dim = int(data_cfg.fingerprint_params.fpSize)
+            elif target == "all_classes":
+                embedding_target_dim = len(FLAT_CLASSES)
+            elif target == "class":
+                embedding_target_dim = 2
+            else:
+                raise ValueError(
+                    f"Unsupported embedding_target={target!r}; expected one of the "
+                    "Stage 1 annotation targets."
+                )
+            if embedding_target_dim <= 0:
+                raise ValueError(
+                    f"Resolved embedding target dimension must be positive, got "
+                    f"{embedding_target_dim} for target={target!r}."
+                )
 
         # ------------------------------------------------------------------
         # Optionally load pretraining head for "head" or "last_hidden_layer" embedding source
@@ -3617,6 +3897,7 @@ def train_from_configs(
             num_classes=num_classes,
             mask_logic=model_cfg.mask_logic,
             pretraining_head=pretraining_head,
+            embedding_target_dim=embedding_target_dim,
         )
 
         # Load weights if requested (for Stage 2 finetuning)
@@ -3775,10 +4056,15 @@ def train_from_configs(
                 batch_size=training_cfg.batch_size,
             )
 
-        # Use the configured F-beta metric for model selection
-        fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
-        monitor_metric = f"val/{fbeta_metric_name}"
-        monitor_mode = "max"
+        # Joint runs select checkpoints by the normalized total objective;
+        # legacy runs retain F-beta model selection.
+        if training_cfg.embedding_loss_fraction > 0:
+            monitor_metric = "val/loss"
+            monitor_mode = "min"
+        else:
+            fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
+            monitor_metric = f"val/{fbeta_metric_name}"
+            monitor_mode = "max"
         print(
             f"[train_from_configs] Model selection metric: {monitor_metric} (mode: {monitor_mode})"
         )

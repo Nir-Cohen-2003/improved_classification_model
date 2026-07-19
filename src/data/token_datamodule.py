@@ -884,6 +884,7 @@ class TokenDataEngine:
             self.train_annotation = spec.train_annotation
         self.mask_logic = spec.mask_logic
         self.target_classes = spec.target_classes
+        self.primary_annotation = spec.train_annotation
         self.split_column = spec.split_column
         self.test_fraction = spec.test_fraction
         self.val_fraction = spec.val_fraction
@@ -1189,9 +1190,7 @@ class TokenDataEngine:
         with log_call("validate_existing_token_data", lmdb_dir=str(self.lmdb_dir)):
             # For multi-target, pass the first target to schema validation since the
             # composite name is not a real annotation type.
-            validation_annotation = (
-                self.multi_target[0] if self.multi_target else self.train_annotation
-            )
+            validation_annotation = self.primary_annotation
             validation = validate_existing_token_data(
                 self.lmdb_dir,
                 self.lmdb_paths,
@@ -1224,7 +1223,7 @@ class TokenDataEngine:
                 del existing_train
 
         if all_valid:
-            needs_bounds = self.train_annotation in ("class", "all_classes")
+            needs_bounds = self.primary_annotation in ("class", "all_classes")
             metadata_ready = (
                 featurizer_meta_path.exists()
                 and (not needs_bounds or bounds_path.exists())
@@ -1328,7 +1327,7 @@ class TokenDataEngine:
                     )
                     del base_splits, all_base_rows
 
-                    ann_col = annotation_column_name(self.train_annotation)
+                    ann_col = annotation_column_name(self.primary_annotation)
                     train_path = self.lmdb_dir / "train.parquet"
                     with log_call("pl.read_parquet", path=str(train_path)):
                         train_df = pl.read_parquet(train_path)
@@ -1341,7 +1340,7 @@ class TokenDataEngine:
                     )
                     bounds = calculate_and_save_bounds(
                         canonical_train,
-                        self.train_annotation,
+                        self.primary_annotation,
                         self.data_config,
                         bounds_path,
                     )
@@ -1640,10 +1639,17 @@ class TokenDataEngine:
                 del split_df, umol  # release loop-local refs before next iteration
 
         # ---- Phase B: train-derived bounds (canonical molecule-level) ----
-        if self.train_annotation in ("class", "all_classes"):
+        # In joint mode train_annotation is represented by a composite cache name;
+        # bounds still belong to the primary class annotation.
+        bounds_annotation = (
+            self.primary_annotation
+            if self.primary_annotation in ("class", "all_classes")
+            else None
+        )
+        if bounds_annotation is not None:
             train_ckpt = checkpoint_paths.get("train")
             if train_ckpt is not None and train_ckpt.exists():
-                ann_col = annotation_column_name(self.train_annotation)
+                ann_col = annotation_column_name(bounds_annotation)
 
                 # --- B1. Use the already-built canonical molecule table ---
                 # The canonical table was constructed before per-split annotation
@@ -1667,7 +1673,7 @@ class TokenDataEngine:
 
                 bounds = calculate_and_save_bounds(
                     train_canonical,
-                    self.train_annotation,
+                    bounds_annotation,
                     self.data_config,
                     bounds_path,
                 )
@@ -1676,7 +1682,7 @@ class TokenDataEngine:
 
                 # --- B3. Compute per-molecule mask from canonical table ---
                 mol_masks = restrict_negatives_to_positive_bounds(
-                    canonical_mol_table, self.train_annotation, bounds
+                    canonical_mol_table, bounds_annotation, bounds
                 )
                 # Validate mask key uniqueness: one non-null mask per mol_label.
                 n_mask_rows = mol_masks.height
@@ -1829,8 +1835,8 @@ class TokenDataEngine:
 
         # ---- classes.json ----
         # Read only the needed columns (narrow projection, not full checkpoint).
-        if self.train_annotation in ("class", "all_classes"):
-            ann_col = annotation_column_name(self.train_annotation)
+        if self.primary_annotation in ("class", "all_classes"):
+            ann_col = annotation_column_name(self.primary_annotation)
             splits_for_json: dict[str, Optional[pl.DataFrame]] = {}
             for sn in ["train", "val", "test"]:
                 ckpt_path = checkpoint_paths.get(sn)
@@ -1846,7 +1852,7 @@ class TokenDataEngine:
             classes_json_path = self.lmdb_dir / "classes.json"
             compute_and_save_classes_json(
                 splits=splits_for_json,
-                train_annotation=self.train_annotation,
+                train_annotation=self.primary_annotation,
                 target_class=self.data_config.target_class,
                 output_path=classes_json_path,
             )
@@ -1857,7 +1863,7 @@ class TokenDataEngine:
         # Every column must exist in the checkpoint; missing columns trigger
         # a hard error (no silent dropping).
         final_cols = ["spectrum_id", "smiles", "mol_label"]
-        if self.train_annotation in ("class", "all_classes"):
+        if self.primary_annotation in ("class", "all_classes"):
             final_cols.append("possible_targets")
         for ann in required_annotations:
             final_cols.append(annotation_column_name(ann))
@@ -1876,7 +1882,7 @@ class TokenDataEngine:
             missing_cols = [c for c in final_cols if c not in ckpt_schema]
             acceptable_missing = []
             # possible_targets is only present when class-based bounds ran.
-            if "possible_targets" in missing_cols and self.train_annotation not in ("class", "all_classes"):
+            if "possible_targets" in missing_cols and self.primary_annotation not in ("class", "all_classes"):
                 acceptable_missing.append("possible_targets")
                 missing_cols = [c for c in missing_cols if c not in acceptable_missing]
 
@@ -2511,7 +2517,7 @@ class TokenDataEngine:
                         split_df,
                         self.full_tokens_path,
                         self.lmdb_paths[split_name],
-                        self.train_annotation,
+                        self.primary_annotation,
                         self.lmdb_dir,
                         save_meta=False,
                         sid_to_idx=sid_to_idx,
@@ -2627,9 +2633,15 @@ class TokenDataEngine:
                     sel_cols.append("mol_label")
                 annotation_selection = annotation_df.select(sel_cols)
 
-            # Load possible_targets if available for this split
+            # Load possible_targets if available for this split. In joint mode,
+            # masks are determined by the primary class annotation.
             possible_targets_df = None
-            if self.train_annotation in ("class", "all_classes"):
+            class_target = (
+                self.primary_annotation
+                if self.primary_annotation in ("class", "all_classes")
+                else None
+            )
+            if class_target is not None:
                 if "possible_targets" in annotation_df.columns:
                     possible_targets_df = annotation_df.select(
                         ["spectrum_id", "possible_targets"]
@@ -2656,7 +2668,7 @@ class TokenDataEngine:
                         )
                         del base_splits, all_base_rows
                         mol_masks = restrict_negatives_to_positive_bounds(
-                            canonical, self.train_annotation, bounds
+                            canonical, self.primary_annotation, bounds
                         )
                         # Join per-molecule mask back to spectrum-level annotations.
                         # Use inner join so that spectra whose mol_labels were
@@ -2679,12 +2691,12 @@ class TokenDataEngine:
                 dataset = AnnotatedLMDBTokenDataset(
                     lmdb_dataset=base_dataset,
                     annotation_df=annotation_selection,
-                    annotation_type=self.train_annotation,
+                    annotation_type=class_target,
                     annotation_types=self.multi_target,
                     possible_targets_df=possible_targets_df,
                     target_classes=self.target_classes,
                     flat_classes=FLAT_CLASSES
-                    if self.train_annotation == "all_classes"
+                    if class_target == "all_classes"
                     else None,
                     require_mol_label=require_mol_label,
                 )
@@ -2752,7 +2764,7 @@ class TokenDataEngine:
             self.split_meta[split] = meta
 
         # load bounds only for class-based training
-        if self.train_annotation in ("class", "all_classes"):
+        if self.primary_annotation in ("class", "all_classes"):
             bounds_path = self.lmdb_dir / "bounds_meta.json"
             if bounds_path.exists():
                 with open(bounds_path, "r") as fh:

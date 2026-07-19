@@ -13,10 +13,15 @@ import torch
 from hrms_utils.formats import annotate_chromatogram_with_formulas, get_chromatogram
 
 from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig
-from ..configs.definitions import ClassifierConfig, EncoderArchitectureConfig, MLPHeadConfig
+from ..configs.definitions import (
+    ClassifierConfig,
+    EncoderArchitectureConfig,
+    MLPHeadConfig,
+    _build_fingerprint_params,
+)
 from ..configs.validation import validate_config_compatibility
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
-from ..data.mol_annotation import FLAT_CLASSES
+from ..data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 from ..data.token_dataloader import TokenBatch, pack_samples
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
@@ -63,10 +68,17 @@ def _load_configs(ckpt_dir: Path):
         payload = json.load(fh)
 
     data_kwargs = payload.get("data_config", {})
+    if isinstance(data_kwargs.get("fingerprint_params"), dict):
+        data_kwargs["fingerprint_params"] = _build_fingerprint_params(
+            data_kwargs["fingerprint_params"]
+        )
     data_cfg = FinetuneDataConfig(**_filter_kwargs(FinetuneDataConfig, data_kwargs))
 
-    # Handle backwards compatibility for num_classes
+    # Handle backwards compatibility for num_classes and the pre-rename
+    # architecture field used by early finetune configs.
     model_kwargs = payload.get("model_config", {})
+    if "encoder_architecture" not in model_kwargs and "architecture" in model_kwargs:
+        model_kwargs["encoder_architecture"] = model_kwargs.pop("architecture")
     if "num_classes" in model_kwargs:
         model_kwargs.pop("num_classes")
 
@@ -83,8 +95,17 @@ def _load_configs(ckpt_dir: Path):
             **_filter_kwargs(MLPHeadConfig, model_kwargs["head"])
         )
     if "classifier" in model_kwargs and isinstance(model_kwargs["classifier"], dict):
+        classifier_kwargs = model_kwargs["classifier"]
+        if isinstance(classifier_kwargs.get("mlp_head"), dict):
+            classifier_kwargs["mlp_head"] = MLPHeadConfig(
+                **_filter_kwargs(MLPHeadConfig, classifier_kwargs["mlp_head"])
+            )
         model_kwargs["classifier"] = ClassifierConfig(
-            **_filter_kwargs(ClassifierConfig, model_kwargs["classifier"])
+            **_filter_kwargs(ClassifierConfig, classifier_kwargs)
+        )
+    if "embedding_head" in model_kwargs and isinstance(model_kwargs["embedding_head"], dict):
+        model_kwargs["embedding_head"] = MLPHeadConfig(
+            **_filter_kwargs(MLPHeadConfig, model_kwargs["embedding_head"])
         )
 
     model_cfg = FinetuneModelConfig(**_filter_kwargs(FinetuneModelConfig, model_kwargs))
@@ -258,11 +279,49 @@ def _prepare_chromatogram(
     return chromatogram_all, chromatogram_filtered, chromatogram
 
 
+def _resolve_embedding_target_dim(
+    data_cfg: FinetuneDataConfig,
+    training_cfg: FinetuneTrainingConfig,
+) -> Optional[int]:
+    """Resolve the joint head width using the same rules as finetune training."""
+    if training_cfg.embedding_loss_fraction <= 0:
+        return None
+
+    target = training_cfg.embedding_target
+    if target in EMBEDDING_DIMS:
+        dimension = EMBEDDING_DIMS[target]
+    elif target == "fingerprint":
+        fingerprint_params = data_cfg.fingerprint_params
+        if fingerprint_params is None:
+            raise ValueError(
+                "Joint checkpoint requires embedding_target='fingerprint', but "
+                "data_config.fingerprint_params is missing."
+            )
+        dimension = int(fingerprint_params.fpSize)
+    elif target == "all_classes":
+        dimension = len(FLAT_CLASSES)
+    elif target == "class":
+        dimension = 2
+    else:
+        raise ValueError(
+            f"Unsupported embedding_target={target!r} in joint checkpoint config. "
+            "Expected a Stage 1 annotation target."
+        )
+    if dimension <= 0:
+        raise ValueError(
+            f"Resolved embedding target dimension must be positive, got {dimension} "
+            f"for target={target!r}."
+        )
+    return dimension
+
+
 def _build_model(
     checkpoint_dir: Path,
     ckpt_path: Path,
     model_cfg: FinetuneModelConfig,
     num_classes: int,
+    data_cfg: Optional[FinetuneDataConfig] = None,
+    training_cfg: Optional[FinetuneTrainingConfig] = None,
 ) -> tuple[SimpleTokenClassifier, torch.device]:
     """
     Load featurizer metadata, instantiate SimpleTokenClassifier, and load weights.
@@ -292,12 +351,27 @@ def _build_model(
     print(
         f"[inference] Instantiating SimpleTokenClassifier (formula_length={max_formula_vec.shape[0]}, max_dbe={max_dbe_val}, mask_logic={model_cfg.mask_logic})"
     )
+    embedding_target_dim = None
+    if training_cfg is not None:
+        if data_cfg is None:
+            raise ValueError(
+                "training_cfg was supplied to _build_model without data_cfg; "
+                "joint checkpoint dimensions cannot be resolved."
+            )
+        embedding_target_dim = _resolve_embedding_target_dim(data_cfg, training_cfg)
+    elif model_cfg.embedding_head is not None:
+        raise ValueError(
+            "Joint model config requires training and data configs to resolve "
+            "embedding target dimension before inference model construction."
+        )
+
     model = SimpleTokenClassifier(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         num_classes=num_classes,
         mask_logic=model_cfg.mask_logic,
+        embedding_target_dim=embedding_target_dim,
     )
 
     print(f"[inference] Loading trained weights from {ckpt_path.name}")
@@ -352,7 +426,16 @@ def _run_prediction(
                 batch_df, data_cfg.formula_length, model.encoder.mask_logic, store_mask=False, inference=True
             )
             batch = pack_samples(samples, with_labels=False).to(device)
-            logits = model(batch)
+            model_output = model(batch)
+            if isinstance(model_output, dict):
+                if "class_logits" not in model_output:
+                    raise RuntimeError(
+                        "Joint inference model output is missing 'class_logits'; "
+                        f"available keys={list(model_output.keys())}."
+                    )
+                logits = model_output["class_logits"]
+            else:
+                logits = model_output
             if logits.shape[1] == 1:
                 probs = torch.sigmoid(logits).cpu().numpy()
             elif (
@@ -460,9 +543,16 @@ def run_inference(
 
     for ckpt_dir in checkpoint_dirs:
         print(f"\n--- Inferring global model from: {ckpt_dir} ---")
-        _, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
+        checkpoint_data_cfg, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
         ckpt_path = _find_checkpoint_file(ckpt_dir, checkpoint_name)
-        model, device = _build_model(ckpt_dir, ckpt_path, model_cfg, num_classes)
+        model, device = _build_model(
+            ckpt_dir,
+            ckpt_path,
+            model_cfg,
+            num_classes,
+            data_cfg=checkpoint_data_cfg,
+            training_cfg=training_cfg,
+        )
         
         res = _run_prediction(
             chromatogram=chromatogram,
@@ -630,12 +720,17 @@ if __name__ == "__main__":
             
             cname_res_list = []
             for ckpt_dir, model_filename in models_for_class:
-                _, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
+                checkpoint_data_cfg, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
                 ckpt_name = f"per_class_metrics/{model_filename}"
                 ckpt_path = _find_checkpoint_file(ckpt_dir, ckpt_name)
                 
                 model, device = _build_model(
-                    ckpt_dir, ckpt_path, model_cfg, num_classes
+                    ckpt_dir,
+                    ckpt_path,
+                    model_cfg,
+                    num_classes,
+                    data_cfg=checkpoint_data_cfg,
+                    training_cfg=training_cfg,
                 )
 
                 print(f"[inference] Inferring using checkpoint from {ckpt_dir.name}...")

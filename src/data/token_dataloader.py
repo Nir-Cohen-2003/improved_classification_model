@@ -164,10 +164,29 @@ class AnnotatedLMDBTokenDataset(Dataset):
                     lookup[sid] = _to_float_array(row[col])
                 self._lookups[target] = lookup
 
-            # Unused in multi-target mode; kept for attribute consistency.
-            self._lookup = {}
+            # Preserve the primary class target in batch.y for finetuning while
+            # retaining every requested target in batch.multi_y. Stage 1 may use
+            # a composite cache name, so select its first explicitly requested
+            # target when annotation_type is not a key.
+            self._primary_target = (
+                self.annotation_type
+                if self.annotation_type in self._lookups
+                else self.annotation_types[0]
+            )
+            self._lookup = self._lookups[self._primary_target]
             self._target_indices = None
+            if self.target_classes is not None and self.flat_classes is not None:
+                self._target_indices = [
+                    self.flat_classes.index(c)
+                    for c in self.target_classes
+                    if c in self.flat_classes
+                ]
             self._possible_targets_lookup = None
+            if possible_targets_df is not None and "possible_targets" in possible_targets_df.columns:
+                self._possible_targets_lookup = {
+                    int(row["spectrum_id"]): _to_float_array(row["possible_targets"])
+                    for row in possible_targets_df.iter_rows(named=True)
+                }
         else:
             # --- Single-target mode (existing behavior) ---
             if not annotation_type:
@@ -269,8 +288,54 @@ class AnnotatedLMDBTokenDataset(Dataset):
                 ]
                 multi_y[target] = torch.stack(tensors)
 
+            primary_y = multi_y[self._primary_target]
+            possible_targets = None
+            if self._possible_targets_lookup is not None:
+                missing = [
+                    int(sample["spectrum_id"])
+                    for sample in samples
+                    if int(sample["spectrum_id"]) not in self._possible_targets_lookup
+                ]
+                if missing:
+                    raise KeyError(
+                        f"Spectrum IDs missing from possible_targets lookup: {missing}"
+                    )
+                possible_targets = torch.stack([
+                    torch.from_numpy(self._possible_targets_lookup[int(sample["spectrum_id"])]).float()
+                    for sample in samples
+                ])
+            if self._target_indices:
+                primary_y = primary_y[:, self._target_indices]
+                if possible_targets is not None:
+                    possible_targets = possible_targets[:, self._target_indices]
+
+            # Validate every multitarget tensor before returning. This catches
+            # corrupt annotations before cosine/MSE receives them.
+            for target, values in multi_y.items():
+                if not torch.isfinite(values).all():
+                    raise RuntimeError(
+                        f"Non-finite values for multi-target '{target}' in batch: "
+                        f"shape={list(values.shape)}, spectrum_ids={batch.spectrum_id.tolist()}"
+                    )
+                if target in EMBEDDING_DIMS:
+                    norms = values.norm(dim=1)
+                    zero_rows = (norms < 1e-12).nonzero(as_tuple=True)[0]
+                    if zero_rows.numel() > 0:
+                        raise RuntimeError(
+                            f"Near-zero embedding targets for '{target}' at rows "
+                            f"{zero_rows.tolist()}, spectrum_ids="
+                            f"{batch.spectrum_id[zero_rows].tolist()}."
+                        )
+
             batch.multi_y = multi_y
-            batch.y = None
+            # Finetune joint mode keeps its class target in the legacy y field;
+            # Stage 1 embedding-only multi-target runs retain their historical y=None.
+            batch.y = (
+                primary_y
+                if self._primary_target in ("class", "all_classes")
+                else None
+            )
+            batch.possible_targets = possible_targets
             return batch
 
         # --- Single-target mode (existing behavior) ---

@@ -1020,6 +1020,10 @@ class FinetuneModelConfig:
     # NEW: classifier backend configuration (replaces ``head`` for new configs)
     classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
 
+    # Optional second head used by finetune multitarget training. It is required
+    # explicitly when FinetuneTrainingConfig.embedding_loss_fraction is positive.
+    embedding_head: Optional[MLPHeadConfig] = None
+
     # Checkpoint loading
     encoder_checkpoint_dir: Optional[str] = None
     head_checkpoint_dir: Optional[str] = None
@@ -1124,6 +1128,12 @@ class FinetuneTrainingConfig:
     target_classes: Optional[List[str]] = None
     train_annotation: Literal["class", "all_classes"] = "all_classes"
 
+    # Optional joint class + embedding/fingerprint objective. A zero fraction
+    # preserves the legacy finetuning data/model/loss path exactly.
+    embedding_loss: Literal["cosine", "mse", "cosine_mse", "none"] = "none"
+    embedding_loss_fraction: float = 0.0
+    embedding_target: Literal[*STAGE1_VALID_ANNOTATIONS] = "fingerprint"
+
     # Class imbalance handling
     false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
     positive_threshold: float = 0.5
@@ -1168,6 +1178,28 @@ class FinetuneTrainingConfig:
 
     # Optional override for precomputed embeddings directory (Stage 3 fast path)
     precomputed_embeddings_path: Optional[str] = None
+
+    def __post_init__(self):
+        valid_losses = ("cosine", "mse", "cosine_mse", "none")
+        if self.embedding_loss not in valid_losses:
+            raise ValueError(
+                f"embedding_loss must be one of {valid_losses}, got {self.embedding_loss!r}."
+            )
+        if not 0.0 <= self.embedding_loss_fraction <= 1.0:
+            raise ValueError(
+                f"embedding_loss_fraction must be in [0, 1], got "
+                f"{self.embedding_loss_fraction!r}."
+            )
+        if self.embedding_target not in STAGE1_VALID_ANNOTATIONS:
+            raise ValueError(
+                f"embedding_target must be one of {STAGE1_VALID_ANNOTATIONS}, "
+                f"got {self.embedding_target!r}."
+            )
+        if self.embedding_loss_fraction > 0 and self.embedding_loss == "none":
+            raise ValueError(
+                "embedding_loss_fraction is positive but embedding_loss='none'; "
+                "choose cosine, mse, or cosine_mse, or set embedding_loss_fraction=0."
+            )
 
 
 # =============================================================================

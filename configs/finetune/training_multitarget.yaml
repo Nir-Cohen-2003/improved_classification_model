@@ -1,0 +1,14 @@
+# Optional Stage 3 joint class + embedding/fingerprint finetuning.
+training_config:
+  epochs: 50
+  lr: 0.0005
+  optimizer: adam
+  batch_size: 128
+  precision: 32-true
+  train_annotation: all_classes
+  embedding_loss: cosine_mse
+  embedding_loss_fraction: 0.25
+  embedding_target: chemberta-v3
+  use_formula_to_mask_loss: true
+  load_mode: encoder_only
+  checkpoint_path: logs/gnn_pretrain/version_0/best_model.ckpt

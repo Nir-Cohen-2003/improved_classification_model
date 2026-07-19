@@ -1,0 +1,26 @@
+# Optional Stage 3 joint class + embedding/fingerprint finetuning model.
+model_config:
+  mask_logic: formula_dominance
+  use_collision_energy: when_available
+  encoder_architecture:
+    formula_featurizer_type: learned
+    hidden_dim: 256
+    depth: 2
+    pooling: cls
+    dropout: 0.1
+    heads: 8
+    flex_attention_backend: TRITON
+    flex_attention_compile: true
+    cls_layer_concat: true
+  classifier:
+    classifier_type: mlp
+    embedding_source: encoder
+    mlp_head:
+      hidden_layers_sizes: [160, 50]
+      use_layer_norm: true
+      dropout: 0.1
+  # Required explicitly when embedding_loss_fraction > 0.
+  embedding_head:
+    hidden_layers_sizes: [256, 128]
+    use_layer_norm: true
+    dropout: 0.1
