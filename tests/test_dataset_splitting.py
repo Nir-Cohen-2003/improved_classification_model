@@ -1175,9 +1175,7 @@ def test_bitbirch_small_subset() -> None:
 
 
 def test_bitbirch_invalid_smiles() -> None:
-    """ValueError with offending SMILES + group key."""
-    # Need >=3 molecules in the same class to trigger the BitBirch path
-    # (M <= 2 uses random_assign which skips SMILES validation).
+    """Invalid SMILES fail validation for a positive class, before splitting."""
     rows = [
         {
             "base_inchikey": "GOOD-001",
@@ -1216,7 +1214,7 @@ def test_bitbirch_invalid_smiles() -> None:
             f"error must mention offending group key; got: {msg!r}",
         )
     else:
-        raise AssertionError("Expected ValueError for invalid SMILES")
+        raise AssertionError("Expected ValueError for invalid positive SMILES")
     print("  PASS: test_bitbirch_invalid_smiles")
 
 

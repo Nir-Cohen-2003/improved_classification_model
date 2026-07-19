@@ -132,40 +132,53 @@ _SMILES_HALOGEN_INDICES = (4, 8, 10, 11)
 def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
     """Compute canonical (neutral) molecule formula, DBE, and mass from SMILES.
 
-    Uses ``parallel_rdkit.mol.smiles_to_formula`` (C++/OpenMP parallel) for the
-    12-element neutral formula, then reduces to the 7-element format
-    ``[H, C, N, O, P, S, Halogen_sum]`` matching the pipeline's reduced
-    ``precursor_formula_array`` schema.
+    Accepts **all candidate rows** per ``mol_label`` (not pre-deduplicated) and
+    deterministically selects one representative per label:
 
-    DBE is computed from the 12-element neutral formula using the same formula
-    as the existing ``compute_DBE``:
-        DBE = C + 1 - H/2 + N/2 + P/2 - (F + Cl + Br + I)/2
-
-    Exact mass comes from the ``exact_mass`` column (spectral library \
-    pre-computed), **not** RDKit ``CalcExactMolWt``.  The column must be
-    present, non-null, non-NaN, and positive for every row.
+    * **Integer-DBE selection**: For every distinct ``(mol_label, smiles)``
+      pair, derive the 12-element neutral formula via ``smiles_to_formula``,
+      reduce to 7-element ``[H, C, N, O, P, S, Halogen_sum]``, and compute DBE.
+      Keep only pairs with integer DBE.
+      * If **zero** integer-DBE pairs → drop the label (log warning, continue).
+      * If **exactly one distinct** ``(formula, DBE)`` pair has integer DBE →
+        use it as canonical.
+      * If **multiple distinct** integer-DBE pairs remain → drop the label
+        (log warning, continue).
+      Different textual SMILES yielding the same pair pass.
+    * **Deterministic SMILES**: Among the surviving integer-DBE rows, sort by
+      ``(mol_label, smiles)`` and select the lexicographically lowest as the
+      canonical representative.  Its already-derived formula/DBE are used.
+    * **Canonical mass**: Inspect **every** source ``exact_mass`` in the group.
+      Null is excluded.  Any non-null NaN, infinity, zero, or negative value
+      fails.  If all values are null, fail.  For remaining valid values,
+      compute the numeric minimum as ``canonical_mass``.  Never compare values
+      for equality and never use row position as a tie-breaker.
 
     Args:
         df: Must contain ``mol_label``, ``smiles``, and ``exact_mass``
-            columns.  Must have at least one row.
+            columns.  May have multiple rows per ``mol_label``.
 
     Returns:
-        A DataFrame with one row per ``mol_label`` and columns:
+        A DataFrame with one row per surviving ``mol_label`` and columns:
             ``mol_label``:               ``pl.UInt32``
+            ``canonical_smiles``:        ``pl.Utf8`` (representative SMILES)
             ``canonical_formula_array``: ``pl.Array(pl.Int32, 7)``
             ``canonical_dbe``:           ``pl.Float64``
             ``canonical_mass``:          ``pl.Float64``
+        Labels with zero integer-DBE pairs or multiple distinct integer-DBE
+        pairs are silently dropped (with ``logger.warning`` diagnostics).
 
     Raises:
         ValueError:
+            - Empty input DataFrame.
             - Null *mol_label* entries (includes counts and deterministic
               samples of affected rows).
-            - Duplicate *mol_label* values (includes the duplicate labels).
             - Null SMILES for a label (includes affected labels).
             - Missing ``exact_mass`` column.
-            - Null or NaN ``exact_mass`` values (includes affected labels).
-            - Non-positive ``exact_mass`` values (includes affected labels).
-            - Empty input DataFrame.
+            - Invalid (null) formula from SMILES (includes affected labels).
+            - Non-null non-finite/non-positive ``exact_mass`` values even when
+              another row has a valid mass.
+            - All-null ``exact_mass`` in a group (no canonical mass possible).
     """
     if df.height == 0:
         raise ValueError(
@@ -184,20 +197,8 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
             f"mol_label entries found. Null labels: {sample_labels}. "
             f"Every molecule row requires a non-null mol_label."
         )
-    dup_labels = (
-        df.group_by("mol_label")
-        .agg(pl.len().alias("cnt"))
-        .filter(pl.col("cnt") > 1)
-        .select("mol_label")
-        .to_series()
-        .to_list()
-    )
-    if dup_labels:
-        raise ValueError(
-            f"_compute_canonical_molecule_table: {len(dup_labels)} duplicate "
-            f"mol_label values found. Duplicate labels (sample up to 10): "
-            f"{dup_labels[:10]}. Each mol_label must appear exactly once."
-        )
+    # Note: duplicates are now allowed -- _compute_canonical_molecule_table
+    # handles multi-row input per mol_label.  Dedup is done internally.
 
     # ---- Validate SMILES ----
     null_smiles = df.filter(pl.col("smiles").is_null())
@@ -211,7 +212,7 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
             f"SMILES must be non-null for canonical property computation."
         )
 
-    # ---- Validate exact_mass ----
+    # ---- Validate exact_mass column exists ----
     if "exact_mass" not in df.columns:
         raise ValueError(
             "_compute_canonical_molecule_table: input DataFrame is missing "
@@ -219,47 +220,39 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
             "canonical_mass. Available columns: "
             f"{sorted(df.columns)}."
         )
-    null_mass = df.filter(pl.col("exact_mass").is_null())
-    if null_mass.height > 0:
-        affected_labels = (
-            null_mass.select("mol_label").to_series().to_list()
+    # Per-group mass validation moved to Step 5 (after formula/DBE), where
+    # null is allowed (excluded), but all-null groups fail and any non-null
+    # non-finite/non-positive value fails even if another row is valid.
+
+    # ------------------------------------------------------------------
+    # Step 1: Compute 12-element neutral formula for every distinct
+    #         (mol_label, smiles) pair.
+    # ------------------------------------------------------------------
+    distinct_smiles = df.select("mol_label", "smiles").unique()
+    formula_12: pl.Series = smiles_to_formula(distinct_smiles["smiles"])
+    tmp = distinct_smiles.with_columns(formula_12.alias("_f12"))
+
+    # Null formula check (invalid SMILES return null arrays).
+    null_formula_rows = tmp.filter(pl.col("_f12").is_null())
+    if null_formula_rows.height > 0:
+        affected = (
+            null_formula_rows.select("mol_label", "smiles")
+            .unique()
+            .to_dict(as_series=False)
         )
         raise ValueError(
-            f"_compute_canonical_molecule_table: {null_mass.height} rows "
-            f"with null exact_mass. Affected mol_labels: {affected_labels}. "
-            f"exact_mass must be non-null for canonical mass."
-        )
-    nan_mass = df.filter(pl.col("exact_mass").is_nan())
-    if nan_mass.height > 0:
-        affected_labels = (
-            nan_mass.select("mol_label").to_series().to_list()
-        )
-        raise ValueError(
-            f"_compute_canonical_molecule_table: {nan_mass.height} rows "
-            f"with NaN exact_mass. Affected mol_labels: {affected_labels}. "
-            f"exact_mass must not be NaN."
-        )
-    neg_mass = df.filter(pl.col("exact_mass") <= 0.0)
-    if neg_mass.height > 0:
-        affected_labels = (
-            neg_mass.select("mol_label").to_series().to_list()
-        )
-        raise ValueError(
-            f"_compute_canonical_molecule_table: {neg_mass.height} rows "
-            f"with non-positive exact_mass. Affected mol_labels: {affected_labels}. "
-            f"exact_mass must be positive (got values <= 0.0)."
+            f"_compute_canonical_molecule_table: {null_formula_rows.height} "
+            f"distinct (mol_label, smiles) pair(s) produced a null formula "
+            f"(invalid SMILES). Affected pairs (up to 5): "
+            f"{ {str(l): s for l, s in zip(affected['mol_label'][:5], affected['smiles'][:5])} }. "
+            f"Every SMILES must be valid for property computation."
         )
 
-    # ---- Compute 12-element neutral formula ----
-    # smiles_to_formula returns a pl.Series of Array(Int64, 12)
-    formula_series: pl.Series = smiles_to_formula(df["smiles"])
-    # Attach to DataFrame for expression-based transformation.
-    tmp_df = df.select("mol_label").with_columns(formula_series.alias("_f12"))
-
-    # ---- Reduce to 7-element [H, C, N, O, P, S, Halogen_sum] ----
-    # Convert to 7-element Int32 array using expression map_batches.
-    formula_7_expr = pl.col("_f12").map_batches(
-        lambda ser: pl.Series(
+    # ------------------------------------------------------------------
+    # Step 2: Reduce to 7-element formula and compute DBE for each pair.
+    # ------------------------------------------------------------------
+    def _reduce_formula(ser: pl.Series) -> pl.Series:
+        return pl.Series(
             [
                 [
                     row[_SMILES_FORMULA_H],
@@ -273,15 +266,10 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
                 for row in ser.to_list()
             ],
             dtype=pl.Array(pl.Int32, 7),
-        ),
-        return_dtype=pl.Array(pl.Int32, 7),
-        is_elementwise=True,
-    )
+        )
 
-    # ---- Compute DBE from 12-element formula ----
-    # DBE = C + 1 - H/2 + N/2 + P/2 - (F+Cl+Br+I)/2
-    dbe_expr = pl.col("_f12").map_batches(
-        lambda ser: pl.Series(
+    def _compute_dbe(ser: pl.Series) -> pl.Series:
+        return pl.Series(
             [
                 (
                     row[_SMILES_FORMULA_C]
@@ -294,53 +282,184 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
                 for row in ser.to_list()
             ],
             dtype=pl.Float64,
-        ),
-        return_dtype=pl.Float64,
-        is_elementwise=True,
+        )
+
+    tmp = tmp.with_columns(
+        pl.col("_f12").map_batches(
+            _reduce_formula,
+            return_dtype=pl.Array(pl.Int32, 7),
+            is_elementwise=True,
+        ).alias("_formula_7"),
+        pl.col("_f12").map_batches(
+            _compute_dbe,
+            return_dtype=pl.Float64,
+            is_elementwise=True,
+        ).alias("_dbe"),
     )
 
-    # ---- Canonical mass from exact_mass (spectral library pre-computed) ----
-    # We use the library's exact_mass column rather than re-computing from
-    # SMILES via RDKit CalcExactMolWt.  Validation above ensures it is
-    # present, non-null, non-NaN, and positive.
-    mass_col = df["exact_mass"].alias("canonical_mass")
+    # ------------------------------------------------------------------
+    # Step 3: Resolve formula/DBE candidates. Integer DBE takes precedence
+    # where present; a lone fractional-DBE pair is still unambiguous.
+    # ------------------------------------------------------------------
+    dbe_is_int = (pl.col("_dbe") % 1.0 == 0.0).alias("_dbe_is_int")
+    tmp = tmp.with_columns(dbe_is_int)
 
-    result = tmp_df.with_columns(
-        formula_7_expr.alias("canonical_formula_array"),
-        dbe_expr.alias("canonical_dbe"),
-        mass_col.alias("canonical_mass"),
+    all_pair_stats = (
+        tmp.group_by("mol_label")
+        .agg(pl.struct(["_formula_7", "_dbe"]).n_unique().alias("_n_all_pairs"))
+    )
+    int_label_stats = (
+        tmp.filter(pl.col("_dbe_is_int"))
+        .group_by("mol_label")
+        .agg(
+            pl.struct(["_formula_7", "_dbe"])
+            .n_unique()
+            .alias("_n_int_pairs"),
+            pl.struct(["smiles", "_formula_7", "_dbe"])
+            .unique()
+            .alias("_int_candidates"),
+        )
+    )
+
+    int_pair_counts = {
+        row["mol_label"]: row["_n_int_pairs"]
+        for row in int_label_stats.iter_rows(named=True)
+    }
+    integer_survivors: list[int] = []
+    non_integer_survivors: list[int] = []
+    ambiguous_integer_labels: list[int] = []
+    ambiguous_non_integer_labels: list[int] = []
+    for row in all_pair_stats.iter_rows(named=True):
+        label = row["mol_label"]
+        integer_pair_count = int_pair_counts.get(label, 0)
+        if integer_pair_count == 1:
+            integer_survivors.append(label)
+        elif integer_pair_count > 1:
+            ambiguous_integer_labels.append(label)
+        elif row["_n_all_pairs"] == 1:
+            non_integer_survivors.append(label)
+        else:
+            ambiguous_non_integer_labels.append(label)
+
+    def _log_drop_summary(reason: str, labels: list[int]) -> None:
+        if not labels:
+            return
+        spectra_count = df.filter(pl.col("mol_label").is_in(labels)).height
+        logger.warning(
+            "_compute_canonical_molecule_table: dropped %d mol_label(s) and "
+            "%d spectrum row(s): %s.",
+            len(labels), spectra_count, reason,
+        )
+
+    _log_drop_summary(
+        "multiple distinct integer-DBE (formula, DBE) pairs",
+        ambiguous_integer_labels,
+    )
+    _log_drop_summary(
+        "multiple distinct non-integer-DBE (formula, DBE) pairs with no integer pair",
+        ambiguous_non_integer_labels,
+    )
+    surviving_list = integer_survivors + non_integer_survivors
+    if not surviving_list and df.height > 0:
+        logger.warning(
+            "_compute_canonical_molecule_table: no mol_labels survived "
+            "integer-DBE filtering — returning empty DataFrame."
+        )
+
+    # Keep fractional rows only for labels with one fractional candidate.
+    tmp = tmp.filter(
+        (pl.col("mol_label").is_in(integer_survivors) & pl.col("_dbe_is_int"))
+        | pl.col("mol_label").is_in(non_integer_survivors),
+    )
+
+    # ------------------------------------------------------------------
+    # Step 4: Select canonical representative (lexicographically lowest SMILES).
+    # ------------------------------------------------------------------
+    canonical_smiles = (
+        tmp.group_by("mol_label")
+        .agg(pl.col("smiles").sort().first().alias("canonical_smiles"))
+    )
+
+    # Join back to get formula/DBE for the canonical SMILES.
+    canonical_props = (
+        canonical_smiles.join(
+            tmp.select("mol_label", "smiles", "_formula_7", "_dbe"),
+            left_on=["mol_label", "canonical_smiles"],
+            right_on=["mol_label", "smiles"],
+            how="inner",
+        )
+        .rename({"_formula_7": "canonical_formula_array",
+                 "_dbe": "canonical_dbe"})
+    )
+
+    # ------------------------------------------------------------------
+    # Step 5: Compute canonical mass — lowest non-null valid exact_mass.
+    # ------------------------------------------------------------------
+    # Group all exact_mass values per label, rejecting invalid ones.
+    # Only process labels that survived integer-DBE filtering.
+    mass_groups = (
+        df.group_by("mol_label")
+        .agg(pl.col("exact_mass").alias("_all_masses"))
+        .filter(pl.col("mol_label").is_in(surviving_list))
+    )
+
+    canonical_mass_rows = []
+    for row in mass_groups.iter_rows(named=True):
+        lbl = row["mol_label"]
+        masses = row["_all_masses"]
+        valid = [m for m in masses if m is not None]
+        if not valid:
+            continue
+        for m in valid:
+            if not (m > 0 and m != float("inf")):
+                sample_rows = (
+                    df.filter(pl.col("mol_label") == lbl)
+                    .head(3).to_dict(as_series=False)
+                )
+                raise ValueError(
+                    f"_compute_canonical_molecule_table: mol_label={lbl} has "
+                    f"an invalid non-null exact_mass value: {m}. "
+                    f"All non-null exact_mass values must be finite and "
+                    f"positive. Sample rows: {sample_rows}."
+                )
+        canonical_mass_rows.append({
+            "mol_label": lbl, "canonical_mass": min(valid),
+        })
+
+    mass_surviving_labels = [row["mol_label"] for row in canonical_mass_rows]
+    all_null_mass_labels = sorted(set(surviving_list) - set(mass_surviving_labels))
+    _log_drop_summary("all exact_mass values are null", all_null_mass_labels)
+
+    canonical_mass = pl.DataFrame(
+        canonical_mass_rows,
+        schema={"mol_label": pl.UInt32, "canonical_mass": pl.Float64},
+    )
+
+    # ------------------------------------------------------------------
+    # Step 6: Assemble final result.
+    # ------------------------------------------------------------------
+    result = canonical_props.join(
+        canonical_mass, on="mol_label", how="inner"
     ).select(
         "mol_label",
+        "canonical_smiles",
         "canonical_formula_array",
         "canonical_dbe",
         "canonical_mass",
     )
 
-    # ---- Validate canonical properties ----
-    null_formula = result.filter(
-        pl.col("canonical_formula_array").is_null()
+    # Validate no nulls in output.
+    null_check = result.with_columns(
+        pl.any_horizontal(pl.all().is_null()).alias("_any_null")
     )
-    null_dbe = result.filter(pl.col("canonical_dbe").is_null())
-    null_mass = result.filter(pl.col("canonical_mass").is_null())
-    if null_formula.height > 0 or null_dbe.height > 0 or null_mass.height > 0:
-        affected = (
-            result.filter(
-                pl.col("canonical_formula_array").is_null()
-                | pl.col("canonical_dbe").is_null()
-                | pl.col("canonical_mass").is_null()
-            )
-            .select("mol_label")
-            .to_series()
-            .to_list()
-        )
+    null_rows = null_check.filter(pl.col("_any_null"))
+    if null_rows.height > 0:
+        affected = null_rows.select("mol_label").to_series().to_list()
         raise ValueError(
             f"_compute_canonical_molecule_table: {len(affected)} row(s) have "
-            f"null canonical properties. "
-            f"null_formula={null_formula.height}, "
-            f"null_dbe={null_dbe.height}, "
-            f"null_mass={null_mass.height}. "
+            f"null canonical properties in output. "
             f"Affected mol_labels: {affected}. "
-            f"Likely cause: invalid or unparsed SMILES in input."
+            f"Likely cause: empty or invalid SMILES in input."
         )
 
     return result
@@ -748,8 +867,10 @@ def compute_and_save_classes_json(
         for idx, _ in class_entries:
             is_pos = pl.col(ann_col).arr.get(idx) == 1.0
             is_in_bounds = pl.col("possible_targets").arr.get(idx) == 1.0
-            pos_exprs.append(is_pos.cast(pl.Int64).sum())
-            nib_exprs.append((~is_pos & is_in_bounds).cast(pl.Int64).sum())
+            pos_exprs.append(is_pos.cast(pl.Int64).sum().alias(f"_pos_{idx}"))
+            nib_exprs.append(
+                (~is_pos & is_in_bounds).cast(pl.Int64).sum().alias(f"_nib_{idx}")
+            )
 
         row = df.select(pos_exprs + nib_exprs).row(0)
         n = len(class_entries)

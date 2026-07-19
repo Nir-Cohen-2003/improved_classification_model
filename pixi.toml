@@ -20,6 +20,9 @@ test-token-masks = {   cmd = "python -m pytest tests/test_token_mask_builders.py
 test-validation-safety = {   cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py"}
 test-dataset-splitting = {   cmd = "PYTHONPATH=. python tests/test_dataset_splitting.py"}
 test-ood-cache-reuse = { cmd = "PYTHONPATH=. python tests/test_ood_cache_reuse.py" }
+# Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).
+test-e2e = { cmd = "python -m pytest tests/test_e2e_pipeline.py -m e2e -v" }
+test-e2e-fast = { cmd = "python -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v" }
 
 # Streaming annotation pipeline tests (approved-plan.md implementation).
 test-lazy-annotation-flow = { cmd = "python -m pytest tests/test_lazy_annotation_flow.py -v" }
@@ -61,6 +64,7 @@ data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 ensemble_test = "python scripts/evaluate_ensemble.py"
 compare-finetuned = "python scripts/compare_finetuned_models.py"
+evaluate-finetuned-class-metrics = "python scripts/evaluate_finetuned_class_metrics.py"
 score_ood = "python scripts/score_ood.py"
 # =============================================================================
 # Build the Rust token_loader extension (prerequisite for all token-based

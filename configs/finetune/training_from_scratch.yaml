@@ -17,7 +17,8 @@ training_config:
   asl_gamma_pos: 0.0
   asl_clip: 0.05
   target_classes:
-    - amphetamine
+    - amphetamine_common
+    - amphetamine_MDA
     # - aminoindane
     - cathinone
     - cathines
@@ -29,27 +30,27 @@ training_config:
     - piprazine_benzyl
     - piprazine_phenyl
     # - piprazine_benzoyl
-    - phenidate_common
+    # - phenidate_common
     # - phenidate_piparadol_like
-    - phencyclidine_common
+    # - phencyclidine_common
     # - phencyclidine_thio
     # - orphine_common
     # - orphine_spirorphine
     # - nitazene
     - fentanyl_common
-    - fentanyl_all_tails
-    # - fentanyl_car_oct_remi
+    - fentanyl_weird_tails
+    - fentanyl_car_oct_remi
     - fentanyl_benzyl
-    - cannabinoid_classical
-    - cannabinoid_non_classical
+    # - cannabinoid_classical
+    # - cannabinoid_non_classical
     - cannabinoid_aminoalkylindole
     - benzodiazepine_1,4
     - benzodiazepine_thein
-    # - benzodiazepine_2,3
-    # - benzodiazepine_1,5
-    # - benzodiazepine_traizo
-    - utipioiod_phenyl
-    - utipioiod_benzyl
+    - benzodiazepine_2,3
+    - benzodiazepine_1,5
+    - benzodiazepine_traizo
+    # - utipioiod_phenyl
+    # - utipioiod_benzyl
 
   train_annotation: all_classes
 

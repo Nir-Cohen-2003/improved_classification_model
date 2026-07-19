@@ -19,6 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import lmdb
 import numpy as np
 import polars as pl
 import pytest
@@ -1550,15 +1551,14 @@ class TestExactMassSemantics:
         with pytest.raises(ValueError, match="exact_mass"):
             _compute_canonical_molecule_table(df)
 
-    def test_exact_mass_null_raises(self):
-        """All-null exact_mass in a group must raise ValueError."""
+    def test_exact_mass_null_drops_label(self):
+        """All-null exact_mass in a group drops that label."""
         df = pl.DataFrame({
             "mol_label": [0],
             "smiles": ["C"],
             "exact_mass": [None],
         })
-        with pytest.raises(ValueError, match="all-null"):
-            _compute_canonical_molecule_table(df)
+        assert _compute_canonical_molecule_table(df).height == 0
 
     def test_exact_mass_null_in_group_with_valid_ok(self):
         """Null in one row is ok if another row has a valid mass."""
@@ -1764,8 +1764,8 @@ class TestCanonicalTableDeterminism:
         # Minimum of non-null values [100.0, 12.5] is 12.5
         assert result["canonical_mass"][0] == 12.5
 
-    def test_all_null_mass_raises(self):
-        """All-null exact_mass in a group must fail."""
+    def test_all_null_mass_drops_label(self):
+        """All-null exact_mass in a group drops the label."""
         from src.data.target_generation import _compute_canonical_molecule_table
 
         df = pl.DataFrame({
@@ -1773,8 +1773,7 @@ class TestCanonicalTableDeterminism:
             "smiles": ["C", "C"],
             "exact_mass": [None, None],
         })
-        with pytest.raises(ValueError, match="all-null|no canonical mass"):
-            _compute_canonical_molecule_table(df)
+        assert _compute_canonical_molecule_table(df).height == 0
 
     def test_non_finite_mass_fails_even_with_valid_other(self):
         """A non-finite non-null value fails even when another row is valid."""
@@ -1808,18 +1807,243 @@ class TestCanonicalTableDeterminism:
         # Lexicographically lowest SMILES: "CCO" < "OCC"
         assert result["canonical_smiles"][0] == "CCO"
 
-    def test_differing_formula_dbe_pairs_raises(self):
-        """Differing derived (formula, DBE) pairs for one label must fail."""
+    def test_differing_integer_dbe_pairs_drops(self):
+        """Differing integer-DBE (formula, DBE) pairs for one label must drop
+        the label (log warning, empty canonical output for that label)."""
         from src.data.target_generation import _compute_canonical_molecule_table
 
-        # "C" (methane) and "CC" (ethane) have different formulas
+        # "C" (methane) and "CC" (ethane) have different formulas but both
+        # have integer DBE (both 0.0).  Two distinct integer-DBE pairs → drop.
         df = pl.DataFrame({
             "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
             "smiles": ["C", "CC"],
             "exact_mass": [16.0313, 30.04695],
         })
-        with pytest.raises(ValueError, match="multiple derived|formula.*DBE"):
-            _compute_canonical_molecule_table(df)
+        result = _compute_canonical_molecule_table(df)
+        # Label 0 is dropped entirely — no surviving rows.
+        assert result.height == 0, (
+            f"Expected 0 surviving rows (label 0 dropped), got {result.height}"
+        )
+
+
+# =========================================================================
+# Integer-DBE filtering tests
+# =========================================================================
+
+
+class TestIntegerDBEFiltering:
+    """_compute_canonical_molecule_table integer-DBE selection behavior.
+
+    When a mol_label has several derived (formula, DBE) pairs:
+      * Only pairs with integer DBE are considered.
+      * A single non-integer-DBE pair is retained.
+      * 1 distinct integer-DBE pair → used as canonical.
+      * 2+ distinct integer-DBE pairs → label dropped with warning.
+    """
+
+    # ------------------------------------------------------------------
+    # Helper: SMILES known to produce specific DBE values
+    # ------------------------------------------------------------------
+    # "N"   → formula H3N     → DBE = 0+1-3/2+1/2 = 0.0  (integer)
+    # "[NH4+]" → formula H4N → DBE = 0+1-4/2+1/2 = -0.5 (non-integer)
+    # "C"   → formula CH4     → DBE = 0+1-4/2       = 0.0  (integer)
+    # "C=C" → formula C2H4   → DBE = 2+1-4/2       = 1.0  (integer)
+    # "CCO" → formula C2H6O  → DBE = 2+1-6/2       = 0.0  (integer)
+    # "OCC" → formula C2H6O  → DBE = 2+1-6/2       = 0.0  (integer, same pair)
+
+    def test_single_integer_pair_survives(self):
+        """Label with one integer-DBE pair and one non-integer pair survives
+        using the integer-DBE pair."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # "N" (integer DBE) and "[NH4+]" (non-integer DBE)
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
+            "smiles": ["N", "[NH4+]"],
+            "exact_mass": [17.0305, 18.0384],
+        })
+        result = _compute_canonical_molecule_table(df)
+        assert result.height == 1, (
+            f"Expected 1 surviving row (label 0 has 1 integer-DBE pair), "
+            f"got {result.height}"
+        )
+        assert result["mol_label"][0] == 0
+        # Canonical SMILES should be lexicographically lowest among integer-DBE rows.
+        assert result["canonical_smiles"][0] == "N"
+
+    def test_multiple_integer_pairs_drops(self):
+        """Label with multiple distinct integer-DBE pairs is dropped."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # "C" (CH4, DBE=0.0 integer) and "C=C" (C2H4, DBE=1.0 integer)
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
+            "smiles": ["C", "C=C"],
+            "exact_mass": [16.0313, 28.0313],
+        })
+        result = _compute_canonical_molecule_table(df)
+        assert result.height == 0, (
+            f"Expected 0 surviving rows (label 0 has 2 distinct integer-DBE "
+            f"pairs), got {result.height}"
+        )
+
+    def test_single_non_integer_pair_survives(self):
+        """One non-integer DBE pair is unambiguous and survives."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # Only "[NH4+]" (non-integer DBE)
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0], dtype=pl.UInt32),
+            "smiles": ["[NH4+]"],
+            "exact_mass": [18.0384],
+        })
+        result = _compute_canonical_molecule_table(df)
+        assert result.height == 1
+        assert result["mol_label"][0] == 0
+
+    def test_mixed_labels_some_survive(self):
+        """Multiple labels: some survive (exactly 1 integer-DBE pair), some
+        are dropped (0 or 2+ integer-DBE pairs)."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # Label 0: "N" (integer), "[NH4+]" (non-integer) → 1 int pair → survive
+        # Label 1: "C" (integer), "C=C" (integer, different formula) → 2 int pairs → drop
+        # Label 2: "[NH4+]" only → one non-integer pair → survive
+        # Label 3: "CCO" (integer), "OCC" (integer, same formula) → 1 int pair → survive
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0, 1, 1, 2, 3, 3], dtype=pl.UInt32),
+            "smiles": ["N", "[NH4+]", "C", "C=C", "[NH4+]", "CCO", "OCC"],
+            "exact_mass": [17.0305, 18.0384, 16.0313, 28.0313, 18.0384, 46.04186, 46.04186],
+        })
+        result = _compute_canonical_molecule_table(df).sort("mol_label")
+        # Labels 0, 2, and 3 survive.
+        assert result.height == 3, (
+            f"Expected 3 surviving rows (labels 0, 2, and 3), got {result.height}"
+        )
+        assert result["mol_label"].to_list() == [0, 2, 3]
+        # Label 0: canonical SMILES = "N" (only integer-DBE option)
+        assert result["canonical_smiles"][0] == "N"
+        # Label 3: canonical SMILES = "CCO" (lexicographically lowest)
+        assert result["canonical_smiles"][2] == "CCO"
+
+    def test_same_integer_pair_different_smiles_survives(self):
+        """Different SMILES text yielding the same integer-DBE pair survives.
+        Canonical SMILES is the lexicographically lowest."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # "CCO" and "OCC" are both ethanol → same formula/DBE (both integer).
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
+            "smiles": ["OCC", "CCO"],
+            "exact_mass": [46.04186, 46.04186],
+        })
+        result = _compute_canonical_molecule_table(df)
+        assert result.height == 1
+        # Lexicographically lowest SMILES among integer-DBE rows.
+        assert result["canonical_smiles"][0] == "CCO"
+
+    def test_row_order_determinism_with_drops(self):
+        """Opposite row orders produce identical canonical output for
+        surviving labels."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # Label 0: survives (1 int pair), label 1: dropped (2 int pairs),
+        # label 2: survives (1 int pair).
+        rows_a = [
+            (0, "N", 17.0305),
+            (0, "[NH4+]", 18.0384),
+            (1, "C", 16.0313),
+            (1, "C=C", 28.0313),
+            (2, "CCO", 46.04186),
+        ]
+        rows_b = [
+            (2, "CCO", 46.04186),
+            (1, "C=C", 28.0313),
+            (1, "C", 16.0313),
+            (0, "[NH4+]", 18.0384),
+            (0, "N", 17.0305),
+        ]
+
+        def _build(rows):
+            return pl.DataFrame({
+                "mol_label": pl.Series([r[0] for r in rows], dtype=pl.UInt32),
+                "smiles": [r[1] for r in rows],
+                "exact_mass": [r[2] for r in rows],
+            })
+
+        result_a = _compute_canonical_molecule_table(_build(rows_a)).sort("mol_label")
+        result_b = _compute_canonical_molecule_table(_build(rows_b)).sort("mol_label")
+
+        assert result_a.height == 2
+        assert result_b.height == 2
+        for col in ("canonical_smiles", "canonical_formula_array", "canonical_dbe", "canonical_mass"):
+            assert result_a[col].to_list() == result_b[col].to_list(), (
+                f"Column '{col}' differs between orderings"
+            )
+        assert result_a["mol_label"].to_list() == [0, 2]
+        assert result_b["mol_label"].to_list() == [0, 2]
+
+    def test_downstream_unique_mols_compatibility(self):
+        """Canonical table with dropped labels still produces valid
+        unique-mol splits via inner join (the pattern used in prepare_data)."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # Build a splits-like dict and a canonical table.
+        # Label 0: survives (1 int pair), label 1: dropped because it has
+        # two distinct non-integer pairs and no integer pair.
+        all_base = pl.DataFrame({
+            "mol_label": pl.Series([0, 0, 1, 1], dtype=pl.UInt32),
+            "smiles": ["N", "[NH4+]", "[NH4+]", "[OH-]"],
+            "exact_mass": [17.0305, 18.0384, 18.0384, 17.0027],
+        })
+        canonical = _compute_canonical_molecule_table(
+            all_base.select(["mol_label", "smiles", "exact_mass"])
+        )
+        assert canonical.height == 1  # Only label 0 survives.
+
+        # Simulate split DataFrames containing spectra for both labels.
+        train_df = pl.DataFrame({
+            "spectrum_id": [0, 1],
+            "mol_label": pl.Series([0, 1], dtype=pl.UInt32),
+            "smiles": ["N", "[NH4+]"],
+        })
+        # Inner join with canonical — label 1 disappears.
+        split_labels = train_df.select("mol_label").unique()
+        split_canonical = canonical.join(
+            split_labels, on="mol_label", how="inner"
+        )
+        umol = split_canonical.rename({"canonical_smiles": "smiles"}).select(
+            ["mol_label", "smiles"]
+        )
+        assert umol.height == 1
+        assert umol["mol_label"][0] == 0
+        assert umol["smiles"][0] == "N"  # Canonical SMILES used.
+
+    def test_exact_mass_policy_with_drops(self):
+        """Lowest non-null exact_mass is selected across surviving labels,
+        using all source rows (including those from non-integer-DBE SMILES)."""
+        from src.data.target_generation import _compute_canonical_molecule_table
+
+        # Label 0: "N" (int DBE, mass=17.0) and "[NH4+]" (non-int, mass=18.0).
+        # Canonical mass should be min(17.0, 18.0) = 17.0 (includes all rows).
+        df = pl.DataFrame({
+            "mol_label": pl.Series([0, 0], dtype=pl.UInt32),
+            "smiles": ["N", "[NH4+]"],
+            "exact_mass": [17.0, 18.0],
+        })
+        result = _compute_canonical_molecule_table(df)
+        assert result.height == 1
+        assert result["canonical_mass"][0] == 17.0
+
+        # Mixed masses with null: minimum of non-null values.
+        df2 = pl.DataFrame({
+            "mol_label": pl.Series([0, 0, 0], dtype=pl.UInt32),
+            "smiles": ["N", "N", "[NH4+]"],
+            "exact_mass": [None, 12.0, 18.0],
+        })
+        result2 = _compute_canonical_molecule_table(df2)
+        assert result2.height == 1
+        assert result2["canonical_mass"][0] == 12.0
 
 
 # =========================================================================
@@ -2271,6 +2495,7 @@ class TestEndToEndLifecycle:
             bitbirch_fp_kind="morgan", bitbirch_fp_size=2048,
             bitbirch_branching_factor=32, bitbirch_tolerance=0.1,
             dataprep_batch_size=32, token_feature_spec={"formula": True},
+            store_mask=False,
         )
         lib_path = tmp_path / "library.parquet"
         pl.DataFrame({
@@ -2282,11 +2507,16 @@ class TestEndToEndLifecycle:
                 dtype=pl.Array(pl.Int32, 12),
             ),
             "precursor_mz": [100.0], "collision_energy_NCE": [20.0],
-            "ion_mode": ["Positive"], "instrument_type": ["orbitrap"],
+            "ion_mode": ["P"], "instrument_type": ["orbitrap"],
+            "is_orbitrap": [True],
             "precursor_type": ["[M+H]+"],
-            "cleaned_normalized_intensity": [[1.0]],
-            "cleaned_fragment_formulas": [[[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]],
-            "num_clean_peaks": [1], "base_inchikey": ["K_A"],
+            "cleaned_normalized_intensity": [[1.0, 1.0, 1.0]],
+            "cleaned_fragment_formulas": [[
+                [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]],
+            "num_clean_peaks": [3], "base_inchikey": ["K_A"],
         }).write_parquet(str(lib_path))
         spec = TokenDataSpec(
             spectral_library_path=lib_path, data_config=dc,
@@ -2315,13 +2545,15 @@ class TestEndToEndLifecycle:
     ) -> None:
         """Write a split target parquet matching the production schema.
 
-        When *include_pt* is True, the parquet is fully valid (used for
-        ``prepare_data()`` cached/metadata-only paths).  When False,
-        ``possible_targets`` is omitted (simulates a stale target for the
-        ``setup()`` fallback test).
+        Includes ``mol_label`` and ``smiles`` (used by bounds joins and
+        annotation loops).  When *include_pt* is True, the parquet is
+        fully valid for ``validate_existing_token_data``.  When False,
+        ``possible_targets`` is omitted (setup fallback test).
         """
         data: dict = {
             "spectrum_id": pl.Series(range(rows), dtype=pl.UInt32),
+            "mol_label": pl.Series(range(rows), dtype=pl.UInt32),
+            "smiles": ["C"] * rows,
             "mol_annotation_class": pl.Series(
                 [[1.0, 0.0]] * rows,
                 dtype=pl.Array(pl.Float32, shape=(2,)),
@@ -2484,10 +2716,9 @@ class TestEndToEndLifecycle:
     # 4. Train-only lifecycle
     # ------------------------------------------------------------------
 
-    def test_prepare_data_train_only_detected(self, tmp_path):
-        """``prepare_data()`` called with files that won't validate
-        triggers the regeneration path, which calls
-        ``_prepare_base_tokens`` for full rebuild."""
+    def test_setup_train_only_skips_val_test(self, tmp_path):
+        """``setup()`` with only a train split skips val/test without
+        raising (the fix for blocker 1 — optional splits in setup)."""
         engine = self._make_engine(tmp_path)
         # Only set up train files (no val, no test).
         self._write_split_parquet(engine.lmdb_dir, "train", 1, include_pt=True)
@@ -2500,12 +2731,177 @@ class TestEndToEndLifecycle:
             engine.split_dir, "train", [0], ["K_A"], ["C"], [12.0],
         )
 
-        # Without val/test files, all_valid=False, so prepare_data falls
-        # through to the full regeneration path.  The engine's spectral
-        # library is valid so _prepare_base_tokens will run.
-        # We only verify it does not raise unexpectedly.
+        # setup() must complete with only train — val/test are skipped.
+        engine.setup()
+        assert "train" in engine.datasets
+        assert "val" not in engine.datasets
+        assert "test" not in engine.datasets
+
+
+# =========================================================================
+# Integer-DBE drop pipeline tests (preparation + setup, no annotation)
+# =========================================================================
+
+
+class TestIntegerDBEDropPipeline:
+    """Pipeline test: force a label drop via multiple integer-DBE pairs and verify
+    the dropped label is absent from LMDB and target parquet.
+
+    Creates a spectral library containing two labels — one with integer DBE
+    (survives) and one with multiple integer-DBE pairs (dropped).  Exercises
+    ``_prepare_base_tokens`` (LMDB filtering) and the ``prepare_data`` split
+    filtering.  Verification checks the target parquet and the fact that
+    ``setup()`` completes without a spectrum-count mismatch.
+    """
+
+    @staticmethod
+    def _make_engine_with_drop(tmp_path: Path) -> "TokenDataEngine":
+        """Engine whose spectral library has two labels:
+          * Label 0: single SMILES "C" (integer DBE) → survives.
+          * Label 1: two SMILES "C" and "C=C" (both integer DBE but different
+            formulas → two distinct integer-DBE pairs) → dropped.
+        Both spectra have sufficient peaks to survive spectral preprocessing.
+        Uses ``class`` annotation with standard bounds to exercise the full
+        annotation + mask pipeline, which is where dropped-label filtering
+        must be transparent."""
+        from src.data.token_datamodule import TokenDataSpec
+        from types import SimpleNamespace
+
+        dc = SimpleNamespace(
+            target_class="amphetamine_common",
+            embedding_batch_size=2, formula_length=7,
+            test_fraction=0.0, val_fraction=0.0,
+            per_class_max_mass={"global": 1000.0},
+            per_class_elemental_bounds={"global": {"min_dbe": 0.0, "max_dbe": 10.0}},
+            fingerprint_params=None, embedding_cache_dir=None,
+            embedding_device="cpu", annotations_to_generate=["class"],
+            filter_ion_mode=None, filter_collision_energy=True,
+            existing_split_dir=None, splitting_method="random",
+            splitting_seed=42,
+            mces_initial_threshold=0.8, mces_min_threshold=0.5,
+            mces_min_ratio=0.3, bitbirch_threshold=0.5,
+            bitbirch_fp_kind="morgan", bitbirch_fp_size=2048,
+            bitbirch_branching_factor=32, bitbirch_tolerance=0.1,
+            dataprep_batch_size=32, token_feature_spec={"formula": True},
+            store_mask=False,
+        )
+        lib_path = tmp_path / "library.parquet"
+        frag_row = [[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]
+        pl.DataFrame({
+            "spectrum_id": pl.Series([0, 1, 2], dtype=pl.UInt32),
+            "mol_label": pl.Series([0, 1, 1], dtype=pl.UInt32),
+            "smiles": ["C", "C", "C=C"],
+            "exact_mass": [12.0, 16.0313, 28.0313],
+            "precursor_formula_array": pl.Series(
+                [[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                 [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                 [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
+                dtype=pl.Array(pl.Int32, 12),
+            ),
+            "precursor_mz": [100.0, 100.0, 100.0],
+            "collision_energy_NCE": [20.0, 20.0, 20.0],
+            "ion_mode": ["P", "P", "P"],
+            "instrument_type": ["orbitrap", "orbitrap", "orbitrap"],
+            "is_orbitrap": [True, True, True],
+            "precursor_type": ["[M+H]+", "[M+H]+", "[M+H]+"],
+            "cleaned_normalized_intensity": [[1.0, 1.0, 1.0]] * 3,
+            "cleaned_fragment_formulas": [frag_row] * 3,
+            "num_clean_peaks": [3, 3, 3],
+            "base_inchikey": ["K_A", "K_B", "K_B"],
+        }).write_parquet(str(lib_path))
+        spec = TokenDataSpec(
+            spectral_library_path=lib_path, data_config=dc,
+            train_annotation="class",
+            mask_logic="formula_dominance",
+            lmdb_base_dir=tmp_path / "lmdb",
+            test_fraction=0.0, val_fraction=0.0,
+        )
+        return TokenDataEngine(spec)
+    # 1. Full pipeline: label dropped due to multiple integer-DBE pairs
+    # ------------------------------------------------------------------
+
+    def test_label_dropped_full_pipeline(self, tmp_path, caplog):
+        """A label with two distinct integer-DBE (formula, DBE) pairs is
+        dropped during prepare_data and setup, absent from target parquet,
+        and logged with structured candidates."""
+        import logging
+        caplog.set_level(logging.WARNING)
+
+        engine = self._make_engine_with_drop(tmp_path)
+
+        # No cache files exist — prepare_data runs full regeneration.
         engine.prepare_data()
-        assert engine._prepare_data_done
+
+        # --- Check target parquet written by prepare_data() ---
+        train_parquet = engine.lmdb_dir / "train.parquet"
+        assert train_parquet.exists()
+        train_df = pl.read_parquet(train_parquet)
+        # Label 1 was dropped (two distinct integer-DBE pairs);
+        # only label 0 should remain.
+        surviving_labels = train_df.select("mol_label").unique().to_series().to_list()
+        assert surviving_labels == [0], (
+            f"Expected only mol_label=0 to survive, got {surviving_labels}"
+        )
+
+        # --- Check that multiple-int-pair warning was emitted ---
+        multi_warnings = [
+            r.message for r in caplog.records
+            if "distinct integer-DBE" in r.message
+        ]
+        assert len(multi_warnings) > 0, (
+            "Expected at least one 'distinct integer-DBE' logger warning, "
+            "but none was captured."
+        )
+        assert "dropped 1 mol_label(s) and 2 spectrum row(s)" in multi_warnings[0]
+        assert "mol_label=1" not in multi_warnings[0]
+
+        # --- Check setup() completes without error ---
+        # setup() loads the (filtered) LMDB and target parquet.
+        engine.setup()
+        assert "train" in engine.datasets
+        from src.data.lmdb_token_ops import (
+            _decode_spectrum_id_from_record,
+            _read_len,
+        )
+        with lmdb.open(
+            str(engine.lmdb_paths["train"]), readonly=True, lock=False, subdir=False
+        ) as train_env:
+            assert _read_len(train_env) == 1
+            with train_env.begin() as txn:
+                retained_record = txn.get(b"0")
+            assert retained_record is not None
+            assert _decode_spectrum_id_from_record(retained_record) == 0
+        train_ds = engine.datasets["train"]
+        # The LMDB was filtered in _prepare_base_tokens, so the dataset
+        # should only contain the surviving label's spectrum.
+        assert len(train_ds) == 1, (
+            f"Expected dataset length 1 (one spectrum for label 0), "
+            f"got {len(train_ds)}"
+        )
+        batch = train_ds.collate([train_ds[0]])
+        assert batch.spectrum_id.tolist() == [0]
+        if batch.mol_label is not None:
+            assert batch.mol_label.tolist() == [0]
+
+    # ------------------------------------------------------------------
+    # 2. Fresh rebuild consistency
+    # ------------------------------------------------------------------
+
+    def test_prepare_data_rebuilds_with_drop(self, tmp_path):
+        """A fresh prepare_data/setup lifecycle keeps only surviving labels."""
+        engine = self._make_engine_with_drop(tmp_path)
+
+        engine.prepare_data()
+
+        train_parquet = engine.lmdb_dir / "train.parquet"
+        train_df = pl.read_parquet(train_parquet)
+        assert train_df["mol_label"].unique().to_list() == [0]
+
+        engine.setup()
+        assert "train" in engine.datasets
+        assert len(engine.datasets["train"]) == 1
 
 
 # =========================================================================

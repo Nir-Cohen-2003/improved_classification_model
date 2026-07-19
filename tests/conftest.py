@@ -20,3 +20,5 @@ if str(PROJECT_ROOT) not in sys.path:
 def pytest_configure(config):
     """Register custom markers."""
     config.addinivalue_line("markers", "ddp: marks DDP multi-GPU tests (requires >=2 GPUs).")
+    config.addinivalue_line("markers", "e2e: marks end-to-end tests using real temporary pipeline artifacts.")
+    config.addinivalue_line("markers", "fast: marks tests suitable for the fast validation tier.")

@@ -41,3 +41,6 @@ analysis_results/
 **/vendor
 **.conda
 **.whl
+.pi-subagents/
+models/
+plans/

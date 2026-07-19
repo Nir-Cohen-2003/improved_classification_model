@@ -201,61 +201,87 @@ def _validate_existing_ood_pair_metadata(
 # ---------------------------------------------------------------------------
 
 
-def _validate_mol_label_identities(
-    unified: pl.DataFrame,
-    identity_cols: tuple[str, ...] = ("smiles",),
-) -> None:
-    """Validate that each ``mol_label`` has consistent identity field values.
+def _validate_mol_label_identities(unified: pl.DataFrame) -> None:
+    """Validate that ``mol_label`` and ``base_inchikey`` form a strict bijection.
 
-    For every ``mol_label`` in *unified*, checks that all rows share the same
-    value for each column in *identity_cols*.  If any label has conflicting
-    values, raises ``ValueError`` with deterministic affected-label samples
-    and the conflicting values.
+    Identity is the bidirectional ``mol_label <-> base_inchikey`` mapping.
+    Every molecular identity is defined by its ``base_inchikey``, and every
+    ``mol_label`` must correspond to exactly one unique ``base_inchikey``
+    (and vice versa).  This replaces the earlier check that treated
+    ``(smiles, exact_mass)`` as identity columns.
+
+    The input must be a base split (contains both columns).  Target or
+    annotation parquets do **not** carry ``base_inchikey``.
 
     Args:
-        unified: A DataFrame with at least ``mol_label`` and the columns in
-            *identity_cols*.
-        identity_cols: Column names whose values must be consistent per
-            ``mol_label``.
+        unified: A base-split DataFrame with ``mol_label`` and
+            ``base_inchikey`` columns.
 
     Raises:
-        ValueError: If any ``mol_label`` has conflicting identity values.
+        ValueError: If either column is missing, if any ``mol_label``
+            maps to multiple ``base_inchikey`` values, or if any
+            ``base_inchikey`` maps to multiple ``mol_label`` values.
+            Diagnostics include a deterministic sorted sample of up to
+            five conflicting mappings with their direction.
     """
-    for col in identity_cols:
+    for col in ("mol_label", "base_inchikey"):
         if col not in unified.columns:
             raise ValueError(
-                f"_validate_mol_label_identities: identity column '{col}' "
-                f"not found in input. Available columns: {sorted(unified.columns)}"
+                f"_validate_mol_label_identities: required column '{col}' "
+                f"not found in input. Available columns: "
+                f"{sorted(unified.columns)}."
             )
 
-    conflicts = {}
-    for col in identity_cols:
-        n_unique = (
-            unified.group_by("mol_label")
-            .agg(pl.col(col).n_unique())
-            .filter(pl.col(col) > 1)
-        )
-        if n_unique.height > 0:
-            # Gather conflicting values for affected labels
-            for row in n_unique.iter_rows(named=True):
-                lbl = row["mol_label"]
-                vals = (
-                    unified.filter(pl.col("mol_label") == lbl)[col]
-                    .unique()
-                    .to_list()
-                )
-                if lbl not in conflicts:
-                    conflicts[lbl] = {}
-                conflicts[lbl][col] = vals
-
-    if conflicts:
-        sample = dict(list(conflicts.items())[:5])
+    # Direction 1: mol_label -> exactly one base_inchikey
+    label_to_keys = (
+        unified.group_by("mol_label")
+        .agg(pl.col("base_inchikey").n_unique().alias("n_keys"))
+        .filter(pl.col("n_keys") > 1)
+    )
+    if label_to_keys.height > 0:
+        samples = []
+        for row in label_to_keys.iter_rows(named=True):
+            lbl = row["mol_label"]
+            keys = sorted(
+                unified.filter(pl.col("mol_label") == lbl)["base_inchikey"]
+                .unique()
+                .to_list()
+            )
+            samples.append({"mol_label": lbl, "base_inchikey": keys})
+            if len(samples) >= 5:
+                break
         raise ValueError(
-            f"_validate_mol_label_identities: {len(conflicts)} mol_label(s) "
-            f"have conflicting identity values. "
-            f"Identity columns checked: {identity_cols}. "
-            f"Sample conflicts: {sample}. "
-            f"Each mol_label must have consistent identity across all rows."
+            f"_validate_mol_label_identities: {label_to_keys.height} "
+            f"mol_label(s) map to multiple base_inchikey values "
+            f"(mol_label -> base_inchikey is not a function). "
+            f"Each mol_label must correspond to exactly one base_inchikey. "
+            f"Sample (up to 5): {samples}."
+        )
+
+    # Direction 2: base_inchikey -> exactly one mol_label
+    key_to_labels = (
+        unified.group_by("base_inchikey")
+        .agg(pl.col("mol_label").n_unique().alias("n_labels"))
+        .filter(pl.col("n_labels") > 1)
+    )
+    if key_to_labels.height > 0:
+        samples = []
+        for row in key_to_labels.iter_rows(named=True):
+            key = row["base_inchikey"]
+            labels = sorted(
+                unified.filter(pl.col("base_inchikey") == key)["mol_label"]
+                .unique()
+                .to_list()
+            )
+            samples.append({"base_inchikey": key, "mol_label": labels})
+            if len(samples) >= 5:
+                break
+        raise ValueError(
+            f"_validate_mol_label_identities: {key_to_labels.height} "
+            f"base_inchikey(s) map to multiple mol_label values "
+            f"(base_inchikey -> mol_label is not a function). "
+            f"Each base_inchikey must correspond to exactly one mol_label. "
+            f"Sample (up to 5): {samples}."
         )
 
 
@@ -1057,6 +1083,89 @@ class TokenDataEngine:
         return result
 
     # ---------------------------------------------------------------------
+    # Base-split loader for canonical table construction
+    # ---------------------------------------------------------------------
+
+    def _load_base_splits_for_canonical(
+        self, split_names: list[str],
+        required: Optional[list[str]] = None,
+    ) -> list[pl.DataFrame]:
+        """Load base splits and validate ``mol_label <-> base_inchikey`` mappings.
+
+        Target (annotation) parquets may omit ``exact_mass`` and never carry
+        ``base_inchikey``, so the canonical table **must** be built from base
+        splits.  This loader:
+
+        1. Loads each ``{split_dir}/{name}_base.parquet`` in *split_names*
+           that exists; non-existent optional splits are silently skipped.
+        2. Validates the ``mol_label <-> base_inchikey`` bijection per split.
+        3. For multiple loaded splits, validates the combined mapping
+           (cross-split consistency).
+        4. Returns the list of loaded DataFrames (at least one).
+
+        *required* controls which splits **must** exist:
+            ``None`` (default) — all *split_names* are required.
+            ``["train"]``      — only train is required; val/test are optional.
+
+        Raises:
+            ValueError: If any *required* base split path does not exist,
+                listing every missing path, the split directory, and the
+                requested/required split lists; or on any mapping violation.
+        """
+        required_set = set(split_names if required is None else required)
+        result: list[pl.DataFrame] = []
+        missing: list[str] = []
+        for split_name in split_names:
+            base_path = self.split_dir / f"{split_name}_base.parquet"
+            if not base_path.exists():
+                if split_name in required_set:
+                    missing.append(f"{split_name} ({base_path})")
+                else:
+                    print(
+                        f"[TokenDataEngine] _load_base_splits_for_canonical: "
+                        f"Optional split '{split_name}' not found at "
+                        f"{base_path}, skipping."
+                    )
+                continue
+            base_df = pl.read_parquet(str(base_path))
+            # Validate per-split mapping — each split must be internally
+            # consistent before we combine across splits.
+            _validate_mol_label_identities(base_df)
+            result.append(base_df)
+            print(
+                f"[TokenDataEngine] _load_base_splits_for_canonical: "
+                f"Loaded {split_name} ({base_df.height} rows, "
+                f"split_dir={self.split_dir})."
+            )
+
+        if missing:
+            raise ValueError(
+                f"[TokenDataEngine] _load_base_splits_for_canonical: "
+                f"Missing required base split(s) — cannot build canonical "
+                f"table without them.  Missing: {missing}. "
+                f"Split dir: {self.split_dir}. "
+                f"Requested: {split_names}, required: {required_set}. "
+                f"Every required split must have a corresponding "
+                f"{{split}}_base.parquet in the split directory."
+            )
+
+        if not result:
+            raise ValueError(
+                f"[TokenDataEngine] _load_base_splits_for_canonical: "
+                f"No base splits found at all — cannot build canonical "
+                f"table.  Checked: {[str(self.split_dir / f'{n}_base.parquet') for n in split_names]}. "
+                f"At least one base split is required."
+            )
+
+        if len(result) > 1:
+            # Cross-split validation: a mol_label appearing in multiple base
+            # splits must map to the same base_inchikey everywhere.
+            combined = pl.concat(result)
+            _validate_mol_label_identities(combined)
+
+        return result
+
+    # ---------------------------------------------------------------------
     # prepare_data
     # ---------------------------------------------------------------------
 
@@ -1155,6 +1264,14 @@ class TokenDataEngine:
                             compute_class_stats(base_df, self.graph_dir)
                             del base_df
 
+                    # Validate mol_label <-> base_inchikey mapping even on
+                    # the fully cached path.  This catches data corruption or
+                    # config changes that would silently produce wrong targets.
+                    # Train is required; val/test are optional.
+                    self._load_base_splits_for_canonical(
+                        ["train", "val", "test"], required=["train"],
+                    )
+
                     print(
                         "[TokenDataEngine] prepare_data: All data files valid with all required annotations. Skipping generation."
                     )
@@ -1198,53 +1315,38 @@ class TokenDataEngine:
                     print(
                         "[TokenDataEngine] prepare_data: Regenerating bounds metadata..."
                     )
-                    # train.parquet has spectrum-level data with smile and mol_label
-                    # but NOT canonical columns.  We must recompute the canonical
-                    # molecule table first, then join with the train annotation.
+                    # Load base splits for canonical table construction.
+                    # Target parquets may omit exact_mass, so we always use
+                    # base splits (which guarantee exact_mass + base_inchikey).
+                    # Train is required; val/test are optional.
+                    base_splits = self._load_base_splits_for_canonical(
+                        ["train", "val", "test"], required=["train"],
+                    )
+                    all_base_rows = pl.concat(base_splits)
+                    canonical = _compute_canonical_molecule_table(
+                        all_base_rows.select(["mol_label", "smiles", "exact_mass"])
+                    )
+                    del base_splits, all_base_rows
+
+                    ann_col = annotation_column_name(self.train_annotation)
                     train_path = self.lmdb_dir / "train.parquet"
                     with log_call("pl.read_parquet", path=str(train_path)):
                         train_df = pl.read_parquet(train_path)
-                    missing_canonical_cols = [
-                        c for c in ("canonical_mass", "canonical_formula_array",
-                                    "canonical_dbe")
-                        if c not in train_df.columns
-                    ]
-                    if missing_canonical_cols:
-                        # Rebuild canonical molecule table from unique molecules.
-                        # Validate exact_mass consistency per mol_label BEFORE
-                        # dedup so conflicting values fail deterministically.
-                        _validate_mol_label_identities(
-                            train_df, identity_cols=("smiles", "exact_mass")
-                        )
-                        umol = train_df.unique(
-                            subset=["mol_label"], maintain_order=True
-                        ).select(["mol_label", "smiles", "exact_mass"])
-                        canonical = _compute_canonical_molecule_table(umol)
-                        ann_col = annotation_column_name(self.train_annotation)
-                        train_ann = (
-                            train_df.select(["mol_label", ann_col])
-                            .unique(subset=["mol_label"])
-                        )
-                        canonical_train = canonical.join(
-                            train_ann, on="mol_label", how="inner"
-                        )
-                        bounds = calculate_and_save_bounds(
-                            canonical_train,
-                            self.train_annotation,
-                            self.data_config,
-                            bounds_path,
-                        )
-                        del umol, canonical, train_ann, canonical_train
-                    else:
-                        # train.parquet already has canonical columns (legacy case).
-                        bounds = calculate_and_save_bounds(
-                            train_df,
-                            self.train_annotation,
-                            self.data_config,
-                            bounds_path,
-                        )
+                    train_ann = (
+                        train_df.select(["mol_label", ann_col])
+                        .unique(subset=["mol_label"])
+                    )
+                    canonical_train = canonical.join(
+                        train_ann, on="mol_label", how="inner"
+                    )
+                    bounds = calculate_and_save_bounds(
+                        canonical_train,
+                        self.train_annotation,
+                        self.data_config,
+                        bounds_path,
+                    )
                     self.bounds = bounds
-                    del train_df
+                    del canonical, train_ann, canonical_train, train_df
                     print(
                         f"[TokenDataEngine] prepare_data: Wrote bounds metadata to {bounds_path}"
                     )
@@ -1369,13 +1471,44 @@ class TokenDataEngine:
             f"[TokenDataEngine] prepare_data: Generating annotations: {required_annotations}"
         )
 
-        # Build per-split unique-molecule DataFrames for deduplicated annotation.
-        # mol_label uniquely identifies a molecule (1:1 with base_inchikey, assigned
-        # in _prepare_base_tokens via _make_mol_label_from_base_inchikey). Annotations
-        # are per-molecule, so we compute each once on the deduplicated frame and join
-        # the result back to all spectrum rows. Dedup key is mol_label ONLY (not
-        # mol_label+smiles): two SMILES variants of the same molecule must collapse to
-        # one row, otherwise the join-back would explode the row count.
+        # Build the canonical molecule table from BASE splits (not target
+        # parquets).  Target parquets may omit exact_mass and never carry
+        # base_inchikey, so the canonical table MUST use base splits which
+        # guarantee both columns.  The loader validates mol_label<->
+        # base_inchikey bijection per split and across splits.
+        # Per-split unique molecules are then derived from this canonical
+        # table so all splits share identical canonical properties for the
+        # same label.
+        base_splits = self._load_base_splits_for_canonical(
+            ["train", "val", "test"], required=["train"],
+        )
+        all_base_rows = pl.concat(base_splits)
+        canonical_mol_table = _compute_canonical_molecule_table(
+            all_base_rows.select(["mol_label", "smiles", "exact_mass"])
+        )
+        del base_splits, all_base_rows
+
+        # Filter each split to only retain spectra whose mol_labels survived
+        # integer-DBE filtering in the canonical table.  This ensures that
+        # downstream joins (annotation, mask) never produce null values for
+        # dropped labels and that dropped spectra are not written to checkpoints.
+        surviving_labels = canonical_mol_table.select("mol_label")
+        for split_name in list(splits.keys()):
+            split_df = splits[split_name]
+            if split_df is not None:
+                before = split_df.height
+                splits[split_name] = split_df.join(
+                    surviving_labels, on="mol_label", how="inner"
+                )
+                after = splits[split_name].height
+                if after < before:
+                    print(
+                        f"[TokenDataEngine] prepare_data: "
+                        f"Filtered {before - after} spectra from {split_name} "
+                        f"(mol_labels dropped by canonical table)."
+                    )
+
+        # Derive per-split unique molecules from the canonical table.
         unique_mols: dict[str, Optional[pl.DataFrame]] = {}
         for split_name, split_df in splits.items():
             if split_df is None:
@@ -1391,21 +1524,21 @@ class TokenDataEngine:
                     f"smiles is sanitized in prepare_spectral_library (step 8); both "
                     f"must be present before the annotation loop."
                 )
-            # Validate identity consistency (smiles + exact_mass) PER LABEL
-            # BEFORE dedup so conflicting values are caught deterministically
-            # rather than silently picking the first occurrence.
-            if "exact_mass" in split_df.columns:
-                _validate_mol_label_identities(
-                    split_df, identity_cols=("smiles", "exact_mass")
-                )
-            umol = split_df.unique(
-                subset=["mol_label"], maintain_order=True
+            # Get labels present in this split, then fetch canonical rows.
+            split_labels = split_df.select("mol_label").unique()
+            split_canonical = canonical_mol_table.join(
+                split_labels, on="mol_label", how="inner"
+            )
+            # Use canonical_smiles (lexicographically lowest MS-Ready SMILES)
+            # as the SMILES for annotation computation.
+            umol = split_canonical.rename({"canonical_smiles": "smiles"}).select(
+                ["mol_label", "smiles"]
             )
             unique_mols[split_name] = umol
             print(
                 f"[TokenDataEngine] prepare_data: Deduplicated {split_name} for "
                 f"annotation: {split_df.height} spectra -> "
-                f"{umol.height} unique molecules."
+                f"{umol.height} unique molecules (canonical)."
             )
 
         # ================================================================
@@ -1512,45 +1645,11 @@ class TokenDataEngine:
             if train_ckpt is not None and train_ckpt.exists():
                 ann_col = annotation_column_name(self.train_annotation)
 
-                # --- B1. Build one validated canonical molecule table ---
-                # Collect all unique-molecule frames, deduplicate to one entry
-                # per mol_label across all splits.
-                all_unique = [
-                    um
-                    for split_name in ["train", "val", "test"]
-                    if (um := unique_mols.get(split_name)) is not None
-                ]
-                if not all_unique:
-                    raise ValueError(
-                        "[TokenDataEngine] prepare_data: No unique molecule "
-                        "frames available for bounds calculation."
-                    )
-
-                # Assert exact_mass presence before canonical computation.
-                for um in all_unique:
-                    if "exact_mass" not in um.columns:
-                        raise ValueError(
-                            "[TokenDataEngine] prepare_data: unique_mols "
-                            "DataFrame is missing 'exact_mass' column. "
-                            "This column is required for canonical mass "
-                            "computation. Available columns: "
-                            f"{sorted(um.columns)}."
-                        )
-
-                # Validate mol_label identity consistency across splits
-                # BEFORE deduplication so conflicting SMILES + exact_mass
-                # per label are caught deterministically.
-                concat_unique = pl.concat(all_unique)
-                _validate_mol_label_identities(
-                    concat_unique, identity_cols=("smiles", "exact_mass")
-                )
-                unified_unique = concat_unique.unique(
-                    subset=["mol_label"], maintain_order=False
-                )
-                canonical_mol_table = _compute_canonical_molecule_table(
-                    unified_unique
-                )
-                del concat_unique, unified_unique, all_unique
+                # --- B1. Use the already-built canonical molecule table ---
+                # The canonical table was constructed before per-split annotation
+                # from ALL split rows.  It uses deterministic SMILES selection
+                # (lexicographically lowest) and lowest non-null source mass.
+                # (canonical_mol_table is defined in the unique_mols block above.)
 
                 # --- B2. Compute bounds from canonical table ---
                 # Join canonical properties with train annotation, then
@@ -2000,6 +2099,11 @@ class TokenDataEngine:
                 )
                 df = _make_mol_label_from_base_inchikey(df)
 
+            # Validate the mol_label <-> base_inchikey bijection immediately
+            # after label construction, before any splitting or deduplication.
+            # Identity is defined by base-key, not by SMILES or exact_mass.
+            _validate_mol_label_identities(df)
+
             if "num_clean_peaks" not in df.columns:
                 df = df.with_columns(
                     pl.col("cleaned_normalized_intensity")
@@ -2199,27 +2303,36 @@ class TokenDataEngine:
 
         if not self.data_config.existing_split_dir:
             print("[TokenDataEngine] _prepare_base_tokens: Saving base splits...")
-            if train_df is not None:
+            # Only write non-empty base parquets.  An empty split (0 rows)
+            # is treated as absent to avoid downstream validation failures
+            # when the parquet lacks column metadata.
+            if train_df is not None and len(train_df) > 0:
                 with log_call(
                     "df.write_parquet",
                     path=str(self.split_dir / "train_base.parquet"),
                     shape=(train_df.height, train_df.width),
                 ):
                     train_df.write_parquet(self.split_dir / "train_base.parquet")
-            if val_df is not None:
+            else:
+                train_df = None
+            if val_df is not None and len(val_df) > 0:
                 with log_call(
                     "df.write_parquet",
                     path=str(self.split_dir / "val_base.parquet"),
                     shape=(val_df.height, val_df.width),
                 ):
                     val_df.write_parquet(self.split_dir / "val_base.parquet")
-            if test_df is not None:
+            else:
+                val_df = None
+            if test_df is not None and len(test_df) > 0:
                 with log_call(
                     "df.write_parquet",
                     path=str(self.split_dir / "test_base.parquet"),
                     shape=(test_df.height, test_df.width),
                 ):
                     test_df.write_parquet(self.split_dir / "test_base.parquet")
+            else:
+                test_df = None
 
             # --- OOD-specific outputs for bitbirch_ood ---
             if (
@@ -2337,6 +2450,44 @@ class TokenDataEngine:
                 "[TokenDataEngine] _prepare_base_tokens: Using existing split, skipping base split save."
             )
 
+        # ---- Apply integer-DBE filtering to split DataFrames BEFORE building
+        # per-split LMDBs.  Labels with zero or multiple distinct integer-DBE
+        # (formula, DBE) pairs are dropped by _compute_canonical_molecule_table.
+        # Filtering here ensures LMDB entries, downstream annotations, and
+        # target parquets remain consistent. ----
+        base_pieces = [
+            d for d in (train_df, val_df, test_df)
+            if d is not None and len(d) > 0
+        ]
+        if base_pieces:
+            all_split_rows = pl.concat(
+                [d.select(["mol_label", "smiles", "exact_mass"]) for d in base_pieces]
+            )
+            canonical = _compute_canonical_molecule_table(all_split_rows)
+            surviving = canonical.select("mol_label")
+            for name, df_ref in [("train", train_df), ("val", val_df), ("test", test_df)]:
+                if df_ref is None or "mol_label" not in df_ref.columns:
+                    continue
+                before = len(df_ref)
+                filtered = df_ref.join(surviving, on="mol_label", how="inner")
+                after = len(filtered)
+                if after < before:
+                    print(
+                        f"[TokenDataEngine] _prepare_base_tokens: "
+                        f"Filtered {before - after} spectra from {name} "
+                        f"(integer-DBE filtering dropped their mol_labels)."
+                    )
+                # Assign back to the local variable
+                if name == "train":
+                    train_df = filtered
+                elif name == "val":
+                    val_df = filtered
+                else:
+                    test_df = filtered
+            del canonical, surviving, all_split_rows, base_pieces
+        else:
+            del base_pieces
+
         print(
             "[TokenDataEngine] _prepare_base_tokens: Splitting tokens to train/val/test.lmdb from base full_tokens.lmdb..."
         )
@@ -2407,18 +2558,26 @@ class TokenDataEngine:
         require_mol_label = self.pooling_strategy is not None
 
         for split in ["train", "val", "test"]:
+            # Skip splits that were not produced by the pipeline (e.g. a
+            # train-only config).  Train is required; val/test are optional.
+            split_parquet_path = self.lmdb_dir / f"{split}.parquet"
+            if not split_parquet_path.exists():
+                if split == "train":
+                    raise FileNotFoundError(
+                        f"[TokenDataEngine] setup: Required train split parquet "
+                        f"not found: {split_parquet_path}. "
+                        "Run prepare_data() first."
+                    )
+                print(
+                    f"[TokenDataEngine] setup: Split '{split}' has no parquet "
+                    f"at {split_parquet_path}, skipping."
+                )
+                continue
+
             print(
                 f"[TokenDataEngine] setup: Loading LMDB dataset for split='{split}' from {self.lmdb_paths[split]}"
             )
             base_dataset = LMDBTokenDataset(self.lmdb_paths[split], self.data_config)
-
-            # Load annotation dataframe for this split
-            split_parquet_path = self.lmdb_dir / f"{split}.parquet"
-            if not split_parquet_path.exists():
-                raise FileNotFoundError(
-                    f"Split parquet not found: {split_parquet_path}. "
-                    "Run prepare_data() first."
-                )
 
             targets_desc = (
                 f"multi_target={self.multi_target}"
@@ -2477,37 +2636,43 @@ class TokenDataEngine:
                     )
                 else:
                     # Compute possible_targets from bounds if available.
-                    # annotation_df is spectrum-level (has mol_label, smiles,
-                    # exact_mass but NOT canonical columns). We must compute
-                    # the canonical molecule table first.
+                    # Target parquets (annotation_df) may omit exact_mass, so
+                    # the canonical table is built from base splits instead.
                     bounds_path = self.lmdb_dir / "bounds_meta.json"
                     if bounds_path.exists():
                         with open(bounds_path, "r") as fh:
                             bounds = json.load(fh)
-                        # Build per-molecule canonical table from spectrum-level df.
-                        # Validate exact_mass consistency per mol_label BEFORE
-                        # dedup so conflicting values fail deterministically.
-                        _validate_mol_label_identities(
-                            annotation_df, identity_cols=("smiles", "exact_mass")
+                        # Build per-molecule canonical table from base splits
+                        # (guaranteed to have exact_mass + base_inchikey).
+                        # Train is required; val/test are optional.
+                        base_splits = self._load_base_splits_for_canonical(
+                            ["train", "val", "test"], required=["train"],
                         )
-                        umol = annotation_df.unique(
-                            subset=["mol_label"], maintain_order=True
-                        ).select(["mol_label", "smiles", "exact_mass"])
-                        canonical = _compute_canonical_molecule_table(umol)
+                        all_base_rows = pl.concat(base_splits)
+                        canonical = _compute_canonical_molecule_table(
+                            all_base_rows.select(
+                                ["mol_label", "smiles", "exact_mass"]
+                            )
+                        )
+                        del base_splits, all_base_rows
                         mol_masks = restrict_negatives_to_positive_bounds(
                             canonical, self.train_annotation, bounds
                         )
                         # Join per-molecule mask back to spectrum-level annotations.
+                        # Use inner join so that spectra whose mol_labels were
+                        # dropped by _compute_canonical_molecule_table (zero or
+                        # multiple integer-DBE pairs) are excluded rather than
+                        # receiving null possible_targets.
                         tmp_joined = annotation_df.join(
                             mol_masks.select(["mol_label", "possible_targets"]),
                             on="mol_label",
-                            how="left",
+                            how="inner",
                         )
                         if "possible_targets" in tmp_joined.columns:
                             possible_targets_df = tmp_joined.select(
                                 ["spectrum_id", "possible_targets"]
                             )
-                        del umol, canonical, mol_masks, tmp_joined
+                        del canonical, mol_masks, tmp_joined
 
             # Create annotated dataset that injects y (+ possible_targets) at collate time.
             if self.multi_target:

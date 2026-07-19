@@ -901,7 +901,8 @@ def _cluster_and_assign_subset(
     Parameters
     ----------
     subset_key :
-        Class index (int) for positive subsets, or None for the negative subset.
+        Class index (int) for a positive subset, which is randomly assigned,
+        or None for the negative subset, which is clustered with BitBirch.
     group_list :
         List of (scalar_key, group_df) tuples for this subset.
     group_smiles :
@@ -923,17 +924,10 @@ def _cluster_and_assign_subset(
     """
     keys_in_subset = [k for k, _ in group_list]
     M = len(group_list)
-
-    if M <= 2:
-        # Edge case: too few molecules for BitBirch. Random assignment.
-        return _random_assign(
-            M, spectra_counts, test_fraction, validate_fraction, rnd
-        )
-
-    # --- BitBirch path: fingerprint -> cluster -> assign ---
     smiles_in_subset = [group_smiles[k] for k in keys_in_subset]
 
-    # Pre-validate SMILES (fail fast with group key)
+    # Validate every subset before assignment. Positive classes do not create
+    # fingerprints, but retain the same input-quality guarantees as negatives.
     for smi, k in zip(smiles_in_subset, keys_in_subset):
         mol = Chem.MolFromSmiles(smi)
         if mol is None:
@@ -943,6 +937,20 @@ def _cluster_and_assign_subset(
                 f"Fix the data or use a different splitting_method."
             )
 
+    if subset_key is not None:
+        # Positive classes are stratified by independently randomizing their
+        # molecule groups; structural clustering is reserved for negatives.
+        return _random_assign(
+            M, spectra_counts, test_fraction, validate_fraction, rnd
+        )
+
+    if M <= 2:
+        # Edge case: too few negative molecules for BitBirch.
+        return _random_assign(
+            M, spectra_counts, test_fraction, validate_fraction, rnd
+        )
+
+    # --- Negative-subset BitBirch path: fingerprint -> cluster -> assign ---
     # Compute packed fingerprints ONCE (reused across retries)
     fps = bblean.fps_from_smiles(
         smiles_in_subset,
@@ -962,8 +970,8 @@ def _cluster_and_assign_subset(
         f"(subset_key={subset_key})."
     )
 
-    # Cluster with single-cluster fallback (positives only)
-    is_positive = subset_key is not None
+    # The negative subset is clustered once; a single cluster falls back to
+    # random assignment because it cannot be split structurally.
     threshold = bitbirch_threshold
 
     while True:
@@ -998,14 +1006,8 @@ def _cluster_and_assign_subset(
                 test_fraction, validate_fraction,
             )
 
-        # Single cluster (n_clusters == 1)
-        if is_positive and threshold < 0.7:
-            # Retry with a higher threshold (more, smaller clusters).
-            threshold += 0.15
-            continue
-
-        # Either negative subset (no fallback by design) OR threshold
-        # >= 0.7 and still a single cluster -> random assignment.
+        # A single negative cluster cannot be assigned across multiple splits
+        # without breaking cluster integrity, so use the seeded random split.
         return _random_assign(
             M, spectra_counts, test_fraction, validate_fraction, rnd
         )
@@ -1026,8 +1028,9 @@ def split_by_bitbirch_stratified(
     bitbirch_tolerance: float = 0.8,
 ) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
     """
-    Structurally-aware, class-stratified, molecule-disjoint split using
-    BitBirch clustering on ECFP4 packed fingerprints (bblean, CPU-only).
+    Class-stratified, molecule-disjoint split: positive classes are assigned
+    randomly and the negative class is clustered with BitBirch on ECFP4
+    packed fingerprints (bblean, CPU-only).
 
     Algorithm:
       1. Group by *column* (base_inchikey). Each group = one molecule.
@@ -1036,14 +1039,14 @@ def split_by_bitbirch_stratified(
          group), or "negative" if none.
       3. Partition groups into N+1 subsets (one per positive class + negatives).
       4. For each non-empty subset:
-         a. Pick one representative SMILES per group (first sorted non-null).
-         b. Pre-validate SMILES with Chem.MolFromSmiles (fails with group key).
-         c. Compute packed ECFP4 fingerprints ONCE via bblean.fps_from_smiles.
-         d. Build BitBirch tree and cluster.
-         e. Single-cluster fallback for positive-class subsets
-            (threshold escalation 0.30 -> 0.45 -> 0.60 -> 0.75).
-         f. Assign clusters to train/val/test (greedy deficit-based).
-         Edge case: <= 2 molecules -> random assignment by seed.
+         a. Pick and validate one representative SMILES per group.
+         b. Positive classes: randomly assign molecule groups by seed without
+            generating fingerprints.
+         c. Negative class: compute packed ECFP4 fingerprints via bblean.
+         d. Negative class: build a BitBirch tree and assign clusters to
+            train/val/test (greedy deficit-based).
+         e. A negative subset with <= 2 molecules or one cluster is assigned
+            randomly by seed.
       5. Map per-molecule split assignment back to all spectra in each group.
       6. Concatenate across all subsets into final train/val/test.
     """
@@ -1084,12 +1087,13 @@ def split_by_bitbirch_stratified(
         primary_class = _group_primary_class(grp[positive_column])
         subsets.setdefault(primary_class, []).append((scalar_key, grp))
 
-        # Representative SMILES: first non-null, sorted for determinism
+        # All subsets validate a representative SMILES before assignment;
+        # only negatives subsequently use it to generate fingerprints.
         smiles_list = [s for s in grp["smiles"].to_list() if s is not None]
         if not smiles_list:
             raise ValueError(
                 f"split_by_bitbirch_stratified: group {scalar_key!r} has no "
-                f"non-null SMILES. Cannot generate fingerprints."
+                f"non-null SMILES. Cannot validate the split input."
             )
         group_smiles[scalar_key] = sorted(smiles_list)[0]
 
@@ -1256,7 +1260,8 @@ def split_by_bitbirch_ood(
     ood_class_pairs: Optional[List[List[str]]] = None,
 ) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
     """
-    OOD (Out-of-Distribution) split with BitBirch clustering.
+    OOD (Out-of-Distribution) split with random positive-class assignment
+    and BitBirch clustering for negatives.
 
     Splits molecules so that entire chemical classes are held out as test
     (OOD) sets while training on the remaining classes.  Each element of
@@ -1268,9 +1273,9 @@ def split_by_bitbirch_ood(
     substructure from the paired *test_class* are **reassigned** to the test
     split (multi-positive guarding).
 
-    All remaining molecules (negatives + unpaired positive classes) are
-    split via the standard BitBirch stratified procedure with the global
-    *test_fraction* and *validate_fraction*.
+    Remaining positive classes are assigned randomly, while the negative
+    class is split with BitBirch, using the global *test_fraction* and
+    *validate_fraction*.
 
     .. note::
        The holdout is based on each molecule's **primary class** (first
@@ -1282,7 +1287,8 @@ def split_by_bitbirch_ood(
        A molecule whose primary class is unrelated to any OOD pair is
        **not** guaranteed to be held out of train/validation even if a
        non-primary label bit is positive for a ``B`` class; it follows
-       the standard remaining-class split.
+       the remaining-class split (random for positives, BitBirch for
+       negatives).
 
     Parameters
     ----------
@@ -1359,11 +1365,13 @@ def split_by_bitbirch_ood(
         primary_class = _group_primary_class(grp[positive_column])
         subsets.setdefault(primary_class, []).append((scalar_key, grp))
 
+        # All subsets validate a representative SMILES before assignment;
+        # only negatives subsequently use it to generate fingerprints.
         smiles_list = [s for s in grp["smiles"].to_list() if s is not None]
         if not smiles_list:
             raise ValueError(
                 f"split_by_bitbirch_ood: group {scalar_key!r} has no "
-                f"non-null SMILES. Cannot generate fingerprints."
+                f"non-null SMILES. Cannot validate the split input."
             )
         group_smiles[scalar_key] = sorted(smiles_list)[0]
 
@@ -1491,7 +1499,7 @@ def split_by_bitbirch_ood(
         M = len(group_list)
 
         if role == "ood_test":
-            # All molecules go to test — skip BitBirch entirely
+            # All molecules go to test — no random or BitBirch split needed.
             b_name = ood_test_names.get(
                 subset_key,
                 (subset_key if subset_key is not None else "?")
@@ -1525,7 +1533,7 @@ def split_by_bitbirch_ood(
             print(f"  [ood_trainval:{a_name}] M={M} molecules, "
                   f"train={n_train} val={n_val} test=0 spectra")
 
-        else:  # role == "remaining"
+        else:  # role == "remaining" (random positives, BitBirch negatives)
             if M <= 2:
                 split_ids = _random_assign(
                     M, spectra_counts,
