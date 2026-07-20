@@ -485,8 +485,8 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
         assert cli.returncode == 0, f"report CLI failed (stderr={cli.stderr!r}, stdout={cli.stdout!r})"
         assert "Wrote CSV metrics to" in cli.stdout
         report = pl.read_csv(report_path)
-        assert report.height == 3  # class + micro + macro rows
-        assert set(report["scope"].to_list()) == {"class", "micro_all_classes", "macro_all_classes"}
+        assert report.height == 1
+        assert set(report["scope"].to_list()) == {"class"}
         class_report = report.filter(pl.col("scope") == "class")
         assert class_report.height == 1 and class_report["class"][0] == target_class
         assert int(class_report["support_positive"][0]) == target_support
@@ -501,7 +501,7 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
             "f1": f1,
             "fbeta_2": fbeta,
         }
-        for scope in ("class", "micro_all_classes", "macro_all_classes"):
+        for scope in ("class",):
             scope_report = report.filter(pl.col("scope") == scope)
             assert scope_report.height == 1, f"expected one report row for scope={scope}: {report}"
             for metric, expected in expected_report_metrics.items():

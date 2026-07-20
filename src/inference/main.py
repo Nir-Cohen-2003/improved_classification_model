@@ -33,22 +33,8 @@ class InferenceEnergyConfig:
     value: float
 
 
-def _find_checkpoint_file(ckpt_dir: Path, preferred: Optional[str] = None) -> Path:
-    """
-    Resolve checkpoint to load.
-
-    Rules:
-      - If 'preferred' is given, that exact file must exist.
-      - Otherwise require best_model.ckpt (new convention).
-    No fallback to other *.ckpt files.
-    """
-    if preferred:
-        p = ckpt_dir / preferred
-        if not p.exists():
-            raise FileNotFoundError(
-                f"Specified checkpoint '{preferred}' not found in {ckpt_dir}"
-            )
-        return p
+def _find_checkpoint_file(ckpt_dir: Path) -> Path:
+    """Resolve the only supported inference checkpoint."""
     best = ckpt_dir / "best_model.ckpt"
     if not best.exists():
         raise FileNotFoundError(
@@ -394,7 +380,6 @@ def _run_prediction(
     training_cfg: FinetuneTrainingConfig,
     target_names: list[str],
     active_targets: list[str],
-    focus_class: Optional[str],
     num_classes: int,
     batch_size: int,
 ) -> pl.DataFrame:
@@ -453,8 +438,6 @@ def _run_prediction(
 
     res_cols = {"spectrum_id": spectrum_ids}
     for i, cname in enumerate(target_names):
-        if focus_class and cname != focus_class:
-            continue
         if probs_np.shape[1] == 2 and len(target_names) == 1:
             res_cols[f"score_{cname}"] = probs_np[:, 0].tolist()
         else:
@@ -464,8 +447,6 @@ def _run_prediction(
     results = results.join(other=chromatogram, on="spectrum_id", how="left")
 
     for cname in target_names:
-        if focus_class and cname != focus_class:
-            continue
         bound_col = f"pass_bounds_{cname}"
         score_col = f"score_{cname}"
         if bound_col in chromatogram.columns and score_col in results.columns:
@@ -521,7 +502,6 @@ def run_inference(
     checkpoint_dirs: list[Path],
     energy_cfg: InferenceEnergyConfig,
     batch_size: int = 256,
-    checkpoint_name: str | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
     Run an ensemble global inference ("all") across multiple checkpoints.
@@ -544,7 +524,7 @@ def run_inference(
     for ckpt_dir in checkpoint_dirs:
         print(f"\n--- Inferring global model from: {ckpt_dir} ---")
         checkpoint_data_cfg, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
-        ckpt_path = _find_checkpoint_file(ckpt_dir, checkpoint_name)
+        ckpt_path = _find_checkpoint_file(ckpt_dir)
         model, device = _build_model(
             ckpt_dir,
             ckpt_path,
@@ -564,7 +544,6 @@ def run_inference(
             training_cfg=training_cfg,
             target_names=target_names,
             active_targets=active_targets,
-            focus_class=None,
             num_classes=num_classes,
             batch_size=batch_size,
         )
@@ -607,17 +586,6 @@ def _parse_args():
         help="Output base filename for predictions (suffixes will be added).",
     )
     p.add_argument("--batch-size", type=int, default=256, help="Inference batch size.")
-    p.add_argument(
-        "--checkpoint-name",
-        default=None,
-        help="Explicit checkpoint filename (overrides best_model.ckpt).",
-    )
-    p.add_argument(
-        "--classes",
-        nargs="+",
-        default=["all"],
-        help="Classes to infer: 'all' (global model), 'all_optimized' (per-class models), or specific class names.",
-    )
     energy_group = p.add_mutually_exclusive_group(required=True)
     energy_group.add_argument(
         "--nce", type=float, metavar="VALUE",
@@ -628,10 +596,6 @@ def _parse_args():
         help="Collision energy in eV; per-spectrum NCE = VALUE / precursor_mz * 500.",
     )
     return p.parse_args()
-
-
-def _get_safe_cname(cname: str) -> str:
-    return cname.replace("/", "_").replace(" ", "_").replace(":", "_")
 
 
 if __name__ == "__main__":
@@ -659,132 +623,12 @@ if __name__ == "__main__":
     # Ensure configs are matching
     _validate_ensemble_configs(checkpoint_dirs)
 
-    if "all" in args.classes and len(args.classes) == 1:
-        results, heuristic_results, chromatogram_all, chromatogram_filtered = (
-            run_inference(
-                chromatogram_path=args.input,
-                checkpoint_dirs=checkpoint_dirs,
-                energy_cfg=energy_cfg,
-                batch_size=args.batch_size,
-                checkpoint_name=args.checkpoint_name,
-            )
-        )
-    else:
-        first_dir = checkpoint_dirs[0]
-        data_cfg, model_cfg, _, target_names, num_classes = _load_configs(first_dir)
-        bounds = _load_bounds(first_dir)
-
-        # For per-class models, we check all checkpoint dirs for available models
-        # A class is available if AT LEAST ONE checkpoint dir has it.
-        available_models_map = {cname: [] for cname in target_names}
-        
-        for ckpt_dir in checkpoint_dirs:
-            per_class_dir = ckpt_dir / "per_class_metrics"
-            if per_class_dir.exists():
-                for p in per_class_dir.glob("best_model_*.ckpt"):
-                    safe_cname = p.stem.replace("best_model_", "")
-                    for cname in target_names:
-                        if _get_safe_cname(cname) == safe_cname:
-                            available_models_map[cname].append((ckpt_dir, p.name))
-        
-        available_classes = [c for c, lst in available_models_map.items() if lst]
-
-        if "all_optimized" in args.classes:
-            classes_to_run = available_classes
-            if not classes_to_run:
-                print(
-                    "[inference] Error: 'all_optimized' requested but no per-class models found across checkpoint directories."
-                )
-                exit(1)
-            print(f"[inference] Running {len(classes_to_run)} optimized per-class models.")
-        else:
-            classes_to_run = args.classes
-
-        chromatogram_all, chromatogram_filtered, chromatogram = _prepare_chromatogram(
-            args.input, bounds, energy_cfg=energy_cfg
-        )
-
-        class_results_list = []
-        heuristic_list = []
-
-        for cname in classes_to_run:
-            if cname not in available_classes:
-                print(
-                    f"[inference] Error: No per-class models found for '{cname}'. Available: {available_classes}"
-                )
-                continue
-
-            active_targets = [cname]
-            models_for_class = available_models_map[cname]
-            print(f"\n--- Inferring class: {cname} (Ensemble of {len(models_for_class)} models) ---")
-            
-            cname_res_list = []
-            for ckpt_dir, model_filename in models_for_class:
-                checkpoint_data_cfg, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
-                ckpt_name = f"per_class_metrics/{model_filename}"
-                ckpt_path = _find_checkpoint_file(ckpt_dir, ckpt_name)
-                
-                model, device = _build_model(
-                    ckpt_dir,
-                    ckpt_path,
-                    model_cfg,
-                    num_classes,
-                    data_cfg=checkpoint_data_cfg,
-                    training_cfg=training_cfg,
-                )
-
-                print(f"[inference] Inferring using checkpoint from {ckpt_dir.name}...")
-                res = _run_prediction(
-                    chromatogram=chromatogram,
-                    chromatogram_all=chromatogram_all,
-                    chromatogram_filtered=chromatogram_filtered,
-                    model=model,
-                    device=device,
-                    data_cfg=data_cfg,
-                    training_cfg=training_cfg,
-                    target_names=target_names,
-                    active_targets=active_targets,
-                    focus_class=cname,
-                    num_classes=num_classes,
-                    batch_size=args.batch_size,
-                )
-                cname_res_list.append(res)
-            
-            cname_ensembled = _ensemble_results(cname_res_list, chromatogram)
-            class_results_list.append(cname_ensembled)
-
-        if not class_results_list:
-            print("[inference] No inference results generated.")
-            exit(1)
-
-        # Merge columns across different classes
-        results = class_results_list[0]
-        for r in class_results_list[1:]:
-            score_cols = [c for c in r.columns if c.startswith("score_")]
-            if score_cols:
-                results = results.join(
-                    r.select(["spectrum_id"] + score_cols), on="spectrum_id", how="left"
-                )
-
-        results = _order_columns(results)
-        
-        # Apply heuristics globally across the final combined classes
-        # The user's code joined them manually before, let's just do apply_fragmentation_rules once
-        # over the active targets that actually successfully ran.
-        successful_classes = [c for c in classes_to_run if c in available_classes]
-        heuristic_results = apply_fragmentation_rules(chromatogram, successful_classes)
-        if not heuristic_results.is_empty():
-            score_cols = [c for c in results.columns if c.startswith("score_")]
-            heuristic_results = heuristic_results.join(
-                results.select(["spectrum_id"] + score_cols),
-                on="spectrum_id",
-                how="left",
-            )
-            for cname in successful_classes:
-                col_name = f"score_{cname}"
-                if cname not in FRAGMENTATION_RULES and col_name in heuristic_results.columns:
-                    heuristic_results = heuristic_results.drop(col_name)
-
+    results, heuristic_results, chromatogram_all, chromatogram_filtered = run_inference(
+        chromatogram_path=args.input,
+        checkpoint_dirs=checkpoint_dirs,
+        energy_cfg=energy_cfg,
+        batch_size=args.batch_size,
+    )
     print(f"\n[inference] Successfully completed inference. Writing results to disk...")
     print(f"  -> Writing main predictions: {args.output}.parquet/xlsx")
     results.write_parquet(args.output + ".parquet")

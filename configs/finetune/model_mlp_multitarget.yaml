@@ -21,6 +21,6 @@ model_config:
       dropout: 0.1
   # Required explicitly when embedding_loss_fraction > 0.
   embedding_head:
-    hidden_layers_sizes: [256, 128]
+    hidden_layers_sizes: [512]
     use_layer_norm: true
     dropout: 0.1

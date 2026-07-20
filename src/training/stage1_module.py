@@ -402,7 +402,6 @@ class Stage1LitModule(L.LightningModule):
         self.training_config = training_config
         self.data_config = data_config
         self.eval_prefix = "test"
-        self.test_focus_class = None
         self.fbeta_metric_name = "fbeta_1.0"
         self.last_epoch_metrics = {"train": {}, "val": {}, "test": {}}
 

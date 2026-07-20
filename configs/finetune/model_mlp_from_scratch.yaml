@@ -7,7 +7,7 @@ model_config:
   # Set to false to slice out the energy slot and use a 3-D projection.
   use_collision_energy: when_available
   # Token Encoder Architecture
-  architecture:
+  encoder_architecture:
     formula_featurizer_type: learned
     hidden_dim: 256
     depth: 2

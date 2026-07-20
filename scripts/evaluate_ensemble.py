@@ -14,7 +14,7 @@ CLASSES = [
     'benzodiazepine_thein'
 ]
 
-def load_data(mode, base_glob):
+def load_data(base_glob):
     base_dirs = [d for d in glob.glob(base_glob, recursive=True) if os.path.isdir(d)]
     if not base_dirs:
         raise ValueError(f"No directories found for pattern: {base_glob}")
@@ -22,101 +22,44 @@ def load_data(mode, base_glob):
     single_val_preds = {c: [] for c in CLASSES}
     single_test_preds = {c: [] for c in CLASSES}
 
-    if mode == "Top Level (Global Best)":
-        prob_cols = [f'prob_{c}' for c in CLASSES]
-        target_cols = [f'target_{c}' for c in CLASSES]
-        agg_exprs = [pl.col(c).mean() for c in prob_cols] + [pl.col(c).first() for c in target_cols]
+    prob_cols = [f'prob_{c}' for c in CLASSES]
+    target_cols = [f'target_{c}' for c in CLASSES]
+    agg_exprs = [pl.col(c).mean() for c in prob_cols] + [pl.col(c).first() for c in target_cols]
 
-        dfs = []
-        for d in base_dirs:
-            file_path = os.path.join(d, "test_predictions.parquet")
-            if os.path.exists(file_path):
-                df = pl.read_parquet(file_path)
-            elif os.path.exists(os.path.join(d, "test_predictions.csv")):
-                df = pl.read_csv(os.path.join(d, "test_predictions.csv"))
-            else:
-                continue
-            dfs.append(df)
+    dfs = []
+    for d in base_dirs:
+        file_path = os.path.join(d, "test_predictions.parquet")
+        if os.path.exists(file_path):
+            df = pl.read_parquet(file_path)
+        elif os.path.exists(os.path.join(d, "test_predictions.csv")):
+            df = pl.read_csv(os.path.join(d, "test_predictions.csv"))
+        else:
+            continue
+        dfs.append(df)
 
-            # Load val predictions for single-model selection
-            val_path = os.path.join(d, "val_predictions.parquet")
-            if os.path.exists(val_path):
-                val_df = pl.read_parquet(val_path)
-            elif os.path.exists(os.path.join(d, "val_predictions.csv")):
-                val_df = pl.read_csv(os.path.join(d, "val_predictions.csv"))
-            else:
-                val_df = None
+        val_path = os.path.join(d, "val_predictions.parquet")
+        if os.path.exists(val_path):
+            val_df = pl.read_parquet(val_path)
+        elif os.path.exists(os.path.join(d, "val_predictions.csv")):
+            val_df = pl.read_csv(os.path.join(d, "val_predictions.csv"))
+        else:
+            val_df = None
 
-            for c in CLASSES:
-                has_test = f'target_{c}' in df.columns and f'prob_{c}' in df.columns
-                has_val = val_df is not None and f'target_{c}' in val_df.columns and f'prob_{c}' in val_df.columns
-                if has_val and has_test:
-                    single_val_preds[c].append(val_df.select(['spectrum_id', f'target_{c}', f'prob_{c}']))
-                    single_test_preds[c].append(df.select(['spectrum_id', f'target_{c}', f'prob_{c}']))
-                elif has_test and not has_val:
-                    print(f"Warning: Directory {d} missing val predictions for class {c}; skipping for single-model baseline.")
-        
-        if not dfs:
-            raise ValueError(f"No top-level prediction files found in directories matched by {base_glob}")
+        for c in CLASSES:
+            has_test = f'target_{c}' in df.columns and f'prob_{c}' in df.columns
+            has_val = val_df is not None and f'target_{c}' in val_df.columns and f'prob_{c}' in val_df.columns
+            if has_val and has_test:
+                single_val_preds[c].append(val_df.select(['spectrum_id', f'target_{c}', f'prob_{c}']))
+                single_test_preds[c].append(df.select(['spectrum_id', f'target_{c}', f'prob_{c}']))
+            elif has_test and not has_val:
+                print(f"Warning: Directory {d} missing val predictions for class {c}; skipping for single-model baseline.")
 
-        combined = pl.concat(dfs, how="diagonal_relaxed")
-        df_ensemble = combined.group_by('spectrum_id').agg(agg_exprs)
-        return df_ensemble, single_val_preds, single_test_preds
+    if not dfs:
+        raise ValueError(f"No top-level prediction files found in directories matched by {base_glob}")
 
-    else:
-        # Per Class Best
-        dfs_per_class = []
-        for cls in CLASSES:
-            dfs = []
-            for d in base_dirs:
-                test_path = os.path.join(d, "per_class_metrics", f"test_predictions_{cls}.parquet")
-                test_csv = os.path.join(d, "per_class_metrics", f"test_predictions_{cls}.csv")
-                val_path = os.path.join(d, "per_class_metrics", f"val_predictions_{cls}.parquet")
-                val_csv = os.path.join(d, "per_class_metrics", f"val_predictions_{cls}.csv")
-                
-                test_df = None
-                if os.path.exists(test_path):
-                    test_df = pl.read_parquet(test_path)
-                elif os.path.exists(test_csv):
-                    test_df = pl.read_csv(test_csv)
-                
-                val_df = None
-                if os.path.exists(val_path):
-                    val_df = pl.read_parquet(val_path)
-                elif os.path.exists(val_csv):
-                    val_df = pl.read_csv(val_csv)
-                
-                if test_df is not None:
-                    test_df = test_df.select(['spectrum_id', f'target_{cls}', f'prob_{cls}'])
-                    dfs.append(test_df)
-                
-                if test_df is not None and val_df is not None:
-                    val_df = val_df.select(['spectrum_id', f'target_{cls}', f'prob_{cls}'])
-                    single_val_preds[cls].append(val_df)
-                    single_test_preds[cls].append(test_df)
-                elif test_df is not None and val_df is None:
-                    print(f"Warning: Directory {d} missing val predictions for per-class {cls}; skipping for single-model baseline.")
-            
-            if not dfs:
-                print(f"No per-class files found for class '{cls}' in directories matched by {base_glob}")
-                continue
-
-            combined = pl.concat(dfs, how="diagonal_relaxed")
-            class_ensemble = combined.group_by('spectrum_id').agg([
-                pl.col(f'prob_{cls}').mean(),
-                pl.col(f'target_{cls}').first()
-            ])
-            dfs_per_class.append(class_ensemble)
-
-        if not dfs_per_class:
-            raise ValueError(f"No per-class files found in directories matched by {base_glob}")
-
-        # Join all class ensembles together on spectrum_id
-        df_ensemble = dfs_per_class[0]
-        for df_c in dfs_per_class[1:]:
-            df_ensemble = df_ensemble.join(df_c, on='spectrum_id', how='full', coalesce=True)
-        
-        return df_ensemble, single_val_preds, single_test_preds
+    combined = pl.concat(dfs, how="diagonal_relaxed")
+    df_ensemble = combined.group_by('spectrum_id').agg(agg_exprs)
+    return df_ensemble, single_val_preds, single_test_preds
 
 def calc_metrics(y_true, y_prob, threshold):
     # Filter out nulls
@@ -212,10 +155,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate an ensemble of models from multiple experiment runs.")
     parser.add_argument("glob_pattern", type=str, help="Glob pattern matching the parent directories of experiment runs. (e.g., 'logs/run_*')")
     
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--top-level", action="store_true", help="Evaluate using the Top Level models (test_predictions.parquet)")
-    group.add_argument("--per-class", action="store_true", help="Evaluate using the Per Class Best models (per_class_metrics/test_predictions_<class>.parquet)")
-    
     parser.add_argument("--thresholds", nargs="+", type=float, 
                         default=[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
                         help="Space-separated list of thresholds to evaluate (e.g., 0.1 0.5 0.9)")
@@ -224,13 +163,10 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    mode = "Top Level (Global Best)" if args.top_level else "Per Class Best"
-    
-    print(f"Loading data for pattern: {args.glob_pattern}")
-    print(f"Mode: {mode}")
+    print(f"Loading global-model data for pattern: {args.glob_pattern}")
     
     try:
-        df_ensemble, single_val_preds, single_test_preds = load_data(mode, args.glob_pattern)
+        df_ensemble, single_val_preds, single_test_preds = load_data(args.glob_pattern)
     except Exception as e:
         print(f"Error loading data: {e}")
         sys.exit(1)

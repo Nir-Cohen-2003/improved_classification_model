@@ -22,7 +22,7 @@ training_config:
     # - amphetamine_MDA
     # - aminoindane
     - cathinone
-    - cathines
+    # - cathines
     # - tryptamine
     # - phenethylamine
     # - lysergamide

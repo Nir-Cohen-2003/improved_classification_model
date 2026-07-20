@@ -862,12 +862,11 @@ def _compute_split_metrics(
         return None
 
     y_pred = (y_prob >= threshold).astype(np.int64)
-    n_pos = int((y_true == 1).sum())
-    n_neg = int((y_true == 0).sum())
 
-    if n_pos == 0 and n_neg == 0:
-        return None
-
+    tp = int(((y_true == 1) & (y_pred == 1)).sum())
+    fp = int(((y_true == 0) & (y_pred == 1)).sum())
+    tn = int(((y_true == 0) & (y_pred == 0)).sum())
+    fn = int(((y_true == 1) & (y_pred == 0)).sum())
     precision = float(precision_score(y_true, y_pred, zero_division=0))
     recall = float(recall_score(y_true, y_pred, zero_division=0))
     f1 = float(f1_score(y_true, y_pred, zero_division=0))
@@ -886,8 +885,12 @@ def _compute_split_metrics(
         "f4": f4,
         "auroc": auroc,
         "specificity": specificity,
-        "n_pos": n_pos,
-        "n_neg": n_neg,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "support_positive": tp + fn,
+        "support_negative": tn + fp,
         "n_in_bounds": len(y_true),
         "threshold": threshold,
     }
@@ -901,12 +904,11 @@ def _compute_metrics_at_threshold(
         return None
 
     y_pred = (y_prob >= threshold).astype(np.int64)
-    n_pos = int((y_true == 1).sum())
-    n_neg = int((y_true == 0).sum())
 
-    if n_pos == 0 and n_neg == 0:
-        return None
-
+    tp = int(((y_true == 1) & (y_pred == 1)).sum())
+    fp = int(((y_true == 0) & (y_pred == 1)).sum())
+    tn = int(((y_true == 0) & (y_pred == 0)).sum())
+    fn = int(((y_true == 1) & (y_pred == 0)).sum())
     precision = float(precision_score(y_true, y_pred, zero_division=0))
     recall = float(recall_score(y_true, y_pred, zero_division=0))
     fbeta_val = float(fbeta_score(y_true, y_pred, beta=beta, zero_division=0))
@@ -925,8 +927,12 @@ def _compute_metrics_at_threshold(
         "auroc": auroc,
         "specificity": specificity,
         "fpr": fpr,
-        "n_pos": n_pos,
-        "n_neg": n_neg,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "support_positive": tp + fn,
+        "support_negative": tn + fp,
         "n_in_bounds": len(y_true),
         "threshold": threshold,
         "beta": beta,
@@ -1043,7 +1049,6 @@ def load_classifier(path: Path, backend: str, device: str):
 
 def compute_aggregate_metrics(
     per_class_metrics: Dict[str, dict],
-    all_predictions: Dict[str, Dict[str, dict]],
     eval_splits: List[str],
 ) -> dict:
     aggregate: Dict[str, dict] = {}
@@ -1061,7 +1066,6 @@ def compute_aggregate_metrics(
 
         if not valid_classes:
             aggregate[split] = {
-                "micro": None,
                 "macro": None,
                 "n_classes_evaluated": 0,
                 "n_classes_skipped": n_skipped,
@@ -1078,37 +1082,7 @@ def compute_aggregate_metrics(
             ]
             macro[key] = float(np.mean(vals)) if vals else None
 
-        # Micro average: flatten all (sample, class) pairs for in-bounds samples
-        all_y_true = []
-        all_y_prob = []
-        all_y_pred = []
-        for cname in valid_classes:
-            split_preds = all_predictions[cname][split]
-            mask = split_preds["in_bounds"]
-            all_y_true.extend(split_preds["labels"][mask].tolist())
-            all_y_prob.extend(split_preds["probs"][mask].tolist())
-            all_y_pred.extend(split_preds["preds"][mask].tolist())
-
-        y_true_arr = np.array(all_y_true, dtype=np.int64)
-        y_prob_arr = np.array(all_y_prob, dtype=np.float32)
-        y_pred_arr = np.array(all_y_pred, dtype=np.int64)
-
-        micro: dict[str, Any] = {
-            "precision": float(
-                precision_score(y_true_arr, y_pred_arr, zero_division=0)
-            ),
-            "recall": float(recall_score(y_true_arr, y_pred_arr, zero_division=0)),
-            "f1": float(f1_score(y_true_arr, y_pred_arr, zero_division=0)),
-            "f4": float(fbeta_score(y_true_arr, y_pred_arr, beta=4, zero_division=0)),
-            "auroc": None,
-        }
-        try:
-            micro["auroc"] = float(roc_auc_score(y_true_arr, y_prob_arr))
-        except ValueError:
-            pass
-
         aggregate[split] = {
-            "micro": micro,
             "macro": macro,
             "n_classes_evaluated": len(valid_classes),
             "n_classes_skipped": n_skipped,

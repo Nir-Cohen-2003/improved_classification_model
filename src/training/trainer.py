@@ -504,8 +504,6 @@ class GNNLitModule(ptl.LightningModule):
                 )
         else:
             self.embedding_loss_fn = None
-        self.test_focus_class = None
-
         if target_indices is not None:
             self.register_buffer(
                 "target_indices", torch.tensor(target_indices, dtype=torch.long)
@@ -645,10 +643,9 @@ class GNNLitModule(ptl.LightningModule):
             "test": "test_split",
         }
 
-        self._label_counts: Dict[str, Dict[str, int]] = {
-            "train": {"pos": 0, "neg": 0},
-            "val": {"pos": 0, "neg": 0},
-            "test": {"pos": 0, "neg": 0},
+        self._confusion_counts: Dict[str, list[list[int]]] = {
+            split: [[0, 0, 0, 0] for _ in range(max(len(self.target_names), 1))]
+            for split in ("train", "val", "test")
         }
 
         self.last_epoch_metrics: Dict[str, Dict[str, float]] = {
@@ -656,6 +653,11 @@ class GNNLitModule(ptl.LightningModule):
             "val": {},
             "test": {},
         }
+        # ``on_validation_epoch_end`` is the authoritative lifecycle point:
+        # Lightning invokes callbacks before that module hook, so callbacks
+        # must not be used to capture the current epoch's per-class state.
+        self.finalized_epoch_metrics: list[dict[str, Any]] = []
+        self.finalized_test_metrics: dict[str, Any] = {}
         self.test_step_outputs = []
         self.prediction_prefix = "test"
         self._skip_prediction_metrics = False
@@ -822,18 +824,15 @@ class GNNLitModule(ptl.LightningModule):
                     torch.tensor(-1, dtype=torch.int32, device=y_bin.device),
                 )
 
-            # Update label counts (only for possible targets)
-            if possible_targets is not None:
-                valid_mask = possible_targets.bool()
-                self._label_counts[split]["pos"] += int(
-                    (y_bin[valid_mask] == 1).sum().item()
-                )
-                self._label_counts[split]["neg"] += int(
-                    (y_bin[valid_mask] == 0).sum().item()
-                )
-            else:
-                self._label_counts[split]["pos"] += int((y_bin == 1).sum().item())
-                self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
+            valid_mask = possible_targets.bool() if possible_targets is not None else torch.ones_like(y_bin, dtype=torch.bool)
+            pred_bin = (probs >= self.training_config.positive_threshold).int()
+            for class_idx in range(y_bin.shape[1]):
+                yt = y_bin[:, class_idx][valid_mask[:, class_idx]]
+                yp = pred_bin[:, class_idx][valid_mask[:, class_idx]]
+                self._confusion_counts[split][class_idx][0] += int(((yt == 1) & (yp == 1)).sum().item())
+                self._confusion_counts[split][class_idx][1] += int(((yt == 0) & (yp == 1)).sum().item())
+                self._confusion_counts[split][class_idx][2] += int(((yt == 0) & (yp == 0)).sum().item())
+                self._confusion_counts[split][class_idx][3] += int(((yt == 1) & (yp == 0)).sum().item())
 
             m["precision"].update(probs, y_bin)
             m["recall"].update(probs, y_bin)
@@ -858,8 +857,13 @@ class GNNLitModule(ptl.LightningModule):
 
             y_bin = (y_idx != neg_idx).to(torch.int)
 
-            self._label_counts[split]["pos"] += int(y_bin.sum().item())
-            self._label_counts[split]["neg"] += int((y_bin == 0).sum().item())
+            pred_bin = (probs_pos >= self.training_config.positive_threshold).int()
+            yt = y_bin.view(-1)
+            yp = pred_bin.view(-1)
+            self._confusion_counts[split][0][0] += int(((yt == 1) & (yp == 1)).sum().item())
+            self._confusion_counts[split][0][1] += int(((yt == 0) & (yp == 1)).sum().item())
+            self._confusion_counts[split][0][2] += int(((yt == 0) & (yp == 0)).sum().item())
+            self._confusion_counts[split][0][3] += int(((yt == 1) & (yp == 0)).sum().item())
 
             m["precision"].update(probs_pos, y_bin)
             m["recall"].update(probs_pos, y_bin)
@@ -953,6 +957,41 @@ class GNNLitModule(ptl.LightningModule):
 
         return self._get_loss()(logits, y), int(logits.shape[0])
 
+    def _align_class_targets(self, logits, y, possible_targets, step_name):
+        """Align labels and validity masks with classifier output columns."""
+        if not self.is_multilabel:
+            return y, possible_targets
+        if y.ndim != 2 or logits.ndim != 2:
+            raise ValueError(
+                f"Invalid multilabel shapes in {step_name}: logits={tuple(logits.shape)}, "
+                f"y={tuple(y.shape)}, possible_targets={None if possible_targets is None else tuple(possible_targets.shape)}."
+            )
+        selected = len(self.target_indices) if self.target_indices is not None else logits.shape[1]
+        if logits.shape[1] != selected:
+            raise ValueError(
+                f"Classifier target width mismatch in {step_name}: logits={tuple(logits.shape)}, "
+                f"selected_indices={None if self.target_indices is None else self.target_indices.tolist()}, "
+                f"target_names={len(self.target_names)}."
+            )
+        def align(value, name):
+            if value is None:
+                return None
+            if value.ndim != 2 or value.shape[0] != y.shape[0]:
+                raise ValueError(
+                    f"Invalid {name} shape in {step_name}: shape={tuple(value.shape)}, "
+                    f"expected rows={y.shape[0]}, selected_width={selected}."
+                )
+            if value.shape[1] == selected:
+                return value
+            if self.target_indices is not None and value.shape[1] > int(self.target_indices.max().item()):
+                return value[:, self.target_indices]
+            raise ValueError(
+                f"Cannot align {name} in {step_name}: shape={tuple(value.shape)}, "
+                f"selected_indices={self.target_indices.tolist() if self.target_indices is not None else None}, "
+                f"selected_width={selected}."
+            )
+        return align(y, "labels"), align(possible_targets, "possible_targets")
+
     def training_step(self, batch, batch_idx):
         logits, embedding_pred = self._split_model_output(self(batch))
         y = batch.y.to(logits.device)
@@ -986,14 +1025,7 @@ class GNNLitModule(ptl.LightningModule):
             if embedding_target is not None:
                 embedding_target = self._reduce_embedding_target(embedding_target, mol_label, strat)
 
-        # Apply target slicing if configured and not already sliced by dataloader
-        # Composes AFTER row reduction: pooling reduces rows [B, C] -> [M, C],
-        # target slicing selects columns [M, C] -> [M, C_targets].
-        if self.target_indices is not None and y.shape[1] > len(self.target_indices):
-            y = y[:, self.target_indices]
-            if pt is not None and pt.shape[1] > len(self.target_indices):
-                pt = pt[:, self.target_indices]
-
+        y, pt = self._align_class_targets(logits, y, pt, "training_step")
         # Assert shapes match (both must be M or B)
         assert logits.shape[0] == y.shape[0], (
             f"Shape mismatch in training_step: logits={logits.shape}, y={y.shape}. "
@@ -1112,12 +1144,7 @@ class GNNLitModule(ptl.LightningModule):
             if embedding_target is not None:
                 embedding_target = self._reduce_embedding_target(embedding_target, mol_label, strat)
 
-        # Target slicing AFTER row reduction (orthogonal: pooling reduces rows,
-        # slicing selects columns).
-        if self.target_indices is not None and y.shape[1] > len(self.target_indices):
-            y = y[:, self.target_indices]
-            if pt is not None and pt.shape[1] > len(self.target_indices):
-                pt = pt[:, self.target_indices]
+        y, pt = self._align_class_targets(logits, y, pt, "validation_step")
 
         assert logits.shape[0] == y.shape[0], (
             f"Shape mismatch in validation_step: logits={logits.shape}, y={y.shape}."
@@ -1160,6 +1187,19 @@ class GNNLitModule(ptl.LightningModule):
 
     def on_validation_epoch_end(self):
         self._finalize_epoch_split("val")
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None or not getattr(trainer, "sanity_checking", False):
+            self.finalized_epoch_metrics.append(
+                json.loads(
+                    json.dumps(
+                        {
+                            "epoch": int(self.current_epoch),
+                            "train": self.last_epoch_metrics.get("train", {}),
+                            "val": self.last_epoch_metrics.get("val", {}),
+                        }
+                    )
+                )
+            )
 
     def test_step(self, batch, batch_idx):
         logits, embedding_pred = self._split_model_output(self(batch))
@@ -1192,12 +1232,7 @@ class GNNLitModule(ptl.LightningModule):
             if embedding_target is not None:
                 embedding_target = self._reduce_embedding_target(embedding_target, mol_label, strat)
 
-        # Target slicing AFTER row reduction (orthogonal: pooling reduces rows,
-        # slicing selects columns).
-        if self.target_indices is not None and y.shape[1] > len(self.target_indices):
-            y = y[:, self.target_indices]
-            if pt is not None and pt.shape[1] > len(self.target_indices):
-                pt = pt[:, self.target_indices]
+        y, pt = self._align_class_targets(logits, y, pt, "test_step")
 
         assert logits.shape[0] == y.shape[0], (
             f"Shape mismatch in test_step: logits={logits.shape}, y={y.shape}."
@@ -1245,6 +1280,7 @@ class GNNLitModule(ptl.LightningModule):
             self.test_step_outputs.append({
                 "logits": logits.detach().cpu(),
                 "y": y.detach().cpu(),
+                "possible_targets": pt.detach().cpu() if pt is not None else None,
                 "mol_labels": mol_labels_unique.detach().cpu(),
             })
         else:
@@ -1254,18 +1290,54 @@ class GNNLitModule(ptl.LightningModule):
             self.test_step_outputs.append({
                 "logits": logits.detach().cpu(),
                 "y": y.detach().cpu(),
+                "possible_targets": pt.detach().cpu() if pt is not None else None,
                 "ids": ids,
             })
+
+    def on_test_epoch_start(self):
+        self.finalized_test_metrics = {}
 
     def on_test_epoch_end(self):
         if not self._skip_prediction_metrics:
             self._finalize_epoch_split("test")
+            self.finalized_test_metrics = json.loads(
+                json.dumps(self.last_epoch_metrics.get("test", {}))
+            )
+            if (
+                self.logger
+                and self.logger.log_dir
+                and getattr(self.trainer, "is_global_zero", True)
+            ):
+                payload = {
+                    "test": self.finalized_test_metrics,
+                    "per_class": {
+                        cname: self.finalized_test_metrics.get("per_class", {}).get(cname, {})
+                        for cname in self.target_names
+                    } if self.is_multilabel else None,
+                    "epoch": int(self.current_epoch),
+                }
+                if not self.is_multilabel:
+                    payload.pop("per_class")
+                (Path(self.logger.log_dir) / "final_test_metrics.json").write_text(
+                    json.dumps(payload, indent=2)
+                )
 
         if not self.test_step_outputs:
             return
 
         all_logits = torch.cat([x["logits"] for x in self.test_step_outputs]).float()
         all_y = torch.cat([x["y"] for x in self.test_step_outputs]).float()
+        possible_parts = [x["possible_targets"] for x in self.test_step_outputs]
+        if any(p is not None for p in possible_parts) and not all(p is not None for p in possible_parts):
+            raise RuntimeError(
+                "Inconsistent possible_targets export across test batches: "
+                f"present={sum(p is not None for p in possible_parts)}, total={len(possible_parts)}."
+            )
+        all_possible = (
+            torch.cat(possible_parts).bool()
+            if possible_parts and possible_parts[0] is not None
+            else torch.ones_like(all_y, dtype=torch.bool)
+        )
 
         # Determine if pooling was used — check for "mol_labels" key
         strat = self.model.config.classifier.pooling_strategy
@@ -1284,7 +1356,7 @@ class GNNLitModule(ptl.LightningModule):
 
         if self.is_multilabel:
             probs = torch.sigmoid(all_logits).numpy()
-            preds = (probs > self.training_config.positive_threshold).astype(int)
+            preds = (probs >= self.training_config.positive_threshold).astype(int)
             targets = all_y.numpy()
         else:
             probs = torch.softmax(all_logits, dim=1).numpy()
@@ -1306,6 +1378,7 @@ class GNNLitModule(ptl.LightningModule):
                 data[f"target_{c}"] = targets[:, i]
                 data[f"pred_{c}"] = preds[:, i]
                 data[f"prob_{c}"] = probs[:, i]
+                data[f"valid_{c}"] = all_possible.numpy()[:, i]
         else:
             data["target"] = targets
             data["prediction"] = preds
@@ -1315,26 +1388,13 @@ class GNNLitModule(ptl.LightningModule):
         df = pl.DataFrame(data)
 
         if self.logger and self.logger.log_dir:
-            if self.test_focus_class is not None:
-                safe_cname = (
-                    self.test_focus_class.replace("/", "_")
-                    .replace(" ", "_")
-                    .replace(":", "_")
-                )
-                out_path = (
-                    Path(self.logger.log_dir)
-                    / "per_class_metrics"
-                    / f"{self.prediction_prefix}_predictions_{safe_cname}.parquet"
-                )
-            else:
-                out_path = Path(self.logger.log_dir) / f"{self.prediction_prefix}_predictions.parquet"
+            out_path = Path(self.logger.log_dir) / f"{self.prediction_prefix}_predictions.parquet"
             df.write_parquet(out_path)
             print(f"[GNNLitModule] Saved {self.prediction_prefix} predictions to {out_path}")
 
         self.test_step_outputs.clear()
 
     def _finalize_epoch_split(self, split: str):
-        counts = self._label_counts[split]
         m = self.metrics[self._split_key[split]]
 
         out = {}
@@ -1351,9 +1411,21 @@ class GNNLitModule(ptl.LightningModule):
                 f1s = m["f1"].compute()
                 fbetas = m["fbeta"].compute()
 
-                # If we have target_indices, then the metrics already have the correct size
+                # Reduce exact confusion counts across ranks before serializing them.
+                count_tensor = torch.tensor(self._confusion_counts[split], dtype=torch.long, device=precisions.device)
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(count_tensor, op=torch.distributed.ReduceOp.SUM)
+                count_rows = count_tensor.cpu().tolist()
+
                 n_classes = precisions.size(0)
+                if len(count_rows) != n_classes or len(self.target_names) != n_classes:
+                    raise RuntimeError(
+                        f"Confusion-count/class mismatch for {split}: counts={len(count_rows)}, "
+                        f"metrics={n_classes}, target_names={len(self.target_names)}, "
+                        f"logits metric shape={tuple(precisions.shape)}."
+                    )
                 valid_indices = list(range(n_classes))
+                per_class_records = {}
 
                 if n_classes > 0:
                     vi = torch.tensor(valid_indices, device=precisions.device)
@@ -1374,16 +1446,7 @@ class GNNLitModule(ptl.LightningModule):
                     # If we have class names, log per-class metrics
                     if self.target_names is not None:
                         target_names = self.target_names
-                        focus_class = (
-                            self.test_focus_class
-                            if split == "test"
-                            else None
-                        )
-
                         for idx, cname in enumerate(target_names):
-                            if focus_class is not None and cname != focus_class:
-                                continue
-
                             if idx < n_classes:
                                 # Safe item conversion helper
                                 def get_val(tensor_list, i):
@@ -1397,96 +1460,72 @@ class GNNLitModule(ptl.LightningModule):
                                 rec_v = get_val(recalls, idx)
                                 fb_v = get_val(fbetas, idx)
                                 fpr_v = 1.0 - get_val(specificities, idx)
+                                tp_v, fp_v, tn_v, fn_v = (int(v) for v in count_rows[idx])
+                                class_record = {
+                                    "precision": prec_v,
+                                    "recall": rec_v,
+                                    "fpr": fpr_v,
+                                    "f1": f1_v,
+                                    self.fbeta_metric_name: fb_v,
+                                    "tp": tp_v,
+                                    "fp": fp_v,
+                                    "tn": tn_v,
+                                    "fn": fn_v,
+                                    "support_positive": tp_v + fn_v,
+                                    "support_negative": tn_v + fp_v,
+                                }
+                                per_class_records[cname] = class_record
+                                for count_name in ("tp", "fp", "tn", "fn", "support_positive", "support_negative"):
+                                    self.log(
+                                        f"{split}/{count_name}_{cname}",
+                                        class_record[count_name],
+                                        on_step=False,
+                                        on_epoch=True,
+                                        prog_bar=False,
+                                        sync_dist=True,
+                                    )
 
-                                if focus_class is not None:
-                                    self.log(
-                                        f"{split}_best_{cname}/f1",
-                                        f1_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}_best_{cname}/precision",
-                                        prec_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}_best_{cname}/recall",
-                                        rec_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}_best_{cname}/fpr",
-                                        fpr_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}_best_{cname}/{self.fbeta_metric_name}",
-                                        fb_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    out = {
-                                        "precision": prec_v,
-                                        "recall": rec_v,
-                                        "fpr": fpr_v,
-                                        "f1": f1_v,
-                                        self.fbeta_metric_name: fb_v,
-                                    }
-                                else:
-                                    self.log(
-                                        f"{split}/f1_{cname}",
-                                        f1_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}/precision_{cname}",
-                                        prec_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}/recall_{cname}",
-                                        rec_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}/fpr_{cname}",
-                                        fpr_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
-                                    self.log(
-                                        f"{split}/{self.fbeta_metric_name}_{cname}",
-                                        fb_v,
-                                        on_step=False,
-                                        on_epoch=True,
-                                        prog_bar=False,
-                                        sync_dist=True,
-                                    )
+                                self.log(
+                                    f"{split}/f1_{cname}",
+                                    f1_v,
+                                    on_step=False,
+                                    on_epoch=True,
+                                    prog_bar=False,
+                                    sync_dist=True,
+                                )
+                                self.log(
+                                    f"{split}/precision_{cname}",
+                                    prec_v,
+                                    on_step=False,
+                                    on_epoch=True,
+                                    prog_bar=False,
+                                    sync_dist=True,
+                                )
+                                self.log(
+                                    f"{split}/recall_{cname}",
+                                    rec_v,
+                                    on_step=False,
+                                    on_epoch=True,
+                                    prog_bar=False,
+                                    sync_dist=True,
+                                )
+                                self.log(
+                                    f"{split}/fpr_{cname}",
+                                    fpr_v,
+                                    on_step=False,
+                                    on_epoch=True,
+                                    prog_bar=False,
+                                    sync_dist=True,
+                                )
+                                self.log(
+                                    f"{split}/{self.fbeta_metric_name}_{cname}",
+                                    fb_v,
+                                    on_step=False,
+                                    on_epoch=True,
+                                    prog_bar=False,
+                                    sync_dist=True,
+                                )
+                    out["per_class"] = per_class_records
                 else:
                     out = {
                         "precision": 0.0,
@@ -1495,6 +1534,7 @@ class GNNLitModule(ptl.LightningModule):
                         "fpr": 0.0,
                         "f1": 0.0,
                         self.fbeta_metric_name: 0.0,
+                        "per_class": {},
                     }
             else:
                 out = {
@@ -1516,23 +1556,23 @@ class GNNLitModule(ptl.LightningModule):
                 self.fbeta_metric_name: 0.0,
             }
 
-        if self.test_focus_class is None or split != "test":
-            for k, v in out.items():
-                # Prog bar true for macro avg, false for per class (handled above)
-                self.log(
-                    f"{split}/{k}",
-                    v,
-                    on_step=False,
-                    on_epoch=True,
-                    prog_bar=(split != "train"),
-                    sync_dist=True,
-                )
+        for k, v in out.items():
+            if k == "per_class":
+                continue
+            self.log(
+                f"{split}/{k}",
+                v,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=(split != "train"),
+                sync_dist=True,
+            )
 
         self.last_epoch_metrics[split] = out
 
         for metric in m.values():
             metric.reset()
-        self._label_counts[split] = {"pos": 0, "neg": 0}
+        self._confusion_counts[split] = [[0, 0, 0, 0] for _ in range(max(len(self.target_names), 1))]
 
     def configure_optimizers(self):
         cfg = self.training_config
@@ -1559,9 +1599,7 @@ class GNNLitModule(ptl.LightningModule):
 # Persist final metrics next to metrics.csv for robust, script-friendly reading.
 class PerClassMetricsCSVLogger(Callback):
     """
-    Callback to log per-class epoch metrics to individual CSV files.
-    This callback works alongside per-class ModelCheckpoint callbacks to ensure
-    each class has its own metrics history CSV file.
+    Callback to log per-class epoch metrics for the globally selected model.
     """
 
     def __init__(self, per_class_dir: Path | str, target_names: list[str]):
@@ -1573,6 +1611,7 @@ class PerClassMetricsCSVLogger(Callback):
         self.per_class_dir = Path(per_class_dir)
         self.target_names = target_names
         self.per_class_metrics: dict[str, list[dict]] = {c: [] for c in target_names}
+        self._history_cursor = 0
         self.fbeta_metric_name = "fbeta_1.0"  # Default, will be updated
 
         # Ensure directory exists
@@ -1582,42 +1621,69 @@ class PerClassMetricsCSVLogger(Callback):
         # Get the fbeta metric name from the module
         self.fbeta_metric_name = pl_module.fbeta_metric_name
 
-    def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        """Write per-class metrics at the end of each training epoch (after validation)."""
+    def _record_finalized_epoch(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        """Record finalized module history, never the pre-module callback state."""
+        history = getattr(pl_module, "finalized_epoch_metrics", None)
+        if history is not None:
+            fbeta_name = self.fbeta_metric_name
+            metric_names = {
+                "recall", "fpr", "precision", "f1", fbeta_name,
+                "tp", "fp", "tn", "fn", "support_positive", "support_negative",
+            }
+            while self._history_cursor < len(history):
+                record = history[self._history_cursor]
+                epoch = int(record["epoch"]) + 1
+                per_class = record.get("per_class", {})
+                rows = {
+                    c: {"epoch": epoch} for c in self.target_names
+                }
+                for cname in self.target_names:
+                    for split in ("train", "val"):
+                        for metric, value in record.get(split, {}).get("per_class", {}).get(cname, {}).items():
+                            if metric in metric_names:
+                                rows[cname][f"{split}_{metric}"] = value
+                for cname, data in rows.items():
+                    self.per_class_metrics[cname].append(data)
+                    safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
+                    self._write_csv(self.per_class_dir / f"{safe_cname}.csv", self.per_class_metrics[cname])
+                self._history_cursor += 1
+            return
+
+        # Legacy modules without authoritative history retain callback logging.
         epoch = trainer.current_epoch + 1
-        fbeta_name = self.fbeta_metric_name
-        per_class_metric_bases = ["recall", "fpr", "precision", "f1", fbeta_name]
-
-        # Initialize data for this epoch for all classes
-        this_epoch_per_class: dict[str, dict] = {
-            c: {"epoch": epoch} for c in self.target_names
+        metric_names = {
+            "recall", "fpr", "precision", "f1", self.fbeta_metric_name,
+            "tp", "fp", "tn", "fn", "support_positive", "support_negative",
         }
-
-        # Extract train and val metrics from callback_metrics
+        rows = {c: {"epoch": epoch} for c in self.target_names}
         for key, value in trainer.callback_metrics.items():
             if not (key.startswith("train/") or key.startswith("val/")):
                 continue
-
             split, full_name = key.split("/", 1)
-            val = value.item() if isinstance(value, torch.Tensor) else float(value)
-
-            # Check if this is a per-class metric
+            scalar = value.item() if isinstance(value, torch.Tensor) else float(value)
             for cname in self.target_names:
                 if full_name.endswith(f"_{cname}"):
                     base = full_name[: -(len(cname) + 1)]
-                    if base in per_class_metric_bases:
-                        this_epoch_per_class[cname][f"{split}_{base}"] = val
+                    if base in metric_names:
+                        rows[cname][f"{split}_{base}"] = scalar
                     break
-
-        # Append to history and write CSV for each class
-        for cname, data in this_epoch_per_class.items():
+        for cname, data in rows.items():
             self.per_class_metrics[cname].append(data)
+            safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
+            self._write_csv(self.per_class_dir / f"{safe_cname}.csv", self.per_class_metrics[cname])
 
-            # Only write if we have metrics for this class this epoch
-            if len(data) > 1:  # more than just 'epoch'
-                safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
-                class_csv_path = self.per_class_dir / f"{safe_cname}.csv"
-                self._write_csv(class_csv_path, self.per_class_metrics[cname])
+    def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        """Validation has not finalized the current epoch yet."""
+        return None
+
+    def on_validation_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        if getattr(trainer, "sanity_checking", False):
+            return
+        self._record_finalized_epoch(trainer, pl_module)
+
+    def on_fit_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        if not getattr(trainer, "sanity_checking", False):
+            self._record_finalized_epoch(trainer, pl_module)
 
     def _write_csv(self, path: Path, data_list: list[dict]):
         """Write metrics data to a CSV file."""
@@ -1650,34 +1716,39 @@ class EpochMetricsLogger(Callback):
 
     def __init__(self):
         self.epoch_metrics = []
+        self.per_class_metrics = []
         self.csv_path = None
 
-    def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        # Get the log directory from the logger
+    def _record_finalized_epoch(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
         if trainer.logger is None:
             return
-
         log_dir = Path(trainer.logger.log_dir)
         if self.csv_path is None:
             self.csv_path = log_dir / "epoch_metrics.csv"
-
-        # Collect metrics for this epoch
-        epoch = trainer.current_epoch + 1
-        general_data = {"epoch": epoch}
-
-        # Extract train and val metrics from callback_metrics
-        for key, value in trainer.callback_metrics.items():
-            if not (key.startswith("train/") or key.startswith("val/")):
-                continue
-
-            split, full_name = key.split("/", 1)
-            val = value.item() if isinstance(value, torch.Tensor) else float(value)
-            general_data[f"{split}_{full_name}"] = val
-
-        self.epoch_metrics.append(general_data)
-
-        # Write general CSV
+        history = getattr(pl_module, "finalized_epoch_metrics", [])
+        while len(self.epoch_metrics) < len(history):
+            record = history[len(self.epoch_metrics)]
+            general_data = {"epoch": int(record["epoch"]) + 1}
+            for split in ("train", "val"):
+                for key, value in record.get(split, {}).items():
+                    if key != "per_class" and isinstance(value, (int, float)):
+                        general_data[f"{split}_{key}"] = value
+            self.epoch_metrics.append(general_data)
+            self.per_class_metrics.append(json.loads(json.dumps(record)))
         self._write_csv(self.csv_path, self.epoch_metrics)
+
+    def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        """Wait until validation has finalized the epoch before snapshotting."""
+        return None
+
+    def on_validation_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        if getattr(trainer, "sanity_checking", False):
+            return
+        self._record_finalized_epoch(trainer, pl_module)
+
+    def on_fit_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        if not getattr(trainer, "sanity_checking", False):
+            self._record_finalized_epoch(trainer, pl_module)
 
     def _write_csv(self, path: Path, data_list: list[dict]):
         """Write metrics data to a CSV file."""
@@ -1703,102 +1774,93 @@ class EpochMetricsLogger(Callback):
 
 
 class FinalMetricsWriter(Callback):
+    """Write reports for the single globally selected checkpoint."""
+
     def on_fit_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
-        if log_dir is None:
-            # Without a logger, downstream tools cannot locate results; fail fast.
+        if not getattr(trainer, "is_global_zero", True):
+            return
+        if trainer.logger is None:
+            raise RuntimeError("No logger configured; cannot write final metrics.")
+        history = getattr(pl_module, "finalized_epoch_metrics", None)
+        if history is None:
+            # Head-pretraining has a separate reporting lifecycle; preserve its
+            # scalar artifact without applying the GNN global-best contract.
+            payload = {
+                "train": pl_module.last_epoch_metrics.get("train", {}),
+                "val": pl_module.last_epoch_metrics.get("val", {}),
+                "hparams": dict(pl_module.training_config.__dict__),
+                "epoch": int(pl_module.current_epoch),
+            }
+            (Path(trainer.logger.log_dir) / "final_metrics.json").write_text(
+                json.dumps(payload, indent=2)
+            )
+            return
+        if not history:
+            raise RuntimeError("No finalized validation history is available for final_metrics.json.")
+        ckpt_cb = next(
+            (cb for cb in trainer.callbacks
+             if isinstance(cb, ModelCheckpoint) and cb.filename == "best_model"),
+            None,
+        )
+        if ckpt_cb is None or ckpt_cb.monitor != f"val/{pl_module.fbeta_metric_name}" or ckpt_cb.mode != "max":
             raise RuntimeError(
-                "No logger configured; cannot determine output directory for final metrics."
+                "Global checkpoint configuration is invalid: "
+                f"monitor={None if ckpt_cb is None else ckpt_cb.monitor!r}, "
+                f"mode={None if ckpt_cb is None else ckpt_cb.mode!r}, "
+                f"expected=val/{pl_module.fbeta_metric_name!r}, mode='max'."
             )
 
-        # Try to find the best metrics from EpochMetricsLogger and ModelCheckpoint
-        best_metrics = None
-        best_epoch = pl_module.current_epoch
-
-        ckpt_cb = None
-        for cb in trainer.callbacks:
-            if isinstance(cb, ModelCheckpoint) and cb.filename == "best_model":
-                ckpt_cb = cb
-                break
-
-        metrics_logger = None
-        for cb in trainer.callbacks:
-            if isinstance(cb, EpochMetricsLogger):
-                metrics_logger = cb
-                break
-
-        if ckpt_cb and metrics_logger and metrics_logger.epoch_metrics:
-            monitor = ckpt_cb.monitor
-            mode = ckpt_cb.mode
-            # Map 'val/metric' to 'val_metric' as used in EpochMetricsLogger
-            monitor_key = monitor.replace("/", "_")
-
-            best_val = float("inf") if mode == "min" else float("-inf")
-            best_epoch_data = None
-
-            for epoch_data in metrics_logger.epoch_metrics:
-                val = epoch_data.get(monitor_key)
-                if val is not None:
-                    if (mode == "min" and val < best_val) or (
-                        mode == "max" and val > best_val
-                    ):
-                        best_val = val
-                        best_epoch_data = epoch_data
-
-            if best_epoch_data:
-                train_metrics = {}
-                val_metrics = {}
-                for k, v in best_epoch_data.items():
-                    if k.startswith("train_"):
-                        train_metrics[k.replace("train_", "")] = v
-                    elif k.startswith("val_"):
-                        val_metrics[k.replace("val_", "")] = v
-                best_metrics = {"train": train_metrics, "val": val_metrics}
-                best_epoch = best_epoch_data["epoch"] - 1
-                print(
-                    f"[FinalMetricsWriter] Identified best epoch {best_epoch + 1} using {monitor}={best_val:.4f}"
-                )
-
-        if best_metrics:
-            metrics = best_metrics
-        else:
-            metrics = pl_module.last_epoch_metrics
+        best_record = None
+        best_value = float("-inf")
+        for record in history:
+            value = record.get("val", {}).get(pl_module.fbeta_metric_name)
+            # Strictly larger only: ties retain the first (earliest) epoch,
+            # matching ModelCheckpoint's save_top_k=1 behavior.
+            if value is not None and value > best_value:
+                best_value = float(value)
+                best_record = record
+        if best_record is None:
+            raise RuntimeError(
+                f"Finalized validation history has no {pl_module.fbeta_metric_name!r}: "
+                f"epochs={[record.get('epoch') for record in history]}"
+            )
 
         payload = {
-            "train": metrics.get("train"),
-            "val": metrics.get("val"),
+            "train": best_record.get("train", {}),
+            "val": best_record.get("val", {}),
             "hparams": dict(pl_module.training_config.__dict__),
-            "epoch": best_epoch,
+            "epoch": int(best_record["epoch"]),
         }
-        (log_dir / "final_metrics.json").write_text(json.dumps(payload, indent=2))
+        if getattr(pl_module, "is_multilabel", False):
+            payload["per_class"] = {
+                cname: {
+                    split: best_record.get(split, {}).get("per_class", {}).get(cname, {})
+                    for split in ("train", "val")
+                }
+                for cname in pl_module.target_names
+            }
+        (Path(trainer.logger.log_dir) / "final_metrics.json").write_text(
+            json.dumps(payload, indent=2)
+        )
+        print(
+            f"[FinalMetricsWriter] Identified best epoch {int(best_record['epoch']) + 1} "
+            f"using val/{pl_module.fbeta_metric_name}={best_value:.4f}"
+        )
 
     def on_test_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        log_dir = Path(trainer.logger.log_dir) if trainer.logger is not None else None
-        if log_dir is None:
-            raise RuntimeError(
-                "No logger configured; cannot determine output directory for final test metrics."
-            )
-
-        metrics = pl_module.last_epoch_metrics.get("test", {})
-
+        # GNNLitModule writes this only after its on_test_epoch_end finalization.
+        # Other modules retain their pre-existing callback-owned scalar report.
+        if hasattr(pl_module, "finalized_test_metrics"):
+            return None
+        if trainer.logger is None:
+            raise RuntimeError("No logger configured; cannot write final test metrics.")
         payload = {
-            "test": metrics,
-            "epoch": pl_module.current_epoch,
+            "test": pl_module.last_epoch_metrics.get("test", {}),
+            "epoch": int(pl_module.current_epoch),
         }
-
-        if pl_module.test_focus_class is not None:
-            safe_cname = (
-                pl_module.test_focus_class.replace("/", "_")
-                .replace(" ", "_")
-                .replace(":", "_")
-            )
-            out_path = (
-                log_dir / "per_class_metrics" / f"final_test_metrics_{safe_cname}.json"
-            )
-        else:
-            out_path = log_dir / "final_test_metrics.json"
-
-        out_path.write_text(json.dumps(payload, indent=2))
+        (Path(trainer.logger.log_dir) / "final_test_metrics.json").write_text(
+            json.dumps(payload, indent=2)
+        )
 
 
 def compute_class_weight_from_meta(
@@ -1926,6 +1988,40 @@ def compute_class_weight_from_meta(
         return torch.tensor(weights, dtype=torch.float32)
 
 
+def _normalize_checkpoint_state_dict_keys(
+    state_dict: Dict[str, torch.Tensor],
+) -> Dict[str, torch.Tensor]:
+    """Normalize wrapper prefixes used by Lightning and ``torch.compile``.
+
+    Lightning checkpoints contain the wrapped model's ``model.`` prefix.  A
+    compiled submodule adds an ``_orig_mod`` component (for example,
+    ``encoder._orig_mod.input_norm.weight``), which is not present on the
+    uncompiled model that receives the weights.
+    """
+    new_state_dict: Dict[str, torch.Tensor] = {}
+    is_lightning = any(k.startswith("model.") for k in state_dict)
+    for original_key, value in state_dict.items():
+        key = original_key
+        if is_lightning:
+            if not key.startswith("model."):
+                continue
+            key = key.replace("model.", "", 1)
+
+        # ``_orig_mod`` is a torch.compile implementation detail.  Remove the
+        # component, rather than replacing arbitrary occurrences in parameter
+        # names, so ordinary uncompiled checkpoints remain unchanged.
+        if key.startswith("_orig_mod."):
+            key = key.replace("_orig_mod.", "", 1)
+        key = key.replace("._orig_mod.", ".")
+        if key in new_state_dict:
+            raise ValueError(
+                "Checkpoint key normalization produced a duplicate key. "
+                f"original_key={original_key!r}, normalized_key={key!r}."
+            )
+        new_state_dict[key] = value
+    return new_state_dict
+
+
 def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
     """
     Load weights into the model based on the mode.
@@ -1941,19 +2037,9 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
             f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
         )
 
-    # Adjust state_dict keys (remove 'model.' prefix if it exists, as we are loading into the model directly, not LitModule)
-    # Actually, GNNLitModule has self.model, Stage1LitModule has self.model.
-    # If checkpoint comes from GNNLitModule/Stage1LitModule, keys start with "model.".
-    # We are loading into the inner model (SimpleTokenClassifier or SpectralTokenRegressor).
-
-    new_state_dict = {}
-    is_lightning = any(k.startswith("model.") for k in state_dict.keys())
-    for k, v in state_dict.items():
-        if is_lightning:
-            if k.startswith("model."):
-                new_state_dict[k.replace("model.", "", 1)] = v
-        else:
-            new_state_dict[k] = v
+    # GNNLitModule/Stage1LitModule add ``model.``; torch.compile can add
+    # ``encoder._orig_mod.``. Normalize both before selecting load modes.
+    new_state_dict = _normalize_checkpoint_state_dict_keys(state_dict)
 
     if mode == "strict":
         model.load_state_dict(new_state_dict, strict=True)
@@ -1967,17 +2053,43 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
         }
 
         if not encoder_dict:
+            target_encoder_keys = sorted(
+                key for key in model.state_dict() if key.startswith("encoder.")
+            )
             raise ValueError(
                 "No 'encoder.' keys found in checkpoint for encoder_only load; "
-                f"checkpoint_path={checkpoint_path}"
+                f"checkpoint_path={checkpoint_path}, "
+                f"target_encoder_keys={target_encoder_keys}"
+            )
+
+        target_encoder_keys = {
+            key for key in model.state_dict() if key.startswith("encoder.")
+        }
+        source_encoder_keys = set(encoder_dict)
+        matched_encoder_keys = source_encoder_keys & target_encoder_keys
+        if not matched_encoder_keys:
+            raise ValueError(
+                "No encoder tensors matched the target model during encoder_only load. "
+                f"checkpoint_path={checkpoint_path}, "
+                f"source_encoder_keys={sorted(source_encoder_keys)}, "
+                f"missing_target_encoder_keys={sorted(target_encoder_keys - source_encoder_keys)}, "
+                f"unexpected_source_encoder_keys={sorted(source_encoder_keys - target_encoder_keys)}"
             )
 
         missing, unexpected = model.load_state_dict(encoder_dict, strict=False)
+        loaded_encoder_keys = source_encoder_keys - set(unexpected)
+        if not loaded_encoder_keys:
+            raise ValueError(
+                "No encoder tensors were accepted by the target model during encoder_only load. "
+                f"checkpoint_path={checkpoint_path}, "
+                f"missing_keys={sorted(missing)}, unexpected_keys={sorted(unexpected)}"
+            )
         print(
-            f"[load_weights] Encoder load complete (from pretrain). Missing keys: {len(missing)}, "
-            f"Unexpected keys: {len(unexpected)}"
+            f"[load_weights] Encoder load complete (from pretrain). "
+            f"Loaded encoder keys: {len(loaded_encoder_keys)}, "
+            f"Missing keys: {len(missing)}, Unexpected keys: {len(unexpected)}"
         )
-        # We expect missing keys (heads)
+        # Missing classifier/head keys are expected for encoder_only.
 
     elif mode == "finetuned_encoder":
         # Load only encoder weights from a finetuned model (Stage 2 checkpoint)
@@ -2954,6 +3066,10 @@ def _train_non_mlp_classifier(
                 recall = float(recall_score(y_true_m, y_pred_m, zero_division=0))
                 f1 = float(f1_score(y_true_m, y_pred_m, zero_division=0))
                 fbeta_val = float(fbeta_score(y_true_m, y_pred_m, beta=beta, zero_division=0))
+                tp = int(((y_true_m == 1) & (y_pred_m == 1)).sum())
+                fp = int(((y_true_m == 0) & (y_pred_m == 1)).sum())
+                tn = int(((y_true_m == 0) & (y_pred_m == 0)).sum())
+                fn = int(((y_true_m == 1) & (y_pred_m == 0)).sum())
 
                 try:
                     auroc = float(roc_auc_score(y_true_m, y_prob_m))
@@ -2966,8 +3082,12 @@ def _train_non_mlp_classifier(
                     "f1": f1,
                     "fbeta": fbeta_val,
                     "auroc": auroc,
-                    "n_pos": int((y_true_m == 1).sum()),
-                    "n_neg": int((y_true_m == 0).sum()),
+                    "tp": tp,
+                    "fp": fp,
+                    "tn": tn,
+                    "fn": fn,
+                    "support_positive": tp + fn,
+                    "support_negative": tn + fp,
                     "threshold": threshold,
                     "beta": beta,
                 }
@@ -3020,7 +3140,6 @@ def _train_non_mlp_classifier(
 
         if not valid_classes:
             aggregate[split] = {
-                "micro": None,
                 "macro": None,
                 "n_classes_evaluated": 0,
                 "n_classes_skipped": n_skipped,
@@ -3038,34 +3157,7 @@ def _train_non_mlp_classifier(
             ]
             macro[key] = float(np.mean(vals)) if vals else None
 
-        all_y_true = []
-        all_y_prob = []
-        all_y_pred = []
-        for cname in valid_classes:
-            split_preds = all_predictions[cname][split]
-            mask = split_preds["in_bounds"]
-            all_y_true.extend(split_preds["labels"][mask].tolist())
-            all_y_prob.extend(split_preds["probs"][mask].tolist())
-            all_y_pred.extend(split_preds["preds"][mask].tolist())
-
-        y_true_arr = np.array(all_y_true, dtype=np.int64)
-        y_prob_arr = np.array(all_y_prob, dtype=np.float32)
-        y_pred_arr = np.array(all_y_pred, dtype=np.int64)
-
-        micro = {
-            "precision": float(precision_score(y_true_arr, y_pred_arr, zero_division=0)),
-            "recall": float(recall_score(y_true_arr, y_pred_arr, zero_division=0)),
-            "f1": float(f1_score(y_true_arr, y_pred_arr, zero_division=0)),
-            "fbeta": float(fbeta_score(y_true_arr, y_pred_arr, beta=beta, zero_division=0)),
-            "auroc": None,
-        }
-        try:
-            micro["auroc"] = float(roc_auc_score(y_true_arr, y_prob_arr))
-        except ValueError:
-            pass
-
         aggregate[split] = {
-            "micro": micro,
             "macro": macro,
             "n_classes_evaluated": len(valid_classes),
             "n_classes_skipped": n_skipped,
@@ -3395,30 +3487,14 @@ def _train_head_pretrain(
 
     callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
 
-    # Per-class callbacks for multi-label
-    per_class_cbs = {}
+    # Per-class metrics are reports for the global model, not checkpoints.
     if target_indices is not None and lit.target_names is not None:
         per_class_dir = ckpt_dir / "per_class_metrics"
-        per_class_dir.mkdir(parents=True, exist_ok=True)
-
-        # Add per-class CSV logger callback
         per_class_csv_logger = PerClassMetricsCSVLogger(
             per_class_dir=per_class_dir,
             target_names=lit.target_names,
         )
         callbacks.append(per_class_csv_logger)
-
-        for cname in lit.target_names:
-            safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
-            cb = ModelCheckpoint(
-                dirpath=str(per_class_dir),
-                monitor=f"val/{fbeta_metric_name}_{cname}",
-                mode="max",
-                save_top_k=1,
-                filename=f"best_model_{safe_cname}",
-            )
-            callbacks.append(cb)
-            per_class_cbs[cname] = cb
 
     # Handle resume logic
     ckpt_path = None
@@ -3467,27 +3543,6 @@ def _train_head_pretrain(
             "[train_head_pretrain] No best checkpoint recorded; testing with current weights."
         )
         trainer.test(lit, dataloaders=val_loader)
-
-    # Test per-class best models
-    if per_class_cbs:
-        print("\n[train_head_pretrain] Saving val predictions and testing per-class best models")
-        for cname, cb in per_class_cbs.items():
-            if cb.best_model_path:
-                print(
-                    f"[train_head_pretrain] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
-                )
-                lit.test_focus_class = cname
-                lit.prediction_prefix = "val"
-                lit._skip_prediction_metrics = True
-                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path, weights_only=False)
-
-                print(
-                    f"[train_head_pretrain] Testing per-class best model for {cname} at {cb.best_model_path}"
-                )
-                lit.prediction_prefix = "test"
-                lit._skip_prediction_metrics = False
-                trainer.test(lit, dataloaders=val_loader, ckpt_path=cb.best_model_path, weights_only=False)
-        lit.test_focus_class = None
 
     # 14. Save head checkpoint
     head_ckpt_path = ckpt_dir / "head_checkpoint.pt"
@@ -4116,15 +4171,9 @@ def train_from_configs(
                 batch_size=training_cfg.batch_size,
             )
 
-        # Joint runs select checkpoints by the normalized total objective;
-        # legacy runs retain F-beta model selection.
-        if training_cfg.embedding_loss_fraction > 0:
-            monitor_metric = "val/loss"
-            monitor_mode = "min"
-        else:
-            fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
-            monitor_metric = f"val/{fbeta_metric_name}"
-            monitor_mode = "max"
+        fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
+        monitor_metric = f"val/{fbeta_metric_name}"
+        monitor_mode = "max"
         print(
             f"[train_from_configs] Model selection metric: {monitor_metric} (mode: {monitor_mode})"
         )
@@ -4189,32 +4238,14 @@ def train_from_configs(
     if stage == "pretrain":
         callbacks.append(NaNGuardCallback())
 
-    per_class_cbs = {}
-    per_class_csv_logger = None
     if stage == "finetune" and lit.target_names is not None:
-        # lit is GNNLitModule in the finetune branch; cast for the type checker.
         finetune_lit = cast(GNNLitModule, lit)
-        per_class_dir = ckpt_dir / "per_class_metrics"
-        per_class_dir.mkdir(parents=True, exist_ok=True)
-
-        # Add per-class CSV logger callback
         per_class_csv_logger = PerClassMetricsCSVLogger(
-            per_class_dir=per_class_dir,
+            per_class_dir=ckpt_dir / "per_class_metrics",
             target_names=finetune_lit.target_names,
         )
         callbacks.append(per_class_csv_logger)
 
-        for cname in finetune_lit.target_names or []:
-            safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
-            cb = ModelCheckpoint(
-                dirpath=str(per_class_dir),
-                monitor=f"val/{finetune_lit.fbeta_metric_name}_{cname}",
-                mode="max",
-                save_top_k=1,
-                filename=f"best_model_{safe_cname}",
-            )
-            callbacks.append(cb)
-            per_class_cbs[cname] = cb
 
     # Handle Resume logic - when resuming, we load weights but start fresh training
     # based on current config only (epoch 0, gamma scheduling from scratch, etc.)
@@ -4360,32 +4391,6 @@ def train_from_configs(
             )
             trainer.test(lit, datamodule=dm)
 
-        if stage == "finetune" and per_class_cbs:
-            print("\n[train_from_configs] Saving train/val predictions and testing per-class best models")
-            for cname, cb in per_class_cbs.items():
-                if cb.best_model_path:
-                    print(
-                        f"[train_from_configs] Saving train predictions for per-class best model {cname} at {cb.best_model_path}"
-                    )
-                    lit.test_focus_class = cname
-                    lit.prediction_prefix = "train"
-                    lit._skip_prediction_metrics = True
-                    trainer.test(lit, dataloaders=dm.train_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
-
-                    print(
-                        f"[train_from_configs] Saving val predictions for per-class best model {cname} at {cb.best_model_path}"
-                    )
-                    lit.prediction_prefix = "val"
-                    lit._skip_prediction_metrics = True
-                    trainer.test(lit, dataloaders=dm.val_dataloader(), ckpt_path=cb.best_model_path, weights_only=False)
-
-                    print(
-                        f"[train_from_configs] Testing per-class best model for {cname} at {cb.best_model_path}"
-                    )
-                    lit.prediction_prefix = "test"
-                    lit._skip_prediction_metrics = False
-                    trainer.test(lit, datamodule=dm, ckpt_path=cb.best_model_path, weights_only=False)
-            lit.test_focus_class = None
     finally:
         # Drain the rank-local persistent loader registry.  This shuts down
         # workers for every remaining registered loader — both direct engine

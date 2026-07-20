@@ -508,7 +508,7 @@ def main():
     # ------------------------------------------------------------------
     logger.info("Computing aggregate metrics...")
     aggregate_metrics = compute_aggregate_metrics(
-        per_class_metrics, all_predictions, eval_splits=metric_splits
+        per_class_metrics, eval_splits=metric_splits
     )
 
     # ------------------------------------------------------------------

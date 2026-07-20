@@ -14,11 +14,11 @@ model_config:
   # Token Encoder Architecture
   encoder_architecture:
     formula_featurizer_type: learned
-    hidden_dim: 128
+    hidden_dim: 256
     depth: 2
     pooling: cls
     dropout: 0.1
-    heads: 4
+    heads: 8
     # Flex Attention backend: TRITON is the stable Triton Flex kernel. AUTO can
     # select the experimental FLASH path, which is currently less stable for this
     # use case. Set to FLASH only if you want to force flash-attn explicitly.

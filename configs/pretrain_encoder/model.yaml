@@ -23,11 +23,11 @@ model_config:
     cls_layer_concat: true
 
   # Projection head for SSL (contrastive learning)
-  projection_dim: 128
-  projection_head:
-    hidden_layers_sizes: [128, 128]
-    use_layer_norm: true
-    dropout: 0.1
+  # projection_dim: 128
+  # projection_head:
+  #   hidden_layers_sizes: [128, 128]
+  #   use_layer_norm: true
+  #   dropout: 0.1
 
   # Molecule-level pooling strategy for aggregating per-spectrum embeddings
   # before prediction heads. When set, spectra from the same molecule are
@@ -40,6 +40,6 @@ model_config:
   # Fingerprint prediction head
   fingerprint_dim: 2048
   fingerprint_head:
-    hidden_layers_sizes: [512]
+    hidden_layers_sizes: [128]
     use_layer_norm: true
     dropout: 0.1

@@ -1323,8 +1323,8 @@ def _compute_binary_metrics(
     Returns
     -------
     dict
-        Keys: ``precision``, ``recall``, ``f1``, ``fbeta``, ``auroc``,
-        ``n_pos``, ``n_neg``.
+        Keys include canonical confusion counts ``tp``, ``fp``, ``tn``, ``fn``
+        and positive/negative supports, alongside derived metrics.
     """
     if preds.shape != labels.shape:
         raise ValueError(
@@ -1365,10 +1365,12 @@ def _compute_binary_metrics(
         "auroc": auroc,
         "n_pos": int(tp + fn),
         "n_neg": int(tn + fp),
-        "n_tp": int(tp),
-        "n_fp": int(fp),
-        "n_fn": int(fn),
-        "n_tn": int(tn),
+        "tp": int(tp),
+        "fp": int(fp),
+        "fn": int(fn),
+        "tn": int(tn),
+        "support_positive": int(tp + fn),
+        "support_negative": int(tn + fp),
     }
 
 
@@ -1502,7 +1504,7 @@ def _compute_aggregate_metrics(
     Returns
     -------
     dict
-        Keys: ``macro_fbeta``, ``micro_fbeta`` per split, plus overall summary.
+        Keys: macro metrics per split, plus overall summary.
     """
     aggregate: Dict[str, Any] = {}
 
@@ -1518,7 +1520,6 @@ def _compute_aggregate_metrics(
                 "macro_fbeta": None,
                 "macro_precision": None,
                 "macro_recall": None,
-                "micro_fbeta": None,
                 "n_classes": 0,
             }
             continue
