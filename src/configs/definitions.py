@@ -195,8 +195,12 @@ class ClassifierConfig:
     """
 
     classifier_type: Literal[
-        "mlp", "xgboost", "random_forest", "tabpfn", "tabicl", "tabfm", "macau"
+        "mlp", "xgboost", "random_forest", "tabpfn", "tabicl", "tabfm"
     ] = "mlp"
+
+    # TabPFN main finetune mode; other backends and Stage C retain their
+    # existing categorical/per-class semantics.
+    output_mode: Literal["categorical", "independent_binary"] = "categorical"
 
     # MLP-specific architecture
     mlp_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
@@ -222,9 +226,6 @@ class ClassifierConfig:
     # When None, the backend downloads from HuggingFace (default behavior).
     # Fails fast if the path format is incompatible with classifier_type.
     local_checkpoint: Optional[str] = None
-
-    # Macau/SMURFF-specific parameters (forwarded to smurff.TrainSession)
-    macau_params: Dict[str, Any] = field(default_factory=dict)
 
     # What vector to feed the classifier:
     # "encoder"            = pooled GNN encoder output

@@ -94,6 +94,39 @@ def _find_instance_npy_files(classifiers_dir: Path, safe_name: str) -> list[Path
     return sorted(classifiers_dir.glob(f"class_{safe_name}_instance_*.npy"))
 
 
+def _manifest_instance_paths(
+    manifest_path: Path,
+    manifest_instances: dict[str, list[Path]],
+    class_name: str,
+    classifiers_dir: Path,
+    backend: str,
+) -> list[Path]:
+    """Return only the current run's instances and reject legacy fallbacks."""
+    if class_name not in manifest_instances or not manifest_instances[class_name]:
+        raise ValueError(
+            f"Independent-binary manifest {manifest_path} has no instance artifacts "
+            f"for class {class_name!r}. Refit with output_mode=independent_binary "
+            "to create a complete manifest before running chromatogram inference."
+        )
+
+    declared = {path.resolve() for path in manifest_instances[class_name]}
+    safe_name = _get_safe_cname(class_name)
+    discovered = [
+        _find_single_classifier(classifiers_dir, safe_name, backend),
+        *_find_instance_classifiers(classifiers_dir, safe_name, backend),
+        *_find_instance_npy_files(classifiers_dir, safe_name),
+    ]
+    legacy = [path for path in discovered if path is not None and path.resolve() not in declared]
+    if legacy:
+        raise ValueError(
+            f"Independent-binary manifest {manifest_path} is active for class "
+            f"{class_name!r}, but legacy/unversioned classifier artifacts were found: "
+            f"{[str(path) for path in legacy]}. Refusing to use them; remove the "
+            "stale artifacts or refit with output_mode=independent_binary."
+        )
+    return manifest_instances[class_name]
+
+
 def _average_instance_predictions(
     instance_paths: list[Path],
     X: np.ndarray,
@@ -237,12 +270,37 @@ def main():
     # ------------------------------------------------------------------
     # 1. Load model
     # ------------------------------------------------------------------
+    manifest_path = args.checkpoint_path / "tabpfn_manifest.json"
+    manifest = None
+    manifest_instances: dict[str, list[Path]] = {}
+    if manifest_path.exists():
+        with open(manifest_path) as fh:
+            manifest = json.load(fh)
+        if manifest.get("mode") != "independent_binary" or manifest.get("schema") != "tabpfn_independent_binary" or manifest.get("completion") != "complete":
+            raise ValueError(f"Unsupported or incomplete TabPFN manifest at {manifest_path}: mode={manifest.get('mode')!r}, schema={manifest.get('schema')!r}, completion={manifest.get('completion')!r}.")
+        for item in manifest["classes"]:
+            paths = [args.checkpoint_path / p for p in item["instances"]]
+            if not paths or not all(p.exists() for p in paths):
+                raise FileNotFoundError(f"TabPFN manifest references missing instance artifacts for class {item['class_name']!r}: {paths}")
+            manifest_instances[item["class_name"]] = paths
+        manifest_targets = manifest["target_order"]
+    else:
+        manifest_targets = None
+        if args.backend == "tabpfn":
+            raise FileNotFoundError(
+                f"Independent-binary TabPFN manifest is required at {manifest_path}; refusing to load legacy/globbed categorical artifacts."
+            )
+
     logger.info("Loading model from checkpoint...")
     model, model_type, target_names, bounds, extract_fn, embed_dim = load_model(
         args.checkpoint_path, args.device, args.embedding_source
     )
 
-    if args.target_classes is not None:
+    if manifest_targets is not None:
+        if args.target_classes is not None and args.target_classes != manifest_targets:
+            raise ValueError(f"--target-classes {args.target_classes!r} does not match manifest target_order {manifest_targets!r}.")
+        target_names = manifest_targets
+    elif args.target_classes is not None:
         target_names = args.target_classes
         logger.info(f"Using target classes from CLI: {target_names}")
     elif target_names is None:
@@ -278,6 +336,10 @@ def main():
     # ------------------------------------------------------------------
     missing_classes = []
     for class_name in target_names:
+        if manifest_targets is not None:
+            if class_name not in manifest_instances:
+                missing_classes.append(class_name)
+            continue
         safe_name = _get_safe_cname(class_name)
         has_single = _find_single_classifier(
             args.fitted_classifiers_dir, safe_name, args.backend
@@ -413,15 +475,26 @@ def main():
             safe_name = _get_safe_cname(class_name)
             logger.info(f"Predicting class: {class_name} (safe_name={safe_name})")
 
-            single_path = _find_single_classifier(
-                args.fitted_classifiers_dir, safe_name, args.backend
-            )
-            instance_paths = _find_instance_classifiers(
-                args.fitted_classifiers_dir, safe_name, args.backend
-            )
-            npy_paths = _find_instance_npy_files(
-                args.fitted_classifiers_dir, safe_name
-            )
+            if manifest_targets is not None:
+                single_path = None
+                instance_paths = _manifest_instance_paths(
+                    manifest_path,
+                    manifest_instances,
+                    class_name,
+                    args.fitted_classifiers_dir,
+                    args.backend,
+                )
+                npy_paths = []
+            else:
+                single_path = _find_single_classifier(
+                    args.fitted_classifiers_dir, safe_name, args.backend
+                )
+                instance_paths = _find_instance_classifiers(
+                    args.fitted_classifiers_dir, safe_name, args.backend
+                )
+                npy_paths = _find_instance_npy_files(
+                    args.fitted_classifiers_dir, safe_name
+                )
 
             probs = np.zeros(len(spectrum_ids), dtype=np.float32)
 

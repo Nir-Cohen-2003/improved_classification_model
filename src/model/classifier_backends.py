@@ -11,7 +11,6 @@ Supported backends:
 - tabpfn: TabPFN in-context classifier
 - tabicl: TabICL in-context classifier
 - tabfm: TabFM in-context classifier
-- macau: Macau/SMURFF Bayesian matrix factorization (Probit)
 
 All non-MLP backends operate on frozen encoder embeddings and are fitted
 outside the standard PyTorch Lightning training loop.
@@ -20,8 +19,6 @@ outside the standard PyTorch Lightning training loop.
 import json
 import logging
 import os
-import shutil
-import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Type, TypeVar
@@ -29,7 +26,6 @@ from typing import Any, Dict, Optional, Tuple, Type, TypeVar
 import numpy as np
 import torch
 import torch.nn as nn
-from scipy.stats import norm
 
 from .head_pretrain_mlp import HeadPretrainMLP
 from ..configs.definitions import MLPHeadConfig
@@ -44,7 +40,7 @@ class ClassifierBackend(ABC):
 
     All backends must implement fit, predict_proba, save, and load.
     This provides a uniform interface so the training pipeline can
-    treat MLP, XGBoost, RF, TabPFN, TabICL, and Macau identically.
+    treat MLP, XGBoost, RF, TabPFN, TabICL, and TabFM identically.
     """
 
     @abstractmethod
@@ -359,176 +355,6 @@ class RandomForestClassifierBackend(ClassifierBackend):
 
     def get_config(self) -> Dict[str, Any]:
         return {"backend": "random_forest", "params": self.params}
-
-
-class MacauClassifierBackend(ClassifierBackend):
-    """Macau/SMURFF Bayesian matrix factorization classifier.
-
-    Fits one binary classifier per target class using ``smurff.TrainSession``
-    with a Macau prior on rows and a Probit noise model. The input feature
-    matrix (e.g. encoder embeddings or predicted fingerprints) is supplied as
-    side information on the rows. Out-of-sample predictions are produced by
-    ``smurff.PredictSession`` and converted from probit latent values to
-    positive-class probabilities with the normal CDF.
-
-    Notes:
-        - This backend is fitted once per class, like XGBoost/RF/TabPFN.
-        - ``direct=False`` (CG solver) is forced by default and should be kept
-          when the side-info dimension is high (e.g. 2048-bit fingerprints).
-        - The model state is persisted as an HDF5 file written by smurff.
-    """
-
-    def __init__(self, params: Optional[Dict[str, Any]] = None):
-        self.params = params or {}
-        merged = {
-            "num_latent": 32,
-            "burnin": 200,
-            "nsamples": 100,
-            "direct": False,
-            "verbose": 0,
-            "threshold": 0.5,
-            # Save every kept MCMC sample so PredictSession can average them.
-            "save_freq": 1,
-        }
-        merged.update(self.params)
-        # save_name is managed internally so save()/load() have a stable HDF5 path.
-        merged.pop("save_name", None)
-        self.params = merged
-        self.predict_session: Optional[Any] = None
-        self._hdf5_path: Optional[Path] = None
-        self._n_train_samples: Optional[int] = None
-        self._n_features: Optional[int] = None
-
-    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> None:
-        """Fit a Macau Probit model on ``X`` (side info) and ``y`` (binary).
-
-        Args:
-            X: Feature matrix of shape (n_samples, n_features).
-            y: Binary labels of shape (n_samples,) or (n_samples, 1).
-        """
-        import smurff
-
-        del kwargs  # unused; kept for API compatibility
-
-        if y.ndim > 1 and y.shape[1] > 1:
-            raise ValueError(
-                f"Macau backend only supports binary classification per class. "
-                f"Got y shape {y.shape}. Please fit one backend per class."
-            )
-        y_flat = y.ravel().astype(np.float64)
-        unique_labels = np.unique(y_flat)
-        if not np.isin(unique_labels, [0, 1]).all():
-            raise ValueError(
-                f"Macau backend expects binary labels in {{0, 1}}. "
-                f"Got unique values {unique_labels.tolist()}."
-            )
-
-        X_arr = np.asarray(X, dtype=np.float64)
-        if X_arr.ndim != 2:
-            raise ValueError(
-                f"Macau backend expects a 2-D feature matrix. Got X shape {X_arr.shape}."
-            )
-        n_samples, n_features = X_arr.shape
-        self._n_train_samples = n_samples
-        self._n_features = n_features
-
-        # smurff expects a matrix; a single target column is shape (n_samples, 1).
-        Ytrain = y_flat.reshape(-1, 1)
-
-        with tempfile.NamedTemporaryFile(suffix=".hdf5", delete=False) as fh:
-            self._hdf5_path = Path(fh.name)
-
-        threshold = float(self.params["threshold"])
-        session = smurff.TrainSession(
-            priors=["macau", "normal"],
-            num_latent=int(self.params["num_latent"]),
-            burnin=int(self.params["burnin"]),
-            nsamples=int(self.params["nsamples"]),
-            verbose=int(self.params["verbose"]),
-            threshold=threshold,
-            save_name=str(self._hdf5_path),
-            save_freq=int(self.params["save_freq"]),
-        )
-        session.addTrainAndTest(Ytrain, None, smurff.ProbitNoise(threshold))
-        session.addSideInfo(0, X_arr, direct=bool(self.params["direct"]))
-        session.run()
-
-        self.predict_session = session.makePredictSession()
-
-    def predict_proba(self, X: np.ndarray) -> np.ndarray:
-        """Predict positive-class probabilities for ``X``.
-
-        Args:
-            X: Feature matrix of shape (n_samples, n_features).
-
-        Returns:
-            Probabilities of shape (n_samples,) as float32.
-        """
-        if self.predict_session is None:
-            raise RuntimeError("Macau backend has not been fitted or loaded yet.")
-
-        X_arr = np.asarray(X, dtype=np.float64)
-        if X_arr.ndim != 2:
-            raise ValueError(
-                f"Macau backend expects a 2-D feature matrix. Got X shape {X_arr.shape}."
-            )
-
-        # Predict the single target column (index 0) for new rows with side info X.
-        per_sample = self.predict_session.predict((X_arr, 0))
-        if not per_sample:
-            return np.zeros(len(X_arr), dtype=np.float32)
-
-        # Stack MCMC samples to (n_samples, n_mcmc).
-        preds = np.stack([np.asarray(p).ravel() for p in per_sample], axis=1)
-        mean = preds.mean(axis=1)
-        var = preds.var(axis=1, ddof=0)
-
-        # Convert probit latent values to positive-class probabilities.
-        probs = norm.cdf(mean / np.sqrt(1.0 + var))
-        return probs.astype(np.float32)
-
-    def save(self, path: Path) -> None:
-        """Persist the fitted Macau model as an HDF5 file plus JSON metadata."""
-        if self._hdf5_path is None or not self._hdf5_path.exists():
-            raise RuntimeError(
-                "Cannot save an unfitted Macau backend (no HDF5 checkpoint found)."
-            )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        dest = path.with_suffix(".hdf5")
-        shutil.copy2(self._hdf5_path, dest)
-        meta = {"backend": "macau", "params": self.params}
-        meta_path = path.with_suffix(".json")
-        with open(meta_path, "w") as fh:
-            json.dump(meta, fh, indent=2)
-        # Point to the persistent copy so the in-memory session remains usable.
-        self._hdf5_path = dest
-
-    @classmethod
-    def load(cls, path: Path, **kwargs: Any) -> "MacauClassifierBackend":
-        """Load a previously saved Macau backend."""
-        import smurff
-
-        del kwargs  # unused; kept for API compatibility
-
-        meta_path = path.with_suffix(".json")
-        if meta_path.exists():
-            with open(meta_path, "r") as fh:
-                meta = json.load(fh)
-            params = meta.get("params", {})
-        else:
-            params = {}
-        inst = cls(params)
-        hdf5_path = path.with_suffix(".hdf5")
-        if not hdf5_path.exists():
-            raise FileNotFoundError(
-                f"Macau backend HDF5 file not found at {hdf5_path}."
-            )
-        inst._hdf5_path = hdf5_path
-        inst.predict_session = smurff.PredictSession(str(hdf5_path))
-        return inst
-
-    def get_config(self) -> Dict[str, Any]:
-        return {"backend": "macau", "params": self.params}
 
 
 class EnsembleClassifierBackend(ClassifierBackend, ABC):
@@ -1115,7 +941,6 @@ BACKEND_REGISTRY: Dict[str, Type[ClassifierBackend]] = {
     "tabpfn": TabPFNClassifierBackend,
     "tabicl": TabICLClassifierBackend,
     "tabfm": TabFMClassifierBackend,
-    "macau": MacauClassifierBackend,
 }
 
 
@@ -1129,7 +954,6 @@ def create_classifier_backend(
     tabpfn_params: Optional[Dict[str, Any]] = None,
     tabicl_params: Optional[Dict[str, Any]] = None,
     tabfm_params: Optional[Dict[str, Any]] = None,
-    macau_params: Optional[Dict[str, Any]] = None,
     device: str = "cuda",
     local_checkpoint: Optional[str] = None,
 ) -> ClassifierBackend:
@@ -1137,9 +961,9 @@ def create_classifier_backend(
 
     Args:
         classifier_type: One of ``mlp``, ``xgboost``, ``random_forest``,
-            ``tabpfn``, ``tabicl``, ``tabfm``, ``macau``.
-        input_dim: Feature dimension (ignored for tree/tab/macau backends).
-        num_classes: Number of output classes (ignored for tree/tab/macau
+            ``tabpfn``, ``tabicl``, or ``tabfm``.
+        input_dim: Feature dimension (ignored for tree/tab backends).
+        num_classes: Number of output classes (ignored for tree/tab
             backends because they are fitted per-class).
         mlp_head_config: Required when ``classifier_type == "mlp"``.
         xgboost_params: Optional dict forwarded to ``XGBClassifier``.
@@ -1147,7 +971,6 @@ def create_classifier_backend(
         tabpfn_params: Optional dict forwarded to ``TabPFNClassifier``.
         tabicl_params: Optional dict forwarded to ``TabICLClassifier``.
         tabfm_params: Optional dict forwarded to ``TabFMClassifier``.
-        macau_params: Optional dict forwarded to ``smurff.TrainSession``.
         device: CUDA/CPU device for GPU-backed backends.
 
     Returns:
@@ -1228,9 +1051,6 @@ def create_classifier_backend(
         return TabFMClassifierBackend(
             device=device, checkpoint_path=local_checkpoint, **(tabfm_params or {})
         )
-
-    if ctype == "macau":
-        return MacauClassifierBackend(params=macau_params)
 
     # Should never reach here because of the registry check above
     raise ValueError(f"Unhandled classifier_type: {classifier_type}")

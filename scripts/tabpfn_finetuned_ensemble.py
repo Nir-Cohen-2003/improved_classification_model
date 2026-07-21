@@ -36,6 +36,76 @@ from src.data.mol_annotation import FLAT_CLASSES, annotation_column_name
 logger = logging.getLogger(__name__)
 
 
+def _combined_valid_mask(finetuned_valid: np.ndarray, tabpfn_valid: np.ndarray) -> np.ndarray:
+    """Exclude rows invalid for either source before scoring or weighting."""
+    ft = np.asarray(finetuned_valid, dtype=bool)
+    tab = np.asarray(tabpfn_valid, dtype=bool)
+    if ft.shape != tab.shape:
+        raise ValueError(
+            f"Finetuned and TabPFN validity masks must have the same shape; "
+            f"got finetuned={ft.shape}, tabpfn={tab.shape}."
+        )
+    return ft & tab
+
+
+def _align_finetuned_to_prediction_ids(
+    ft_data: dict[str, dict],
+    annotation_dir: Path,
+    split_names: tuple[str, ...],
+    id_col_name: str,
+) -> None:
+    """Align finetuned rows to the identifier emitted by the TabPFN manifest.
+
+    Independent-binary training pools spectra before fitting, so a manifest
+    keyed by ``mol_label`` requires the finetuned probabilities and targets to
+    be reduced to the same molecule rows before the join.
+    """
+    for split in split_names:
+        source_ids = np.asarray(ft_data[split]["ids"])
+        if len(np.unique(source_ids)) != len(source_ids) and id_col_name == "spectrum_id":
+            raise ValueError(
+                f"Finetuned {split} spectrum_id values are not unique; "
+                f"count={len(source_ids)}, unique={len(np.unique(source_ids))}."
+            )
+        if id_col_name == "spectrum_id":
+            continue
+        ann_path = annotation_dir / f"{split}.parquet"
+        annotation = pl.read_parquet(ann_path, columns=["spectrum_id", id_col_name])
+        if annotation["spectrum_id"].n_unique() != annotation.height:
+            raise ValueError(
+                f"Source annotations {ann_path} contain duplicate spectrum_id values: "
+                f"rows={annotation.height}, unique={annotation['spectrum_id'].n_unique()}."
+            )
+        source = pl.DataFrame({"spectrum_id": ft_data[split]["ids"]})
+        mapped = source.join(annotation, on="spectrum_id", how="left")
+        if mapped[id_col_name].null_count():
+            missing = mapped.filter(pl.col(id_col_name).is_null())["spectrum_id"].head(10).to_list()
+            raise ValueError(
+                f"Finetuned {split} rows are missing {id_col_name!r} source IDs; "
+                f"count={mapped[id_col_name].null_count()}, examples={missing}."
+            )
+        molecule_ids = mapped[id_col_name].to_numpy().astype(np.int64)
+        unique_ids, inverse = np.unique(molecule_ids, return_inverse=True)
+        probs = ft_data[split]["probs"]
+        pooled_probs = np.zeros((len(unique_ids), probs.shape[1]), dtype=np.float32)
+        np.add.at(pooled_probs, inverse, probs)
+        counts = np.bincount(inverse)
+        pooled_probs /= counts[:, None]
+        y = ft_data[split]["y"]
+        pt = ft_data[split]["pt"]
+        if y.ndim != 2 or pt.ndim != 2:
+            raise ValueError(
+                f"Cannot pool finetuned {split} targets: y.shape={y.shape}, pt.shape={pt.shape}; "
+                "expected two-dimensional configured-target matrices."
+            )
+        from src.utils.pooling import reduce_labels_by_mol_numpy
+        pooled_y, pooled_pt = reduce_labels_by_mol_numpy(y, pt, molecule_ids)
+        ft_data[split]["ids"] = unique_ids
+        ft_data[split]["probs"] = pooled_probs
+        ft_data[split]["y"] = pooled_y
+        ft_data[split]["pt"] = pooled_pt
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Ensemble finetuned GNN with pre-computed TabICL/TabPFN predictions."
@@ -118,6 +188,7 @@ def main():
     # ------------------------------------------------------------------
     logger.info("Loading configs from finetuned checkpoint...")
     ft_configs = load_configs_from_checkpoint(args.finetuned_checkpoint)
+    positive_threshold = float(ft_configs["training_config"]["positive_threshold"])
     target_names = ft_configs["training_config"].get("target_classes")
     if target_names is None:
         target_names = FLAT_CLASSES
@@ -160,6 +231,21 @@ def main():
     # ------------------------------------------------------------------
     # 2. Verify pre-computed TabICL predictions exist
     # ------------------------------------------------------------------
+    manifest_path = args.tabpfn_results_dir / "tabpfn_manifest.json"
+    tab_manifest = None
+    prediction_id_col = "spectrum_id"
+    if manifest_path.exists():
+        with open(manifest_path) as fh:
+            tab_manifest = json.load(fh)
+        if tab_manifest.get("mode") != "independent_binary" or tab_manifest.get("schema") != "tabpfn_independent_binary" or tab_manifest.get("completion") != "complete":
+            raise ValueError(f"Unsupported or incomplete TabPFN manifest: {manifest_path}")
+        if list(tab_manifest["target_order"]) != list(target_names):
+            raise ValueError(f"TabPFN manifest target_order does not match finetuned target classes: {tab_manifest['target_order']!r} != {target_names!r}")
+        prediction_id_col = tab_manifest["id_col_name"]
+        if not isinstance(prediction_id_col, str) or not prediction_id_col:
+            raise ValueError(f"TabPFN manifest id_col_name must be a non-empty string; got {prediction_id_col!r}.")
+    elif args.backend == "tabpfn":
+        raise FileNotFoundError(f"Independent-binary TabPFN manifest is required at {manifest_path}; refusing legacy predictions.")
     tabpfn_parquet_path = args.tabpfn_results_dir / "predictions.parquet"
     if not tabpfn_parquet_path.exists():
         raise FileNotFoundError(
@@ -260,11 +346,39 @@ def main():
     for split in ("train", "val", "test"):
         ft_data[split]["probs"] = scipy.special.expit(ft_data[split]["logits"])
 
+    _align_finetuned_to_prediction_ids(
+        ft_data, annotation_dir, ("train", "val", "test"), prediction_id_col
+    )
+    ids_per_split = {
+        split: ft_data[split]["ids"] for split in ("train", "val", "test")
+    }
+
     # ------------------------------------------------------------------
     # 6. Load TabICL predictions
     # ------------------------------------------------------------------
     tab_df = pl.read_parquet(tabpfn_parquet_path)
     logger.info(f"Loaded TabICL predictions: {tab_df.shape}")
+    if prediction_id_col not in tab_df.columns:
+        raise ValueError(
+            f"TabPFN prediction manifest requires identifier column {prediction_id_col!r}, "
+            f"but predictions contain {tab_df.columns}."
+        )
+    for split in ("train", "val", "test"):
+        tab_ids = tab_df.filter(pl.col("split") == split)[prediction_id_col]
+        if tab_ids.null_count() or tab_ids.n_unique() != len(tab_ids):
+            raise ValueError(
+                f"TabPFN {split} identifiers in {tabpfn_parquet_path} must be non-null and unique; "
+                f"rows={len(tab_ids)}, nulls={tab_ids.null_count()}, unique={tab_ids.n_unique()}."
+            )
+        finetuned_ids = set(int(value) for value in ids_per_split[split].tolist())
+        prediction_ids = set(int(value) for value in tab_ids.to_list())
+        if finetuned_ids != prediction_ids:
+            raise ValueError(
+                f"Finetuned and TabPFN {split} {prediction_id_col!r} IDs differ: "
+                f"finetuned_count={len(finetuned_ids)}, prediction_count={len(prediction_ids)}, "
+                f"missing_from_predictions={sorted(finetuned_ids - prediction_ids)[:10]}, "
+                f"missing_from_finetuned={sorted(prediction_ids - finetuned_ids)[:10]}."
+            )
 
     # ------------------------------------------------------------------
     # 6. Ensemble per class
@@ -296,7 +410,7 @@ def main():
                 else pt_arr
             )
             ft_dfs[split] = pl.DataFrame({
-                "spectrum_id": ft_data[split]["ids"],
+                "sample_id": ft_data[split]["ids"],
                 "prob_ft": ft_data[split]["probs"][:, class_idx],
                 "label": labels,
                 "in_bounds": in_bounds,
@@ -305,14 +419,20 @@ def main():
         # --- Build TabICL DataFrames for val and test ---
         tab_col_prob = f"prob_{safe_name}"
         tab_col_label = f"label_{safe_name}"
-        tab_col_in_bounds = f"in_bounds_{safe_name}"
+        tab_col_in_bounds = f"valid_{safe_name}"
+        if tab_col_in_bounds not in tab_df.columns:
+            tab_col_in_bounds = f"in_bounds_{safe_name}"
+        if tab_manifest is not None and tab_col_in_bounds not in tab_df.columns:
+            raise ValueError(
+                f"Independent-binary TabPFN predictions are missing required validity column {tab_col_in_bounds!r}."
+            )
 
         tab_dfs: dict[str, pl.DataFrame] = {}
         for split in all_splits:
             split_df = tab_df.filter(pl.col("split") == split)
-            # Select only the columns we need; rename for easier handling
-            select_cols = ["spectrum_id"]
-            rename_map: dict[str, str] = {}
+            # Select only manifest-driven identifier and prediction columns.
+            select_cols = [prediction_id_col]
+            rename_map: dict[str, str] = {prediction_id_col: "sample_id"}
             if tab_col_prob in split_df.columns:
                 select_cols.append(tab_col_prob)
                 rename_map[tab_col_prob] = "prob_tab"
@@ -325,15 +445,15 @@ def main():
 
             tab_dfs[split] = split_df.select(select_cols).rename(rename_map)
             if "prob_tab" not in tab_dfs[split].columns:
-                tab_dfs[split] = tab_dfs[split].with_columns(
-                    pl.lit(0.0).alias("prob_tab")
-                )
+                tab_dfs[split] = tab_dfs[split].with_columns(pl.lit(0.0).alias("prob_tab"))
+            if "in_bounds_tab" not in tab_dfs[split].columns:
+                tab_dfs[split] = tab_dfs[split].with_columns(pl.lit(True).alias("in_bounds_tab"))
 
-        # --- Join finetuned and TabICL on spectrum_id ---
+        # --- Join finetuned and TabICL on the manifest identifier ---
         joined: dict[str, pl.DataFrame] = {}
         for split in all_splits:
             joined[split] = ft_dfs[split].join(
-                tab_dfs[split], on="spectrum_id", how="left"
+                tab_dfs[split], on="sample_id", how="left", validate="one_to_one"
             )
 
         # --- Determine weights from val split ---
@@ -355,7 +475,10 @@ def main():
             w_ft = 1.0
             w_tab = 0.0
         else:
-            mask_val = val_df["in_bounds"].to_numpy() > 0.5
+            mask_val = _combined_valid_mask(
+                val_df["in_bounds"].to_numpy(),
+                val_df["in_bounds_tab"].fill_null(False).to_numpy(),
+            )
             if mask_val.sum() == 0:
                 logger.warning(
                     f"[{class_name}] val: 0 in-bounds samples. "
@@ -371,14 +494,14 @@ def main():
                 f1_ft = float(
                     f1_score(
                         y_true_val,
-                        (prob_ft_val >= 0.5).astype(np.int64),
+                        (prob_ft_val >= positive_threshold).astype(np.int64),
                         zero_division=0,
                     )
                 )
                 f1_tab = float(
                     f1_score(
                         y_true_val,
-                        (prob_tab_val_masked >= 0.5).astype(np.int64),
+                        (prob_tab_val_masked >= positive_threshold).astype(np.int64),
                         zero_division=0,
                     )
                 )
@@ -400,20 +523,21 @@ def main():
             prob_tab = split_df["prob_tab"].fill_null(0.0).to_numpy()
 
             ensemble_prob = (w_ft * prob_ft + w_tab * prob_tab) / (w_ft + w_tab)
-            ensemble_pred = (ensemble_prob >= 0.5).astype(np.int8)
+            ensemble_pred = (ensemble_prob >= positive_threshold).astype(np.int8)
 
             labels = split_df["label"].to_numpy().astype(np.int8)
             in_bounds = split_df["in_bounds"].to_numpy()
             if in_bounds.dtype != bool:
-                in_bounds = in_bounds > 0.5
+                in_bounds = in_bounds.astype(bool)
 
             if class_name not in all_predictions:
                 all_predictions[class_name] = {}
+            tab_valid = split_df["in_bounds_tab"].fill_null(False).to_numpy()
             all_predictions[class_name][split] = {
                 "probs": ensemble_prob.astype(np.float32),
                 "preds": ensemble_pred,
                 "labels": labels,
-                "in_bounds": in_bounds,
+                "in_bounds": _combined_valid_mask(in_bounds, tab_valid),
             }
 
     # ------------------------------------------------------------------
@@ -448,7 +572,7 @@ def main():
 
         for beta in betas:
             best_fbeta = -1.0
-            best_thresh = 0.5
+            best_thresh = positive_threshold
             beta_results: dict[str, dict | None] = {}
 
             for thresh in thresholds:
@@ -496,7 +620,7 @@ def main():
             mask = preds["in_bounds"]
             if mask.sum() > 0:
                 m = _compute_split_metrics(
-                    preds["labels"][mask], preds["probs"][mask], 0.5
+                    preds["labels"][mask], preds["probs"][mask], positive_threshold
                 )
                 if m is not None:
                     if class_name not in per_class_metrics:

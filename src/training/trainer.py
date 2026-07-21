@@ -2805,9 +2805,8 @@ def _train_non_mlp_classifier(
 ) -> Dict[str, Any]:
     """Train non-MLP classifier backends on frozen encoder embeddings.
 
-    This implements the full fit/eval/save loop for tree-based,
-    in-context, and matrix-factorization classifiers (XGBoost, Random Forest,
-    TabPFN, TabICL, Macau).
+    This implements the full fit/eval/save loop for tree-based and
+    in-context classifiers (XGBoost, Random Forest, TabPFN, TabICL, TabFM).
 
     Returns:
         Dict with keys ``per_class_metrics``, ``all_predictions``,
@@ -2838,6 +2837,43 @@ def _train_non_mlp_classifier(
     X_train, y_train, pt_train, ids_train, mol_labels_train = embeddings["train"]
     X_val, y_val, pt_val, ids_val, mol_labels_val = embeddings["val"]
     X_test, y_test, pt_test, ids_test, mol_labels_test = embeddings["test"]
+
+    if ctype == "tabpfn" and classifier_cfg.output_mode == "independent_binary":
+        from src.common_tabpfn import fit_independent_binary_tabpfn
+
+        ids_by_split = {
+            "train": mol_labels_train if classifier_cfg.pooling_strategy is not None else ids_train,
+            "val": mol_labels_val if classifier_cfg.pooling_strategy is not None else ids_val,
+            "test": mol_labels_test if classifier_cfg.pooling_strategy is not None else ids_test,
+        }
+        id_col_name = "mol_label" if classifier_cfg.pooling_strategy is not None else "spectrum_id"
+        per_class, predictions, aggregate = fit_independent_binary_tabpfn(
+            X_by_split={"train": X_train, "val": X_val, "test": X_test},
+            y_by_split={"train": y_train, "val": y_val, "test": y_test},
+            possible_by_split={"train": pt_train, "val": pt_val, "test": pt_test},
+            target_names=target_names,
+            threshold=float(training_cfg.positive_threshold),
+            max_context_size=classifier_cfg.max_context_size,
+            negatives_per_instance=classifier_cfg.negatives_per_instance,
+            seed=classifier_cfg.ensemble_seed,
+            device=device,
+            checkpoint_path=classifier_cfg.local_checkpoint,
+            predict_batch_size=classifier_cfg.predict_batch_size,
+            output_dir=ckpt_dir / "fitted_classifier",
+            tabpfn_kwargs=classifier_cfg.tabpfn_params,
+            ids_by_split=ids_by_split,
+            id_col_name=id_col_name,
+        )
+        with open(ckpt_dir / "per_class_metrics.json", "w") as fh:
+            json.dump(per_class, fh, indent=2, default=str)
+        with open(ckpt_dir / "aggregate_metrics.json", "w") as fh:
+            json.dump(aggregate, fh, indent=2, default=str)
+        return {
+            "per_class_metrics": per_class,
+            "all_predictions": predictions,
+            "aggregate_metrics": aggregate,
+            "fitted_paths": {},
+        }
 
     # ------------------------------------------------------------------
     # 2. Fit one backend per class
@@ -2921,7 +2957,6 @@ def _train_non_mlp_classifier(
             tabpfn_params=classifier_cfg.tabpfn_params,
             tabicl_params=classifier_cfg.tabicl_params,
             tabfm_params=classifier_cfg.tabfm_params,
-            macau_params=classifier_cfg.macau_params,
             local_checkpoint=classifier_cfg.local_checkpoint,
             device=device,
         )
@@ -3104,9 +3139,6 @@ def _train_non_mlp_classifier(
             ext = "pkl"
         elif ctype == "tabfm":
             ext = "pkl"
-        elif ctype == "macau":
-            # Macau/SMURFF persists the trained model as an HDF5 checkpoint.
-            ext = "hdf5"
         else:
             # xgboost / random_forest: use .ubj to avoid collision with .json meta file
             ext = "ubj"

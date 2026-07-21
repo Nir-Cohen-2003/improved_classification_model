@@ -1,5 +1,5 @@
-# Stage 3: Finetuning - Model Configuration for TabICL Classifier
-# This config uses TabICL in-context learning on frozen encoder embeddings.
+# Stage 3: Finetuning - Model Configuration for independent-binary TabPFN
+# This config trains one binary classifier per configured class on frozen embeddings.
 # Stage 1: Encoder Pretraining - Model Configuration
 # This config defines the GNN architecture and projection heads
 
@@ -10,6 +10,7 @@ model_config:
   # Whether the encoder consumes the 4-D cls_cont (includes energy).
   # Set to false to slice out the energy slot and use a 3-D projection.
   # use_collision_energy: true
+  use_collision_energy: when_available
 
   # Token Encoder Architecture
   encoder_architecture:
@@ -28,6 +29,7 @@ model_config:
 
   classifier:
     classifier_type: tabpfn
+    output_mode: independent_binary
     embedding_source: last_hidden_layer
     tabpfn_params: {}
     local_checkpoint: models/tabpfn-v3-classifier-v3_default.ckpt  # .ckpt file for TabPFN
@@ -42,6 +44,6 @@ model_config:
     pooling_strategy: mean
     # Ensemble parameters (specific to tabpfn / tabicl)
     max_context_size: 250000
-    negatives_per_instance: 200000
+    negatives_per_instance: 250000
     predict_batch_size: 32768
     ensemble_seed: 42
