@@ -1,0 +1,15 @@
+# Editable example configuration.
+# Replace both prediction paths with compatible run directories before invoking
+# `pixi run compare-finetuned`. Relative paths are resolved from the project
+# root (the directory containing pixi.toml), not from this config file.
+version: 1
+threshold: 0.5
+inner_pooling: mean
+outer_pooling: mean
+weight_by_val_f1: false
+output: reports/ensemble/compare_finetuned_models.json
+models:
+  - name: finetuned_mlp
+    predictions: logs/gnn_finetune/version_32
+  - name: pretrained_tabpfn
+    predictions: logs/gnn_finetune/version_38
