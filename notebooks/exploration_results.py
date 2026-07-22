@@ -37,16 +37,19 @@ def _(Path, json, pl):
                 continue
 
             run_name = run_dir.name
-            test_metrics_path = run_dir / "final_test_metrics.json"
+            aggregate_path = run_dir / "aggregate_metrics.json"
+            per_class_path = run_dir / "per_class_metrics.json"
             config_path = run_dir / "configs_used.json"
 
-            # Skip if required files don't exist
-            if not test_metrics_path.exists() or not config_path.exists():
+            # Skip if required canonical artifacts don't exist
+            if not aggregate_path.is_file() or not per_class_path.is_file() or not config_path.is_file():
                 continue
 
-            # Load test metrics
-            with open(test_metrics_path) as f:
-                test_metrics = json.load(f)
+            with open(aggregate_path) as f:
+                aggregate_metrics = json.load(f)
+            with open(per_class_path) as f:
+                per_class_metrics = json.load(f)
+            test_metrics = aggregate_metrics["macro"]["test"]
 
             # Load config to get hyperparameters
             with open(config_path) as f:
@@ -76,13 +79,13 @@ def _(Path, json, pl):
                 "gamma_pos": gamma_pos,
                 "gamma_neg": gamma_neg,
                 "fn_penalty": fn_penalty,
-                "best_epoch": test_metrics.get("epoch"),
-                "test_precision": test_metrics.get("test", {}).get("precision"),
-                "test_recall": test_metrics.get("test", {}).get("recall"),
-                "test_auroc": test_metrics.get("test", {}).get("auroc"),
-                "test_fpr": test_metrics.get("test", {}).get("fpr"),
-                "test_f1": test_metrics.get("test", {}).get("f1"),
-                "test_fbeta_4": test_metrics.get("test", {}).get("fbeta_4.0"),
+                "best_epoch": None,
+                "test_precision": test_metrics.get("precision"),
+                "test_recall": test_metrics.get("recall"),
+                "test_auroc": test_metrics.get("auroc"),
+                "test_fpr": None if test_metrics.get("specificity") is None else 1.0 - test_metrics["specificity"],
+                "test_f1": test_metrics.get("f1"),
+                "test_fbeta_4": None,
             }
             results.append(row)
 
@@ -105,33 +108,24 @@ def _(Path, json, pl):
                 continue
 
             run_name = run_dir.name
-            per_class_dir = run_dir / "per_class_metrics"
-
-            if not per_class_dir.exists():
+            per_class_path = run_dir / "per_class_metrics.json"
+            if not per_class_path.is_file():
                 continue
-
-            # Find all final_test_metrics_*.json files
-            for metrics_file in sorted(per_class_dir.glob("final_test_metrics_*.json")):
-                # Extract class name from filename
-                # Format: final_test_metrics_<class_name>.json
-                class_name = metrics_file.stem.replace("final_test_metrics_", "")
-
-                with open(metrics_file) as f:
-                    metrics = json.load(f)
-
-                test_metrics = metrics.get("test", {})
-
-                row = {
+            with open(per_class_path) as f:
+                per_class_metrics = json.load(f)
+            for class_name, split_metrics in sorted(per_class_metrics.items()):
+                test_metrics = split_metrics["test"]
+                specificity = test_metrics.get("specificity")
+                results.append({
                     "run_name": run_name,
                     "class_name": class_name,
-                    "best_epoch": metrics.get("epoch"),
+                    "best_epoch": None,
                     "precision": test_metrics.get("precision"),
                     "recall": test_metrics.get("recall"),
-                    "fpr": test_metrics.get("fpr"),
+                    "fpr": None if specificity is None else 1.0 - specificity,
                     "f1": test_metrics.get("f1"),
-                    "fbeta_4": test_metrics.get("fbeta_4.0"),
-                }
-                results.append(row)
+                    "fbeta_4": None,
+                })
 
         if not results:
             raise ValueError(f"No per-class results found in {exploration_dir}")

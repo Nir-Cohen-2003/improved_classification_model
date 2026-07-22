@@ -1,6 +1,8 @@
 import polars as pl
 import numpy as np
 import random
+import math
+from numbers import Real
 from typing import Optional, Iterable, Set, Literal, List, Dict
 
 from .logging_utils import log_call, log_function
@@ -881,6 +883,101 @@ def _safe_concat(pieces: list) -> pl.DataFrame:
     return pl.concat(non_empty) if non_empty else pl.DataFrame()
 
 
+def _validate_split_fractions(
+    test_fraction: float,
+    validate_fraction: float,
+) -> float:
+    """Validate split fractions and return the residual train fraction."""
+    for name, fraction in (
+        ("test_fraction", test_fraction),
+        ("validate_fraction", validate_fraction),
+    ):
+        if not isinstance(fraction, Real) or not math.isfinite(fraction) or fraction < 0:
+            raise ValueError(
+                f"{name} must be a finite non-negative number, got {fraction!r}."
+            )
+
+    train_fraction = 1.0 - float(test_fraction) - float(validate_fraction)
+    if not math.isfinite(train_fraction) or train_fraction < 0:
+        raise ValueError(
+            f"Train fraction must be non-negative after subtracting requested "
+            f"fractions: 1 - test_fraction({test_fraction}) - "
+            f"validate_fraction({validate_fraction}) = {train_fraction}."
+        )
+    return train_fraction
+
+
+def _allocate_positive_groups(
+    M: int,
+    test_fraction: float,
+    validate_fraction: float,
+    rnd: random.Random,
+) -> np.ndarray:
+    """Allocate positive primary-class molecule groups to split quotas.
+
+    Every active split receives one group before target-proportional seats are
+    allocated. Scarce strata use the explicit priority test, train, validation.
+    The resulting split labels are shuffled across groups with the supplied
+    class-specific RNG, preserving both deterministic randomness and quotas.
+    """
+    train_fraction = _validate_split_fractions(test_fraction, validate_fraction)
+    if M < 0:
+        raise ValueError(f"Positive stratum group count must be non-negative, got {M}.")
+
+    fractions = np.array(
+        [train_fraction, float(validate_fraction), float(test_fraction)], dtype=float
+    )
+    active = [sid for sid, fraction in enumerate(fractions) if fraction > 0]
+    quotas = np.zeros(3, dtype=np.int64)
+
+    # Reserve scarce groups in the user-approved priority order. Disabled
+    # splits are excluded, so zero-fraction partitions never receive groups.
+    priority = (2, 0, 1)  # test, train, validation
+    for sid in priority:
+        if sid in active and int(quotas.sum()) < M:
+            quotas[sid] += 1
+
+    # Allocate remaining groups to the largest target deficit. The priority
+    # order is also the explicit deterministic tie-break rule.
+    target_counts = M * fractions
+    priority_rank = {sid: rank for rank, sid in enumerate(priority)}
+    while int(quotas.sum()) < M:
+        best_sid = max(
+            active,
+            key=lambda sid: (
+                target_counts[sid] - quotas[sid],
+                -priority_rank[sid],
+            ),
+        )
+        quotas[best_sid] += 1
+
+    split_labels = [sid for sid, quota in enumerate(quotas) for _ in range(int(quota))]
+    rnd.shuffle(split_labels)
+    assignment = np.empty(M, dtype=np.int32)
+    group_order = list(range(M))
+    rnd.shuffle(group_order)
+    for group_index, sid in zip(group_order, split_labels):
+        assignment[group_index] = sid
+    return assignment
+
+
+def _validate_subset_smiles(
+    subset_key,
+    group_list: list,
+    group_smiles: dict,
+) -> None:
+    """Validate one representative SMILES for every molecule group."""
+    for k, _ in group_list:
+        smi = group_smiles[k]
+        mol = Chem.MolFromSmiles(smi)
+        if mol is None:
+            raise ValueError(
+                f"_cluster_and_assign_subset: failed to parse SMILES "
+                f"{smi!r} for group {k!r} (subset_key={subset_key}). "
+                f"Fix the data or use a different splitting_method."
+            )
+
+
 def _cluster_and_assign_subset(
     subset_key,  # int | None
     group_list: list,
@@ -901,8 +998,9 @@ def _cluster_and_assign_subset(
     Parameters
     ----------
     subset_key :
-        Class index (int) for a positive subset, which is randomly assigned,
-        or None for the negative subset, which is clustered with BitBirch.
+        Class index (int) for a positive subset (the stratified caller assigns
+        these with deterministic quotas), or None for the negative subset,
+        which is clustered with BitBirch.
     group_list :
         List of (scalar_key, group_df) tuples for this subset.
     group_smiles :
@@ -928,14 +1026,7 @@ def _cluster_and_assign_subset(
 
     # Validate every subset before assignment. Positive classes do not create
     # fingerprints, but retain the same input-quality guarantees as negatives.
-    for smi, k in zip(smiles_in_subset, keys_in_subset):
-        mol = Chem.MolFromSmiles(smi)
-        if mol is None:
-            raise ValueError(
-                f"_cluster_and_assign_subset: failed to parse SMILES "
-                f"{smi!r} for group {k!r} (subset_key={subset_key}). "
-                f"Fix the data or use a different splitting_method."
-            )
+    _validate_subset_smiles(subset_key, group_list, group_smiles)
 
     if subset_key is not None:
         # Positive classes are stratified by independently randomizing their
@@ -1028,8 +1119,9 @@ def split_by_bitbirch_stratified(
     bitbirch_tolerance: float = 0.8,
 ) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
     """
-    Class-stratified, molecule-disjoint split: positive classes are assigned
-    randomly and the negative class is clustered with BitBirch on ECFP4
+    Class-stratified, molecule-disjoint split: positive primary classes are
+    assigned by deterministic molecule-count quotas with coverage whenever
+    possible, and the negative class is clustered with BitBirch on ECFP4
     packed fingerprints (bblean, CPU-only).
 
     Algorithm:
@@ -1040,8 +1132,9 @@ def split_by_bitbirch_stratified(
       3. Partition groups into N+1 subsets (one per positive class + negatives).
       4. For each non-empty subset:
          a. Pick and validate one representative SMILES per group.
-         b. Positive classes: randomly assign molecule groups by seed without
-            generating fingerprints.
+         b. Positive classes: assign molecule groups by deterministic,
+            target-proportional quotas (test/train/validation coverage priority)
+            without generating fingerprints.
          c. Negative class: compute packed ECFP4 fingerprints via bblean.
          d. Negative class: build a BitBirch tree and assign clusters to
             train/val/test (greedy deficit-based).
@@ -1058,6 +1151,7 @@ def split_by_bitbirch_stratified(
             f"split_by_bitbirch_stratified: required column(s) {missing} "
             f"missing from input. Available: {sorted(frame.columns)}"
         )
+    _validate_split_fractions(test_fraction, validate_fraction)
     if frame.height == 0:
         if validate_fraction <= 0:
             return pl.DataFrame(), None, pl.DataFrame()
@@ -1111,12 +1205,28 @@ def split_by_bitbirch_stratified(
         )
         M = len(group_list)
 
-        split_ids = _cluster_and_assign_subset(
-            subset_key, group_list, group_smiles, spectra_counts,
-            test_fraction, validate_fraction,
-            bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
-            bitbirch_branching_factor, bitbirch_tolerance, rnd,
-        )
+        if subset_key is not None:
+            _validate_subset_smiles(subset_key, group_list, group_smiles)
+            # Derive each class RNG independently so adding/removing another
+            # stratum cannot change this class's deterministic assignment.
+            positive_rnd = random.Random(
+                f"{random_seed}:bitbirch_stratified:class:{subset_key}"
+            )
+            split_ids = _allocate_positive_groups(
+                M, test_fraction, validate_fraction, positive_rnd
+            )
+            # Preserve the legacy shared-RNG state consumed by positive
+            # strata, so a negative fallback's assignment remains unchanged.
+            for _ in range(M):
+                rnd.random()
+        else:
+            # Keep negative BitBirch/random assignment semantics unchanged.
+            split_ids = _cluster_and_assign_subset(
+                subset_key, group_list, group_smiles, spectra_counts,
+                test_fraction, validate_fraction,
+                bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+                bitbirch_branching_factor, bitbirch_tolerance, rnd,
+            )
 
         # Map split assignment back to group DataFrames
         for (k, grp_df), sid in zip(group_list, split_ids):

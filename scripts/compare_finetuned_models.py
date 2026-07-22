@@ -4,6 +4,10 @@
 The command intentionally uses the base split's ``base_inchikey`` as its only
 cross-run identity.  Local ``spectrum_id`` and ``mol_label`` values are used
 only to map each run's predictions to that stable key.
+
+Paths inside the YAML configuration are resolved relative to the project root,
+identified by the ``pixi.toml`` next to this repository, rather than relative
+to the configuration file or the process working directory.
 """
 from __future__ import annotations
 
@@ -26,6 +30,18 @@ from src.data.run_dir_manager import resolve_split_dir_from_saved_configs
 SPLITS = ("val", "test")
 POOLINGS = ("mean", "median")
 _SAFE_NAME_RE = re.compile(r"[^\w\-]")
+
+
+def _find_project_root() -> Path:
+    """Find the repository root without depending on the process CWD."""
+    script_path = Path(__file__).resolve()
+    for candidate in (script_path.parent, *script_path.parents):
+        if (candidate / "pixi.toml").is_file():
+            return candidate
+    raise RuntimeError(f"Could not find project root containing pixi.toml from {script_path}.")
+
+
+PROJECT_ROOT = _find_project_root()
 
 
 @dataclass(frozen=True)
@@ -85,7 +101,7 @@ def load_config(path: Path) -> EnsembleConfig:
         raise ValueError(f"weight_by_val_f1 must be boolean, got {weighted!r}.")
     output = Path(_string(top["output"], "output"))
     if not output.is_absolute():
-        output = (path.parent / output).resolve()
+        output = (PROJECT_ROOT / output).resolve()
     raw_models = top["models"]
     if not isinstance(raw_models, list) or len(raw_models) < 2:
         raise ValueError(f"models must be a list containing at least 2 entries, got {raw_models!r}.")
@@ -102,7 +118,7 @@ def load_config(path: Path) -> EnsembleConfig:
         names.add(name)
         pred = Path(_string(entry.get("predictions"), f"models[{index}].predictions"))
         if not pred.is_absolute():
-            pred = (path.parent / pred).resolve()
+            pred = (PROJECT_ROOT / pred).resolve()
         override = entry.get("inner_pooling")
         if override is not None and override not in POOLINGS:
             raise ValueError(f"models[{index}].inner_pooling must be one of {POOLINGS} or null, got {override!r}.")
@@ -199,11 +215,14 @@ def _prediction_classes(df: pl.DataFrame, manifest: dict[str, Any] | None, path:
         if not classes:
             raise ValueError(f"MLP predictions {path} contain no prob_* columns; available={df.columns}.")
     missing: list[str] = []
+    valid_columns = {f"valid_{column_name}" for column_name in names if f"valid_{column_name}" in df.columns}
+    expected_valid_columns = {f"valid_{column_name}" for column_name in names}
+    if valid_columns and valid_columns != expected_valid_columns:
+        missing_valid = sorted(expected_valid_columns - valid_columns)
+        raise ValueError(f"Prediction file {path} has a partial validity mask: present={sorted(valid_columns)}, missing={missing_valid}. Supply all valid_<class> columns or none; canonical possible_targets remains authoritative.")
     for cls, column_name in zip(classes, names):
         if f"prob_{column_name}" not in df.columns:
             missing.append(f"prob_{column_name}")
-        if not (f"valid_{column_name}" in df.columns):
-            missing.append(f"valid_{column_name}")
         if not (f"target_{column_name}" in df.columns or f"label_{column_name}" in df.columns):
             missing.append(f"target_{column_name} or label_{column_name}")
     if missing:
@@ -211,7 +230,111 @@ def _prediction_classes(df: pl.DataFrame, manifest: dict[str, Any] | None, path:
     return classes
 
 
-def _to_long(df: pl.DataFrame, classes: list[str], manifest: dict[str, Any] | None, path: Path, split: str, mapping: dict[str, dict[str, str]], inner_pooling: str) -> pl.DataFrame:
+def _load_target_class_order(split_dir: Path, target_dir: Path, class_stats: dict[str, Any]) -> list[str]:
+    metadata_path = target_dir / "classes.json"
+    if not metadata_path.is_file():
+        raise ValueError(f"Target directory {target_dir} is missing required class metadata {metadata_path}.")
+    metadata = _load_json(metadata_path, "Target class metadata")
+    classes = metadata.get("classes")
+    if not isinstance(classes, list) or not classes or any(not isinstance(c, str) or not c for c in classes):
+        raise ValueError(f"Target class metadata {metadata_path} must contain a non-empty classes list of strings; got {classes!r}.")
+    if len(set(classes)) != len(classes):
+        raise ValueError(f"Target class metadata {metadata_path} contains duplicate classes: {classes!r}.")
+    stats_classes = class_stats.get("class_names")
+    if not isinstance(stats_classes, list) or not stats_classes or any(not isinstance(c, str) for c in stats_classes):
+        raise ValueError(f"Shared class_stats.json at {split_dir.parent / 'class_stats.json'} has invalid class_names={stats_classes!r}.")
+    if classes != stats_classes:
+        raise ValueError(f"Target class order mismatch: {metadata_path} classes={classes!r}, shared class_stats.json class_names={stats_classes!r}.")
+    return classes
+
+
+def _build_shared_masks(split_dir: Path, requested_classes: list[str], train_annotation: str) -> tuple[dict[str, dict[str, pl.DataFrame]], Path, list[str]]:
+    """Load one authoritative possible_targets mask table for every model.
+
+    Target parquets are keyed by local spectrum_id/mol_label.  The class order is
+    taken from target classes.json and cross-checked against graph-level
+    class_stats.json; no positional FLAT_CLASSES fallback is permitted.
+    """
+    stats_path = split_dir.parent / "class_stats.json"
+    class_stats = _load_json(stats_path, "Shared class_stats.json")
+    children = sorted(p for p in split_dir.iterdir() if p.is_dir())
+    candidates: list[tuple[Path, list[str], int]] = []
+    rejected: list[str] = []
+    for child in children:
+        paths = [child / f"{split}.parquet" for split in ("train", "val", "test")]
+        if not all(p.is_file() for p in paths):
+            continue
+        try:
+            target_classes = _load_target_class_order(split_dir, child, class_stats)
+            if set(requested_classes) - set(target_classes):
+                rejected.append(f"{child}: missing requested classes {sorted(set(requested_classes) - set(target_classes))}")
+                continue
+            metadata = _load_json(child / "classes.json", "Target class metadata")
+            if metadata.get("train_annotation") != train_annotation:
+                rejected.append(f"{child}: train_annotation={metadata.get('train_annotation')!r}, expected={train_annotation!r}")
+                continue
+            widths: set[int] = set()
+            for path in paths:
+                target = pl.read_parquet(path)
+                required = {"spectrum_id", "mol_label", "possible_targets"}
+                missing = sorted(required - set(target.columns))
+                if missing:
+                    raise ValueError(f"Target parquet {path} is missing required columns {missing}; available={target.columns}.")
+                if target.height == 0:
+                    raise ValueError(f"Target parquet {path} is empty; cannot construct a shared validity mask.")
+                width = target.schema["possible_targets"].shape[0] if hasattr(target.schema["possible_targets"], "shape") else None
+                if width is None:
+                    values = target["possible_targets"].to_list()
+                    widths.update(len(value) for value in values if value is not None)
+                else:
+                    widths.add(width)
+                if target.select(pl.col("possible_targets").is_null().any()).item():
+                    raise ValueError(f"Target parquet {path} contains null possible_targets vectors.")
+            expected_width = len(target_classes)
+            if widths != {expected_width}:
+                raise ValueError(f"Target directory {child} has possible_targets widths={sorted(widths)}, metadata width={expected_width}.")
+            candidates.append((child, target_classes, expected_width))
+        except (FileNotFoundError, ValueError) as exc:
+            rejected.append(str(exc))
+
+    if not candidates:
+        raise ValueError(f"Could not find a target directory under shared split {split_dir} matching requested classes {requested_classes!r}; rejected={rejected}.")
+    exact = [candidate for candidate in candidates if set(candidate[1]) == set(requested_classes)]
+    selected = exact if exact else candidates
+    if len(selected) != 1:
+        details = [f"{path}: classes={classes!r}, width={width}" for path, classes, width in selected]
+        raise ValueError(f"Ambiguous target directories under shared split {split_dir} for requested classes {requested_classes!r}: {details}. Refusing to select by glob order.")
+    target_dir, target_classes, width = selected[0]
+    class_indices = {name: index for index, name in enumerate(target_classes)}
+    masks: dict[str, dict[str, pl.DataFrame]] = {}
+    for split in SPLITS:
+        target = pl.read_parquet(target_dir / f"{split}.parquet")
+        if target.select(pl.any_horizontal(pl.col("spectrum_id").is_null(), pl.col("mol_label").is_null()).any()).item():
+            raise ValueError(f"Target parquet {target_dir / f'{split}.parquet'} contains null spectrum_id or mol_label values.")
+        if target.select(pl.col("spectrum_id").cast(pl.String).is_duplicated().any()).item():
+            raise ValueError(f"Target parquet {target_dir / f'{split}.parquet'} has duplicate spectrum_id values; validity lookup is ambiguous.")
+        frames = []
+        for cls in requested_classes:
+            idx = class_indices[cls]
+            frames.append(target.select(
+                pl.col("spectrum_id").cast(pl.String).alias("spectrum_key"),
+                pl.col("mol_label").cast(pl.String).alias("mol_key"),
+                pl.col("possible_targets").list.get(idx).cast(pl.Boolean).alias("valid"),
+            ).with_columns(pl.lit(cls).alias("class")))
+        source = pl.concat(frames)
+        if source.select(pl.col("valid").is_null().any()).item():
+            raise ValueError(f"Target parquet {target_dir / f'{split}.parquet'} produced null class-specific possible_targets masks.")
+        grouped = source.group_by("mol_key", "class").agg(pl.col("valid").n_unique().alias("n_values"))
+        inconsistent = grouped.filter(pl.col("n_values") != 1)
+        if inconsistent.height:
+            raise ValueError(f"Target parquet {target_dir / f'{split}.parquet'} has disagreeing possible_targets within molecules: {inconsistent.head(10).to_dicts()}.")
+        molecule = source.group_by("mol_key", "class").agg(pl.col("valid").first()).rename({"mol_key": "source_key"})
+        spectrum = source.select("spectrum_key", "class", "valid").rename({"spectrum_key": "source_key"})
+        masks[split] = {"spectrum": spectrum, "molecule": molecule}
+    return masks, target_dir, target_classes
+
+
+def _to_long(df: pl.DataFrame, classes: list[str], manifest: dict[str, Any] | None, path: Path, split: str, mapping: dict[str, dict[str, str]], inner_pooling: str, shared_masks: dict[str, pl.DataFrame]) -> pl.DataFrame:
     id_col = manifest["id_col_name"] if manifest is not None else ("spectrum_id" if "spectrum_id" in df.columns else "mol_label" if "mol_label" in df.columns else None)
     if id_col is None:
         raise ValueError(f"Prediction file {path} must contain spectrum_id or mol_label; available={df.columns}.")
@@ -230,16 +353,30 @@ def _to_long(df: pl.DataFrame, classes: list[str], manifest: dict[str, Any] | No
     if joined.height != df.height or joined.select(pl.col("base_inchikey").is_null().any()).item():
         raise ValueError(f"Prediction file {path} split={split} has unmapped {id_col} values; prediction_rows={df.height}, mapped_rows={joined.filter(pl.col('base_inchikey').is_not_null()).height}.")
     frames: list[pl.DataFrame] = []
+    mask_key = "spectrum" if id_col == "spectrum_id" else "molecule"
+    mask_table = shared_masks[mask_key]
+    if mask_table.group_by("source_key", "class").len().filter(pl.col("len") != 1).height:
+        raise ValueError(f"Shared validity mask for split={split} has duplicate source/class keys for id={id_col}.")
     for cls in classes:
         column_name = _safe_class_name(cls) if manifest is not None else cls
         label = f"target_{column_name}" if f"target_{column_name}" in df.columns else f"label_{column_name}"
+        supplied_valid_name = f"valid_{column_name}"
         part = joined.select(
+            pl.col("source_key"),
             pl.col("base_inchikey").cast(pl.String),
             pl.col(f"prob_{column_name}").cast(pl.Float64).alias("score"),
             pl.col(label).cast(pl.Int8).alias("label"),
-            pl.col(f"valid_{column_name}").cast(pl.Boolean).alias("valid"),
-        ).with_columns(pl.lit(split).alias("split"), pl.lit(cls).alias("class"))
-        frames.append(part)
+            pl.col(supplied_valid_name).cast(pl.Boolean).alias("supplied_valid") if supplied_valid_name in df.columns else pl.lit(None, dtype=pl.Boolean).alias("supplied_valid"),
+        ).with_columns(pl.lit(cls).alias("class"))
+        part = part.join(mask_table, on=["source_key", "class"], how="left")
+        if part.height != df.height or part.select(pl.col("valid").is_null().any()).item():
+            mapped = part.filter(pl.col("valid").is_not_null()).height
+            raise ValueError(f"Prediction file {path} split={split} has validity-mask coverage failure for class {cls!r}: prediction_rows={df.height}, mask_mapped_rows={mapped}, id={id_col}.")
+        if part.select(pl.col("supplied_valid").is_not_null().any()).item():
+            if part.filter(pl.col("supplied_valid") != pl.col("valid")).height:
+                mismatches = part.filter(pl.col("supplied_valid") != pl.col("valid")).select("source_key", "class", "supplied_valid", "valid").head(10).to_dicts()
+                raise ValueError(f"Prediction file {path} supplied valid mask disagrees with shared possible_targets for split={split}, class={cls!r}: {mismatches}.")
+        frames.append(part.select("base_inchikey", pl.col("score"), pl.col("label"), pl.col("valid")).with_columns(pl.lit(split).alias("split"), pl.lit(cls).alias("class")))
     long = pl.concat(frames, how="vertical").select("split", "base_inchikey", "class", "score", "label", "valid")
     if long.select(pl.any_horizontal(pl.col("score").is_null(), pl.col("label").is_null(), pl.col("valid").is_null()).any()).item():
         raise ValueError(f"Prediction file {path} contains null score/label/valid values after normalization.")
@@ -262,7 +399,7 @@ def _to_long(df: pl.DataFrame, classes: list[str], manifest: dict[str, Any] | No
     return long.group_by("split", "base_inchikey", "class").agg(score_expr.alias("score"), pl.col("label").first(), pl.col("valid").first()).sort("split", "base_inchikey", "class")
 
 
-def load_model(name: str, cfg: ModelConfig, global_inner: str, split_dir: Path) -> tuple[pl.DataFrame, dict[str, Any]]:
+def load_model(name: str, cfg: ModelConfig, global_inner: str, split_dir: Path, shared_masks: dict[str, dict[str, pl.DataFrame]]) -> tuple[pl.DataFrame, dict[str, Any]]:
     model_dir = cfg.predictions
     if not model_dir.is_dir():
         raise FileNotFoundError(f"Model {name!r} predictions directory does not exist: {model_dir}")
@@ -312,7 +449,7 @@ def load_model(name: str, cfg: ModelConfig, global_inner: str, split_dir: Path) 
         # Prediction columns are looked up by class name, so a manifest's
         # target_order may safely be canonicalized for cross-model alignment.
         canonical_classes = sorted(discovered_classes)
-        long_parts.append(_to_long(df, canonical_classes, manifest, files[split], split, mapping[split], inner))
+        long_parts.append(_to_long(df, canonical_classes, manifest, files[split], split, mapping[split], inner, shared_masks[split]))
     assert discovered_classes is not None
     classes = sorted(discovered_classes)
     result = pl.concat(long_parts).sort("split", "base_inchikey", "class")
@@ -371,10 +508,23 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
         details = "\n".join(f"  {name}: {path}" for name, path in resolved.items())
         raise ValueError(f"Models use different split directories; all runs must use exactly one shared directory:\n{details}")
     split_dir = next(iter(unique))
+    first_provenance = _load_json(config.models[0].predictions / "configs_used.json", f"Model {config.models[0].name!r} configs_used.json")
+    first_training = first_provenance.get("training_config")
+    if not isinstance(first_training, dict):
+        raise ValueError(f"Model {config.models[0].name!r} configs_used.json has invalid training_config={first_training!r}.")
+    requested_classes = first_training.get("target_classes")
+    if not isinstance(requested_classes, list) or not requested_classes or any(not isinstance(cls, str) or not cls for cls in requested_classes):
+        raise ValueError(f"Model {config.models[0].name!r} training_config.target_classes must be a non-empty list of class names; got {requested_classes!r}.")
+    if len(set(requested_classes)) != len(requested_classes):
+        raise ValueError(f"Model {config.models[0].name!r} training_config.target_classes contains duplicates: {requested_classes!r}.")
+    train_annotation = first_training.get("train_annotation")
+    if not isinstance(train_annotation, str) or not train_annotation:
+        raise ValueError(f"Model {config.models[0].name!r} training_config.train_annotation must be a non-empty string; got {train_annotation!r}.")
+    shared_masks, target_dir, target_classes = _build_shared_masks(split_dir, requested_classes, train_annotation)
     models: dict[str, pl.DataFrame] = {}
-    metadata: dict[str, Any] = {"split_dir": str(split_dir), "models": {}}
+    metadata: dict[str, Any] = {"split_dir": str(split_dir), "target_dir": str(target_dir), "target_classes": target_classes, "models": {}}
     for model in config.models:
-        models[model.name], model_meta = load_model(model.name, model, config.inner_pooling, split_dir)
+        models[model.name], model_meta = load_model(model.name, model, config.inner_pooling, split_dir, shared_masks)
         metadata["models"][model.name] = {"predictions": str(model.predictions), **model_meta}
     names = [m.name for m in config.models]
     model_class_sets = {
@@ -442,7 +592,12 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ensemble two or more finetuned MLP or independent-binary TabPFN prediction logs.")
-    parser.add_argument("--config", type=Path, required=True, help="YAML ensemble configuration.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="YAML ensemble configuration; relative paths inside it resolve from the project root containing pixi.toml.",
+    )
     args = parser.parse_args()
     config = load_config(args.config.resolve())
     companion = config.output.with_suffix(".predictions.parquet")

@@ -212,7 +212,7 @@ def run_pretrain(
 def run_finetune_from_encoder(encoder_target: str, ckpt_path: Path, env: dict) -> None:
     run_name = f"finetune_from_encoder_{encoder_target}"
     log_dir = get_run_log_dir(run_name)
-    if (log_dir / "final_metrics.json").exists():
+    if (log_dir / "per_class_metrics.json").exists() and (log_dir / "aggregate_metrics.json").exists():
         print(f"[skip] Finetune run {run_name} already exists")
         return
 
@@ -258,7 +258,7 @@ def run_finetune_from_encoder(encoder_target: str, ckpt_path: Path, env: dict) -
 def run_finetune_from_scratch(env: dict) -> None:
     run_name = "finetune_from_scratch"
     log_dir = get_run_log_dir(run_name)
-    if (log_dir / "final_metrics.json").exists():
+    if (log_dir / "per_class_metrics.json").exists() and (log_dir / "aggregate_metrics.json").exists():
         print(f"[skip] Finetune run {run_name} already exists")
         return
 
@@ -305,48 +305,55 @@ def run_finetune_from_scratch(env: dict) -> None:
 
 
 def parse_run_metrics(log_dir: Path) -> dict:
-    final_metrics_path = log_dir / "final_metrics.json"
-    test_metrics_path = log_dir / "final_test_metrics.json"
-
-    result = {"val": {}, "test": {}, "hparams": {}, "epoch": None}
-
-    if final_metrics_path.exists():
-        with open(final_metrics_path) as f:
-            data = json.load(f)
-        result["val"] = data.get("val", {})
-        result["hparams"] = data.get("hparams", {})
-        result["epoch"] = data.get("epoch")
-
-    if test_metrics_path.exists():
-        with open(test_metrics_path) as f:
-            data = json.load(f)
-        result["test"] = data.get("test", {})
-
+    per_class_path = log_dir / "per_class_metrics.json"
+    aggregate_path = log_dir / "aggregate_metrics.json"
+    config_path = log_dir / "configs_used.json"
+    if not per_class_path.is_file() or not aggregate_path.is_file():
+        raise FileNotFoundError(
+            f"Canonical MLP metric artifacts are required in {log_dir}: "
+            f"per_class={per_class_path.exists()}, aggregate={aggregate_path.exists()}."
+        )
+    with open(per_class_path) as f:
+        per_class = json.load(f)
+    with open(aggregate_path) as f:
+        aggregate = json.load(f)
+    result = {
+        "val": dict(aggregate["macro"]["val"], per_class={name: values["val"] for name, values in per_class.items()}),
+        "test": dict(aggregate["macro"]["test"], per_class={name: values["test"] for name, values in per_class.items()}),
+        "hparams": {},
+        "epoch": None,
+    }
+    if config_path.is_file():
+        with open(config_path) as f:
+            result["hparams"] = json.load(f).get("training_config", {})
     return result
 
 
 def extract_global(metrics: dict, prefix: str) -> dict:
     m = metrics.get(prefix, {})
+    specificity = m.get("specificity")
     return {
-        f"{prefix}_loss": m.get("loss"),
+        f"{prefix}_loss": m.get("log_loss"),
         f"{prefix}_precision": m.get("precision"),
         f"{prefix}_recall": m.get("recall"),
         f"{prefix}_auroc": m.get("auroc"),
-        f"{prefix}_fpr": m.get("fpr"),
+        f"{prefix}_fpr": None if specificity is None else 1.0 - specificity,
         f"{prefix}_f1": m.get("f1"),
-        f"{prefix}_fbeta_4.0": m.get("fbeta_4.0"),
+        f"{prefix}_fbeta_4.0": None,
     }
 
 
 def extract_class(metrics: dict, prefix: str, class_name: str) -> dict:
     m = metrics.get(prefix, {})
     suffix = class_name
+    class_metrics = m.get("per_class", {}).get(suffix, {})
+    specificity = class_metrics.get("specificity")
     return {
-        f"{prefix}_f1": m.get(f"f1_{suffix}"),
-        f"{prefix}_precision": m.get(f"precision_{suffix}"),
-        f"{prefix}_recall": m.get(f"recall_{suffix}"),
-        f"{prefix}_fpr": m.get(f"fpr_{suffix}"),
-        f"{prefix}_fbeta_4.0": m.get(f"fbeta_4.0_{suffix}"),
+        f"{prefix}_f1": class_metrics.get("f1"),
+        f"{prefix}_precision": class_metrics.get("precision"),
+        f"{prefix}_recall": class_metrics.get("recall"),
+        f"{prefix}_fpr": None if specificity is None else 1.0 - specificity,
+        f"{prefix}_fbeta_4.0": None,
     }
 
 

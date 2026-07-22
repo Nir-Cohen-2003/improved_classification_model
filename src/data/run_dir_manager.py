@@ -7,6 +7,9 @@ from .logging_utils import log_function
 from .mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 
 
+_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "primary-positive-allocation-v2"
+
+
 def get_target_dir_name(train_annotation: str, data_config) -> str:
     """Compute the target subdirectory name based on train_annotation."""
     if train_annotation == "fingerprint":
@@ -47,6 +50,10 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     method = data_config.splitting_method
     seed = data_config.splitting_seed
     base = f"{method}_{test_fraction}_{val_fraction}_{seed}"
+    if method == "bitbirch_stratified":
+        # The positive-class allocator changed from independent random draws
+        # to deterministic per-class quotas. Keep legacy split caches isolated.
+        return f"{base}_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"
     if method == "bitbirch_ood" and getattr(data_config, "ood_class_pairs", None):
         # Hash the exact ordered directed OOD pair list to distinguish configurations.
         # The pair order determines per-pair indices and metadata/output ordering

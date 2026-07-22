@@ -63,7 +63,7 @@ test-finetune-from-scratch = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.tra
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 ensemble_test = "python scripts/evaluate_ensemble.py"
-compare-finetuned = "python scripts/compare_finetuned_models.py"
+compare-finetuned = "PYTHONPATH=. python scripts/compare_finetuned_models.py --config configs/ensemble/compare_finetuned_models.yaml"
 evaluate-finetuned-class-metrics = "python scripts/evaluate_finetuned_class_metrics.py"
 score_ood = "python scripts/score_ood.py"
 # =============================================================================

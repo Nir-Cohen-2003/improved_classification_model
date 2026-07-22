@@ -315,9 +315,13 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
 
     prediction_frames = {}
     if e2e_mode == "finetune":
-        assert (log_dir / "final_metrics.json").exists()
-        assert (log_dir / "final_test_metrics.json").exists()
-        metrics = json.loads((log_dir / "final_test_metrics.json").read_text())
+        assert (log_dir / "per_class_metrics.json").is_file()
+        assert (log_dir / "aggregate_metrics.json").is_file()
+        assert not (log_dir / "final_metrics.json").exists()
+        assert not (log_dir / "final_test_metrics.json").exists()
+        assert not (log_dir / "per_class_metrics").exists()
+        canonical_metrics = json.loads((log_dir / "aggregate_metrics.json").read_text())
+        metrics = {"test": canonical_metrics["macro"]["test"]}
         assert isinstance(metrics["test"], dict) and metrics["test"], metrics
         prediction_paths = [log_dir / f"{split}_predictions.parquet" for split in ("train", "val", "test")]
         assert all(path.exists() for path in prediction_paths), f"missing predictions: {prediction_paths}"

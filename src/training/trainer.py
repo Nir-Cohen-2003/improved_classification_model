@@ -3,6 +3,7 @@ import logging
 import os
 import pickle
 import shutil
+import tempfile
 
 import torch
 from torch.utils.data import DataLoader
@@ -76,7 +77,6 @@ from .stage1_module import (
     EmbeddingMSECosineLoss,
     Stage1LitModule,
 )
-from ..common_tabpfn import independent_binary_metrics
 
 try:
     from torch._inductor.exc import InductorError
@@ -115,6 +115,8 @@ def _canonical_mlp_split_metrics(
             f"logits={tuple(logits.shape)}, labels={tuple(labels.shape)}, "
             f"possible_targets={tuple(possible_targets.shape)}, target_count={len(target_names)}."
         )
+    from ..common_tabpfn import independent_binary_metrics
+
     probs = torch.sigmoid(logits).numpy()
     y = labels.numpy()
     valid = possible_targets.bool().numpy()
@@ -150,13 +152,47 @@ def _write_canonical_mlp_metrics(log_dir: Path, split_metrics: dict[str, dict[st
             macro[key] = float(np.mean(values)) if values else None
         aggregate["macro"][split] = macro
     log_dir.mkdir(parents=True, exist_ok=True)
-    (log_dir / "per_class_metrics.json").write_text(json.dumps(per_class, indent=2))
-    (log_dir / "aggregate_metrics.json").write_text(json.dumps(aggregate, indent=2))
+    # Stage the complete pair before removing the previous pair.  The final
+    # paths are never written directly, so a failed serialization cannot leave
+    # a partially-written report.  Startup cleanup removes the old pair before
+    # this function is reached in a finetune run; the replacement cleanup below
+    # also makes direct calls stale-safe.
+    staging_dir = Path(tempfile.mkdtemp(prefix=".mlp-metrics-", dir=log_dir))
+    per_class_path = log_dir / "per_class_metrics.json"
+    aggregate_path = log_dir / "aggregate_metrics.json"
+    try:
+        (staging_dir / per_class_path.name).write_text(json.dumps(per_class, indent=2))
+        (staging_dir / aggregate_path.name).write_text(json.dumps(aggregate, indent=2))
+        # Remove both old paths before either new path is published.  If the
+        # process is interrupted during publication, consumers see at most one
+        # canonical file, never an old/new pair that looks complete.
+        for path in (per_class_path, aggregate_path):
+            if path.exists():
+                if not path.is_file():
+                    raise ValueError(f"Expected canonical metric path to be a file or absent, got {path}.")
+                path.unlink()
+        try:
+            os.replace(staging_dir / per_class_path.name, per_class_path)
+            os.replace(staging_dir / aggregate_path.name, aggregate_path)
+        except Exception:
+            # A failed publication must not leave a pair that downstream code
+            # could mistake for a completed run.
+            for path in (per_class_path, aggregate_path):
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+            raise
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _clean_legacy_mlp_metric_artifacts(log_dir: Path) -> None:
-    """Remove reports from the pre-migration MLP finetuning contract."""
-    for name in ("final_metrics.json", "final_test_metrics.json"):
+    """Remove stale artifacts from the MLP finetuning metric contract."""
+    for name in (
+        "final_metrics.json",
+        "final_test_metrics.json",
+        "per_class_metrics.json",
+        "aggregate_metrics.json",
+    ):
         path = log_dir / name
         if path.exists():
             if not path.is_file():
@@ -167,6 +203,18 @@ def _clean_legacy_mlp_metric_artifacts(log_dir: Path) -> None:
         if not per_class_dir.is_dir():
             raise ValueError(f"Expected legacy per-class metric path to be a directory or absent, got {per_class_dir}.")
         shutil.rmtree(per_class_dir)
+    for staging_path in log_dir.glob(".mlp-metrics-*"):
+        if staging_path.is_dir():
+            shutil.rmtree(staging_path)
+        else:
+            raise ValueError(f"Expected MLP metric staging path to be a directory or absent, got {staging_path}.")
+
+
+def _clean_mlp_artifacts_before_fit(trainer: ptl.Trainer, log_dir: Path) -> None:
+    """Clean shared legacy MLP artifacts once, then release all ranks."""
+    if trainer.strategy.is_global_zero:
+        _clean_legacy_mlp_metric_artifacts(log_dir)
+    trainer.strategy.barrier("mlp_legacy_metric_artifact_cleanup")
 
 
 def _cleanup_cuda_after_compile_failure() -> None:
@@ -1391,24 +1439,6 @@ class GNNLitModule(ptl.LightningModule):
             self.finalized_test_metrics = json.loads(
                 json.dumps(self.last_epoch_metrics.get("test", {}))
             )
-            if (
-                self.logger
-                and self.logger.log_dir
-                and getattr(self.trainer, "is_global_zero", True)
-            ):
-                payload = {
-                    "test": self.finalized_test_metrics,
-                    "per_class": {
-                        cname: self.finalized_test_metrics.get("per_class", {}).get(cname, {})
-                        for cname in self.target_names
-                    } if self.is_multilabel else None,
-                    "epoch": int(self.current_epoch),
-                }
-                if not self.is_multilabel:
-                    payload.pop("per_class")
-                (Path(self.logger.log_dir) / "final_test_metrics.json").write_text(
-                    json.dumps(payload, indent=2)
-                )
 
         # Every rank participates in the gather, then only global zero builds
         # and writes the complete prediction artifact. Writing local shards from
@@ -1435,6 +1465,16 @@ class GNNLitModule(ptl.LightningModule):
             if possible_parts and possible_parts[0] is not None
             else torch.ones_like(all_y, dtype=torch.bool)
         )
+        if self.is_multilabel:
+            if self.target_names is None:
+                raise RuntimeError("MLP canonical reporting requires target_names for multilabel outputs.")
+            self.canonical_split_metrics[self.prediction_prefix] = _canonical_mlp_split_metrics(
+                all_logits,
+                all_y,
+                all_possible,
+                self.target_names,
+                float(self.training_config.positive_threshold),
+            )
 
         # Determine if pooling was used — check for "mol_labels" key
         strat = self.model.config.classifier.pooling_strategy
@@ -1691,120 +1731,6 @@ class GNNLitModule(ptl.LightningModule):
                 f"Supported optimizers: adam, sgd, muon."
             )
         return opt
-
-
-# Persist final metrics next to metrics.csv for robust, script-friendly reading.
-class PerClassMetricsCSVLogger(Callback):
-    """
-    Callback to log per-class epoch metrics for the globally selected model.
-    """
-
-    def __init__(self, per_class_dir: Path | str, target_names: list[str]):
-        """
-        Args:
-            per_class_dir: Directory where per-class CSV files will be saved
-            target_names: List of class names to track metrics for
-        """
-        self.per_class_dir = Path(per_class_dir)
-        self.target_names = target_names
-        self.per_class_metrics: dict[str, list[dict]] = {c: [] for c in target_names}
-        self._history_cursor = 0
-        self.fbeta_metric_name = "fbeta_1.0"  # Default, will be updated
-
-        # Ensure directory exists
-        self.per_class_dir.mkdir(parents=True, exist_ok=True)
-
-    def setup(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule, stage: str | None = None):
-        # Get the fbeta metric name from the module
-        self.fbeta_metric_name = pl_module.fbeta_metric_name
-
-    def _record_finalized_epoch(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        """Record finalized module history on the global-zero reporting rank only."""
-        if not getattr(trainer, "is_global_zero", True):
-            return
-        history = getattr(pl_module, "finalized_epoch_metrics", None)
-        if history is not None:
-            fbeta_name = self.fbeta_metric_name
-            metric_names = {
-                "recall", "fpr", "precision", "f1", fbeta_name,
-                "tp", "fp", "tn", "fn", "support_positive", "support_negative",
-            }
-            while self._history_cursor < len(history):
-                record = history[self._history_cursor]
-                epoch = int(record["epoch"]) + 1
-                per_class = record.get("per_class", {})
-                rows = {
-                    c: {"epoch": epoch} for c in self.target_names
-                }
-                for cname in self.target_names:
-                    for split in ("train", "val"):
-                        for metric, value in record.get(split, {}).get("per_class", {}).get(cname, {}).items():
-                            if metric in metric_names:
-                                rows[cname][f"{split}_{metric}"] = value
-                for cname, data in rows.items():
-                    self.per_class_metrics[cname].append(data)
-                    safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
-                    self._write_csv(self.per_class_dir / f"{safe_cname}.csv", self.per_class_metrics[cname])
-                self._history_cursor += 1
-            return
-
-        # Legacy modules without authoritative history retain callback logging.
-        epoch = trainer.current_epoch + 1
-        metric_names = {
-            "recall", "fpr", "precision", "f1", self.fbeta_metric_name,
-            "tp", "fp", "tn", "fn", "support_positive", "support_negative",
-        }
-        rows = {c: {"epoch": epoch} for c in self.target_names}
-        for key, value in trainer.callback_metrics.items():
-            if not (key.startswith("train/") or key.startswith("val/")):
-                continue
-            split, full_name = key.split("/", 1)
-            scalar = value.item() if isinstance(value, torch.Tensor) else float(value)
-            for cname in self.target_names:
-                if full_name.endswith(f"_{cname}"):
-                    base = full_name[: -(len(cname) + 1)]
-                    if base in metric_names:
-                        rows[cname][f"{split}_{base}"] = scalar
-                    break
-        for cname, data in rows.items():
-            self.per_class_metrics[cname].append(data)
-            safe_cname = cname.replace("/", "_").replace(" ", "_").replace(":", "_")
-            self._write_csv(self.per_class_dir / f"{safe_cname}.csv", self.per_class_metrics[cname])
-
-    def on_train_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        """Validation has not finalized the current epoch yet."""
-        return None
-
-    def on_validation_epoch_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        if getattr(trainer, "sanity_checking", False):
-            return
-        self._record_finalized_epoch(trainer, pl_module)
-
-    def on_fit_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        if not getattr(trainer, "sanity_checking", False):
-            self._record_finalized_epoch(trainer, pl_module)
-
-    def _write_csv(self, path: Path, data_list: list[dict]):
-        """Write metrics data to a CSV file."""
-        if not data_list:
-            return
-
-        # Determine fieldnames
-        fieldnames = ["epoch"]
-        all_metrics: set[str] = set()
-        for row in data_list:
-            all_metrics.update(row.keys())
-        all_metrics.discard("epoch")
-
-        # Sort: train_ then val_
-        train_metrics = sorted([m for m in all_metrics if m.startswith("train_")])
-        val_metrics = sorted([m for m in all_metrics if m.startswith("val_")])
-        fieldnames.extend(train_metrics + val_metrics)
-
-        with open(path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(data_list)
 
 
 class EpochMetricsLogger(Callback):
@@ -3655,15 +3581,6 @@ def _train_head_pretrain(
 
     callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
 
-    # Per-class metrics are reports for the global model, not checkpoints.
-    if target_indices is not None and lit.target_names is not None:
-        per_class_dir = ckpt_dir / "per_class_metrics"
-        per_class_csv_logger = PerClassMetricsCSVLogger(
-            per_class_dir=per_class_dir,
-            target_names=lit.target_names,
-        )
-        callbacks.append(per_class_csv_logger)
-
     # Handle resume logic
     ckpt_path = None
     max_epochs = training_cfg.epochs
@@ -4396,7 +4313,9 @@ def train_from_configs(
     epoch_metrics_cb = EpochMetricsLogger()
     final_metrics_cb = FinalMetricsWriter()
 
-    callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb, final_metrics_cb]
+    callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb]
+    if stage != "finetune":
+        callbacks.append(final_metrics_cb)
 
     # Add runtime loader tracker to capture post-DDP-preparation loaders on
     # every rank for deterministic terminal worker shutdown.
@@ -4405,15 +4324,6 @@ def train_from_configs(
     # Add NaN-guard callback for pretraining (debug NaN explosions)
     if stage == "pretrain":
         callbacks.append(NaNGuardCallback())
-
-    if stage == "finetune" and lit.target_names is not None:
-        finetune_lit = cast(GNNLitModule, lit)
-        per_class_csv_logger = PerClassMetricsCSVLogger(
-            per_class_dir=ckpt_dir / "per_class_metrics",
-            target_names=finetune_lit.target_names,
-        )
-        callbacks.append(per_class_csv_logger)
-
 
     # Handle Resume logic - when resuming, we load weights but start fresh training
     # based on current config only (epoch 0, gamma scheduling from scratch, etc.)
@@ -4455,6 +4365,12 @@ def train_from_configs(
         enable_progress_bar=True,
         gradient_clip_val=gradient_clip_val,
     )
+
+    if stage == "finetune":
+        # Logger artifacts are shared across DDP ranks.  Let global zero remove
+        # stale MLP artifacts, then use Lightning's strategy barrier so no rank
+        # starts fitting before cleanup has completed.
+        _clean_mlp_artifacts_before_fit(trainer, Path(logger.log_dir))
 
     # Outer try/finally: the terminal owner of every persistent train loader
     # created during fit and all post-fit work (checkpoint tests, embedding
@@ -4552,12 +4468,33 @@ def train_from_configs(
                 print(
                     f"[train_from_configs] Testing with best model at {best_path}"
                 )
+                # All ranks have completed the three test calls above; only
+                # global zero owns the canonical filesystem publication.
                 trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
+                if getattr(trainer, "is_global_zero", True):
+                    _write_canonical_mlp_metrics(ckpt_dir, finetune_lit.canonical_split_metrics)
         else:
             print(
                 "[train_from_configs] No best checkpoint recorded; testing with current weights."
             )
-            trainer.test(lit, datamodule=dm)
+            if stage == "finetune":
+                finetune_lit = cast(GNNLitModule, lit)
+                for prefix, dataloader in (
+                    ("train", dm.train_dataloader()),
+                    ("val", dm.val_dataloader()),
+                ):
+                    finetune_lit.prediction_prefix = prefix
+                    finetune_lit._skip_prediction_metrics = True
+                    trainer.test(finetune_lit, dataloaders=dataloader, weights_only=False)
+                finetune_lit.prediction_prefix = "test"
+                finetune_lit._skip_prediction_metrics = False
+                # All ranks have completed the three test calls above; only
+                # global zero owns the canonical filesystem publication.
+                trainer.test(finetune_lit, datamodule=dm, weights_only=False)
+                if getattr(trainer, "is_global_zero", True):
+                    _write_canonical_mlp_metrics(ckpt_dir, finetune_lit.canonical_split_metrics)
+            else:
+                trainer.test(lit, datamodule=dm)
 
     finally:
         # Drain the rank-local persistent loader registry.  This shuts down
