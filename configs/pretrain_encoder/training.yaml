@@ -14,7 +14,7 @@ training_config:
   min_delta: 0
 
   # Which annotation to train on (must be in annotations_to_generate)
-  train_annotation: chemeleon
+  train_annotation: chemberta-v3
   embedding_loss_type: mse_cosine # Options: mse, cosine
 
   # Fingerprint loss parameters

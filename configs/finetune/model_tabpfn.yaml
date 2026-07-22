@@ -43,7 +43,10 @@ model_config:
     # metrics from prior runs.
     pooling_strategy: mean
     # Ensemble parameters (specific to tabpfn / tabicl)
-    max_context_size: 250000
-    negatives_per_instance: 250000
-    predict_batch_size: 32768
+    max_context_size: 500000
+    negatives_per_instance: 450000
+    predict_batch_size: 100000
     ensemble_seed: 42
+    # Independent-binary TabPFN only: restrict negative contexts to rows
+    # allowed by the formula feasibility mask.
+    use_formula_filter_for_negatives: true

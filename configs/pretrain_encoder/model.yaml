@@ -38,7 +38,7 @@ model_config:
   # pooling_strategy: mean
 
   # Fingerprint prediction head
-  fingerprint_dim: 2048
+  fingerprint_dim: 384
   fingerprint_head:
     hidden_layers_sizes: [128]
     use_layer_norm: true

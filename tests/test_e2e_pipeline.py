@@ -13,11 +13,13 @@ from dataclasses import asdict
 from pathlib import Path
 import subprocess
 import sys
+import types
 
 import numpy as np
 import polars as pl
 import pytest
 
+from src.common_tabpfn import fit_independent_binary_tabpfn
 from src.configs.definitions import (
     EncoderPretrainDataConfig,
     FinetuneDataConfig,
@@ -601,3 +603,153 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
     else:
         summary["temporary_paths"]["embeddings"] = str(embeddings_dir)
     print("E2E SUCCESS " + json.dumps(summary, sort_keys=True), flush=True)
+
+
+def test_cached_embedding_branch_pools_repeated_molecule_labels(tmp_path: Path) -> None:
+    from src.training.trainer import _extract_embeddings_for_classifier
+
+    embeddings_dir = tmp_path / "precomputed_embeddings"
+    lmdb_dir = tmp_path / "lmdb"
+    embeddings_dir.mkdir()
+    lmdb_dir.mkdir()
+    split_rows = {
+        "train": ([1, 2, 3], [[1.0, 3.0], [3.0, 5.0], [9.0, 1.0]], [1.0, 1.0, 0.0], [10, 10, 20]),
+        "val": ([4, 5], [[2.0, 2.0], [4.0, 4.0]], [1.0, 1.0], [30, 30]),
+        "test": ([6, 7], [[5.0, 1.0], [7.0, 3.0]], [0.0, 0.0], [40, 40]),
+    }
+    for split, (spectrum_ids, embeddings, labels, molecule_ids) in split_rows.items():
+        pl.DataFrame({
+            "spectrum_id": spectrum_ids,
+            "encoder_embedding": embeddings,
+        }).write_parquet(embeddings_dir / f"{split}_embeddings.parquet")
+        pl.DataFrame({
+            "spectrum_id": spectrum_ids,
+            "mol_annotation_all_classes": [[label] for label in labels],
+            "possible_targets": [[1.0] for _ in labels],
+            "mol_label": molecule_ids,
+        }).write_parquet(lmdb_dir / f"{split}.parquet")
+
+    model = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            classifier=types.SimpleNamespace(embedding_source="encoder", pooling_strategy="mean")
+        ),
+        classifier_input_dim=2,
+    )
+    datamodule = types.SimpleNamespace(lmdb_dir=lmdb_dir)
+    training_cfg = types.SimpleNamespace(
+        precomputed_embeddings_path=embeddings_dir,
+        checkpoint_path=None,
+        train_annotation="all_classes",
+        target_classes=None,
+    )
+
+    results = _extract_embeddings_for_classifier(model, datamodule, training_cfg, "cpu")
+    train_X, train_y, train_possible, train_ids, train_molecule_ids = results["train"]
+    assert np.allclose(train_X, [[2.0, 4.0], [9.0, 1.0]])
+    assert np.array_equal(train_y, [[1.0], [0.0]])
+    assert np.array_equal(train_possible, [[1.0], [1.0]])
+    assert np.array_equal(train_ids, [10, 20])
+    assert np.array_equal(train_molecule_ids, [10, 20])
+    assert np.array_equal(results["val"][3], [30])
+    assert np.array_equal(results["test"][3], [40])
+
+
+def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class FakeClassifier:
+        fit_count = 0
+
+        def __init__(self, **kwargs):
+            self.classes_ = np.array([0, 1])
+
+        def fit(self, X, y):
+            type(self).fit_count += 1
+            if type(self).fit_count == 2:
+                raise RuntimeError("interrupted class")
+
+        def predict_proba(self, X):
+            return np.column_stack([np.full(len(X), 0.25), np.full(len(X), 0.75)])
+
+    fake_tabpfn = types.ModuleType("tabpfn")
+    fake_tabpfn.TabPFNClassifier = FakeClassifier
+    monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
+    import src.common_tabpfn as common
+
+    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    X = np.arange(24, dtype=np.float32).reshape(6, 4)
+    y = np.array([[1, 1], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], dtype=np.float32)
+    possible = np.ones_like(y)
+    manifest_path = tmp_path / "tabpfn_manifest.json"
+    manifest_path.write_text(json.dumps({"completion": "complete", "target_order": ["stale"]}))
+    (tmp_path / "predictions.parquet").write_bytes(b"stale")
+
+    with pytest.raises(RuntimeError, match="interrupted class"):
+        fit_independent_binary_tabpfn(
+            {split: X for split in ("train", "val", "test")},
+            {split: y for split in ("train", "val", "test")},
+            {split: possible for split in ("train", "val", "test")},
+            ["first", "second"], 0.5, 10, 99, 4, "cpu", None, 100,
+            tmp_path / "fitted",
+        )
+    assert not manifest_path.exists()
+    assert not (tmp_path / "predictions.parquet").exists()
+    assert not (tmp_path / "per_class_metrics.json").exists()
+    assert not (tmp_path / "aggregate_metrics.json").exists()
+    assert not list(tmp_path.glob(".tabpfn_manifest*"))
+
+
+def test_classifier_config_has_no_resume_flag() -> None:
+    from src.configs.definitions import ClassifierConfig
+
+    assert not hasattr(ClassifierConfig(), "resume_manifest_path")
+
+
+def test_independent_fit_publishes_complete_manifest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level("INFO")
+
+    class FakeClassifier:
+        def __init__(self, **kwargs):
+            self.classes_ = np.array([1, 0])
+
+        def fit(self, X, y):
+            pass
+
+        def predict_proba(self, X):
+            p = np.full(len(X), 0.75, dtype=np.float32)
+            return np.column_stack([p, 1 - p])
+
+    fake_tabpfn = types.ModuleType("tabpfn")
+    fake_tabpfn.TabPFNClassifier = FakeClassifier
+    monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
+    import src.common_tabpfn as common
+
+    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    y = np.array([[1], [0], [0]])
+    possible = np.array([[1], [1], [0]])
+    X = np.arange(12, dtype=np.float32).reshape(3, 4)
+    _, _, aggregate = fit_independent_binary_tabpfn(
+        {split: X for split in ("train", "val", "test")},
+        {split: y for split in ("train", "val", "test")},
+        {split: possible for split in ("train", "val", "test")},
+        ["target"], 0.5, 4, 1, 3, "cpu", None, 1, Path("fitted_classifier"),
+    )
+    assert set(aggregate) == {"per_class", "macro"}
+    assert aggregate["macro"]["train"]["f1"] is not None
+    assert "micro" not in aggregate
+    persisted_aggregate = json.loads((tmp_path / "aggregate_metrics.json").read_text())
+    assert set(persisted_aggregate) == {"per_class", "macro"}
+    assert persisted_aggregate["macro"]["train"]["f1"] is not None
+    assert "micro" not in persisted_aggregate
+    manifest = json.loads((tmp_path / "tabpfn_manifest.json").read_text())
+    assert manifest["complete"] is True
+    assert manifest["completion"] == "complete"
+    assert "progress" not in manifest
+    assert "fingerprint" not in manifest
+    assert "digests" not in manifest
+    assert manifest["mode"] == "independent_binary"
+    assert manifest["schema"] == "tabpfn_independent_binary"
+    assert manifest["run_dir"].startswith(".tabpfn-run-")
+    assert not Path(manifest["predictions_path"]).is_absolute()
+    assert "Preflight: classes total=1" in caplog.text
+    assert "Class complete 1/1" in caplog.text
+    assert "predict_proba_seconds=" in caplog.text

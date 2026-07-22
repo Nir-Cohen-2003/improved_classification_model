@@ -22,6 +22,22 @@ from ..data.augmentation import SpectralAugmenter
 from ..model.stage1_model import SpectralTokenRegressor
 
 
+def _reduce_epoch_metric_total(
+    total: float,
+    weight: int,
+    *,
+    device: torch.device,
+) -> tuple[float, int]:
+    """Return globally summed Stage 1 metric totals and sample weights."""
+    distributed = torch.distributed
+    if not (distributed.is_available() and distributed.is_initialized()):
+        return total, weight
+
+    values = torch.tensor((total, weight), dtype=torch.float64, device=device)
+    distributed.all_reduce(values, op=distributed.ReduceOp.SUM)
+    return float(values[0].item()), int(values[1].item())
+
+
 class CosineLoss(nn.Module):
     """Cosine loss for fingerprint targets (applies sigmoid to logits)."""
 
@@ -404,6 +420,19 @@ class Stage1LitModule(L.LightningModule):
         self.eval_prefix = "test"
         self.fbeta_metric_name = "fbeta_1.0"
         self.last_epoch_metrics = {"train": {}, "val": {}, "test": {}}
+        # EpochMetricsLogger consumes this module-owned history only after the
+        # validation hook has finalized both split accumulators.  Stage 1 does
+        # not use the finetune global-best final report contract.
+        self.finalized_epoch_metrics: list[dict[str, Any]] = []
+        self.final_metrics_history_enabled = False
+        self._epoch_metric_totals: dict[str, dict[str, float]] = {
+            "train": {},
+            "val": {},
+        }
+        self._epoch_metric_weights: dict[str, dict[str, int]] = {
+            "train": {},
+            "val": {},
+        }
 
         # Detect multi-target mode
         self.is_multi_target = training_config.multi_target is not None
@@ -691,6 +720,41 @@ class Stage1LitModule(L.LightningModule):
                 f"first offending rows (up to 5)={first_offending}{sid_info}"
             )
 
+    def log(self, name: str, value: Any, *args: Any, **kwargs: Any):
+        """Log a Lightning metric and retain its authoritative epoch average.
+
+        Lightning's callback hooks run before this module's validation hook,
+        so the pretraining history cannot be assembled by a reporting
+        callback from ``callback_metrics``.  Recording the same weighted
+        ``on_epoch`` values at their source keeps the snapshot independent of
+        callback ordering and excludes batch-only metrics.
+        """
+        if kwargs.get("on_epoch", False):
+            split, separator, metric_name = name.partition("/")
+            if separator and split in self._epoch_metric_totals:
+                if isinstance(value, torch.Tensor):
+                    scalar = float(value.detach().float().item())
+                else:
+                    scalar = float(value)
+                batch_size = kwargs.get("batch_size", 1)
+                if batch_size is None:
+                    batch_size = 1
+                batch_size = int(batch_size)
+                if batch_size <= 0:
+                    raise ValueError(
+                        f"Stage1 epoch metric '{name}' received invalid batch_size={batch_size}; "
+                        "expected a positive integer for weighted epoch aggregation."
+                    )
+                self._epoch_metric_totals[split][metric_name] = (
+                    self._epoch_metric_totals[split].get(metric_name, 0.0)
+                    + scalar * batch_size
+                )
+                self._epoch_metric_weights[split][metric_name] = (
+                    self._epoch_metric_weights[split].get(metric_name, 0)
+                    + batch_size
+                )
+        return super().log(name, value, *args, **kwargs)
+
     def training_step(self, batch: TokenBatch, batch_idx: int) -> torch.Tensor:
         torch.compiler.cudagraph_mark_step_begin()
         total_loss = torch.tensor(0.0, device=self.device)
@@ -956,6 +1020,46 @@ class Stage1LitModule(L.LightningModule):
                 self._epoch_target_loss_sum[target] = 0.0
             self._epoch_target_count = 0
 
+    def _finalize_epoch_metrics(self) -> None:
+        """Publish one epoch snapshot from source-owned weighted averages."""
+        finalized: dict[str, dict[str, float]] = {"train": {}, "val": {}}
+        for split in ("train", "val"):
+            # Lightning's callback_metrics are global, but the source-owned
+            # Python accumulators below are rank-local. Reduce numerator and
+            # denominator together before creating the finalized snapshot.
+            metric_names = sorted(
+                set(self._epoch_metric_totals[split])
+                | set(self._epoch_metric_weights[split])
+            )
+            for metric_name in metric_names:
+                total = self._epoch_metric_totals[split].get(metric_name, 0.0)
+                weight = self._epoch_metric_weights[split].get(metric_name, 0)
+                total, weight = _reduce_epoch_metric_total(
+                    total, weight, device=self.device
+                )
+                if weight <= 0:
+                    raise RuntimeError(
+                        f"Stage1 metric '{split}/{metric_name}' has non-positive epoch weight={weight}; "
+                        f"local_totals={self._epoch_metric_totals[split]}, "
+                        f"local_weights={self._epoch_metric_weights[split]}"
+                    )
+                finalized[split][metric_name] = total / weight
+            self.last_epoch_metrics[split] = finalized[split]
+
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None or not getattr(trainer, "sanity_checking", False):
+            epoch = int(self.current_epoch)
+            if not self.finalized_epoch_metrics or self.finalized_epoch_metrics[-1]["epoch"] != epoch:
+                self.finalized_epoch_metrics.append(
+                    {
+                        "epoch": epoch,
+                        "train": dict(finalized["train"]),
+                        "val": dict(finalized["val"]),
+                    }
+                )
+        self._epoch_metric_totals = {"train": {}, "val": {}}
+        self._epoch_metric_weights = {"train": {}, "val": {}}
+
     def _log_fp_metrics(self, batch: TokenBatch, prefix: str):
         torch.compiler.cudagraph_mark_step_begin()
         batch_size = len(batch)
@@ -1169,6 +1273,10 @@ class Stage1LitModule(L.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         self._log_fp_metrics(batch, prefix="val")
+
+    def on_validation_epoch_end(self):
+        """Finalize source-owned train/validation metrics for reporting."""
+        self._finalize_epoch_metrics()
 
     @torch.no_grad()
     def save_split_embeddings(

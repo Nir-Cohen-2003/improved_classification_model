@@ -261,6 +261,10 @@ class ClassifierConfig:
     predict_batch_size: int = 4096
     # Base RNG seed for ensemble shuffling.  Each chunk uses ``seed + chunk_idx``.
     ensemble_seed: int = 42
+    # Independent-binary TabPFN only: restrict negative context candidates to
+    # rows allowed by the per-class formula feasibility mask. Prediction
+    # validity always uses that mask regardless of this setting.
+    use_formula_filter_for_negatives: bool = True
 
 
 # =============================================================================

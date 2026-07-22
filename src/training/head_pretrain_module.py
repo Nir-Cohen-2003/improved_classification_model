@@ -5,6 +5,7 @@ This module trains an MLP head on molecular embeddings (fingerprint, ChemBERTa, 
 to predict class annotations. Supports multi-label classification, focal loss,
 and per-class metrics.
 """
+import copy
 import logging
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -19,6 +20,28 @@ from ..configs.definitions import PretrainHeadTrainingConfig
 from .muon import build_muon_optimizer
 
 logger = logging.getLogger(__name__)
+
+
+def _reduce_epoch_loss_totals(
+    total: float,
+    weight: int,
+    *,
+    device: torch.device,
+) -> tuple[float, int]:
+    """Return globally summed weighted loss totals and sample weights.
+
+    The source-owned accumulators are Python scalars, so Lightning's
+    ``sync_dist`` logging cannot be reused when constructing finalized history.
+    Reduce both values together before taking their weighted average.  The
+    single-process path deliberately returns the original values unchanged.
+    """
+    distributed = torch.distributed
+    if not (distributed.is_available() and distributed.is_initialized()):
+        return total, weight
+
+    values = torch.tensor((total, weight), dtype=torch.float64, device=device)
+    distributed.all_reduce(values, op=distributed.ReduceOp.SUM)
+    return float(values[0].item()), int(values[1].item())
 
 
 class FocalLoss(nn.Module):
@@ -193,6 +216,19 @@ class HeadPretrainLitModule(ptl.LightningModule):
             "val": {},
             "test": {},
         }
+        # EpochMetricsLogger consumes this module-owned history after the
+        # validation split has been finalized. Keep FinalMetricsWriter's
+        # existing scalar-report behavior for head pretraining.
+        self.finalized_epoch_metrics: list[dict[str, Any]] = []
+        self.final_metrics_history_enabled = False
+        self._epoch_loss_totals: Dict[str, float] = {
+            "train": 0.0,
+            "val": 0.0,
+        }
+        self._epoch_loss_weights: Dict[str, int] = {
+            "train": 0,
+            "val": 0,
+        }
         self.test_step_outputs = []
         self.prediction_prefix = "test"
         self._skip_prediction_metrics = False
@@ -205,20 +241,27 @@ class HeadPretrainLitModule(ptl.LightningModule):
             return nn.ModuleDict(
                 {
                     "precision": tm.Precision(
-                        task="binary", threshold=threshold, ignore_index=-1
+                        task="binary", threshold=threshold, ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "recall": tm.Recall(
-                        task="binary", threshold=threshold, ignore_index=-1
+                        task="binary", threshold=threshold, ignore_index=-1,
+                        sync_on_compute=True,
                     ),
-                    "auroc": tm.AUROC(task="binary", ignore_index=-1),
+                    "auroc": tm.AUROC(
+                        task="binary", ignore_index=-1, sync_on_compute=True,
+                    ),
                     "specificity": tm.Specificity(
-                        task="binary", threshold=threshold, ignore_index=-1
+                        task="binary", threshold=threshold, ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "f1": tm.F1Score(
-                        task="binary", threshold=threshold, ignore_index=-1
+                        task="binary", threshold=threshold, ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "fbeta": tm.FBetaScore(
-                        beta=beta, task="binary", threshold=threshold, ignore_index=-1
+                        beta=beta, task="binary", threshold=threshold, ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                 }
             )
@@ -233,6 +276,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
                         threshold=threshold,
                         average="none",
                         ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "recall": tm.Recall(
                         task="multilabel",
@@ -240,12 +284,14 @@ class HeadPretrainLitModule(ptl.LightningModule):
                         threshold=threshold,
                         average="none",
                         ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "auroc": tm.AUROC(
                         task="multilabel",
                         num_labels=num_labels,
                         average="none",
                         ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "specificity": tm.Specificity(
                         task="multilabel",
@@ -253,6 +299,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
                         threshold=threshold,
                         average="none",
                         ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "f1": tm.F1Score(
                         task="multilabel",
@@ -260,6 +307,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
                         threshold=threshold,
                         average="none",
                         ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                     "fbeta": tm.FBetaScore(
                         beta=beta,
@@ -268,6 +316,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
                         threshold=threshold,
                         average="none",
                         ignore_index=-1,
+                        sync_on_compute=True,
                     ),
                 }
             )
@@ -507,6 +556,8 @@ class HeadPretrainLitModule(ptl.LightningModule):
         
         # Compute loss
         loss = self._compute_loss(logits, y)
+        batch_size = int(x.size(0))
+        self._record_epoch_loss("train", loss, batch_size)
         
         # Update metrics
         self._update_metrics("train", logits, y)
@@ -518,7 +569,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
             prog_bar=True,
             on_step=False,
             on_epoch=True,
-            batch_size=self.batch_size,
+            batch_size=batch_size,
             sync_dist=True,
         )
         
@@ -540,6 +591,8 @@ class HeadPretrainLitModule(ptl.LightningModule):
             y = y[:, self.target_indices]
         
         loss = self._compute_loss(logits, y)
+        batch_size = int(x.size(0))
+        self._record_epoch_loss("val", loss, batch_size)
         self._update_metrics("val", logits, y)
         
         self.log(
@@ -548,13 +601,24 @@ class HeadPretrainLitModule(ptl.LightningModule):
             prog_bar=True,
             on_step=False,
             on_epoch=True,
-            batch_size=self.batch_size,
+            batch_size=batch_size,
             sync_dist=True,
         )
     
     def on_validation_epoch_end(self):
-        """Finalize validation epoch metrics."""
+        """Finalize validation metrics and publish one epoch snapshot."""
         self._finalize_epoch_split("val")
+        trainer = getattr(self, "_trainer", None)
+        if trainer is None or not getattr(trainer, "sanity_checking", False):
+            epoch = int(self.current_epoch)
+            if not self.finalized_epoch_metrics or self.finalized_epoch_metrics[-1]["epoch"] != epoch:
+                self.finalized_epoch_metrics.append(
+                    {
+                        "epoch": epoch,
+                        "train": copy.deepcopy(self.last_epoch_metrics["train"]),
+                        "val": copy.deepcopy(self.last_epoch_metrics["val"]),
+                    }
+                )
     
     def test_step(self, batch: tuple, batch_idx: int):
         """Test step."""
@@ -642,6 +706,22 @@ class HeadPretrainLitModule(ptl.LightningModule):
         
         self.test_step_outputs.clear()
     
+    def _record_epoch_loss(self, split: str, loss: torch.Tensor, batch_size: int) -> None:
+        """Retain the source-owned weighted loss used by epoch reports."""
+        if split not in self._epoch_loss_totals:
+            raise ValueError(
+                f"Cannot record epoch loss for split={split!r}; "
+                f"supported splits={sorted(self._epoch_loss_totals)}."
+            )
+        if batch_size <= 0:
+            raise ValueError(
+                f"Head pretrain epoch loss for split={split!r} received invalid "
+                f"batch_size={batch_size}; expected a positive integer."
+            )
+        scalar = float(loss.detach().float().item())
+        self._epoch_loss_totals[split] += scalar * batch_size
+        self._epoch_loss_weights[split] += batch_size
+
     def _finalize_epoch_split(self, split: str):
         """
         Finalize metrics for a given split at the end of an epoch.
@@ -681,7 +761,11 @@ class HeadPretrainLitModule(ptl.LightningModule):
                     out["f1"] = safe_mean(f1s)
                     out[self.fbeta_metric_name] = safe_mean(fbetas)
                     
-                    # Log per-class metrics if we have class names
+                    # Preserve the per-class values in the finalized snapshot as
+                    # well as in Lightning's callback metrics.  Reporting callbacks
+                    # run before this module hook, so callback metrics are not an
+                    # authoritative source for the completed epoch.
+                    per_class_records = {}
                     if self.target_names is not None:
                         for idx, cname in enumerate(self.target_names):
                             if idx < n_classes:
@@ -692,8 +776,17 @@ class HeadPretrainLitModule(ptl.LightningModule):
                                 f1_v = get_val(f1s, idx)
                                 prec_v = get_val(precisions, idx)
                                 rec_v = get_val(recalls, idx)
+                                auroc_v = get_val(aurocs, idx)
                                 fb_v = get_val(fbetas, idx)
                                 fpr_v = 1.0 - get_val(specificities, idx)
+                                per_class_records[cname] = {
+                                    "precision": prec_v,
+                                    "recall": rec_v,
+                                    "auroc": auroc_v,
+                                    "fpr": fpr_v,
+                                    "f1": f1_v,
+                                    self.fbeta_metric_name: fb_v,
+                                }
                                 
                                 self.log(
                                     f"{split}/f1_{cname}",
@@ -735,6 +828,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
                                     prog_bar=False,
                                     sync_dist=True,
                                 )
+                    out["per_class"] = per_class_records
                 else:
                     out = {
                         "precision": 0.0,
@@ -743,6 +837,7 @@ class HeadPretrainLitModule(ptl.LightningModule):
                         "fpr": 0.0,
                         "f1": 0.0,
                         self.fbeta_metric_name: 0.0,
+                        "per_class": {},
                     }
             else:
                 out = {
@@ -763,9 +858,29 @@ class HeadPretrainLitModule(ptl.LightningModule):
                 "f1": 0.0,
                 self.fbeta_metric_name: 0.0,
             }
-        
-        # Log metrics
+            if self.is_multilabel:
+                out["per_class"] = {}
+
+        if split in self._epoch_loss_totals:
+            loss_total, loss_weight = _reduce_epoch_loss_totals(
+                self._epoch_loss_totals[split],
+                self._epoch_loss_weights[split],
+                device=self.device,
+            )
+            if loss_weight <= 0:
+                raise RuntimeError(
+                    f"Head pretrain split={split!r} has no source-owned epoch loss after "
+                    f"distributed reduction; reduced_loss_total={loss_total}, "
+                    f"reduced_loss_weight={loss_weight}, local_loss_totals={self._epoch_loss_totals}, "
+                    f"local_loss_weights={self._epoch_loss_weights}."
+                )
+            out["loss"] = loss_total / loss_weight
+
+        # Metric losses are logged at each step with on_epoch=True; do not
+        # emit them again here when publishing the source-owned snapshot.
         for k, v in out.items():
+            if k == "loss":
+                continue
             self.log(
                 f"{split}/{k}",
                 v,
@@ -781,6 +896,9 @@ class HeadPretrainLitModule(ptl.LightningModule):
         for metric in m.values():
             metric.reset()
         self._label_counts[split] = {"pos": 0, "neg": 0}
+        if split in self._epoch_loss_totals:
+            self._epoch_loss_totals[split] = 0.0
+            self._epoch_loss_weights[split] = 0
     
     def configure_optimizers(self):
         """Configure optimizer and learning rate scheduler."""

@@ -4,13 +4,13 @@ This module provides checkpoint loading, model loading, embedding extraction,
 classifier I/O wrappers, and metric helpers shared across tabpfn/tabicl/tabfm scripts.
 """
 
-import hashlib
 import json
 import logging
 import math
 import os
 import re
 import tempfile
+import time
 from dataclasses import fields
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -1149,9 +1149,6 @@ def save_predictions(
     df.write_parquet(output_path)
 
 
-TABPFN_MANIFEST_VERSION = 1
-
-
 def _positive_probability(clf: Any, proba: np.ndarray) -> np.ndarray:
     """Return probability for native class label 1, never a positional column."""
     classes = np.asarray(getattr(clf, "classes_", []))
@@ -1167,13 +1164,26 @@ def _positive_probability(clf: Any, proba: np.ndarray) -> np.ndarray:
     return proba[:, positive_idx].astype(np.float32)
 
 
-def _predict_proba_batched_positive(clf: Any, X: np.ndarray, batch_size: int) -> np.ndarray:
+def _predict_proba_batched_positive(
+    clf: Any,
+    X: np.ndarray,
+    batch_size: int,
+    on_batch: Optional[Callable[[int, int, float, int], None]] = None,
+) -> np.ndarray:
+    if batch_size <= 0:
+        raise ValueError(f"predict_batch_size must be positive, got {batch_size}.")
     if len(X) == 0:
         return np.empty(0, dtype=np.float32)
     outputs = []
-    for start in range(0, len(X), batch_size):
-        raw = np.asarray(clf.predict_proba(X[start:start + batch_size]))
+    total_batches = math.ceil(len(X) / batch_size)
+    for batch_idx, start in enumerate(range(0, len(X), batch_size), start=1):
+        chunk = X[start:start + batch_size]
+        started = time.perf_counter()
+        raw = np.asarray(clf.predict_proba(chunk))
+        elapsed = time.perf_counter() - started
         outputs.append(_positive_probability(clf, raw))
+        if on_batch is not None:
+            on_batch(batch_idx, total_batches, elapsed, len(chunk))
     return np.concatenate(outputs).astype(np.float32)
 
 
@@ -1185,6 +1195,7 @@ def build_independent_binary_contexts(
     max_context_size: int,
     negatives_per_instance: int,
     seed: int,
+    use_formula_filter_for_negatives: bool = True,
 ) -> list[dict[str, Any]]:
     """Build deterministic binary contexts while reserving both labels."""
     if max_context_size < 2:
@@ -1200,9 +1211,15 @@ def build_independent_binary_contexts(
         raise ValueError(f"class_idx={class_idx}: labels must be binary {{0,1}}, got {values.tolist()}.")
     eligible = possible_targets[:, class_idx].astype(bool)
     positives = np.flatnonzero(eligible & (y[:, class_idx] == 1))
-    negatives = np.flatnonzero(eligible & (y[:, class_idx] == 0))
+    negative_mask = eligible & (y[:, class_idx] == 0) if use_formula_filter_for_negatives else (y[:, class_idx] == 0)
+    negatives = np.flatnonzero(negative_mask)
     if len(positives) == 0 or len(negatives) == 0:
-        raise ValueError(f"class_idx={class_idx}: eligible positives={len(positives)}, negatives={len(negatives)}; both labels are required.")
+        raise ValueError(
+            f"class_idx={class_idx}: eligible positives={len(positives)}, "
+            f"selected negatives={len(negatives)}, "
+            f"formula negative filter={'ON' if use_formula_filter_for_negatives else 'OFF'}; "
+            "both labels are required."
+        )
     rng = np.random.RandomState(seed)
     positives = positives.copy()
     negatives = negatives.copy()
@@ -1256,36 +1273,107 @@ def independent_binary_metrics(y_true: np.ndarray, probs: np.ndarray, valid: np.
             "specificity": specificity, "auroc": auroc, "log_loss": ll}
 
 
+def _atomic_json(path: Path, value: dict) -> None:
+    """Write JSON to a temporary sibling before publishing it."""
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    os.close(fd)
+    try:
+        Path(tmp).write_text(json.dumps(value, indent=2, sort_keys=True))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _validate_independent_binary_inputs(
+    X_by_split: dict[str, np.ndarray], y_by_split: dict[str, np.ndarray],
+    possible_by_split: dict[str, np.ndarray], ids_by_split: Optional[dict[str, np.ndarray]],
+    target_names: list[str],
+) -> None:
+    expected_splits = ("train", "val", "test")
+    for source_name, source in (("X", X_by_split), ("y", y_by_split), ("possible_targets", possible_by_split)):
+        missing = [split for split in expected_splits if split not in source]
+        if missing:
+            raise ValueError(f"{source_name} inputs are missing required splits {missing}; got keys={sorted(source)}.")
+    if ids_by_split is not None:
+        missing = [split for split in expected_splits if split not in ids_by_split]
+        if missing:
+            raise ValueError(f"ids_by_split is missing required splits {missing}; got keys={sorted(ids_by_split)}.")
+    for split in expected_splits:
+        X, y, possible = X_by_split[split], y_by_split[split], possible_by_split[split]
+        if X.ndim != 2 or y.ndim != 2 or possible.ndim != 2:
+            raise ValueError(f"split={split}: expected X/y/possible 2-D arrays, got shapes X={X.shape}, y={y.shape}, possible={possible.shape}.")
+        if y.shape != possible.shape or y.shape[1] != len(target_names) or X.shape[0] != y.shape[0]:
+            raise ValueError(f"split={split}: alignment mismatch X={X.shape}, y={y.shape}, possible={possible.shape}, target_count={len(target_names)}.")
+        if not np.isfinite(X).all() or not np.isfinite(y).all() or not np.isfinite(possible).all():
+            raise ValueError(f"split={split}: non-finite values found in X/y/possible arrays; shapes X={X.shape}, y={y.shape}, possible={possible.shape}.")
+        if not np.all(np.isin(y, (0, 1))) or not np.all(np.isin(possible, (0, 1))):
+            raise ValueError(f"split={split}: expected binary y and possible_targets values in {{0,1}}, got y_values={np.unique(y).tolist()}, possible_values={np.unique(possible).tolist()}.")
+        if ids_by_split is not None:
+            ids = np.asarray(ids_by_split[split])
+            if ids.ndim != 1 or len(ids) != len(X) or not np.isfinite(ids).all() or len(np.unique(ids)) != len(ids):
+                raise ValueError(f"split={split}: {len(ids)} IDs for {len(X)} rows must be finite, one-dimensional, and unique; shape={ids.shape}, unique_count={len(np.unique(ids))}.")
+
+
 def fit_independent_binary_tabpfn(
     X_by_split: dict[str, np.ndarray], y_by_split: dict[str, np.ndarray], possible_by_split: dict[str, np.ndarray],
     target_names: list[str], threshold: float, max_context_size: int, negatives_per_instance: int,
     seed: int, device: str, checkpoint_path: Optional[str], predict_batch_size: int, output_dir: Path,
-    tabpfn_kwargs: Optional[dict[str, Any]] = None,
-    ids_by_split: Optional[dict[str, np.ndarray]] = None,
-    id_col_name: str = "spectrum_id",
+    tabpfn_kwargs: Optional[dict[str, Any]] = None, ids_by_split: Optional[dict[str, np.ndarray]] = None,
+    id_col_name: str = "spectrum_id", use_formula_filter_for_negatives: bool = True,
 ) -> tuple[dict, dict, dict]:
-    """Fit one independent binary TabPFN ensemble per configured class."""
-    from tabpfn import TabPFNClassifier
-    # Normalize once so tempfile-generated absolute paths share the same root
-    # as the manifest-relative artifact paths below.
+    """Fit all independent-binary classes before publishing a complete run."""
+    split_order = ("train", "val", "test")
+    root = Path(output_dir).resolve().parent
+    root.mkdir(parents=True, exist_ok=True)
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Prevent a failed rerun from leaving a prior complete manifest consumable.
-    manifest_path = output_dir.parent / "tabpfn_manifest.json"
-    manifest_path.unlink(missing_ok=True)
-    run_dir = Path(tempfile.mkdtemp(prefix=".tabpfn-run-", dir=output_dir.parent))
+    manifest_path = root / "tabpfn_manifest.json"
+    # A previous complete manifest must not remain consumable if this attempt fails.
+    if manifest_path.exists():
+        if not manifest_path.is_file():
+            raise ValueError(f"Expected manifest path to be a file or absent, got {manifest_path}.")
+        manifest_path.unlink()
+    for stale_name in ("predictions.parquet", "per_class_metrics.json", "aggregate_metrics.json"):
+        stale_path = root / stale_name
+        if stale_path.exists():
+            if not stale_path.is_file():
+                raise ValueError(f"Expected stale output path to be a file or absent, got {stale_path}.")
+            stale_path.unlink()
+    _validate_independent_binary_inputs(X_by_split, y_by_split, possible_by_split, ids_by_split, target_names)
+
+    run_dir = Path(tempfile.mkdtemp(prefix=".tabpfn-run-", dir=root))
     instance_dir = run_dir / "instances"
-    instance_dir.mkdir(exist_ok=True)
-    per_class: dict[str, dict] = {}; predictions: dict[str, dict] = {}; manifest_classes = []
-    split_order = ("train", "val", "test")
+    instance_dir.mkdir(parents=True, exist_ok=True)
+    from tabpfn import TabPFNClassifier
+
+    per_class: dict[str, dict] = {}
+    predictions: dict[str, dict] = {}
+    manifest_classes: list[dict[str, Any]] = []
+    observed_instances = 0
+    observed_prediction_batches = 0
+    logger.info(
+        "[TabPFN independent_binary] Preflight: classes total=%d, formula negative filter=%s",
+        len(target_names), "ON" if use_formula_filter_for_negatives else "OFF",
+    )
+
     for class_idx, class_name in enumerate(target_names):
-        contexts = build_independent_binary_contexts(X_by_split["train"], y_by_split["train"], possible_by_split["train"], class_idx, max_context_size, negatives_per_instance, seed + class_idx)
-        class_safe = _get_safe_cname(class_name); paths = []; split_probs = {}
+        contexts = build_independent_binary_contexts(
+            X_by_split["train"], y_by_split["train"], possible_by_split["train"], class_idx,
+            max_context_size, negatives_per_instance, seed + class_idx,
+            use_formula_filter_for_negatives=use_formula_filter_for_negatives,
+        )
+        class_safe = _get_safe_cname(class_name)
+        paths: list[str] = []
+        split_probs: dict[str, list[np.ndarray]] = {}
+        clf = None
         for inst_idx, context in enumerate(contexts):
             kwargs = {"device": device, "ignore_pretraining_limits": True, **(tabpfn_kwargs or {})}
             kwargs["device"] = device
-            if checkpoint_path is not None: kwargs["model_path"] = checkpoint_path
+            if checkpoint_path is not None:
+                kwargs["model_path"] = checkpoint_path
             clf = TabPFNClassifier(**kwargs)
+            started = time.perf_counter()
             clf.fit(context["X"], context["y"])
             if set(np.asarray(clf.classes_).tolist()) != {0, 1}:
                 raise ValueError(f"class={class_name}, instance={inst_idx}: native classes_ must contain exactly {{0,1}}, got {np.asarray(clf.classes_).tolist()}.")
@@ -1293,79 +1381,118 @@ def fit_independent_binary_tabpfn(
             save_classifier(clf, path, "tabpfn")
             sidecar = path.with_suffix(".json")
             sidecar.write_text(json.dumps({"backend": "tabpfn", "class_name": class_name, "class_idx": class_idx, "instance_idx": inst_idx, "classes": [int(v) for v in clf.classes_]}, indent=2))
-            paths.append(str(path.relative_to(output_dir.parent)))
+            paths.append(str(path.relative_to(root)))
             for split in split_order:
-                Xs = X_by_split[split]; eligible = possible_by_split[split][:, class_idx].astype(bool)
+                Xs = X_by_split[split]
+                eligible = possible_by_split[split][:, class_idx].astype(bool)
                 probs = np.zeros(len(Xs), dtype=np.float32)
-                probs[eligible] = _predict_proba_batched_positive(clf, Xs[eligible], predict_batch_size)
+
+                def _count_prediction_batch(batch_idx: int, total: int, elapsed: float, rows: int) -> None:
+                    nonlocal observed_prediction_batches
+                    observed_prediction_batches += 1
+                    logger.info(
+                        "[TabPFN independent_binary] Prediction batch class %d/%d (%s), instance=%d/%d, split=%s batch=%d/%d, predict_proba_seconds=%.3f, rows=%d",
+                        class_idx + 1, len(target_names), class_name, inst_idx + 1,
+                        len(contexts), split, batch_idx, total, elapsed, rows,
+                    )
+
+                probs[eligible] = _predict_proba_batched_positive(
+                    clf, Xs[eligible], predict_batch_size, on_batch=_count_prediction_batch
+                )
                 split_probs.setdefault(split, []).append(probs)
-        native_classes = [int(v) for v in np.asarray(clf.classes_).tolist()]
-        class_predictions = {}
-        class_metrics = {}
+            observed_instances += 1
+            logger.info(
+                "[TabPFN independent_binary] Instance complete class=%d/%d (%s), instance=%d/%d, seconds=%.3f",
+                class_idx + 1, len(target_names), class_name, inst_idx + 1, len(contexts),
+                time.perf_counter() - started,
+            )
+
+        if clf is None:
+            raise ValueError(f"Class {class_name!r} produced no fitted TabPFN instances.")
+        class_predictions: dict[str, dict] = {}
+        class_metrics: dict[str, dict] = {}
         for split in split_order:
             eligible = possible_by_split[split][:, class_idx].astype(bool)
             probs = np.mean(np.stack(split_probs[split]), axis=0).astype(np.float32)
-            class_predictions[split] = {"probs": probs, "preds": (probs >= threshold).astype(np.int8), "labels": y_by_split[split][:, class_idx].astype(np.int8), "valid": eligible}
-            class_metrics[split] = independent_binary_metrics(class_predictions[split]["labels"], probs, eligible, threshold)
-        per_class[class_name] = class_metrics
-        predictions[class_name] = class_predictions
-        manifest_classes.append({"class_name": class_name, "class_idx": class_idx, "instances": paths, "classes": native_classes, "context_sizes": [{"positive": c["n_positive"], "negative": c["n_negative"]} for c in contexts]})
-    # Wide output is intentionally binary-only; invalid rows are represented by zeros plus valid=false.
-    rows = []
-    if ids_by_split is not None:
-        for split in split_order:
-            ids = np.asarray(ids_by_split[split])
-            if len(ids) != len(X_by_split[split]):
-                raise ValueError(
-                    f"{id_col_name} count for split={split} is {len(ids)}, "
-                    f"but prediction rows={len(X_by_split[split])}."
-                )
-            if len(np.unique(ids)) != len(ids):
-                raise ValueError(
-                    f"{id_col_name} values for split={split} are not unique; "
-                    f"count={len(ids)}, unique={len(np.unique(ids))}."
-                )
-    for split in split_order:
-        for row in range(len(X_by_split[split])):
-            item = {"split": split, "row_index": row}
-            if ids_by_split is not None:
-                item[id_col_name] = int(ids_by_split[split][row])
-            rows.append(item)
+            class_predictions[split] = {
+                "probs": probs,
+                "preds": (probs >= threshold).astype(np.int8),
+                "labels": y_by_split[split][:, class_idx].astype(np.int8),
+                "valid": eligible,
+            }
+            class_metrics[split] = independent_binary_metrics(
+                class_predictions[split]["labels"], probs, eligible, threshold
+            )
+        per_class[class_name], predictions[class_name] = class_metrics, class_predictions
+        manifest_classes.append({
+            "class_name": class_name,
+            "class_idx": class_idx,
+            "instances": paths,
+            "classes": [int(v) for v in np.asarray(clf.classes_).tolist()],
+            "context_sizes": [{"positive": c["n_positive"], "negative": c["n_negative"]} for c in contexts],
+        })
+        logger.info(
+            "[TabPFN independent_binary] Class complete %d/%d: %s; train F1=%s (valid=%d), val F1=%s (valid=%d), test F1=%s (valid=%d)",
+            class_idx + 1, len(target_names), class_name,
+            *[value for split in split_order for value in (
+                f"{class_metrics[split]['f1']:.4f}" if class_metrics[split]["f1"] is not None else "N/A",
+                class_metrics[split]["n_valid"],
+            )],
+        )
+
+    rows = [
+        {"split": split, "row_index": row, **({id_col_name: int(ids_by_split[split][row])} if ids_by_split is not None else {})}
+        for split in split_order for row in range(len(X_by_split[split]))
+    ]
     df = pl.DataFrame(rows)
     for class_name in target_names:
-        safe = _get_safe_cname(class_name); item = predictions[class_name]
-        for col, key, dtype in ((f"label_{safe}", "labels", pl.Int8), (f"prob_{safe}", "probs", pl.Float32), (f"pred_{safe}", "preds", pl.Int8), (f"valid_{safe}", "valid", pl.Boolean)):
-            vals = [v for split in split_order for v in item[split][key].tolist()]
-            df = df.with_columns(pl.Series(col, vals, dtype=dtype))
-    predictions_path = output_dir.parent / "predictions.parquet"; df.write_parquet(predictions_path)
-    aggregate = {"per_class": per_class, "macro": {}, "micro": {}}
+        safe = _get_safe_cname(class_name)
+        item = predictions[class_name]
+        for col, key, dtype in (
+            (f"label_{safe}", "labels", pl.Int8), (f"prob_{safe}", "probs", pl.Float32),
+            (f"pred_{safe}", "preds", pl.Int8), (f"valid_{safe}", "valid", pl.Boolean),
+        ):
+            df = df.with_columns(pl.Series(col, [v for split in split_order for v in item[split][key].tolist()], dtype=dtype))
+
+    aggregate = {"per_class": per_class, "macro": {}}
     for split in split_order:
         class_metrics = [per_class[c][split] for c in target_names]
         for key in ("precision", "recall", "f1", "specificity", "auroc", "log_loss"):
             vals = [m[key] for m in class_metrics if m[key] is not None]
             aggregate["macro"].setdefault(split, {})[key] = float(np.mean(vals)) if vals else None
-        y_all = np.concatenate([predictions[c][split]["labels"][predictions[c][split]["valid"]] for c in target_names])
-        p_all = np.concatenate([predictions[c][split]["probs"][predictions[c][split]["valid"]] for c in target_names])
-        aggregate["micro"][split] = independent_binary_metrics(y_all, p_all, np.ones(len(y_all), dtype=bool), threshold)
-    digests = {
-        split: hashlib.sha256(np.ascontiguousarray(y_by_split[split]).tobytes() + np.ascontiguousarray(possible_by_split[split]).tobytes()).hexdigest()
-        for split in split_order
-    }
+
+    predictions_tmp = run_dir / "predictions.parquet"
+    df.write_parquet(predictions_tmp)
+    per_class_tmp = run_dir / "per_class_metrics.json"
+    aggregate_tmp = run_dir / "aggregate_metrics.json"
+    _atomic_json(per_class_tmp, per_class)
+    _atomic_json(aggregate_tmp, aggregate)
+
     manifest = {
-        "mode": "independent_binary", "schema": "tabpfn_independent_binary",
-        "version": TABPFN_MANIFEST_VERSION, "target_order": target_names, "threshold": threshold,
+        "mode": "independent_binary",
+        "schema": "tabpfn_independent_binary",
+        "version": 2,
+        "complete": True,
+        "completion": "complete",
+        "target_order": target_names,
+        "threshold": threshold,
         "id_col_name": id_col_name,
         "mask_policy": "possible_targets_false_excluded_zero_prob_pred_valid_false",
-        "digests": digests, "classes": manifest_classes,
-        "class_context": {item["class_name"]: item["context_sizes"] for item in manifest_classes},
-        "completion": "complete", "run_dir": str(run_dir.relative_to(output_dir.parent)),
-        "predictions_path": str(predictions_path.relative_to(output_dir.parent)),
+        "use_formula_filter_for_negatives": use_formula_filter_for_negatives,
+        "negative_selection_policy": "possible_targets_true_and_y_zero" if use_formula_filter_for_negatives else "all_y_zero",
+        "run_dir": str(run_dir.relative_to(root)),
+        "predictions_path": "predictions.parquet",
+        "classes": manifest_classes,
     }
-    fd, tmp = tempfile.mkstemp(prefix=".tabpfn_manifest.", dir=manifest_path.parent); os.close(fd)
-    try:
-        Path(tmp).write_text(json.dumps(manifest, indent=2)); os.replace(tmp, manifest_path)
-    finally:
-        if os.path.exists(tmp): os.unlink(tmp)
+    # Publish only after every class and all final artifacts have been built.
+    os.replace(predictions_tmp, root / "predictions.parquet")
+    os.replace(per_class_tmp, root / "per_class_metrics.json")
+    os.replace(aggregate_tmp, root / "aggregate_metrics.json")
+    _atomic_json(manifest_path, manifest)
+    logger.info(
+        "[TabPFN independent_binary] Complete: classes=%d, instances=%d, prediction_batches=%d",
+        len(target_names), observed_instances, observed_prediction_batches,
+    )
     return per_class, predictions, aggregate
 
 

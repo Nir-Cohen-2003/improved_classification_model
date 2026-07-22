@@ -82,6 +82,17 @@ except Exception:
     InductorError = Exception  # type: ignore[misc,assignment]
 
 
+def _gather_test_step_outputs(outputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Gather all test prediction rows before the single artifact write."""
+    distributed = torch.distributed
+    if not (distributed.is_available() and distributed.is_initialized()):
+        return outputs
+
+    gathered: list[list[dict[str, Any]] | None] = [None] * distributed.get_world_size()
+    distributed.all_gather_object(gathered, outputs)
+    return [output for rank_outputs in gathered for output in (rank_outputs or [])]
+
+
 def _cleanup_cuda_after_compile_failure() -> None:
     """Consume deferred CUDA errors from a failed torch.compile probe.
 
@@ -1322,12 +1333,21 @@ class GNNLitModule(ptl.LightningModule):
                     json.dumps(payload, indent=2)
                 )
 
-        if not self.test_step_outputs:
+        # Every rank participates in the gather, then only global zero builds
+        # and writes the complete prediction artifact. Writing local shards from
+        # each rank would race on the same path and leave a partial parquet.
+        all_test_step_outputs = _gather_test_step_outputs(self.test_step_outputs)
+        is_global_zero = getattr(self.trainer, "is_global_zero", True)
+        if not is_global_zero:
+            self.test_step_outputs.clear()
+            return
+        if not all_test_step_outputs:
+            self.test_step_outputs.clear()
             return
 
-        all_logits = torch.cat([x["logits"] for x in self.test_step_outputs]).float()
-        all_y = torch.cat([x["y"] for x in self.test_step_outputs]).float()
-        possible_parts = [x["possible_targets"] for x in self.test_step_outputs]
+        all_logits = torch.cat([x["logits"] for x in all_test_step_outputs]).float()
+        all_y = torch.cat([x["y"] for x in all_test_step_outputs]).float()
+        possible_parts = [x["possible_targets"] for x in all_test_step_outputs]
         if any(p is not None for p in possible_parts) and not all(p is not None for p in possible_parts):
             raise RuntimeError(
                 "Inconsistent possible_targets export across test batches: "
@@ -1343,15 +1363,15 @@ class GNNLitModule(ptl.LightningModule):
         strat = self.model.config.classifier.pooling_strategy
         if strat is not None:
             all_mol_labels = torch.cat(
-                [x["mol_labels"] for x in self.test_step_outputs]
+                [x["mol_labels"] for x in all_test_step_outputs]
             ).numpy()
             data: Dict[str, Any] = {"mol_label": all_mol_labels}
         else:
-            first_ids = self.test_step_outputs[0]["ids"]
+            first_ids = all_test_step_outputs[0]["ids"]
             if isinstance(first_ids, torch.Tensor):
-                all_ids = torch.cat([x["ids"] for x in self.test_step_outputs]).numpy()
+                all_ids = torch.cat([x["ids"] for x in all_test_step_outputs]).numpy()
             else:
-                all_ids = [item for x in self.test_step_outputs for item in x["ids"]]
+                all_ids = [item for x in all_test_step_outputs for item in x["ids"]]
             data = {"spectrum_id": all_ids}
 
         if self.is_multilabel:
@@ -1622,7 +1642,9 @@ class PerClassMetricsCSVLogger(Callback):
         self.fbeta_metric_name = pl_module.fbeta_metric_name
 
     def _record_finalized_epoch(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
-        """Record finalized module history, never the pre-module callback state."""
+        """Record finalized module history on the global-zero reporting rank only."""
+        if not getattr(trainer, "is_global_zero", True):
+            return
         history = getattr(pl_module, "finalized_epoch_metrics", None)
         if history is not None:
             fbeta_name = self.fbeta_metric_name
@@ -1720,6 +1742,8 @@ class EpochMetricsLogger(Callback):
         self.csv_path = None
 
     def _record_finalized_epoch(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        if not getattr(trainer, "is_global_zero", True):
+            return
         if trainer.logger is None:
             return
         log_dir = Path(trainer.logger.log_dir)
@@ -1782,8 +1806,8 @@ class FinalMetricsWriter(Callback):
         if trainer.logger is None:
             raise RuntimeError("No logger configured; cannot write final metrics.")
         history = getattr(pl_module, "finalized_epoch_metrics", None)
-        if history is None:
-            # Head-pretraining has a separate reporting lifecycle; preserve its
+        if history is None or not getattr(pl_module, "final_metrics_history_enabled", True):
+            # Pretraining modules have a separate reporting lifecycle; preserve its
             # scalar artifact without applying the GNN global-best contract.
             payload = {
                 "train": pl_module.last_epoch_metrics.get("train", {}),
@@ -1848,6 +1872,8 @@ class FinalMetricsWriter(Callback):
         )
 
     def on_test_end(self, trainer: ptl.Trainer, pl_module: ptl.LightningModule):
+        if not getattr(trainer, "is_global_zero", True):
+            return
         # GNNLitModule writes this only after its on_test_epoch_end finalization.
         # Other modules retain their pre-existing callback-owned scalar report.
         if hasattr(pl_module, "finalized_test_metrics"):
@@ -2449,6 +2475,62 @@ def _save_incremental_metrics(ckpt_dir: Path, per_class_metrics: Dict[str, dict]
         logger.warning(f"Failed to save incremental metrics to {out_path}")
 
 
+def _pool_classifier_embedding_results(
+    results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]],
+    pooling_strategy: Optional[str],
+) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+    """Apply the single molecule-pooling epilogue to cache and live results."""
+    from src.utils.pooling import pool_embeddings_numpy, reduce_labels_by_mol_numpy
+
+    for split, (X, y, pt, ids, mol_labels) in results.items():
+        lengths = {"X": len(X), "y": len(y), "possible_targets": len(pt), "ids": len(ids)}
+        if len(set(lengths.values())) != 1:
+            raise ValueError(
+                f"Embedding alignment failed for split={split}: lengths={lengths}. "
+                "All cached/live arrays must describe the same rows."
+            )
+        if not np.isfinite(X).all() or not np.isfinite(y).all() or not np.isfinite(pt).all():
+            raise ValueError(
+                f"Non-finite cached/live classifier arrays for split={split}: "
+                f"X_shape={X.shape}, y_shape={y.shape}, possible_targets_shape={pt.shape}."
+            )
+        if len(np.unique(ids)) != len(ids):
+            raise ValueError(
+                f"Spectrum IDs for split={split} are not unique: count={len(ids)}, "
+                f"unique={len(np.unique(ids))}."
+            )
+        if pooling_strategy is None:
+            continue
+        if mol_labels is None:
+            raise ValueError(
+                f"pooling_strategy='{pooling_strategy}' requires non-null mol_label values "
+                f"for split={split}, but mol_labels is None."
+            )
+        if len(mol_labels) != len(X) or not np.isfinite(mol_labels).all():
+            raise ValueError(
+                f"Invalid mol_label alignment for split={split}: X_rows={len(X)}, "
+                f"mol_label_rows={len(mol_labels)}, finite={bool(np.isfinite(mol_labels).all())}."
+            )
+        X_pooled, mol_unique = pool_embeddings_numpy(X, mol_labels, pooling_strategy)
+        y_pooled, pt_pooled = reduce_labels_by_mol_numpy(y, pt, mol_labels)
+        if len(mol_unique) != len(X_pooled) or len(mol_unique) != len(y_pooled):
+            raise ValueError(
+                f"Molecule pooling alignment failed for split={split}: "
+                f"pooled_X={X_pooled.shape}, pooled_y={y_pooled.shape}, pooled_ids={mol_unique.shape}."
+            )
+        if len(np.unique(mol_unique)) != len(mol_unique):
+            raise ValueError(
+                f"Pooled molecule IDs for split={split} are not unique: "
+                f"count={len(mol_unique)}, unique={len(np.unique(mol_unique))}."
+            )
+        results[split] = (X_pooled, y_pooled, pt_pooled, mol_unique.astype(np.int64), mol_unique.astype(np.int64))
+        logger.info(
+            f"[_extract_embeddings] Pooled {split}: X={X_pooled.shape}, y={y_pooled.shape}, "
+            f"mol_labels={mol_unique.shape} (strategy='{pooling_strategy}')"
+        )
+    return results
+
+
 def _extract_embeddings_for_classifier(
     model: SimpleTokenClassifier,
     datamodule: SpectralLightningDataModule,
@@ -2583,8 +2665,13 @@ def _extract_embeddings_for_classifier(
                 X = np.vstack(joined[emb_col].to_list()).astype(np.float32)
                 ids = joined["spectrum_id"].to_numpy().astype(np.int64)
 
-                # Extract mol_label if pooling
+                # Extract mol_label if pooling; null IDs cannot be pooled safely.
                 if pooling_strategy is not None:
+                    if joined["mol_label"].null_count() != 0:
+                        raise ValueError(
+                            f"Null mol_label values for cached split={split}: "
+                            f"null_count={joined['mol_label'].null_count()}, rows={len(joined)}."
+                        )
                     mol_labels = joined["mol_label"].to_numpy().astype(np.int64)
                 else:
                     mol_labels = None
@@ -2640,7 +2727,7 @@ def _extract_embeddings_for_classifier(
                 )
 
             if not cache_miss:
-                return results
+                return _pool_classifier_embedding_results(results, pooling_strategy)
 
     # ------------------------------------------------------------------
     # Compute embeddings from scratch via the frozen encoder + dataloader.
@@ -2757,31 +2844,6 @@ def _extract_embeddings_for_classifier(
             "[_extract_embeddings] No checkpoint_path configured; embeddings not saved to disk."
         )
 
-    # ------------------------------------------------------------------
-    # Pool embeddings by molecule if pooling_strategy is set.
-    # Reduces per-spectrum arrays to per-molecule arrays for all splits.
-    # ------------------------------------------------------------------
-    if pooling_strategy is not None:
-        from src.utils.pooling import pool_embeddings_numpy, reduce_labels_by_mol_numpy
-
-        for s in ("train", "val", "test"):
-            if s not in results:
-                continue
-            X_s, y_s, pt_s, ids_s, ml_s = results[s]
-            assert ml_s is not None, (
-                f"pooling_strategy='{pooling_strategy}' set but mol_labels is None for split '{s}'. "
-                f"Ensure the split parquet has 'mol_label' column."
-            )
-            X_p, mol_unique = pool_embeddings_numpy(X_s, ml_s, pooling_strategy)
-            y_p, pt_p = reduce_labels_by_mol_numpy(y_s, pt_s, ml_s)
-            # Keep first spectrum_id per molecule as representative
-            ids_p = ids_s[np.unique(ml_s, return_index=True)[1]]
-            results[s] = (X_p, y_p, pt_p, ids_p, mol_unique)
-            logger.info(
-                f"[_extract_embeddings] Pooled {s}: X={X_p.shape}, y={y_p.shape}, "
-                f"mol_labels={mol_unique.shape} (strategy='{pooling_strategy}')"
-            )
-
     # Free encoder from VRAM — embeddings are now on CPU as numpy arrays.
     # Classifier fitting will operate on these numpy arrays directly.
     model.cpu()
@@ -2792,7 +2854,7 @@ def _extract_embeddings_for_classifier(
         "VRAM freed for downstream classifier fitting."
     )
 
-    return results
+    return _pool_classifier_embedding_results(results, pooling_strategy)
 
 
 def _train_non_mlp_classifier(
@@ -2859,15 +2921,12 @@ def _train_non_mlp_classifier(
             device=device,
             checkpoint_path=classifier_cfg.local_checkpoint,
             predict_batch_size=classifier_cfg.predict_batch_size,
+            use_formula_filter_for_negatives=classifier_cfg.use_formula_filter_for_negatives,
             output_dir=ckpt_dir / "fitted_classifier",
             tabpfn_kwargs=classifier_cfg.tabpfn_params,
             ids_by_split=ids_by_split,
             id_col_name=id_col_name,
         )
-        with open(ckpt_dir / "per_class_metrics.json", "w") as fh:
-            json.dump(per_class, fh, indent=2, default=str)
-        with open(ckpt_dir / "aggregate_metrics.json", "w") as fh:
-            json.dump(aggregate, fh, indent=2, default=str)
         return {
             "per_class_metrics": per_class,
             "all_predictions": predictions,
