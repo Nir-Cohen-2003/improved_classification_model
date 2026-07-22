@@ -152,6 +152,30 @@ def resolve_split_dir_from_saved_configs(
         )
 
     split_dir = split_dir.resolve()
+
+    def complete_base_dir(path: Path) -> bool:
+        return path.is_dir() and all(
+            (path / f"{split}_base.parquet").is_file()
+            for split in ("train", "val", "test")
+        )
+
+    # configs_used.json may have recorded either the split parent or a target
+    # child (including an obsolete target-suffixed split name).  Target children
+    # do not own the authoritative base_inchikey mapping, so canonicalize only
+    # one immediate parent and only when that parent is complete.  In
+    # particular, do not search ancestors or create a directory here.
+    if not complete_base_dir(split_dir) and complete_base_dir(split_dir.parent):
+        split_dir = split_dir.parent
+    elif not complete_base_dir(split_dir) and split_dir.name.endswith(f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"):
+        # A short-lived cache schema suffix was recorded in some provenance,
+        # while the on-disk split parent retained the pre-suffix name.  This is
+        # an exact, non-searching compatibility rewrite—not an ancestor guess.
+        unsuffixed = split_dir.with_name(
+            split_dir.name[: -len(f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}")]
+        )
+        if complete_base_dir(unsuffixed):
+            split_dir = unsuffixed
+
     if not split_dir.is_dir():
         raise FileNotFoundError(
             f"Resolved split directory does not exist: {split_dir}. "
@@ -164,7 +188,8 @@ def resolve_split_dir_from_saved_configs(
     ]
     if missing_files:
         raise FileNotFoundError(
-            f"Resolved split directory {split_dir} is missing required base parquet files: {missing_files}."
+            f"Resolved split directory {split_dir} is missing required base parquet files: {missing_files}. "
+            "Only its immediate parent may be used as a canonical split directory, and that parent did not contain all required files."
         )
     return split_dir
 

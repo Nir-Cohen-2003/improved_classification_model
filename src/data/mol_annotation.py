@@ -40,7 +40,7 @@ NESTED_PATTERNS = {
         "MDA":"[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccc2c(c1)OCO2",
     },
     "aminoindane": {
-        "general": "[CH2]1[CH]([NH,NH2])[CH2](c2ccccc21)",
+        "general": "[CH2]1[CH]([$([NH;!$(N-C(=O));!$(N-S)]),$([NH2;!$(N-C(=O));!$(N-S)])])[CH2](c2ccccc21)",
     },
     "cathinone": {
         "general": "N[CH1;R0]([CH3;R0,CH2CH3,CH2CH2CH3])[C;R0](=O)c1ccccc1",
@@ -49,13 +49,13 @@ NESTED_PATTERNS = {
         "general": "N[CH1;R0]([CH3;R0,CH2CH3,CH2CH2CH3])[C;R0]([OH])c1ccccc1",
     },
     "tryptamine": {
-        "general": "c1ccc2c(c1)c(c[nH]2)[CH2;R0][CH2;R0][N;R0]",
+        "general": "c1ccc2c(c1)c(c[nH]2)[CH2;R0][CH2;R0][N;R0;!$(N-C(=O));!$(N-S)]",
     },
     "phenethylamine": {
-        "general": "[NH,NH2][CH2;R0][CH2;R0]c1ccccc1",
+        "general": "[$([NH;!$(N-C(=O));!$(N-S)]),$([NH2;!$(N-C(=O));!$(N-S)])][CH2;R0][CH2;R0]c1ccccc1",
     },
     "lysergamide": {
-        "general": "CN(C)C(=O)[CH]1[CH2]N([CH]2[CH2]c3c[n]c4c3c(ccc4)C2=C1)[C;H2+]",
+        "general": "CN(C)C(=O)[CH]1[CH2]N([CH]2[CH2]c3c[n]c4c3c(ccc4)C2=C1)[CH2,CH3]",
     },
     "phenmetrazine": {
         "common": "C1COC([H])(C([H,CH3,CH2CH3])N1)c2ccccc2",

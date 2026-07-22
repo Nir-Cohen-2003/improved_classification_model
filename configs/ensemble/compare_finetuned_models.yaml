@@ -7,7 +7,8 @@ threshold: 0.5
 inner_pooling: mean
 outer_pooling: mean
 weight_by_val_f1: false
-output: reports/ensemble/compare_finetuned_models.json
+overwrite: true
+output: logs/ensemble/compare_finetuned_models.json
 models:
   - name: finetuned_mlp
     predictions: logs/gnn_finetune/version_32

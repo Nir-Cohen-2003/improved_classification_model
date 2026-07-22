@@ -25,10 +25,11 @@ import numpy as np
 import polars as pl
 import yaml
 
-from src.data.run_dir_manager import resolve_split_dir_from_saved_configs
+from src.data.run_dir_manager import get_target_dir_name, resolve_split_dir_from_saved_configs
 
 SPLITS = ("val", "test")
 POOLINGS = ("mean", "median")
+_RESERVED_METRIC_KEYS = frozenset({"macro", "global"})
 _SAFE_NAME_RE = re.compile(r"[^\w\-]")
 
 
@@ -60,6 +61,7 @@ class EnsembleConfig:
     inner_pooling: str = "mean"
     outer_pooling: str = "mean"
     weight_by_val_f1: bool = False
+    overwrite: bool = False
 
 
 def _strict_dict(value: Any, where: str) -> dict[str, Any]:
@@ -79,7 +81,7 @@ def load_config(path: Path) -> EnsembleConfig:
         raise FileNotFoundError(f"Ensemble config does not exist: {path}")
     raw = yaml.safe_load(path.read_text())
     top = _strict_dict(raw, f"Ensemble config {path}")
-    allowed = {"version", "threshold", "inner_pooling", "outer_pooling", "weight_by_val_f1", "output", "models"}
+    allowed = {"version", "threshold", "inner_pooling", "outer_pooling", "weight_by_val_f1", "overwrite", "output", "models"}
     unknown = sorted(set(top) - allowed)
     if unknown:
         raise ValueError(f"Unknown ensemble config keys: {unknown}. Allowed keys: {sorted(allowed)}.")
@@ -99,6 +101,9 @@ def load_config(path: Path) -> EnsembleConfig:
     weighted = top.get("weight_by_val_f1", False)
     if not isinstance(weighted, bool):
         raise ValueError(f"weight_by_val_f1 must be boolean, got {weighted!r}.")
+    overwrite = top.get("overwrite", False)
+    if not isinstance(overwrite, bool):
+        raise ValueError(f"overwrite must be boolean, got {overwrite!r}.")
     output = Path(_string(top["output"], "output"))
     if not output.is_absolute():
         output = (PROJECT_ROOT / output).resolve()
@@ -123,7 +128,7 @@ def load_config(path: Path) -> EnsembleConfig:
         if override is not None and override not in POOLINGS:
             raise ValueError(f"models[{index}].inner_pooling must be one of {POOLINGS} or null, got {override!r}.")
         models.append(ModelConfig(name, pred, override))
-    return EnsembleConfig(version, output, tuple(models), float(threshold), inner, outer, weighted)
+    return EnsembleConfig(version, output, tuple(models), float(threshold), inner, outer, weighted, overwrite)
 
 
 def _load_json(path: Path, label: str) -> dict[str, Any]:
@@ -138,6 +143,19 @@ def _load_json(path: Path, label: str) -> dict[str, Any]:
 
 def _safe_class_name(name: str) -> str:
     return _SAFE_NAME_RE.sub("_", name)
+
+
+def _validate_class_names(classes: list[str], source: str) -> list[str]:
+    """Reject class names that would collide with aggregate metric records."""
+    for class_name in classes:
+        if not isinstance(class_name, str) or not class_name:
+            raise ValueError(f"Class names in {source} must be non-empty strings; got {class_name!r}.")
+        if class_name in _RESERVED_METRIC_KEYS:
+            raise ValueError(
+                f"Class name {class_name!r} in {source} is reserved for aggregate metric keys "
+                f"{sorted(_RESERVED_METRIC_KEYS)}; rename the class before ensembling."
+            )
+    return classes
 
 
 def _load_base_mappings(split_dir: Path) -> dict[str, dict[str, str]]:
@@ -199,6 +217,7 @@ def _manifest_for(model_dir: Path) -> dict[str, Any] | None:
         raise ValueError(f"TabPFN manifest {manifest_path} is not complete: complete={manifest['complete']!r}.")
     if "completion" in manifest and manifest["completion"] != "complete":
         raise ValueError(f"TabPFN manifest {manifest_path} is not complete: completion={manifest['completion']!r}.")
+    _validate_class_names(target_order, f"TabPFN manifest {manifest_path} target_order")
     safe = [_safe_class_name(c) for c in target_order]
     if len(set(safe)) != len(safe):
         raise ValueError(f"TabPFN manifest {manifest_path} has sanitizer collisions: {dict(zip(target_order, safe))}.")
@@ -214,6 +233,7 @@ def _prediction_classes(df: pl.DataFrame, manifest: dict[str, Any] | None, path:
         names = classes
         if not classes:
             raise ValueError(f"MLP predictions {path} contain no prob_* columns; available={df.columns}.")
+    _validate_class_names(classes, f"prediction file {path}")
     missing: list[str] = []
     valid_columns = {f"valid_{column_name}" for column_name in names if f"valid_{column_name}" in df.columns}
     expected_valid_columns = {f"valid_{column_name}" for column_name in names}
@@ -230,7 +250,7 @@ def _prediction_classes(df: pl.DataFrame, manifest: dict[str, Any] | None, path:
     return classes
 
 
-def _load_target_class_order(split_dir: Path, target_dir: Path, class_stats: dict[str, Any]) -> list[str]:
+def _load_target_class_order(split_dir: Path, target_dir: Path, class_stats: dict[str, Any] | None) -> list[str]:
     metadata_path = target_dir / "classes.json"
     if not metadata_path.is_file():
         raise ValueError(f"Target directory {target_dir} is missing required class metadata {metadata_path}.")
@@ -240,25 +260,48 @@ def _load_target_class_order(split_dir: Path, target_dir: Path, class_stats: dic
         raise ValueError(f"Target class metadata {metadata_path} must contain a non-empty classes list of strings; got {classes!r}.")
     if len(set(classes)) != len(classes):
         raise ValueError(f"Target class metadata {metadata_path} contains duplicate classes: {classes!r}.")
-    stats_classes = class_stats.get("class_names")
-    if not isinstance(stats_classes, list) or not stats_classes or any(not isinstance(c, str) for c in stats_classes):
-        raise ValueError(f"Shared class_stats.json at {split_dir.parent / 'class_stats.json'} has invalid class_names={stats_classes!r}.")
-    if classes != stats_classes:
-        raise ValueError(f"Target class order mismatch: {metadata_path} classes={classes!r}, shared class_stats.json class_names={stats_classes!r}.")
+    _validate_class_names(classes, f"target class metadata {metadata_path}")
+    if class_stats is not None:
+        stats_classes = class_stats.get("class_names")
+        if not isinstance(stats_classes, list) or not stats_classes or any(not isinstance(c, str) for c in stats_classes):
+            raise ValueError(f"Shared class_stats.json at {split_dir.parent / 'class_stats.json'} has invalid class_names={stats_classes!r}.")
+        if classes != stats_classes:
+            raise ValueError(f"Target class order mismatch: {metadata_path} classes={classes!r}, shared class_stats.json class_names={stats_classes!r}.")
     return classes
 
 
-def _build_shared_masks(split_dir: Path, requested_classes: list[str], train_annotation: str) -> tuple[dict[str, dict[str, pl.DataFrame]], Path, list[str]]:
+def _target_signature(targets: dict[str, pl.DataFrame], classes: list[str], requested_classes: list[str]) -> tuple:
+    """Return a deterministic signature for safe equivalence of target children."""
+    indices = [classes.index(cls) for cls in requested_classes]
+    rows = []
+    for split in ("train", "val", "test"):
+        target = targets[split]
+        split_rows = []
+        for row in target.select("spectrum_id", "mol_label", "possible_targets").iter_rows(named=True):
+            values = row["possible_targets"]
+            split_rows.append((str(row["spectrum_id"]), str(row["mol_label"]), tuple(bool(values[idx]) for idx in indices)))
+        rows.append((split, tuple(sorted(split_rows))))
+    return tuple(rows)
+
+
+def _build_shared_masks(
+    split_dir: Path,
+    requested_classes: list[str],
+    train_annotation: str,
+    target_hints: dict[str, Path] | None = None,
+) -> tuple[dict[str, dict[str, pl.DataFrame]], Path, list[str]]:
     """Load one authoritative possible_targets mask table for every model.
 
-    Target parquets are keyed by local spectrum_id/mol_label.  The class order is
-    taken from target classes.json and cross-checked against graph-level
-    class_stats.json; no positional FLAT_CLASSES fallback is permitted.
+    Base parquets provide stable molecule identity; target children provide only
+    class masks keyed by their local spectrum_id/mol_label.  A target child is
+    selected from explicit provenance when available.  Without such provenance,
+    multiple candidates are accepted only when their relevant IDs, class order,
+    and possible_targets vectors are exactly equivalent.
     """
     stats_path = split_dir.parent / "class_stats.json"
-    class_stats = _load_json(stats_path, "Shared class_stats.json")
+    class_stats = _load_json(stats_path, "Shared class_stats.json") if stats_path.is_file() else None
     children = sorted(p for p in split_dir.iterdir() if p.is_dir())
-    candidates: list[tuple[Path, list[str], int]] = []
+    candidates: list[tuple[Path, list[str], dict[str, pl.DataFrame], tuple]] = []
     rejected: list[str] = []
     for child in children:
         paths = [child / f"{split}.parquet" for split in ("train", "val", "test")]
@@ -266,15 +309,16 @@ def _build_shared_masks(split_dir: Path, requested_classes: list[str], train_ann
             continue
         try:
             target_classes = _load_target_class_order(split_dir, child, class_stats)
-            if set(requested_classes) - set(target_classes):
-                rejected.append(f"{child}: missing requested classes {sorted(set(requested_classes) - set(target_classes))}")
+            missing_requested = set(requested_classes) - set(target_classes)
+            if missing_requested:
+                rejected.append(f"{child}: missing requested classes {sorted(missing_requested)}")
                 continue
             metadata = _load_json(child / "classes.json", "Target class metadata")
             if metadata.get("train_annotation") != train_annotation:
                 rejected.append(f"{child}: train_annotation={metadata.get('train_annotation')!r}, expected={train_annotation!r}")
                 continue
-            widths: set[int] = set()
-            for path in paths:
+            targets = {}
+            for split, path in zip(("train", "val", "test"), paths):
                 target = pl.read_parquet(path)
                 required = {"spectrum_id", "mol_label", "possible_targets"}
                 missing = sorted(required - set(target.columns))
@@ -282,44 +326,59 @@ def _build_shared_masks(split_dir: Path, requested_classes: list[str], train_ann
                     raise ValueError(f"Target parquet {path} is missing required columns {missing}; available={target.columns}.")
                 if target.height == 0:
                     raise ValueError(f"Target parquet {path} is empty; cannot construct a shared validity mask.")
-                width = target.schema["possible_targets"].shape[0] if hasattr(target.schema["possible_targets"], "shape") else None
-                if width is None:
-                    values = target["possible_targets"].to_list()
-                    widths.update(len(value) for value in values if value is not None)
-                else:
-                    widths.add(width)
-                if target.select(pl.col("possible_targets").is_null().any()).item():
-                    raise ValueError(f"Target parquet {path} contains null possible_targets vectors.")
-            expected_width = len(target_classes)
-            if widths != {expected_width}:
-                raise ValueError(f"Target directory {child} has possible_targets widths={sorted(widths)}, metadata width={expected_width}.")
-            candidates.append((child, target_classes, expected_width))
+                if target.select(pl.any_horizontal(pl.col("spectrum_id").is_null(), pl.col("mol_label").is_null()).any()).item():
+                    raise ValueError(f"Target parquet {path} contains null spectrum_id or mol_label values.")
+                if target.select(pl.col("spectrum_id").cast(pl.String).is_duplicated().any()).item():
+                    raise ValueError(f"Target parquet {path} has duplicate spectrum_id values; validity lookup is ambiguous.")
+                values = target["possible_targets"].to_list()
+                if any(value is None or len(value) != len(target_classes) for value in values):
+                    lengths = sorted({len(value) if value is not None else None for value in values})
+                    raise ValueError(f"Target parquet {path} has possible_targets vector lengths={lengths}, metadata width={len(target_classes)}.")
+                targets[split] = target
+            candidates.append((child, target_classes, targets, _target_signature(targets, target_classes, requested_classes)))
         except (FileNotFoundError, ValueError) as exc:
             rejected.append(str(exc))
 
     if not candidates:
         raise ValueError(f"Could not find a target directory under shared split {split_dir} matching requested classes {requested_classes!r}; rejected={rejected}.")
-    exact = [candidate for candidate in candidates if set(candidate[1]) == set(requested_classes)]
-    selected = exact if exact else candidates
-    if len(selected) != 1:
-        details = [f"{path}: classes={classes!r}, width={width}" for path, classes, width in selected]
-        raise ValueError(f"Ambiguous target directories under shared split {split_dir} for requested classes {requested_classes!r}: {details}. Refusing to select by glob order.")
-    target_dir, target_classes, width = selected[0]
+
+    selected: list[tuple[Path, list[str], dict[str, pl.DataFrame], tuple]]
+    if target_hints:
+        hints = {path.resolve() for path in target_hints.values()}
+        if len(hints) != 1 or len(target_hints) != len(set(target_hints)):
+            details = ", ".join(f"{name}: {path}" for name, path in target_hints.items())
+            raise ValueError(f"Models imply different target directories: {details}.")
+        hinted = next(iter(hints))
+        selected = [candidate for candidate in candidates if candidate[0].resolve() == hinted]
+        if not selected:
+            raise ValueError(f"Provenance implies target directory {hinted}, but it is not a valid target child under shared split {split_dir}; candidates={[str(c[0]) for c in candidates]}, rejected={rejected}.")
+    else:
+        # Never choose based on directory iteration order.  Equivalent children
+        # are safe because all relevant identity/class-mask data are identical.
+        signatures = {(tuple(candidate[1]), candidate[3]) for candidate in candidates}
+        if len(signatures) != 1:
+            details = [f"{path}: classes={classes!r}" for path, classes, _, _ in candidates]
+            raise ValueError(f"Ambiguous target directories under shared split {split_dir}: candidates differ in IDs, class order, or relevant possible_targets vectors: {details}.")
+        selected = candidates[:1]
+
+    target_dir, target_classes, targets, _ = selected[0]
     class_indices = {name: index for index, name in enumerate(target_classes)}
     masks: dict[str, dict[str, pl.DataFrame]] = {}
     for split in SPLITS:
-        target = pl.read_parquet(target_dir / f"{split}.parquet")
-        if target.select(pl.any_horizontal(pl.col("spectrum_id").is_null(), pl.col("mol_label").is_null()).any()).item():
-            raise ValueError(f"Target parquet {target_dir / f'{split}.parquet'} contains null spectrum_id or mol_label values.")
-        if target.select(pl.col("spectrum_id").cast(pl.String).is_duplicated().any()).item():
-            raise ValueError(f"Target parquet {target_dir / f'{split}.parquet'} has duplicate spectrum_id values; validity lookup is ambiguous.")
+        target = targets[split]
         frames = []
         for cls in requested_classes:
             idx = class_indices[cls]
+            possible_targets = pl.col("possible_targets")
+            mask_value = (
+                possible_targets.arr.get(idx)
+                if isinstance(target.schema["possible_targets"], pl.Array)
+                else possible_targets.list.get(idx)
+            )
             frames.append(target.select(
                 pl.col("spectrum_id").cast(pl.String).alias("spectrum_key"),
                 pl.col("mol_label").cast(pl.String).alias("mol_key"),
-                pl.col("possible_targets").list.get(idx).cast(pl.Boolean).alias("valid"),
+                mask_value.cast(pl.Boolean).alias("valid"),
             ).with_columns(pl.lit(cls).alias("class")))
         source = pl.concat(frames)
         if source.select(pl.col("valid").is_null().any()).item():
@@ -397,6 +456,40 @@ def _to_long(df: pl.DataFrame, classes: list[str], manifest: dict[str, Any] | No
         raise ValueError(f"Prediction file {path} has disagreeing labels or valid masks within molecules: {inconsistent.head(10).to_dicts()}.")
     score_expr = pl.col("score").mean() if inner_pooling == "mean" else pl.col("score").median()
     return long.group_by("split", "base_inchikey", "class").agg(score_expr.alias("score"), pl.col("label").first(), pl.col("valid").first()).sort("split", "base_inchikey", "class")
+
+
+def _provenance_target_hint(provenance: dict[str, Any], split_dir: Path) -> Path | None:
+    """Extract an explicitly recorded or deterministically named target child."""
+    data_config = provenance.get("data_config")
+    training_config = provenance.get("training_config")
+    if not isinstance(data_config, dict) or not isinstance(training_config, dict):
+        return None
+    values = [
+        data_config.get(key)
+        for key in ("target_dir", "target_directory", "annotation_dir", "existing_split_dir", "lmdb_dir")
+    ]
+    hints: set[Path] = set()
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        path = Path(value)
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        path = path.resolve()
+        if path != split_dir and path.parent == split_dir:
+            hints.add(path)
+    train_annotation = training_config.get("train_annotation")
+    if not hints and isinstance(train_annotation, str) and train_annotation:
+        # Data preparation names target children deterministically from the
+        # saved annotation config.  This identifies all_classes_<hash> without
+        # scanning sibling directories or relying on prediction column order.
+        from types import SimpleNamespace
+        named = (split_dir / get_target_dir_name(train_annotation, SimpleNamespace(**data_config))).resolve()
+        if named.is_dir():
+            hints.add(named)
+    if len(hints) > 1:
+        raise ValueError(f"Saved provenance implies multiple target directories under shared split {split_dir}: {sorted(map(str, hints))}.")
+    return next(iter(hints), None)
 
 
 def load_model(name: str, cfg: ModelConfig, global_inner: str, split_dir: Path, shared_masks: dict[str, dict[str, pl.DataFrame]]) -> tuple[pl.DataFrame, dict[str, Any]]:
@@ -488,20 +581,97 @@ def _metrics(df: pl.DataFrame, score_col: str, threshold: float) -> dict[str, An
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-    out: dict[str, Any] = {"n_samples": int(len(y)), "tp": tp, "fp": fp, "fn": fn, "tn": tn, "precision": precision, "recall": recall, "f1": f1, "threshold": threshold}
-    return out
+    fpr = fp / (fp + tn) if fp + tn else 0.0
+    n_valid = int(len(y))
+    return {
+        "n_samples": n_valid,
+        "n_valid": n_valid,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "fpr": fpr,
+        "support_positive": tp + fn,
+        "support_negative": tn + fp,
+        "threshold": threshold,
+    }
 
 
-def _atomic_json(path: Path, value: Any) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(value, indent=2, sort_keys=True))
-    os.replace(tmp, path)
+def _aggregate_metrics(per_class: dict[str, dict[str, Any]], threshold: float) -> dict[str, dict[str, Any]]:
+    """Add class-count macro and validity-aware micro summaries.
+
+    Class records have already applied each class's validity mask. Therefore
+    summing their confusion counts preserves the evaluation population even
+    when masks differ between classes.
+    """
+    _validate_class_names(list(per_class), "per-class metric records")
+    classes = list(per_class)
+    count_keys = ("tp", "fp", "fn", "tn", "n_samples", "n_valid", "support_positive", "support_negative")
+    counts = {key: sum(int(per_class[name][key]) for name in classes) for key in count_keys}
+
+    def rate(numerator: int, denominator: int) -> float | None:
+        return numerator / denominator if denominator else None
+
+    if classes:
+        macro = {
+            "precision": sum(float(per_class[name]["precision"]) for name in classes) / len(classes),
+            "recall": sum(float(per_class[name]["recall"]) for name in classes) / len(classes),
+            "f1": sum(float(per_class[name]["f1"]) for name in classes) / len(classes),
+            "fpr": sum(float(per_class[name]["fpr"]) for name in classes) / len(classes),
+        }
+    else:
+        macro = {"precision": None, "recall": None, "f1": None, "fpr": None}
+    macro.update(counts)
+    macro.update({"threshold": threshold, "n_classes": len(classes)})
+
+    precision = rate(counts["tp"], counts["tp"] + counts["fp"])
+    recall = rate(counts["tp"], counts["tp"] + counts["fn"])
+    f1 = rate(2 * counts["tp"], 2 * counts["tp"] + counts["fp"] + counts["fn"])
+    global_metrics = {
+        **counts,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "fpr": rate(counts["fp"], counts["fp"] + counts["tn"]),
+        "threshold": threshold,
+        "n_classes": len(classes),
+    }
+    return {**per_class, "macro": macro, "global": global_metrics}
+
+
+def _publish_outputs(config: EnsembleConfig, result: dict[str, Any], paths: tuple[Path, ...]) -> None:
+    """Stage every artifact before replacing any output in the publication set."""
+    companion, metrics_path, metadata_path = paths[1:]
+    staged: list[tuple[Path, Path]] = []
+    try:
+        companion_tmp = companion.with_name(companion.name + ".tmp")
+        result["canonical"].write_parquet(companion_tmp)
+        staged.append((companion_tmp, companion))
+        for path, value in (
+            (metrics_path, result["report"]["metrics"]),
+            (metadata_path, result["metadata"]),
+            (config.output, result["report"]),
+        ):
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(value, indent=2, sort_keys=True))
+            staged.append((tmp, path))
+        for tmp, path in staged:
+            os.replace(tmp, path)
+    except Exception:
+        for tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def run(config: EnsembleConfig) -> dict[str, Any]:
     resolved: dict[str, Path] = {}
+    provenances: dict[str, dict[str, Any]] = {}
     for model in config.models:
         provenance = _load_json(model.predictions / "configs_used.json", f"Model {model.name!r} configs_used.json")
+        provenances[model.name] = provenance
         resolved[model.name] = resolve_split_dir_from_saved_configs(provenance.get("data_config"), provenance.get("training_config"))
     unique = set(resolved.values())
     if len(unique) != 1:
@@ -520,7 +690,23 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
     train_annotation = first_training.get("train_annotation")
     if not isinstance(train_annotation, str) or not train_annotation:
         raise ValueError(f"Model {config.models[0].name!r} training_config.train_annotation must be a non-empty string; got {train_annotation!r}.")
-    shared_masks, target_dir, target_classes = _build_shared_masks(split_dir, requested_classes, train_annotation)
+    hinted_targets = {
+        name: hint
+        for name, provenance in provenances.items()
+        if (hint := _provenance_target_hint(provenance, split_dir)) is not None
+    }
+    if hinted_targets and len(hinted_targets) != len(provenances):
+        details = "\n".join(
+            f"  {name}: {_provenance_target_hint(provenance, split_dir)}"
+            for name, provenance in provenances.items()
+        )
+        raise ValueError(
+            "Only some models explicitly imply a target directory; all models must "
+            f"imply the same target child or none may do so:\n{details}"
+        )
+    shared_masks, target_dir, target_classes = _build_shared_masks(
+        split_dir, requested_classes, train_annotation, hinted_targets or None
+    )
     models: dict[str, pl.DataFrame] = {}
     metadata: dict[str, Any] = {"split_dir": str(split_dir), "target_dir": str(target_dir), "target_classes": target_classes, "models": {}}
     for model in config.models:
@@ -555,9 +741,16 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
     for name in names:
         for split in SPLITS:
             sub = aligned.filter(pl.col("split") == split).with_columns(pl.col(f"score__{name}").alias("score"))
-            (val_metrics if split == "val" else test_metrics)[name] = {c: _metrics(sub.filter(pl.col("class") == c), "score", config.threshold) for c in classes}
+            per_class = {c: _metrics(sub.filter(pl.col("class") == c), "score", config.threshold) for c in classes}
+            (val_metrics if split == "val" else test_metrics)[name] = _aggregate_metrics(per_class, config.threshold)
     ens_df = aligned.with_columns(pl.Series("score", aggregate))
-    ensemble_metrics: dict[str, Any] = {split: {c: _metrics(ens_df.filter((pl.col("split") == split) & (pl.col("class") == c)), "score", config.threshold) for c in classes} for split in SPLITS}
+    ensemble_metrics: dict[str, Any] = {
+        split: _aggregate_metrics(
+            {c: _metrics(ens_df.filter((pl.col("split") == split) & (pl.col("class") == c)), "score", config.threshold) for c in classes},
+            config.threshold,
+        )
+        for split in SPLITS
+    }
     weights: dict[str, dict[str, float]] = {}
     weighted_df: pl.DataFrame | None = None
     if config.weight_by_val_f1:
@@ -577,7 +770,10 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
             cls_weights = weights[row["class"]]
             weighted_values.append(sum(row[f"score__{name}"] * cls_weights[name] for name in names))
         weighted_df = aligned.with_columns(pl.Series("score", weighted_values, dtype=pl.Float64))
-        ensemble_metrics["test_weighted"] = {c: _metrics(weighted_df.filter((pl.col("split") == "test") & (pl.col("class") == c)), "score", config.threshold) for c in classes}
+        ensemble_metrics["test_weighted"] = _aggregate_metrics(
+            {c: _metrics(weighted_df.filter((pl.col("split") == "test") & (pl.col("class") == c)), "score", config.threshold) for c in classes},
+            config.threshold,
+        )
     output_rows: list[pl.DataFrame] = []
     for name in names:
         output_rows.append(models[name].with_columns(pl.lit(name).alias("source"), (pl.col("score") >= config.threshold).cast(pl.Int8).alias("prediction")))
@@ -603,16 +799,13 @@ def main() -> int:
     companion = config.output.with_suffix(".predictions.parquet")
     metrics_path = config.output.with_suffix(".metrics.json")
     metadata_path = config.output.with_suffix(".metadata.json")
-    existing = [p for p in (config.output, companion, metrics_path, metadata_path) if p.exists()]
-    if existing:
-        raise FileExistsError(f"Refusing to overwrite ensemble outputs: {[str(p) for p in existing]}. Choose a new output path.")
+    output_paths = (config.output, companion, metrics_path, metadata_path)
+    existing = [p for p in output_paths if p.exists()]
+    if existing and not config.overwrite:
+        raise FileExistsError(f"Refusing to overwrite ensemble outputs: {[str(p) for p in existing]}. Choose a new output path or set overwrite: true.")
     result = run(config)
     config.output.parent.mkdir(parents=True, exist_ok=True)
-    result["canonical"].write_parquet(companion.with_name(companion.name + ".tmp"))
-    os.replace(companion.with_name(companion.name + ".tmp"), companion)
-    _atomic_json(metrics_path, result["report"]["metrics"])
-    _atomic_json(metadata_path, result["metadata"])
-    _atomic_json(config.output, result["report"])
+    _publish_outputs(config, result, output_paths)
     print(f"Wrote ensemble report to {config.output}\nWrote canonical predictions to {companion}")
     return 0
 
