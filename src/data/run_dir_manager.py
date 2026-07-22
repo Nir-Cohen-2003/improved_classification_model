@@ -64,6 +64,104 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     return base
 
 
+def resolve_split_dir_from_saved_configs(
+    data_config: dict,
+    training_config: dict,
+    *,
+    path_root: Path | None = None,
+) -> Path:
+    """Resolve a previously-created split directory without creating anything.
+
+    This mirrors :func:`select_or_create_run_dir`'s naming inputs, but is deliberately
+    read-only for evaluation of saved runs.  ``configs_used.json`` historically stores
+    paths relative to the project working directory, so ``path_root`` is explicit rather
+    than inferred from the prediction log directory.
+    """
+    from types import SimpleNamespace
+
+    if not isinstance(data_config, dict) or not isinstance(training_config, dict):
+        raise ValueError(
+            "Saved provenance must contain object-valued data_config and training_config; "
+            f"got data_config={type(data_config).__name__}, "
+            f"training_config={type(training_config).__name__}."
+        )
+    required_data = ("splitting_method", "splitting_seed", "test_fraction", "val_fraction")
+    missing = [key for key in required_data if key not in data_config]
+    if "train_annotation" not in training_config:
+        missing.append("training_config.train_annotation")
+    if missing:
+        raise ValueError(
+            "Saved provenance is inadequate to resolve its split directory; "
+            f"missing fields={missing}, data_config_keys={sorted(data_config)}, "
+            f"training_config_keys={sorted(training_config)}."
+        )
+
+    root = (path_root or Path.cwd()).resolve()
+    existing = data_config.get("existing_split_dir")
+    if existing is not None:
+        if not isinstance(existing, str) or not existing:
+            raise ValueError(
+                f"Saved data_config.existing_split_dir must be a non-empty string or null; got {existing!r}."
+            )
+        split_dir = Path(existing)
+        if not split_dir.is_absolute():
+            split_dir = root / split_dir
+    else:
+        base_value = data_config.get("lmdb_dir")
+        if base_value is None:
+            base_lmdb = root / "data" / "lmdb_splits"
+        elif isinstance(base_value, str) and base_value:
+            base_lmdb = Path(base_value)
+            if not base_lmdb.is_absolute():
+                base_lmdb = root / base_lmdb
+        else:
+            raise ValueError(
+                f"Saved data_config.lmdb_dir must be a non-empty string or null; got {base_value!r}."
+            )
+        spectral = data_config.get("spectral_library_path")
+        if not isinstance(spectral, str) or not spectral:
+            raise ValueError(
+                "Saved provenance is inadequate to resolve split directory: "
+                f"data_config.spectral_library_path must be a non-empty string, got {spectral!r}."
+            )
+        spectral_path = Path(spectral)
+        if not spectral_path.is_absolute():
+            spectral_path = root / spectral_path
+        token_payload = {
+            "spectral_library_path": str(spectral_path.resolve()),
+            "formula_length": data_config.get("formula_length"),
+            "token_feature_spec": data_config.get("token_feature_spec"),
+            "ion_mode": data_config.get("filter_ion_mode"),
+            "filter_collision_energy": data_config.get("filter_collision_energy"),
+        }
+        token_fingerprint = hashlib.sha256(
+            json.dumps(token_payload, sort_keys=True, default=str).encode()
+        ).hexdigest()[:12]
+        graph_dir = base_lmdb / f"tokens_{token_fingerprint}"
+        split_dir = graph_dir / get_split_dir_name(
+            SimpleNamespace(**data_config),
+            data_config["test_fraction"],
+            data_config["val_fraction"],
+        )
+
+    split_dir = split_dir.resolve()
+    if not split_dir.is_dir():
+        raise FileNotFoundError(
+            f"Resolved split directory does not exist: {split_dir}. "
+            "The ensemble refuses to create or guess data directories."
+        )
+    missing_files = [
+        str(split_dir / f"{split}_base.parquet")
+        for split in ("train", "val", "test")
+        if not (split_dir / f"{split}_base.parquet").is_file()
+    ]
+    if missing_files:
+        raise FileNotFoundError(
+            f"Resolved split directory {split_dir} is missing required base parquet files: {missing_files}."
+        )
+    return split_dir
+
+
 @log_function
 def select_or_create_run_dir(
     base_lmdb_dir: Path,

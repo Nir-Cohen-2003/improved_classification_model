@@ -2,6 +2,7 @@ import argparse
 import logging
 import os
 import pickle
+import shutil
 
 import torch
 from torch.utils.data import DataLoader
@@ -75,6 +76,7 @@ from .stage1_module import (
     EmbeddingMSECosineLoss,
     Stage1LitModule,
 )
+from ..common_tabpfn import independent_binary_metrics
 
 try:
     from torch._inductor.exc import InductorError
@@ -91,6 +93,80 @@ def _gather_test_step_outputs(outputs: list[dict[str, Any]]) -> list[dict[str, A
     gathered: list[list[dict[str, Any]] | None] = [None] * distributed.get_world_size()
     distributed.all_gather_object(gathered, outputs)
     return [output for rank_outputs in gathered for output in (rank_outputs or [])]
+
+
+def _canonical_mlp_split_metrics(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    possible_targets: torch.Tensor,
+    target_names: list[str],
+    threshold: float,
+) -> dict[str, dict]:
+    """Return canonical metrics for all classes in a single train/val/test split."""
+    if logits.ndim != 2 or labels.ndim != 2 or possible_targets.ndim != 2:
+        raise ValueError(
+            "MLP canonical metric inputs must be 2-D: "
+            f"logits={tuple(logits.shape)}, labels={tuple(labels.shape)}, "
+            f"possible_targets={tuple(possible_targets.shape)}."
+        )
+    if logits.shape != labels.shape or logits.shape != possible_targets.shape or logits.shape[1] != len(target_names):
+        raise ValueError(
+            "MLP canonical metric class alignment failed: "
+            f"logits={tuple(logits.shape)}, labels={tuple(labels.shape)}, "
+            f"possible_targets={tuple(possible_targets.shape)}, target_count={len(target_names)}."
+        )
+    probs = torch.sigmoid(logits).numpy()
+    y = labels.numpy()
+    valid = possible_targets.bool().numpy()
+    return {
+        class_name: independent_binary_metrics(y[:, class_idx], probs[:, class_idx], valid[:, class_idx], threshold)
+        for class_idx, class_name in enumerate(target_names)
+    }
+
+
+def _write_canonical_mlp_metrics(log_dir: Path, split_metrics: dict[str, dict[str, dict]]) -> None:
+    """Publish the canonical independent-binary MLP metric artifacts."""
+    expected_splits = ("train", "val", "test")
+    missing = [split for split in expected_splits if split not in split_metrics]
+    if missing:
+        raise RuntimeError(
+            f"MLP canonical metrics are missing required splits {missing}; "
+            f"collected={sorted(split_metrics)}."
+        )
+    per_class = {}
+    for class_name, metrics in split_metrics["train"].items():
+        missing_class_splits = [split for split in expected_splits if class_name not in split_metrics[split]]
+        if missing_class_splits:
+            raise RuntimeError(
+                f"MLP canonical metrics are missing class {class_name!r} in splits {missing_class_splits}; "
+                f"available_classes={ {split: sorted(split_metrics[split]) for split in expected_splits} }."
+            )
+        per_class[class_name] = {split: split_metrics[split][class_name] for split in expected_splits}
+    aggregate = {"per_class": per_class, "macro": {}}
+    for split in expected_splits:
+        macro = {}
+        for key in ("precision", "recall", "f1", "specificity", "auroc", "log_loss"):
+            values = [per_class[class_name][split][key] for class_name in per_class if per_class[class_name][split][key] is not None]
+            macro[key] = float(np.mean(values)) if values else None
+        aggregate["macro"][split] = macro
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "per_class_metrics.json").write_text(json.dumps(per_class, indent=2))
+    (log_dir / "aggregate_metrics.json").write_text(json.dumps(aggregate, indent=2))
+
+
+def _clean_legacy_mlp_metric_artifacts(log_dir: Path) -> None:
+    """Remove reports from the pre-migration MLP finetuning contract."""
+    for name in ("final_metrics.json", "final_test_metrics.json"):
+        path = log_dir / name
+        if path.exists():
+            if not path.is_file():
+                raise ValueError(f"Expected legacy metric path to be a file or absent, got {path}.")
+            path.unlink()
+    per_class_dir = log_dir / "per_class_metrics"
+    if per_class_dir.exists():
+        if not per_class_dir.is_dir():
+            raise ValueError(f"Expected legacy per-class metric path to be a directory or absent, got {per_class_dir}.")
+        shutil.rmtree(per_class_dir)
 
 
 def _cleanup_cuda_after_compile_failure() -> None:
@@ -669,6 +745,7 @@ class GNNLitModule(ptl.LightningModule):
         # must not be used to capture the current epoch's per-class state.
         self.finalized_epoch_metrics: list[dict[str, Any]] = []
         self.finalized_test_metrics: dict[str, Any] = {}
+        self.canonical_split_metrics: dict[str, dict[str, dict]] = {}
         self.test_step_outputs = []
         self.prediction_prefix = "test"
         self._skip_prediction_metrics = False
