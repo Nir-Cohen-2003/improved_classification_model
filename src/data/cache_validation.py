@@ -240,3 +240,40 @@ def validate_existing_token_data(
                 break
 
     return validation_result
+
+
+def preflight_existing_split_dir(
+    split_dir: Path,
+    universal_policy_fingerprint: str,
+    *,
+    required_splits: tuple[str, ...] = ("train", "val", "test"),
+) -> dict:
+    """Read-only semantic preflight for externally supplied split artifacts."""
+    split_dir = Path(split_dir).resolve()
+    manifest = split_dir.parent / "universal_class_policy.json"
+    if not manifest.is_file():
+        raise ValueError(
+            f"Existing split directory {split_dir} has no universal class policy marker "
+            f"at {manifest}; legacy/unmarked caches must be rebuilt."
+        )
+    try:
+        with manifest.open("r") as handle:
+            payload = json.load(handle)
+    except Exception as exc:
+        raise ValueError(f"Cannot read universal policy marker {manifest}: {exc}") from exc
+    stored = payload.get("fingerprint")
+    if stored != universal_policy_fingerprint:
+        raise ValueError(
+            f"Existing split policy mismatch at {manifest}: stored fingerprint={stored!r}, "
+            f"active fingerprint={universal_policy_fingerprint!r}."
+        )
+    missing = [
+        str(split_dir / f"{name}_base.parquet")
+        for name in required_splits
+        if not (split_dir / f"{name}_base.parquet").is_file()
+    ]
+    if missing:
+        raise FileNotFoundError(
+            f"Existing split directory {split_dir} is missing required base parquet files: {missing}."
+        )
+    return {"split_dir": split_dir, "manifest": manifest, "fingerprint": stored}

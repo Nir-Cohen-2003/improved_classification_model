@@ -99,7 +99,7 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
     # real source molecule for every configured OOD endpoint before filling the
     # fixture, so a 1,000-row sample remains data-rich for that split (and for
     # the pretrain stratified split) without changing either YAML config.
-    from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_polars
+    from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_mass_aware_polars
 
     finetune_data = load_yaml_to_dataclass(Path("configs/finetune/data.yaml"), FinetuneDataConfig)
     assert finetune_data.ood_class_pairs is not None
@@ -109,7 +109,16 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
     trainval_classes = sorted({pair[0] for pair in finetune_data.ood_class_pairs})
     test_classes = sorted({pair[1] for pair in finetune_data.ood_class_pairs})
     test_class_indices = {FLAT_CLASSES.index(name) for name in test_classes}
-    class_vectors = np.asarray(is_all_classes_polars(candidates["smiles"]).to_list())
+    if "exact_mass" not in candidates.columns:
+        raise AssertionError(
+            f"Fixture candidates must contain neutral exact_mass for mass-aware labels; "
+            f"available columns={candidates.columns}"
+        )
+    class_vectors = np.asarray(
+        is_all_classes_mass_aware_polars(
+            candidates["smiles"], candidates["exact_mass"], finetune_data
+        ).to_list()
+    )
     selected_indices: set[int] = set()
     missing_classes: list[str] = []
     for class_name in trainval_classes:

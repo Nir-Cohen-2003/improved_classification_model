@@ -1,7 +1,7 @@
 """Generate drug class CSVs with filtering-stage breakdown.
 
-Raw counts reflect every unique molecule in the input.  Filtered counts
-replicate the spectrum-level filters applied by the data-preparation pipeline
+Counts reflect every unique molecule in the input after configured class-mass
+masking. Filtered counts replicate the spectrum-level filters applied by the data-preparation pipeline
 (:func:`src.data.data_preprocessing.prepare_spectral_library` + optional
 ion-mode filter from :class:`~src.data.token_datamodule.TokenDataEngine`),
 so you can see exactly where molecules are lost.
@@ -16,7 +16,8 @@ import polars as pl
 from rdkit import Chem
 from rdkit.Chem import Descriptors
 
-from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_polars
+from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_mass_aware_polars
+from src.configs.definitions import FinetuneDataConfig, load_yaml_to_dataclass
 from src.data.data_preprocessing import filter_metadata, filter_spectra
 
 
@@ -112,7 +113,9 @@ def _resolve_name_col(df: pl.DataFrame) -> str:
 
 def _resolve_mass_col(df: pl.DataFrame) -> tuple[str | None, pl.DataFrame]:
     """Return (col_name, df_with_mass_col).  *col_name* is None if computed from SMILES."""
-    for c in ["precursor_mz", "exact_mass", "mw"]:
+    # Neutral exact_mass is authoritative for class bounds; precursor m/z is
+    # ion/adduct dependent and must never drive class eligibility.
+    for c in ["exact_mass", "mw"]:
         if c in df.columns:
             print(f"Using '{c}' as mass column.")
             return c, df.with_columns(pl.col(c).cast(pl.Float64).alias("mass"))
@@ -142,7 +145,7 @@ def _resolve_mass_col(df: pl.DataFrame) -> tuple[str | None, pl.DataFrame]:
 # ---------------------------------------------------------------------------
 
 
-def _build_unique_mol_df(df: pl.DataFrame) -> tuple[pl.DataFrame, str, str]:
+def _build_unique_mol_df(df: pl.DataFrame, data_config) -> tuple[pl.DataFrame, str, str]:
     """Deduplicate by base_inchikey, resolve name/smiles/mass, annotate classes.
 
     Returns ``(dedup_df, name_col, smiles_col)`` where *dedup_df* has
@@ -164,7 +167,9 @@ def _build_unique_mol_df(df: pl.DataFrame) -> tuple[pl.DataFrame, str, str]:
 
     # --- class annotation ---
     print("Running molecular annotation (once for all analyses)...")
-    class_series = is_all_classes_polars(df["smiles"])
+    class_series = is_all_classes_mass_aware_polars(
+        df["smiles"], df["mass"], data_config
+    )
     df = df.with_columns(class_series.alias("classes"))
 
     class_cols = [
@@ -299,6 +304,10 @@ def main():
         "--outdir", type=str, default="drug_classes_output", help="Output directory"
     )
     parser.add_argument(
+        "--data-config", type=str, required=True,
+        help="Finetune data YAML containing per-class mass bounds.",
+    )
+    parser.add_argument(
         "--ion-mode",
         type=str,
         default=None,
@@ -312,20 +321,24 @@ def main():
     outdir.mkdir(parents=True, exist_ok=True)
 
     # ==================================================================
-    # Phase 1 — RAW analysis (existing behaviour, preserved)
+    # Phase 1 — source analysis with configured mass-masked class labels
     # ==================================================================
-    print(f"=== PHASE 1: Raw analysis ===")
+    print(f"=== PHASE 1: Source analysis with mass-masked class labels ===")
     print(f"Reading {args.input}...")
     df_raw = pl.read_parquet(args.input)
 
-    # Build the deduplicated, annotated molecule DataFrame
-    df, name_col, smiles_col = _build_unique_mol_df(df_raw)
+    data_config = load_yaml_to_dataclass(
+        Path(args.data_config), FinetuneDataConfig
+    )
+
+    # Build the deduplicated, mass-masked molecule annotations.
+    df, name_col, smiles_col = _build_unique_mol_df(df_raw, data_config)
     raw_counts = _count_per_class(df)
 
     # --- mass histogram ---
     mass_dist_path = outdir / "mass_distributions.txt"
     with open(mass_dist_path, "w") as f_mass:
-        print_text_histogram(df, "Total Library (RAW)", file=f_mass)
+        print_text_histogram(df, "Total Library (mass-masked labels)", file=f_mass)
 
         print("Writing individual class CSVs...")
         for class_name in FLAT_CLASSES:

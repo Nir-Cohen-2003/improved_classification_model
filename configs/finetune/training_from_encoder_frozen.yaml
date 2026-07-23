@@ -19,12 +19,12 @@ training_config:
   # Target classes for multi-label classification
   target_classes:
     - amphetamine_common
-    # - amphetamine_MDA
-    # - aminoindane
+    - amphetamine_MDA
+    - aminoindane
     - cathinone
-    # - cathines
-    # - tryptamine
-    # - phenethylamine
+    - cathines
+    - tryptamine
+    - phenethylamine
     # - lysergamide
     # - phenmetrazine_common
     # - phenmetrazine_phenmetrazol_like
@@ -33,15 +33,15 @@ training_config:
     # - piprazine_benzoyl
     # - phenidate_common
     # - phenidate_piparadol_like
-    # - phencyclidine_common
+    - phencyclidine_common
     # - phencyclidine_thio
     # - orphine_common
     # - orphine_spirorphine
     # - nitazene
     - fentanyl_common
-    # - fentanyl_weird_tails
+    - fentanyl_weird_tails
     # - fentanyl_car_oct_remi
-    # - fentanyl_benzyl
+    - fentanyl_benzyl
     # - cannabinoid_classical
     # - cannabinoid_non_classical
     - cannabinoid_aminoalkylindole
@@ -50,8 +50,8 @@ training_config:
     # - benzodiazepine_2,3
     # - benzodiazepine_1,5
     # - benzodiazepine_traizo
-    # - utipioiod_phenyl
-    # - utipioiod_benzyl
+    - utipioiod_phenyl
+    - utipioiod_benzyl
 
   train_annotation: all_classes
 

@@ -19,12 +19,12 @@ training_config:
   # Target classes for multi-label classification
   target_classes:
     - amphetamine_common
-    # - amphetamine_MDA
+    - amphetamine_MDA
     - aminoindane
     - cathinone
-    # - cathines
-    # - tryptamine
-    # - phenethylamine
+    - cathines
+    - tryptamine
+    - phenethylamine
     # - lysergamide
     # - phenmetrazine_common
     # - phenmetrazine_phenmetrazol_like
@@ -39,9 +39,9 @@ training_config:
     # - orphine_spirorphine
     # - nitazene
     - fentanyl_common
-    # - fentanyl_weird_tails
+    - fentanyl_weird_tails
     # - fentanyl_car_oct_remi
-    # - fentanyl_benzyl
+    - fentanyl_benzyl
     # - cannabinoid_classical
     # - cannabinoid_non_classical
     - cannabinoid_aminoalkylindole

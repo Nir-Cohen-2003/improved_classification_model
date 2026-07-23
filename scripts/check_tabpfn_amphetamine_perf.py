@@ -99,7 +99,13 @@ def main():
         ann_df = pl.read_parquet(ann_path)
 
         # Extract labels and possible_targets for this class
-        labels = np.array([row[CLASS_IDX] for row in ann_df["universal_all_classes"].to_list()], dtype=np.float32)
+        annotation_column = "mol_annotation_all_classes"
+        if annotation_column not in ann_df.columns:
+            raise ValueError(
+                f"{ann_path} is missing validated target annotation {annotation_column!r}; "
+                f"available columns={ann_df.columns}. Raw universal labels are not accepted."
+            )
+        labels = np.array([row[CLASS_IDX] for row in ann_df[annotation_column].to_list()], dtype=np.float32)
         possible_targets = np.array([row[CLASS_IDX] for row in ann_df["possible_targets"].to_list()], dtype=np.float32)
 
         # Verify alignment

@@ -8,6 +8,8 @@ import polars as pl
 from parallel_rdkit.mol import smiles_to_formula
 
 from ..configs.definitions import FinetuneDataConfig
+from .canonical_mass import canonical_mass_map
+from .class_mass_policy import resolve_all_class_max_mass, resolve_single_class_max_mass
 from .logging_utils import log_function
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
@@ -16,8 +18,8 @@ from .mol_annotation import (
     annotation_column_name,
     get_embedding_polars,
     get_fingerprint_polars,
-    is_all_classes_polars,
-    is_class_polars,
+    is_all_classes_mass_aware_polars,
+    is_class_mass_aware_polars,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,19 +35,43 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
     # Get the typed column name for this annotation type
     ann_col = annotation_column_name(annotation_type)
 
+    # Class labels require the source-derived canonical neutral mass.  The
+    # annotation pipeline normally carries this column from the canonical
+    # molecule table; accepting exact_mass here also supports standalone use.
+    if annotation_type in ("class", "all_classes", "amphetamine"):
+        if "canonical_mass" not in df.columns:
+            if "exact_mass" in df.columns:
+                from .canonical_mass import add_canonical_mass
+                df = add_canonical_mass(df)
+            elif df.height == 0:
+                df = df.with_columns(pl.Series("canonical_mass", [], dtype=pl.Float64))
+            else:
+                raise ValueError(
+                    f"Mass-aware annotation '{annotation_type}' requires canonical_mass "
+                    f"(or source exact_mass); available columns={df.columns}."
+                )
+
     # Determine annotation type
     if annotation_type == "class":
         # If mol_annotation is "class", class_name must be provided in config.
         class_name = data_config.target_class
+        if class_name is None:
+            raise ValueError("class annotation requires data_config.target_class")
         df = df.with_columns(
-            is_class_polars(df["smiles"], class_name).alias(ann_col)
+            is_class_mass_aware_polars(
+                df["smiles"], class_name, df["canonical_mass"], data_config
+            ).alias(ann_col)
         )
         print(
             f"[target_generation] add_annotation: Applied class annotation for '{class_name}' to column '{ann_col}'"
         )
 
     elif annotation_type == "all_classes":
-        df = df.with_columns(is_all_classes_polars(df["smiles"]).alias(ann_col))
+        df = df.with_columns(
+            is_all_classes_mass_aware_polars(
+                df["smiles"], df["canonical_mass"], data_config
+            ).alias(ann_col)
+        )
         print(
             f"[target_generation] add_annotation: Applied 'all_classes' annotation for {len(FLAT_CLASSES)} classes to column '{ann_col}'"
         )
@@ -97,7 +123,9 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
         if annotation_type == "amphetamine":
             # use class logic with amphetamine
             df = df.with_columns(
-                is_class_polars(df["smiles"], "amphetamine").alias(ann_col)
+                is_class_mass_aware_polars(
+                    df["smiles"], "amphetamine", df["canonical_mass"], data_config
+                ).alias(ann_col)
             )
             print(
                 f"[target_generation] add_annotation: Applied legacy 'amphetamine' annotation to column '{ann_col}'"
@@ -220,9 +248,9 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
             "canonical_mass. Available columns: "
             f"{sorted(df.columns)}."
         )
-    # Per-group mass validation moved to Step 5 (after formula/DBE), where
-    # null is allowed (excluded), but all-null groups fail and any non-null
-    # non-finite/non-positive value fails even if another row is valid.
+    # Validate every source row before any label is generated.  The shared
+    # leaf computes the minimum neutral exact_mass per molecule.
+    source_canonical_masses = canonical_mass_map(df)
 
     # ------------------------------------------------------------------
     # Step 1: Compute 12-element neutral formula for every distinct
@@ -395,44 +423,10 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
     # ------------------------------------------------------------------
     # Step 5: Compute canonical mass — lowest non-null valid exact_mass.
     # ------------------------------------------------------------------
-    # Group all exact_mass values per label, rejecting invalid ones.
-    # Only process labels that survived integer-DBE filtering.
-    mass_groups = (
-        df.group_by("mol_label")
-        .agg(pl.col("exact_mass").alias("_all_masses"))
-        .filter(pl.col("mol_label").is_in(surviving_list))
-    )
-
-    canonical_mass_rows = []
-    for row in mass_groups.iter_rows(named=True):
-        lbl = row["mol_label"]
-        masses = row["_all_masses"]
-        valid = [m for m in masses if m is not None]
-        if not valid:
-            continue
-        for m in valid:
-            if not (m > 0 and m != float("inf")):
-                sample_rows = (
-                    df.filter(pl.col("mol_label") == lbl)
-                    .head(3).to_dict(as_series=False)
-                )
-                raise ValueError(
-                    f"_compute_canonical_molecule_table: mol_label={lbl} has "
-                    f"an invalid non-null exact_mass value: {m}. "
-                    f"All non-null exact_mass values must be finite and "
-                    f"positive. Sample rows: {sample_rows}."
-                )
-        canonical_mass_rows.append({
-            "mol_label": lbl, "canonical_mass": min(valid),
-        })
-
-    mass_surviving_labels = [row["mol_label"] for row in canonical_mass_rows]
-    all_null_mass_labels = sorted(set(surviving_list) - set(mass_surviving_labels))
-    _log_drop_summary("all exact_mass values are null", all_null_mass_labels)
-
-    canonical_mass = pl.DataFrame(
-        canonical_mass_rows,
-        schema={"mol_label": pl.UInt32, "canonical_mass": pl.Float64},
+    # Restrict the source-derived canonical map to labels surviving the
+    # formula/DBE representative selection.
+    canonical_mass = source_canonical_masses.filter(
+        pl.col("mol_label").is_in(surviving_list)
     )
 
     # ------------------------------------------------------------------
@@ -480,26 +474,12 @@ def calculate_and_save_bounds(
         ann_col = annotation_column_name(train_annotation)
         pos_class = df.filter(pl.col(ann_col).arr.get(0) == 1.0)
 
-        # Apply max_mass filter on positives before calculating elemental bounds
-        per_class_max_mass = data_config.per_class_max_mass or {}
-        per_class_elemental_bounds = (
-            data_config.per_class_elemental_bounds or {}
-        )
+        # Apply the shared configured-mass precedence before calculating
+        # train-derived elemental/DBE bounds.
         target_class = data_config.target_class
-
-        # Try to get max_mass for the specific class if available, else 'global'
-        max_mass = per_class_max_mass.get("global")
-        if max_mass is None and target_class:
-            max_mass = per_class_max_mass.get(target_class)
-
-        if max_mass is None and "global" in per_class_elemental_bounds:
-            max_mass = per_class_elemental_bounds["global"].get("max_mass")
-        if (
-            max_mass is None
-            and target_class
-            and target_class in per_class_elemental_bounds
-        ):
-            max_mass = per_class_elemental_bounds[target_class].get("max_mass")
+        if target_class is None:
+            raise ValueError("class bounds require data_config.target_class")
+        max_mass = resolve_single_class_max_mass(data_config, target_class)
 
         if max_mass is not None:
             pos_class = pos_class.filter(pl.col("canonical_mass") <= max_mass)
@@ -539,18 +519,10 @@ def calculate_and_save_bounds(
         for idx, class_name in enumerate(FLAT_CLASSES):
             pos_class = df.filter(pl.col(ann_col).arr.get(idx) == 1.0)
 
-            # Apply max_mass filter on positives before calculating elemental bounds
-            max_mass = per_class_max_mass.get(class_name)
-            if max_mass is None and class_name in per_class_elemental_bounds:
-                max_mass = per_class_elemental_bounds[class_name].get("max_mass")
-
-            # fallback to top_level for max_mass
-            top_level = CLASS_TO_TOPLEVEL.get(class_name)
-            if max_mass is None and top_level:
-                max_mass = per_class_max_mass.get(top_level)
-                if max_mass is None and top_level in per_class_elemental_bounds:
-                    max_mass = per_class_elemental_bounds[top_level].get("max_mass")
-
+            # Use exactly the same precedence as pre-split universal labels.
+            max_mass = resolve_all_class_max_mass(
+                data_config, class_name, CLASS_TO_TOPLEVEL
+            )
             if max_mass is not None:
                 pos_class = pos_class.filter(pl.col("canonical_mass") <= max_mass)
 

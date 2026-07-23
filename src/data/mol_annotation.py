@@ -12,6 +12,12 @@ from parallel_rdkit.fingerprint import FingerprintParams, get_fp_list
 from parallel_rdkit.mol import sanitize_smiles_parallel
 from rdkit import Chem, RDLogger
 
+from .class_mass_policy import (
+    mask_all_classes_vector,
+    mask_single_class_vector,
+    resolve_all_class_bounds,
+    resolve_single_class_max_mass,
+)
 from .logging_utils import log_call, log_function
 
 RDLogger.DisableLog("rdApp.*")
@@ -263,11 +269,59 @@ def is_all_classes_polars(smiles_series: pl.Series) -> pl.Series:
     )
 
 
+def _mass_values(canonical_mass: pl.Series | np.ndarray | List[float] | float, n_rows: int) -> list[float]:
+    values = canonical_mass.to_list() if isinstance(canonical_mass, pl.Series) else np.asarray(canonical_mass).reshape(-1).tolist()
+    if len(values) == 1 and n_rows != 1:
+        values = values * n_rows
+    if len(values) != n_rows:
+        raise ValueError(f"Canonical mass length mismatch: expected {n_rows} values, got {len(values)}.")
+    return values
+
+
+@log_function
+def is_all_classes_mass_aware_polars(
+    smiles_series: pl.Series,
+    canonical_mass: pl.Series | np.ndarray | List[float] | float,
+    data_config,
+    class_names: Optional[List[str]] = None,
+    class_to_toplevel: Optional[dict[str, str]] = None,
+) -> pl.Series:
+    """Compute SMARTS labels and apply configured neutral exact-mass bounds."""
+    names = FLAT_CLASSES if class_names is None else class_names
+    tops = CLASS_TO_TOPLEVEL if class_to_toplevel is None else class_to_toplevel
+    raw = is_all_classes_polars(smiles_series)
+    bounds = resolve_all_class_bounds(data_config, names, tops)
+    masses = _mass_values(canonical_mass, len(raw))
+    masked = [mask_all_classes_vector(vector, mass, names, bounds) for vector, mass in zip(raw.to_list(), masses)]
+    return pl.Series(masked, dtype=pl.Array(inner=pl.Float32, shape=(len(names),)))
+
+
+@log_function
+def is_class_mass_aware_polars(
+    smiles_series: pl.Series,
+    class_name: str,
+    canonical_mass: pl.Series | np.ndarray | List[float] | float,
+    data_config,
+) -> pl.Series:
+    """Compute one SMARTS class and apply the configured single-class bound."""
+    raw = is_class_polars(smiles_series, class_name)
+    bound = resolve_single_class_max_mass(data_config, class_name)
+    masses = _mass_values(canonical_mass, len(raw))
+    masked = [mask_single_class_vector(vector, mass, bound) for vector, mass in zip(raw.to_list(), masses)]
+    return pl.Series(masked, dtype=pl.Array(inner=pl.Float32, shape=(2,)))
+
+
+# Alternate descriptive names retained as a small public API for production callers.
+mass_aware_all_classes_polars = is_all_classes_mass_aware_polars
+mass_aware_class_polars = is_class_mass_aware_polars
+
+
 @log_function
 def compute_class_stats(
     df: pl.DataFrame,
     graph_dir: Path,
     class_names: Optional[List[str]] = None,
+    policy_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Compute per-class spectra/molecule counts using universal_all_classes.
 
@@ -282,12 +336,15 @@ def compute_class_stats(
     ----------
     df : pl.DataFrame
         Must contain ``base_inchikey`` and ``smiles`` columns.
-        ``universal_all_classes`` is used if present; otherwise it is computed
-        from ``smiles`` via :func:`is_all_classes_polars`.
+        ``universal_all_classes`` must be supplied by the mass-aware pre-split
+        pipeline.  Raw SMARTS labels are never computed as a statistics fallback.
     graph_dir : Path
         Directory where ``class_stats.json`` will be written / read.
     class_names : list[str] | None
         Class names to report (default: ``FLAT_CLASSES``).
+    policy_fingerprint : str
+        Active universal mass-mask policy identity. Required to prevent stale
+        statistics from being reused under a different mass policy.
 
     Returns
     -------
@@ -297,10 +354,19 @@ def compute_class_stats(
     """
     stats_path = graph_dir / "class_stats.json"
 
+    if policy_fingerprint is None:
+        raise ValueError("compute_class_stats requires the active universal mass-mask policy_fingerprint.")
+
     if stats_path.exists():
         print(f"[mol_annotation] compute_class_stats: Loading cached {stats_path}")
         with open(stats_path, "r") as fh:
-            return json.load(fh)
+            cached = json.load(fh)
+        if cached.get("policy_fingerprint") != policy_fingerprint:
+            raise ValueError(
+                f"Cached class statistics at {stats_path} have policy_fingerprint="
+                f"{cached.get('policy_fingerprint')!r}, expected {policy_fingerprint!r}."
+            )
+        return cached
 
     print(
         f"[mol_annotation] compute_class_stats: Computing per-class stats → {stats_path}"
@@ -309,19 +375,17 @@ def compute_class_stats(
     if class_names is None:
         class_names = FLAT_CLASSES
 
-    # Use precomputed column if available; fall back to on-the-fly computation.
-    if "universal_all_classes" in df.columns:
-        print(
-            "[mol_annotation] compute_class_stats: using existing universal_all_classes column"
+    if "universal_all_classes" not in df.columns:
+        raise ValueError(
+            "compute_class_stats requires the precomputed mass-masked universal_all_classes column; "
+            f"available columns={df.columns}."
         )
-        class_arr = np.stack(df["universal_all_classes"].to_list())  # (N, num_classes)
-    else:
-        print(
-            "[mol_annotation] compute_class_stats: computing universal_all_classes from SMILES"
+    class_arr = np.stack(df["universal_all_classes"].to_list())
+    if class_arr.shape != (df.height, len(FLAT_CLASSES)):
+        raise ValueError(
+            f"universal_all_classes ABI mismatch: expected shape ({df.height}, {len(FLAT_CLASSES)}), "
+            f"got {class_arr.shape}."
         )
-        series = is_all_classes_polars(df["smiles"])
-        class_arr = np.stack(series.to_list())
-
     if "base_inchikey" not in df.columns:
         raise KeyError(
             f"Required column 'base_inchikey' not found in DataFrame. "
@@ -342,6 +406,7 @@ def compute_class_stats(
         "total_spectra": df.height,
         "total_molecules": int(len(set(inchikeys))),
         "per_class": per_class,
+        "policy_fingerprint": policy_fingerprint,
     }
 
     graph_dir.mkdir(parents=True, exist_ok=True)

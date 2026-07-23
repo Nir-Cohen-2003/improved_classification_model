@@ -3,15 +3,22 @@ import json
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+from .cache_validation import preflight_existing_split_dir
+from .class_mass_policy import (
+    target_policy_fingerprint,
+    universal_policy_fingerprint,
+    validate_configured_mass_values,
+)
 from .logging_utils import log_function
-from .mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
+from .mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
 
 
 _BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "primary-positive-allocation-v2"
 
 
 def get_target_dir_name(train_annotation: str, data_config) -> str:
-    """Compute the target subdirectory name based on train_annotation."""
+    """Compute target identity separately from reusable graph/split identity."""
+    validate_configured_mass_values(data_config)
     if train_annotation == "fingerprint":
         params = data_config.fingerprint_params
         if params is None:
@@ -30,14 +37,20 @@ def get_target_dir_name(train_annotation: str, data_config) -> str:
         class_hash = hashlib.md5(
             json.dumps(sorted(set(FLAT_CLASSES))).encode()
         ).hexdigest()[:8]
-        return f"all_classes_{class_hash}"
+        policy_hash = target_policy_fingerprint(
+            data_config, "all_classes", FLAT_CLASSES, CLASS_TO_TOPLEVEL
+        )[:8]
+        return f"all_classes_{class_hash}_{policy_hash}"
     elif train_annotation == "class":
         class_name = data_config.target_class
         if class_name is None:
             raise ValueError(
                 "train_annotation='class' requires data_config.target_class"
             )
-        return class_name
+        policy_hash = target_policy_fingerprint(
+            data_config, "class", FLAT_CLASSES, CLASS_TO_TOPLEVEL, class_name
+        )[:8]
+        return f"{class_name}_{policy_hash}"
     elif train_annotation in EMBEDDING_DIMS:
         return train_annotation
     else:
@@ -134,12 +147,16 @@ def resolve_split_dir_from_saved_configs(
         spectral_path = Path(spectral)
         if not spectral_path.is_absolute():
             spectral_path = root / spectral_path
+        universal_hash = universal_policy_fingerprint(
+            SimpleNamespace(**data_config), FLAT_CLASSES, CLASS_TO_TOPLEVEL
+        )[:12]
         token_payload = {
             "spectral_library_path": str(spectral_path.resolve()),
             "formula_length": data_config.get("formula_length"),
             "token_feature_spec": data_config.get("token_feature_spec"),
             "ion_mode": data_config.get("filter_ion_mode"),
             "filter_collision_energy": data_config.get("filter_collision_energy"),
+            "universal_mass_policy": universal_hash,
         }
         token_fingerprint = hashlib.sha256(
             json.dumps(token_payload, sort_keys=True, default=str).encode()
@@ -209,8 +226,11 @@ def select_or_create_run_dir(
     applied during base token preparation; it is included in the fingerprint
     only for hashing purposes.
     """
-    base_lmdb_dir.mkdir(parents=True, exist_ok=True)
-
+    validate_configured_mass_values(data_config)
+    universal_policy_id = universal_policy_fingerprint(
+        data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+    )
+    universal_hash = universal_policy_id[:12]
     existing_split_dir = data_config.existing_split_dir
     if existing_split_dir:
         existing_split_path = Path(existing_split_dir)
@@ -218,6 +238,7 @@ def select_or_create_run_dir(
             raise FileNotFoundError(
                 f"existing_split_dir does not exist: {existing_split_path}"
             )
+        preflight_existing_split_dir(existing_split_path, universal_policy_id)
         for split_name in ("train", "test"):
             split_path = existing_split_path / f"{split_name}_base.parquet"
             if not split_path.exists():
@@ -234,6 +255,8 @@ def select_or_create_run_dir(
         )
         return {"graph_dir": graph_dir, "split_dir": split_dir, "lmdb_dir": lmdb_dir}
 
+    base_lmdb_dir.mkdir(parents=True, exist_ok=True)
+
     if data_config.splitting_method is None or data_config.splitting_seed is None:
         raise AttributeError(
             "data_config must define splitting_method and splitting_seed for cache hashing. "
@@ -247,6 +270,7 @@ def select_or_create_run_dir(
         "token_feature_spec": data_config.token_feature_spec,
         "ion_mode": data_config.filter_ion_mode,
         "filter_collision_energy": data_config.filter_collision_energy,
+        "universal_mass_policy": universal_hash,
     }
     token_fingerprint = hashlib.sha256(
         json.dumps(token_payload, sort_keys=True, default=str).encode()
@@ -254,6 +278,25 @@ def select_or_create_run_dir(
 
     graph_dir = base_lmdb_dir / f"tokens_{token_fingerprint}"
     graph_dir.mkdir(parents=True, exist_ok=True)
+    policy_manifest = graph_dir / "universal_class_policy.json"
+    manifest_payload = {
+        "schema": "canonical-neutral-exact-mass-v1",
+        "fingerprint": universal_policy_fingerprint(
+            data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+        ),
+        "class_names": list(FLAT_CLASSES),
+    }
+    if policy_manifest.exists():
+        with policy_manifest.open("r") as handle:
+            existing_manifest = json.load(handle)
+        if existing_manifest.get("fingerprint") != manifest_payload["fingerprint"]:
+            raise ValueError(
+                f"Graph policy marker {policy_manifest} does not match active universal "
+                f"fingerprint={manifest_payload['fingerprint']!r}; stale cache must be regenerated."
+            )
+    else:
+        with policy_manifest.open("w") as handle:
+            json.dump(manifest_payload, handle, indent=2, sort_keys=True)
 
     # 2. Splitting subdir — named, not hashed
     split_dir_name = get_split_dir_name(

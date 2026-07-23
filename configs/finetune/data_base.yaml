@@ -10,7 +10,7 @@ data_config:
 
   # Per-class elemental bounds and mass limits
   per_class_max_mass:
-    aminodaine: 300
+    aminoindane: 300
     piprazine_phenyl: 300
     piprazine_benzyl: 300
     benzodiazepine_thein: 500
