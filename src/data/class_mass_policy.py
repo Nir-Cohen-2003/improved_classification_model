@@ -8,7 +8,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-UNIVERSAL_MASK_POLICY_VERSION = "canonical-neutral-exact-mass-v1"
+UNIVERSAL_MASK_POLICY_VERSION = "canonical-precursor-mz-v1"
 TARGET_MASK_POLICY_VERSION = "class-annotation-mass-mask-v1"
 
 
@@ -120,7 +120,7 @@ def resolve_single_class_max_mass(config: object | Mapping[str, Any], target_cla
 
 
 def mask_all_classes_vector(vector: Sequence[float], canonical_mass: float, class_names: Sequence[str], bounds: Sequence[float | None]) -> list[float]:
-    """Mask configured positive bits; bound comparisons are inclusive at equality."""
+    """Mask configured positive bits using canonical precursor m/z; bounds are inclusive."""
     if len(vector) != len(class_names) or len(bounds) != len(class_names):
         raise ValueError(f"Universal label ABI mismatch: vector={len(vector)}, class_names={len(class_names)}, bounds={len(bounds)}.")
     mass = _mass_value(canonical_mass, "canonical_mass")
@@ -132,7 +132,7 @@ def mask_all_classes_vector(vector: Sequence[float], canonical_mass: float, clas
 
 
 def mask_single_class_vector(vector: Sequence[float], canonical_mass: float, max_mass: float | None) -> list[float]:
-    """Apply the fixed [positive, negative] ABI; out-of-bound positives are unknown [0,0]."""
+    """Apply the ABI using canonical precursor m/z; out-of-bound positives are [0,0]."""
     if len(vector) != 2:
         raise ValueError(f"Single-class label ABI mismatch: expected vector length 2, got {len(vector)} and vector={list(vector)!r}.")
     mass = _mass_value(canonical_mass, "canonical_mass")

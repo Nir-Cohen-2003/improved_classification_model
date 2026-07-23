@@ -3,7 +3,10 @@ import json
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+import polars as pl
+
 from .cache_validation import preflight_existing_split_dir
+from .canonical_mass import CANONICAL_MASS_POLICY_VERSION
 from .class_mass_policy import (
     target_policy_fingerprint,
     universal_policy_fingerprint,
@@ -13,7 +16,8 @@ from .logging_utils import log_function
 from .mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
 
 
-_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "primary-positive-allocation-v2"
+_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "global-bitbirch-molecule-allocation-v1"
+_BITBIRCH_STRATIFIED_LEGACY_SCHEMAS = frozenset({"primary-positive-allocation-v2"})
 
 
 def get_target_dir_name(train_annotation: str, data_config) -> str:
@@ -118,6 +122,7 @@ def resolve_split_dir_from_saved_configs(
 
     root = (path_root or Path.cwd()).resolve()
     existing = data_config.get("existing_split_dir")
+    existing_split_dir_requested = existing is not None
     if existing is not None:
         if not isinstance(existing, str) or not existing:
             raise ValueError(
@@ -157,6 +162,7 @@ def resolve_split_dir_from_saved_configs(
             "ion_mode": data_config.get("filter_ion_mode"),
             "filter_collision_energy": data_config.get("filter_collision_energy"),
             "universal_mass_policy": universal_hash,
+            "canonical_mass_policy": CANONICAL_MASS_POLICY_VERSION,
         }
         token_fingerprint = hashlib.sha256(
             json.dumps(token_payload, sort_keys=True, default=str).encode()
@@ -171,10 +177,66 @@ def resolve_split_dir_from_saved_configs(
     split_dir = split_dir.resolve()
 
     def complete_base_dir(path: Path) -> bool:
-        return path.is_dir() and all(
-            (path / f"{split}_base.parquet").is_file()
-            for split in ("train", "val", "test")
+        """Require readable, schemaful base files with non-empty train."""
+        if not path.is_dir():
+            return False
+        for split in ("train", "val", "test"):
+            parquet_path = path / f"{split}_base.parquet"
+            if not parquet_path.is_file():
+                return False
+            lazy_frame = None
+            try:
+                lazy_frame = pl.scan_parquet(str(parquet_path))
+                if not lazy_frame.collect_schema().names():
+                    return False
+                if split == "train":
+                    train_rows = lazy_frame.select(pl.len()).collect().item()
+                    if train_rows <= 0:
+                        return False
+            except Exception:
+                return False
+            finally:
+                del lazy_frame
+        return True
+
+    if data_config.get("splitting_method") == "bitbirch_stratified":
+        # Target children do not own the authoritative base mapping. Resolve
+        # their split parent before deriving the active/legacy sibling stem so
+        # provenance beneath an active split cannot hide a complete sibling.
+        if not complete_base_dir(split_dir) and complete_base_dir(split_dir.parent):
+            split_dir = split_dir.parent
+
+        known_suffixes = (
+            f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}",
+            *(f"_{name}" for name in _BITBIRCH_STRATIFIED_LEGACY_SCHEMAS),
         )
+
+        # Resolve the unsuffixed stem first so a saved active/legacy name can
+        # migrate to its one complete exact sibling.  All known names are
+        # candidates: if multiple caches are complete, provenance is ambiguous.
+        unsuffixed_name = split_dir.name
+        for suffix in known_suffixes:
+            if unsuffixed_name.endswith(suffix):
+                unsuffixed_name = unsuffixed_name[: -len(suffix)]
+                break
+        exact_candidates = []
+        for candidate in (
+            split_dir.with_name(unsuffixed_name),
+            *[split_dir.with_name(unsuffixed_name + suffix) for suffix in known_suffixes],
+        ):
+            if candidate not in exact_candidates and complete_base_dir(candidate):
+                exact_candidates.append(candidate)
+        if len(exact_candidates) > 1:
+            raise ValueError(
+                "Ambiguous complete BitBirch split-cache candidates for saved "
+                f"provenance {split_dir}: "
+                + ", ".join(
+                    f"{candidate} (schema={'active' if candidate.name.endswith(known_suffixes[0]) else 'legacy/unsuffixed'})"
+                    for candidate in exact_candidates
+                )
+            )
+        if len(exact_candidates) == 1:
+            split_dir = exact_candidates[0]
 
     # configs_used.json may have recorded either the split parent or a target
     # child (including an obsolete target-suffixed split name).  Target children
@@ -183,15 +245,17 @@ def resolve_split_dir_from_saved_configs(
     # particular, do not search ancestors or create a directory here.
     if not complete_base_dir(split_dir) and complete_base_dir(split_dir.parent):
         split_dir = split_dir.parent
-    elif not complete_base_dir(split_dir) and split_dir.name.endswith(f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"):
-        # A short-lived cache schema suffix was recorded in some provenance,
-        # while the on-disk split parent retained the pre-suffix name.  This is
-        # an exact, non-searching compatibility rewrite—not an ancestor guess.
-        unsuffixed = split_dir.with_name(
-            split_dir.name[: -len(f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}")]
-        )
-        if complete_base_dir(unsuffixed):
-            split_dir = unsuffixed
+    elif not complete_base_dir(split_dir):
+        # Historical saved provenance may name the active, known legacy, or
+        # unsuffixed sibling. Resolve only that exact sibling; never search.
+        schema_suffixes = (_BITBIRCH_STRATIFIED_SPLIT_SCHEMA, *_BITBIRCH_STRATIFIED_LEGACY_SCHEMAS)
+        for schema_name in schema_suffixes:
+            suffix = f"_{schema_name}"
+            if split_dir.name.endswith(suffix):
+                unsuffixed = split_dir.with_name(split_dir.name[:-len(suffix)])
+                if complete_base_dir(unsuffixed):
+                    split_dir = unsuffixed
+                break
 
     if not split_dir.is_dir():
         raise FileNotFoundError(
@@ -203,11 +267,17 @@ def resolve_split_dir_from_saved_configs(
         for split in ("train", "val", "test")
         if not (split_dir / f"{split}_base.parquet").is_file()
     ]
-    if missing_files:
+    if missing_files or not complete_base_dir(split_dir):
         raise FileNotFoundError(
-            f"Resolved split directory {split_dir} is missing required base parquet files: {missing_files}. "
+            f"Resolved split directory {split_dir} is missing required base parquet files or has an incomplete/corrupt base parquet cache; "
+            f"missing_files={missing_files}. "
             "Only its immediate parent may be used as a canonical split directory, and that parent did not contain all required files."
         )
+    if existing_split_dir_requested:
+        active_policy_fingerprint = universal_policy_fingerprint(
+            data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+        )
+        preflight_existing_split_dir(split_dir, active_policy_fingerprint)
     return split_dir
 
 
@@ -271,6 +341,7 @@ def select_or_create_run_dir(
         "ion_mode": data_config.filter_ion_mode,
         "filter_collision_energy": data_config.filter_collision_energy,
         "universal_mass_policy": universal_hash,
+        "canonical_mass_policy": CANONICAL_MASS_POLICY_VERSION,
     }
     token_fingerprint = hashlib.sha256(
         json.dumps(token_payload, sort_keys=True, default=str).encode()
@@ -280,7 +351,8 @@ def select_or_create_run_dir(
     graph_dir.mkdir(parents=True, exist_ok=True)
     policy_manifest = graph_dir / "universal_class_policy.json"
     manifest_payload = {
-        "schema": "canonical-neutral-exact-mass-v1",
+        "schema": CANONICAL_MASS_POLICY_VERSION,
+        "mass_source": "minimum_precursor_mz_per_molecule",
         "fingerprint": universal_policy_fingerprint(
             data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
         ),
@@ -289,6 +361,12 @@ def select_or_create_run_dir(
     if policy_manifest.exists():
         with policy_manifest.open("r") as handle:
             existing_manifest = json.load(handle)
+        if existing_manifest.get("schema") != manifest_payload["schema"]:
+            raise ValueError(
+                f"Graph policy marker {policy_manifest} has incompatible canonical mass "
+                f"schema={existing_manifest.get('schema')!r}; expected {manifest_payload['schema']!r}. "
+                "Stale cache must be regenerated."
+            )
         if existing_manifest.get("fingerprint") != manifest_payload["fingerprint"]:
             raise ValueError(
                 f"Graph policy marker {policy_manifest} does not match active universal "

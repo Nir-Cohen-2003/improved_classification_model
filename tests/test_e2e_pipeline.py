@@ -56,7 +56,7 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
     The source library contains some invalid/inorganic SMILES of its own.  We
     canonicalize a deterministic candidate pool before selecting the 1,000
     source spectra so the injected failures are independently attributable to
-    the exercised filtering rules.  Valid exact masses and one row per
+    the exercised filtering rules.  Valid precursor m/z values and one row per
     molecule avoid unrelated canonical-mass/ambiguous-DBE drops.
     """
     if not SOURCE_LIBRARY.exists():
@@ -70,9 +70,9 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
         pl.col("smiles").is_not_null(),
         pl.col("precursor_type").is_in(["[M+H]+", "[M-H]-"]),
         pl.col("precursor_mz") <= 900,
-        pl.col("exact_mass").is_not_null(),
-        pl.col("exact_mass").is_finite(),
-        pl.col("exact_mass") > 0,
+        pl.col("precursor_mz").is_not_null(),
+        pl.col("precursor_mz").is_finite(),
+        pl.col("precursor_mz") > 0,
         pl.col("precursor_formula_array").arr.get(5) == 0,
         pl.col("precursor_formula_array").arr.get(9) == 0,
         pl.col("cleaned_normalized_intensity").list.len() >= 3,
@@ -109,14 +109,9 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
     trainval_classes = sorted({pair[0] for pair in finetune_data.ood_class_pairs})
     test_classes = sorted({pair[1] for pair in finetune_data.ood_class_pairs})
     test_class_indices = {FLAT_CLASSES.index(name) for name in test_classes}
-    if "exact_mass" not in candidates.columns:
-        raise AssertionError(
-            f"Fixture candidates must contain neutral exact_mass for mass-aware labels; "
-            f"available columns={candidates.columns}"
-        )
     class_vectors = np.asarray(
         is_all_classes_mass_aware_polars(
-            candidates["smiles"], candidates["exact_mass"], finetune_data
+            candidates["smiles"], candidates["precursor_mz"], finetune_data
         ).to_list()
     )
     selected_indices: set[int] = set()
@@ -346,7 +341,7 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
     from src.data.target_generation import _compute_canonical_molecule_table
 
     canonical = _compute_canonical_molecule_table(
-        prepared.select(["mol_label", "smiles", "exact_mass"])
+        prepared.select(["mol_label", "smiles", "precursor_mz"])
     )
     expected_final = prepared.join(canonical.select("mol_label"), on="mol_label", how="inner")
     expected_frames = {

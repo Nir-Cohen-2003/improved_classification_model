@@ -382,7 +382,7 @@ class EncoderPretrainDataConfig:
     # When splitting_method == "bitbirch_ood", this field is REQUIRED (fail fast if None/empty).
     ood_class_pairs: Optional[List[List[str]]] = None
 
-    # Per-class elemental bounds and mass limits (used for filtering / bounds calculation)
+    # Per-class elemental bounds and precursor-m/z limits (used for filtering / bounds calculation)
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
     per_class_max_mass: Optional[Dict[str, float]] = None
 
@@ -921,7 +921,7 @@ class FinetuneDataConfig:
     # Target class for finetuning (optional, for legacy compatibility)
     target_class: Optional[str] = None
 
-    # Per-class elemental bounds and mass limits
+    # Per-class elemental bounds and precursor-m/z limits
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
     per_class_max_mass: Optional[Dict[str, float]] = None
 

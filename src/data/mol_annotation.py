@@ -13,8 +13,6 @@ from parallel_rdkit.mol import sanitize_smiles_parallel
 from rdkit import Chem, RDLogger
 
 from .class_mass_policy import (
-    mask_all_classes_vector,
-    mask_single_class_vector,
     resolve_all_class_bounds,
     resolve_single_class_max_mass,
 )
@@ -269,13 +267,54 @@ def is_all_classes_polars(smiles_series: pl.Series) -> pl.Series:
     )
 
 
-def _mass_values(canonical_mass: pl.Series | np.ndarray | List[float] | float, n_rows: int) -> list[float]:
-    values = canonical_mass.to_list() if isinstance(canonical_mass, pl.Series) else np.asarray(canonical_mass).reshape(-1).tolist()
-    if len(values) == 1 and n_rows != 1:
-        values = values * n_rows
-    if len(values) != n_rows:
-        raise ValueError(f"Canonical mass length mismatch: expected {n_rows} values, got {len(values)}.")
-    return values
+def _canonical_mass_series(
+    canonical_mass: pl.Series | np.ndarray | List[float] | float,
+    n_rows: int,
+) -> pl.Series:
+    """Normalize and validate canonical masses without materializing rows."""
+    if isinstance(canonical_mass, pl.Series):
+        mass = canonical_mass.rename("_canonical_mass")
+    else:
+        if isinstance(canonical_mass, (bool, np.bool_)):
+            raise ValueError(
+                "Canonical mass values must be numeric; "
+                f"found boolean scalar {canonical_mass!r}, which is not accepted."
+            )
+        values = (
+            canonical_mass
+            if isinstance(canonical_mass, list)
+            else np.asarray(canonical_mass).reshape(-1)
+        )
+        mass = pl.Series("_canonical_mass", values)
+
+    if mass.dtype == pl.Boolean:
+        raise ValueError(
+            "Canonical mass values must be numeric; "
+            f"found boolean values with dtype {mass.dtype}: {mass.head(5)}."
+        )
+
+    if len(mass) == 1 and n_rows != 1:
+        mass = (
+            mass.head(0)
+            if n_rows == 0
+            else pl.DataFrame({"_canonical_mass": mass})
+            .select(pl.col("_canonical_mass").repeat_by(pl.lit(n_rows)).explode())
+            .to_series()
+        )
+    if len(mass) != n_rows:
+        raise ValueError(
+            f"Canonical mass length mismatch: expected {n_rows} values, got {len(mass)}."
+        )
+
+    mass = mass.cast(pl.Float64, strict=False)
+    invalid_mass = mass.is_null() | ~mass.is_finite() | (mass <= 0)
+    invalid_count = mass.filter(invalid_mass).len()
+    if invalid_count:
+        raise ValueError(
+            "Canonical mass values must be finite and positive; "
+            f"found {invalid_count} invalid values: {mass.filter(invalid_mass).head(5)}."
+        )
+    return mass
 
 
 @log_function
@@ -286,14 +325,51 @@ def is_all_classes_mass_aware_polars(
     class_names: Optional[List[str]] = None,
     class_to_toplevel: Optional[dict[str, str]] = None,
 ) -> pl.Series:
-    """Compute SMARTS labels and apply configured neutral exact-mass bounds."""
+    """Compute SMARTS labels and apply configured precursor-m/z bounds.
+
+    Mass constraints and elementwise masking are deliberately expressed as a
+    Polars query.  This avoids materializing a Python object for every class
+    vector in a full spectrum-level annotation batch.
+    """
     names = FLAT_CLASSES if class_names is None else class_names
     tops = CLASS_TO_TOPLEVEL if class_to_toplevel is None else class_to_toplevel
     raw = is_all_classes_polars(smiles_series)
     bounds = resolve_all_class_bounds(data_config, names, tops)
-    masses = _mass_values(canonical_mass, len(raw))
-    masked = [mask_all_classes_vector(vector, mass, names, bounds) for vector, mass in zip(raw.to_list(), masses)]
-    return pl.Series(masked, dtype=pl.Array(inner=pl.Float32, shape=(len(names),)))
+    array_shape = raw.dtype.shape[0]
+    if array_shape != len(names) or len(bounds) != len(names):
+        raise ValueError(
+            "Universal label ABI mismatch: "
+            f"vector={array_shape}, class_names={len(names)}, bounds={len(bounds)}."
+        )
+
+    mass = _canonical_mass_series(canonical_mass, len(raw))
+    frame = pl.DataFrame({"_raw": raw, "_canonical_mass": mass})
+    constraint = pl.concat_list(
+        [
+            pl.when(
+                pl.lit(bound is None)
+                | (pl.col("_canonical_mass") <= pl.lit(bound))
+            )
+            .then(pl.lit(1.0, dtype=pl.Float32))
+            .otherwise(pl.lit(0.0, dtype=pl.Float32))
+            for bound in bounds
+        ]
+    ).cast(pl.Array(pl.Float32, shape=(len(names),)))
+    masked = pl.concat_list(
+        [
+            pl.min_horizontal(
+                pl.col("_raw").arr.get(index),
+                pl.col("_constraint").arr.get(index),
+            )
+            for index in range(len(names))
+        ]
+    ).cast(pl.Array(pl.Float32, shape=(len(names),)))
+    return (
+        frame.with_columns(constraint.alias("_constraint"))
+        .select(masked)
+        .to_series()
+        .rename("")
+    )
 
 
 @log_function
@@ -305,10 +381,24 @@ def is_class_mass_aware_polars(
 ) -> pl.Series:
     """Compute one SMARTS class and apply the configured single-class bound."""
     raw = is_class_polars(smiles_series, class_name)
+    mass = _canonical_mass_series(canonical_mass, len(raw))
     bound = resolve_single_class_max_mass(data_config, class_name)
-    masses = _mass_values(canonical_mass, len(raw))
-    masked = [mask_single_class_vector(vector, mass, bound) for vector, mass in zip(raw.to_list(), masses)]
-    return pl.Series(masked, dtype=pl.Array(inner=pl.Float32, shape=(2,)))
+    if bound is None:
+        return raw.rename("")
+
+    frame = pl.DataFrame({"_raw": raw, "_canonical_mass": mass})
+    out_of_bound_positive = (pl.col("_canonical_mass") > pl.lit(bound)) & (
+        pl.col("_raw").arr.get(0) > pl.lit(0.0)
+    )
+    masked = pl.concat_list(
+        [
+            pl.when(out_of_bound_positive)
+            .then(pl.lit(0.0, dtype=pl.Float32))
+            .otherwise(pl.col("_raw").arr.get(index))
+            for index in range(2)
+        ]
+    ).cast(pl.Array(pl.Float32, shape=(2,)))
+    return frame.select(masked).to_series().rename("")
 
 
 # Alternate descriptive names retained as a small public API for production callers.

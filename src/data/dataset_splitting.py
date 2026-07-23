@@ -2,7 +2,9 @@ import polars as pl
 import numpy as np
 import random
 import math
+from dataclasses import dataclass
 from numbers import Real
+from pathlib import Path
 from typing import Optional, Iterable, Set, Literal, List, Dict
 
 from .logging_utils import log_call, log_function
@@ -769,56 +771,55 @@ def _group_primary_class(annotations) -> Optional[int]:
 
 def _assign_clusters_to_splits(
     cluster_ids: np.ndarray,
-    spectra_counts: np.ndarray,
+    item_weights: np.ndarray,
     test_fraction: float,
     validate_fraction: float,
+    *,
+    deterministic_ties: bool = False,
 ) -> np.ndarray:
-    """
-    Assign whole clusters to train/val/test splits to achieve target
-    proportions. Follows the scikit-fingerprints approach: sort clusters
-    by spectra count descending, assign each cluster to the split with
-    the largest deficit (target - current).
+    """Assign indivisible clusters using explicitly supplied item weights.
 
-    Returns: (M,) int32 array — 0=train, 1=val, 2=test.
+    ``deterministic_ties`` is enabled only by the global split path.  The OOD
+    path intentionally retains NumPy's historical default ``argsort`` tie
+    ordering so existing OOD allocations do not change.
     """
     M = len(cluster_ids)
+    if len(item_weights) != M:
+        raise ValueError(
+            f"Cluster allocation requires one weight per item: got {len(item_weights)} "
+            f"weights for {M} cluster IDs."
+        )
     has_val = validate_fraction > 0
-
-    # Count spectra per cluster (re-index clusters 0..K-1 by first appearance)
-    unique_clusters, cluster_inverse = np.unique(cluster_ids, return_inverse=True)
-    cluster_spectra = np.bincount(cluster_inverse, weights=spectra_counts)
-
-    # Sort clusters by spectra count descending
-    sorted_order = np.argsort(-cluster_spectra)  # descending
-
-    total_spectra = spectra_counts.sum()
+    _, cluster_inverse = np.unique(cluster_ids, return_inverse=True)
+    cluster_weights = np.bincount(cluster_inverse, weights=item_weights)
+    if deterministic_ties:
+        sorted_order = np.argsort(-cluster_weights, kind="stable")
+    else:
+        # Preserve the pre-global-path OOD allocation semantics, including
+        # NumPy's default ordering for equal-weight clusters.
+        sorted_order = np.argsort(-cluster_weights)
+    total_weight = item_weights.sum()
     targets = np.array([
-        total_spectra * (1.0 - test_fraction - validate_fraction),  # train
-        total_spectra * validate_fraction,                          # val
-        total_spectra * test_fraction,                              # test
+        total_weight * (1.0 - test_fraction - validate_fraction),
+        total_weight * validate_fraction,
+        total_weight * test_fraction,
     ])
     counts = np.zeros(3)
-
     assignment = np.zeros(M, dtype=np.int32)
-
     for ci in sorted_order:
-        mol_mask = cluster_inverse == ci
-        cluster_size = spectra_counts[mol_mask].sum()
-
+        item_mask = cluster_inverse == ci
+        cluster_size = item_weights[item_mask].sum()
         deficits = targets - counts
         if not has_val:
-            deficits[1] = -np.inf  # val disabled
-
+            deficits[1] = -np.inf
         best = int(np.argmax(deficits))
-        assignment[mol_mask] = best
+        assignment[item_mask] = best
         counts[best] += cluster_size
-
     return assignment
 
 
 def _random_assign(
     M: int,
-    spectra_counts: np.ndarray,
     test_fraction: float,
     validate_fraction: float,
     rnd: random.Random,
@@ -1032,13 +1033,13 @@ def _cluster_and_assign_subset(
         # Positive classes are stratified by independently randomizing their
         # molecule groups; structural clustering is reserved for negatives.
         return _random_assign(
-            M, spectra_counts, test_fraction, validate_fraction, rnd
+            M, test_fraction, validate_fraction, rnd
         )
 
     if M <= 2:
         # Edge case: too few negative molecules for BitBirch.
         return _random_assign(
-            M, spectra_counts, test_fraction, validate_fraction, rnd
+            M, test_fraction, validate_fraction, rnd
         )
 
     # --- Negative-subset BitBirch path: fingerprint -> cluster -> assign ---
@@ -1100,13 +1101,178 @@ def _cluster_and_assign_subset(
         # A single negative cluster cannot be assigned across multiple splits
         # without breaking cluster integrity, so use the seeded random split.
         return _random_assign(
-            M, spectra_counts, test_fraction, validate_fraction, rnd
+            M, test_fraction, validate_fraction, rnd
+        )
+
+
+@dataclass(frozen=True)
+class BitBirchSplitSinkResult:
+    """Paths and counts produced by the global BitBirch split sink."""
+
+    train_base_path: Path
+    validation_base_path: Path
+    test_base_path: Path
+    train_spectrum_rows: int
+    validation_spectrum_rows: int
+    test_spectrum_rows: int
+    train_molecule_count: int
+    validation_molecule_count: int
+    test_molecule_count: int
+    source_spectrum_rows: int
+    source_molecule_count: int
+
+    @property
+    def val_base_path(self) -> Path:
+        return self.validation_base_path
+
+    @property
+    def validation_path(self) -> Path:
+        return self.validation_base_path
+
+    @property
+    def val_path(self) -> Path:
+        return self.validation_base_path
+
+    @property
+    def validation_base_parquet(self) -> Path:
+        return self.validation_base_path
+
+    @property
+    def train_base_parquet(self) -> Path:
+        return self.train_base_path
+
+    @property
+    def val_base_parquet(self) -> Path:
+        return self.validation_base_path
+
+    @property
+    def test_base_parquet(self) -> Path:
+        return self.test_base_path
+
+    @property
+    def train_rows(self) -> int:
+        return self.train_spectrum_rows
+
+    @property
+    def val_rows(self) -> int:
+        return self.validation_spectrum_rows
+
+    @property
+    def test_rows(self) -> int:
+        return self.test_spectrum_rows
+
+    @property
+    def val_spectrum_rows(self) -> int:
+        return self.validation_spectrum_rows
+
+    @property
+    def val_molecule_count(self) -> int:
+        return self.validation_molecule_count
+
+
+def _validate_cluster_partition(clusters, molecule_count: int) -> list[list[int]]:
+    """Validate BitBirch's returned clusters as an exact index partition."""
+    seen: set[int] = set()
+    validated: list[list[int]] = []
+    for cluster_index, cluster in enumerate(clusters):
+        values = list(cluster)
+        clean: list[int] = []
+        for value in values:
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise ValueError(
+                    f"BitBirch cluster {cluster_index} contains non-integer index "
+                    f"{value!r}; expected integer indices in [0, {molecule_count})."
+                )
+            value = int(value)
+            if value < 0 or value >= molecule_count:
+                raise ValueError(
+                    f"BitBirch cluster {cluster_index} contains out-of-range index "
+                    f"{value}; expected [0, {molecule_count}) from {molecule_count} molecules."
+                )
+            if value in seen:
+                raise ValueError(
+                    f"BitBirch clusters contain duplicate molecule index {value}; "
+                    f"cluster {cluster_index} is corrupt."
+                )
+            seen.add(value)
+            clean.append(value)
+        validated.append(clean)
+    expected = set(range(molecule_count))
+    if seen != expected:
+        raise ValueError(
+            f"BitBirch clusters do not form an exact partition: covered={sorted(seen)}, "
+            f"expected={sorted(expected)}."
+        )
+    return validated
+
+
+def _global_bitbirch_assignment(
+    controls: pl.DataFrame,
+    test_fraction: float,
+    validate_fraction: float,
+    random_seed: int,
+    bitbirch_threshold: float,
+    bitbirch_fp_kind: str,
+    bitbirch_fp_size: int,
+    bitbirch_branching_factor: int,
+    bitbirch_tolerance: float,
+) -> np.ndarray:
+    """Fingerprint and cluster the complete molecule control table once."""
+    M = controls.height
+    rnd = random.Random(random_seed)
+    if M <= 2:
+        # This is deliberately before fingerprint construction. It is not a
+        # fallback for a sole BitBirch cluster (that cluster remains whole).
+        return _random_assign(M, test_fraction, validate_fraction, rnd)
+
+    smiles = controls["representative_smiles"].to_list()
+    fps = bblean.fps_from_smiles(
+        smiles, kind=bitbirch_fp_kind, n_features=bitbirch_fp_size, pack=True
+    )
+    if not isinstance(fps, np.ndarray) or fps.ndim != 2:
+        raise ValueError(
+            f"BitBirch packed fingerprint output must be a 2-D numpy array, "
+            f"got type={type(fps).__name__}, shape={getattr(fps, 'shape', None)}."
+        )
+    expected_shape = (M, (bitbirch_fp_size + 7) // 8)
+    if fps.shape != expected_shape or fps.dtype != np.uint8:
+        raise ValueError(
+            f"BitBirch packed fingerprints have invalid shape/type: got "
+            f"shape={fps.shape}, dtype={fps.dtype}; expected shape={expected_shape}, "
+            f"dtype=uint8 for {M} molecules and fp_size={bitbirch_fp_size}."
+        )
+
+    tree = bblean.BitBirch(
+        threshold=bitbirch_threshold,
+        branching_factor=bitbirch_branching_factor,
+        merge_criterion="tolerance-diameter",
+        tolerance=bitbirch_tolerance,
+    )
+    tree.fit(fps, input_is_packed=True, n_features=bitbirch_fp_size)
+    clusters = _validate_cluster_partition(tree.get_cluster_mol_ids(sort=True), M)
+    cluster_ids = np.empty(M, dtype=np.int32)
+    for cluster_id, indices in enumerate(clusters):
+        cluster_ids[indices] = cluster_id
+    # Unit molecule weights are intentional: spectrum multiplicity must not
+    # alter global cluster allocation.
+    return _assign_clusters_to_splits(
+        cluster_ids, np.ones(M, dtype=np.int64), test_fraction, validate_fraction,
+        deterministic_ties=True,
+    )
+
+
+def _empty_or_invalid_annotation_error(controls: pl.DataFrame, positive_column: str) -> None:
+    if controls.height == 0:
+        raise ValueError(
+            f"No molecules were projected from the source; positive column={positive_column!r}, "
+            f"control schema={controls.schema}."
         )
 
 
 @log_function
 def split_by_bitbirch_stratified(
-    frame: pl.DataFrame,
+    base_dataset_path: Path,
+    split_dir: Path,
     column: str = "base_inchikey",
     test_fraction: float = 0.1,
     validate_fraction: float = 0.1,
@@ -1117,150 +1283,225 @@ def split_by_bitbirch_stratified(
     bitbirch_fp_size: int = 2048,
     bitbirch_branching_factor: int = 50,
     bitbirch_tolerance: float = 0.8,
-) -> tuple[pl.DataFrame, Optional[pl.DataFrame], pl.DataFrame]:
-    """
-    Class-stratified, molecule-disjoint split: positive primary classes are
-    assigned by deterministic molecule-count quotas with coverage whenever
-    possible, and the negative class is clustered with BitBirch on ECFP4
-    packed fingerprints (bblean, CPU-only).
-
-    Algorithm:
-      1. Group by *column* (base_inchikey). Each group = one molecule.
-      2. For each group, determine primary class = first positive bit
-         (> 0.5) in FLAT_CLASSES order (OR'd across all spectra in the
-         group), or "negative" if none.
-      3. Partition groups into N+1 subsets (one per positive class + negatives).
-      4. For each non-empty subset:
-         a. Pick and validate one representative SMILES per group.
-         b. Positive classes: assign molecule groups by deterministic,
-            target-proportional quotas (test/train/validation coverage priority)
-            without generating fingerprints.
-         c. Negative class: compute packed ECFP4 fingerprints via bblean.
-         d. Negative class: build a BitBirch tree and assign clusters to
-            train/val/test (greedy deficit-based).
-         e. A negative subset with <= 2 molecules or one cluster is assigned
-            randomly by seed.
-      5. Map per-molecule split assignment back to all spectra in each group.
-      6. Concatenate across all subsets into final train/val/test.
-    """
-    # --- Validation ---
-    required = {column, positive_column, "smiles"}
-    missing = sorted(required - set(frame.columns))
-    if missing:
-        raise ValueError(
-            f"split_by_bitbirch_stratified: required column(s) {missing} "
-            f"missing from input. Available: {sorted(frame.columns)}"
-        )
+) -> BitBirchSplitSinkResult:
+    """Create deterministic global molecule-weighted BitBirch split sinks."""
+    base_dataset_path = Path(base_dataset_path)
+    split_dir = Path(split_dir)
+    if not base_dataset_path.is_file():
+        raise FileNotFoundError(f"BitBirch source parquet does not exist: {base_dataset_path}")
     _validate_split_fractions(test_fraction, validate_fraction)
-    if frame.height == 0:
-        if validate_fraction <= 0:
-            return pl.DataFrame(), None, pl.DataFrame()
-        return pl.DataFrame(), pl.DataFrame(), pl.DataFrame()
-
     _validate_bitbirch_params(
         bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
         bitbirch_branching_factor, bitbirch_tolerance,
     )
 
-    pl.set_random_seed(random_seed)
-    rnd = random.Random(random_seed)
-
-    # --- 1. Group by column, sort for determinism ---
-    groups_raw = list(frame.group_by(column).__iter__())
-    groups_raw.sort(key=lambda x: str(x[0]))
-
-    # --- 2. Determine primary class per group, partition into subsets ---
-    # subset_key: int (class index) or None (negative)
-    subsets: Dict[object, List[tuple]] = {}  # subset_key -> [(scalar_key, group_df), ...]
-    group_smiles: Dict[object, str] = {}     # scalar_key -> representative SMILES
-
-    for key, grp in groups_raw:
-        scalar_key = key[0] if isinstance(key, tuple) else key
-
-        # Primary class: OR all spectra's class vectors, then first positive bit
-        primary_class = _group_primary_class(grp[positive_column])
-        subsets.setdefault(primary_class, []).append((scalar_key, grp))
-
-        # All subsets validate a representative SMILES before assignment;
-        # only negatives subsequently use it to generate fingerprints.
-        smiles_list = [s for s in grp["smiles"].to_list() if s is not None]
-        if not smiles_list:
-            raise ValueError(
-                f"split_by_bitbirch_stratified: group {scalar_key!r} has no "
-                f"non-null SMILES. Cannot validate the split input."
-            )
-        group_smiles[scalar_key] = sorted(smiles_list)[0]
-
-    print(f"[split_by_bitbirch_stratified] {len(groups_raw)} groups in "
-          f"{len(subsets)} subsets (classes + negatives).")
-
-    # --- 3. Process each subset ---
-    train_pieces, val_pieces, test_pieces = [], [], []
-
-    for subset_key, group_list in subsets.items():
-        label = f"class_{subset_key}" if subset_key is not None else "negative"
-
-        spectra_counts = np.array(
-            [g.height for _, g in group_list], dtype=np.int64
+    source = pl.scan_parquet(base_dataset_path)
+    source_schema = source.collect_schema()
+    required = {column, positive_column, "smiles"}
+    missing = sorted(required - set(source_schema.names()))
+    if missing:
+        raise ValueError(
+            f"BitBirch source {base_dataset_path} is missing columns {missing}; "
+            f"schema={source_schema}."
         )
-        M = len(group_list)
+    key_nulls = source.filter(pl.col(column).is_null()).select(column).head(5).collect()
+    if key_nulls.height:
+        raise ValueError(
+            f"BitBirch source has null molecule keys in {column!r}; "
+            f"sample={key_nulls.to_dicts()}, schema={source_schema}."
+        )
+    ann_dtype = source_schema[positive_column]
+    if not isinstance(ann_dtype, pl.Array):
+        raise ValueError(
+            f"BitBirch class annotations must use a fixed-size array schema; "
+            f"column={positive_column!r}, dtype={ann_dtype}, schema={source_schema}."
+        )
+    class_width = ann_dtype.shape[0]
+    if class_width <= 0:
+        raise ValueError(
+            f"BitBirch class annotation array must have positive width, got {class_width}; "
+            f"dtype={ann_dtype}."
+        )
 
-        if subset_key is not None:
-            _validate_subset_smiles(subset_key, group_list, group_smiles)
-            # Derive each class RNG independently so adding/removing another
-            # stratum cannot change this class's deterministic assignment.
-            positive_rnd = random.Random(
-                f"{random_seed}:bitbirch_stratified:class:{subset_key}"
+    # Array aggregation is lazy; each bit is reduced across all spectra of a
+    # molecule and the single collected table is the complete control plane.
+    array_exprs = []
+    for bit in range(class_width):
+        bit_values = pl.col(positive_column).implode().list.eval(
+            pl.element().arr.get(bit).max()
+        ).list.get(0)
+        null_values = pl.col(positive_column).implode().list.eval(
+            pl.element().arr.get(bit).is_null().any()
+        ).list.get(0)
+        min_values = pl.col(positive_column).implode().list.eval(
+            pl.element().arr.get(bit).min()
+        ).list.get(0)
+        array_exprs.extend([
+            bit_values.alias(f"_class_bit_{bit}"),
+            min_values.alias(f"_class_min_{bit}"),
+            null_values.alias(f"_class_null_{bit}"),
+        ])
+    control_lf = source.select([column, "smiles", positive_column]).group_by(column).agg(
+        [pl.len().alias("spectrum_count"),
+         pl.col("smiles").drop_nulls().sort().first().alias("representative_smiles"),
+         *array_exprs]
+    )
+    controls = control_lf.collect()
+    _empty_or_invalid_annotation_error(controls, positive_column)
+    if controls[column].n_unique() != controls.height:
+        raise ValueError(
+            f"Projected molecule keys are not unique: rows={controls.height}, "
+            f"unique={controls[column].n_unique()}, sample={controls.head(5).to_dicts()}."
+        )
+    controls = controls.sort(column)
+
+    bit_columns = [f"_class_bit_{i}" for i in range(class_width)]
+    min_columns = [f"_class_min_{i}" for i in range(class_width)]
+    null_columns = [f"_class_null_{i}" for i in range(class_width)]
+    invalid_nulls = controls.filter(pl.any_horizontal([pl.col(c) for c in null_columns]))
+    if invalid_nulls.height:
+        raise ValueError(
+            f"BitBirch class annotations contain null values; sample="
+            f"{invalid_nulls.select([column, *null_columns]).head(5).to_dicts()}, "
+            f"schema={source_schema}."
+        )
+    if controls["representative_smiles"].null_count():
+        sample = controls.filter(pl.col("representative_smiles").is_null()).head(5)
+        raise ValueError(
+            f"BitBirch molecules have no non-null representative SMILES; "
+            f"sample={sample.to_dicts()}, schema={source_schema}."
+        )
+    bit_values = controls.select(bit_columns).to_numpy()
+    min_values = controls.select(min_columns).to_numpy()
+    if (not np.isfinite(bit_values).all() or not np.isfinite(min_values).all()
+            or (min_values < 0).any() or (bit_values > 1).any()):
+        raise ValueError(
+            f"BitBirch class annotations contain invalid values; expected finite values "
+            f"in [0, 1], sample={controls.select([column, *bit_columns, *min_columns]).head(5).to_dicts()}."
+        )
+    primary = []
+    for row in bit_values:
+        positive = np.flatnonzero(row > 0.5)
+        primary.append(int(positive[0]) if positive.size else None)
+    for key, smiles in zip(controls[column].to_list(), controls["representative_smiles"].to_list()):
+        if Chem.MolFromSmiles(smiles) is None:
+            raise ValueError(
+                f"Invalid representative SMILES {smiles!r} for molecule {key!r}; "
+                f"source={base_dataset_path}."
             )
-            split_ids = _allocate_positive_groups(
-                M, test_fraction, validate_fraction, positive_rnd
-            )
-            # Preserve the legacy shared-RNG state consumed by positive
-            # strata, so a negative fallback's assignment remains unchanged.
-            for _ in range(M):
-                rnd.random()
-        else:
-            # Keep negative BitBirch/random assignment semantics unchanged.
-            split_ids = _cluster_and_assign_subset(
-                subset_key, group_list, group_smiles, spectra_counts,
-                test_fraction, validate_fraction,
-                bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
-                bitbirch_branching_factor, bitbirch_tolerance, rnd,
-            )
+    controls = controls.with_columns(pl.Series("primary_class", primary))
 
-        # Map split assignment back to group DataFrames
-        for (k, grp_df), sid in zip(group_list, split_ids):
-            if sid == 0:
-                train_pieces.append(grp_df)
-            elif sid == 1:
-                val_pieces.append(grp_df)
-            else:
-                test_pieces.append(grp_df)
+    assignments = _global_bitbirch_assignment(
+        controls, test_fraction, validate_fraction, random_seed,
+        bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+        bitbirch_branching_factor, bitbirch_tolerance,
+    )
+    if np.any((assignments < 0) | (assignments > 2)):
+        raise RuntimeError(f"BitBirch produced invalid split IDs: {assignments.tolist()}")
+    if validate_fraction == 0 and np.any(assignments == 1):
+        raise RuntimeError(f"Validation fraction is zero but assignments contain validation IDs: {assignments.tolist()}")
+    if test_fraction == 0 and np.any(assignments == 2):
+        raise RuntimeError(f"Test fraction is zero but assignments contain test IDs: {assignments.tolist()}")
+    controls = controls.with_columns(pl.Series("split_id", assignments))
+    expected = controls.select([column, "split_id", "spectrum_count"])
+    if expected[column].n_unique() != controls.height:
+        raise RuntimeError(f"Assignment relation has duplicate molecule keys: {expected.head(5).to_dicts()}")
 
-        # Log subset summary
-        n_train = sum(spectra_counts[i] for i in range(M) if split_ids[i] == 0)
-        n_val = sum(spectra_counts[i] for i in range(M) if split_ids[i] == 1)
-        n_test = sum(spectra_counts[i] for i in range(M) if split_ids[i] == 2)
-        print(f"  [{label}] M={M} molecules, "
-              f"train={n_train} val={n_val} test={n_test} spectra")
+    split_dir.mkdir(parents=True, exist_ok=True)
+    paths = {
+        0: split_dir / "train_base.parquet",
+        1: split_dir / "val_base.parquet",
+        2: split_dir / "test_base.parquet",
+    }
+    for path in paths.values():
+        if path.exists():
+            path.unlink()
+    for sid in (0, 1, 2):
+        selected = expected.filter(pl.col("split_id") == sid)
+        if selected.height == 0:
+            # Polars 1.42 cannot sink an empty lazy join containing Array
+            # columns (it panics while concatenating zero arrays). Materialize
+            # the source schema explicitly; this remains a schemaful parquet
+            # sink and avoids silently omitting an intentional empty split.
+            empty = pl.DataFrame({
+                name: pl.Series(name, [], dtype=dtype)
+                for name, dtype in source_schema.items()
+            })
+            empty.write_parquet(paths[sid])
+            continue
+        output = source.join(
+            selected.lazy().select([column, "split_id"]),
+            on=column, how="inner", validate="m:1", nulls_equal=True,
+            maintain_order="left",
+        ).select(source_schema.names())
+        output.sink_parquet(paths[sid])
 
-    # --- 4. Concatenate ---
-    train_df = _safe_concat(train_pieces)
-    test_df = _safe_concat(test_pieces)
-
-    if validate_fraction > 0 and val_pieces:
-        val_df = _safe_concat(val_pieces)
+    # One combined lazy output validation collection. The expected relation is
+    # already in memory; no source rewrite, sorting, or merge join is involved.
+    combined = pl.concat([
+        pl.scan_parquet(paths[sid]).select([column]).with_columns(pl.lit(sid).alias("output_split"))
+        for sid in (0, 1, 2)
+    ], how="vertical_relaxed")
+    joined = combined.join(expected.lazy(), on=column, how="left", validate="m:1", nulls_equal=True)
+    metrics = joined.group_by([column, "output_split"]).agg(
+        [pl.len().alias("output_rows"), pl.col("split_id").first().alias("expected_split"),
+         pl.col("spectrum_count").first().alias("expected_rows")]
+    ).collect()
+    if metrics.height == 0 and controls.height:
+        raise RuntimeError("BitBirch sinks produced no output rows for a non-empty source.")
+    output_rows = int(metrics["output_rows"].sum()) if metrics.height else 0
+    unknown = metrics.filter(pl.col("expected_split").is_null()).height if metrics.height else 0
+    expected_molecules = controls.height
+    output_molecules = metrics.filter(pl.col("expected_split").is_not_null())[column].n_unique() if metrics.height else 0
+    duplicate_molecules = metrics.filter(pl.col("expected_split").is_not_null()).group_by(column).len().filter(pl.col("len") > 1).height if metrics.height else 0
+    mismatched = metrics.filter(
+        pl.col("expected_split").is_not_null() & (pl.col("expected_split") != pl.col("output_split"))
+    ).height if metrics.height else 0
+    if metrics.height:
+        output_counts = metrics.group_by(column).agg(
+            pl.col("output_rows").sum().alias("output_rows")
+        )
+        per_molecule_counts = (
+            expected.select([
+                column,
+                pl.col("spectrum_count").alias("expected_rows"),
+            ])
+            .join(output_counts, on=column, how="left")
+            .with_columns(pl.col("output_rows").fill_null(0))
+        )
+        count_mismatches = per_molecule_counts.filter(
+            pl.col("output_rows") != pl.col("expected_rows")
+        )
     else:
-        val_df = None
-
-    # --- 5. Final summary ---
-    val_rows = val_df.height if val_df is not None else 0
-    print(f"[split_by_bitbirch_stratified] Final: train={train_df.height}, "
-          f"val={val_rows}, test={test_df.height} "
-          f"(input={frame.height}, "
-          f"output={train_df.height + val_rows + test_df.height})")
-
-    return train_df, val_df, test_df
+        count_mismatches = expected.select([
+            column,
+            pl.col("spectrum_count").alias("expected_rows"),
+            pl.lit(0).alias("output_rows"),
+        ])
+    if (output_rows != int(controls["spectrum_count"].sum()) or unknown or
+            output_molecules != expected_molecules or duplicate_molecules or mismatched or
+            count_mismatches.height):
+        mismatch_sample = count_mismatches.head(5).to_dicts()
+        raise RuntimeError(
+            f"BitBirch sink validation failed: output_rows={output_rows}, "
+            f"expected_rows={int(controls['spectrum_count'].sum())}, unknown={unknown}, "
+            f"output_molecules={output_molecules}, expected_molecules={expected_molecules}, "
+            f"duplicate_molecules={duplicate_molecules}, mismatched={mismatched}, "
+            f"spectrum_count_mismatches={count_mismatches.height}, "
+            f"spectrum_count_mismatch_sample={mismatch_sample}."
+        )
+    row_counts = [
+        int(metrics.filter(pl.col("output_split") == sid)["output_rows"].sum())
+        if metrics.height else 0 for sid in (0, 1, 2)
+    ]
+    molecule_counts = [
+        int(expected.filter(pl.col("split_id") == sid).height) for sid in (0, 1, 2)
+    ]
+    return BitBirchSplitSinkResult(
+        paths[0], paths[1], paths[2], row_counts[0], row_counts[1], row_counts[2],
+        molecule_counts[0], molecule_counts[1], molecule_counts[2],
+        int(controls["spectrum_count"].sum()), controls.height,
+    )
 
 
 def _resolve_ood_pairs(
@@ -1626,8 +1867,7 @@ def split_by_bitbirch_ood(
             )
             if M <= 2:
                 split_ids = _random_assign(
-                    M, spectra_counts,
-                    0.0, validate_fraction, rnd,
+                    M, 0.0, validate_fraction, rnd,
                 )
             else:
                 split_ids = _cluster_and_assign_subset(
@@ -1646,8 +1886,7 @@ def split_by_bitbirch_ood(
         else:  # role == "remaining" (random positives, BitBirch negatives)
             if M <= 2:
                 split_ids = _random_assign(
-                    M, spectra_counts,
-                    test_fraction, validate_fraction, rnd,
+                    M, test_fraction, validate_fraction, rnd,
                 )
             else:
                 split_ids = _cluster_and_assign_subset(

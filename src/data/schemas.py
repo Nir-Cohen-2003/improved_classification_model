@@ -9,9 +9,31 @@ from src.data.mol_annotation import FLAT_CLASSES, EMBEDDING_DIMS
 
 
 def is_numeric_type(dtype) -> bool:
-    """Check if a Polars dtype is numeric (Int or Float)."""
-    dtype_str = str(dtype)
-    return dtype_str.startswith("Int") or dtype_str.startswith("Float")
+    """Check if a Polars dtype is numeric but not Boolean."""
+    return dtype == pl.Null or (dtype != pl.Boolean and dtype.is_numeric())
+
+
+def validate_precursor_mz(df: pl.DataFrame, file_path: str = "") -> list[str]:
+    """Return diagnostics for the required finite, positive precursor m/z input."""
+    prefix = f"{file_path}: " if file_path else ""
+    if "precursor_mz" not in df.columns:
+        return [f"{prefix}Missing required precursor_mz column; available columns={df.columns}"]
+    dtype = df.schema["precursor_mz"]
+    if dtype == pl.Boolean or not dtype.is_numeric():
+        return [f"{prefix}Column 'precursor_mz' must be numeric and non-Boolean; got {dtype}."]
+    valid = (
+        pl.col("precursor_mz").is_not_null()
+        & pl.col("precursor_mz").cast(pl.Float64).is_finite()
+        & (pl.col("precursor_mz") > 0)
+    )
+    invalid = df.filter(~pl.coalesce([valid, pl.lit(False)]))
+    if invalid.height:
+        sample_columns = [c for c in ("spectrum_id", "mol_label", "precursor_mz") if c in df.columns]
+        return [
+            f"{prefix}precursor_mz must be finite and positive; invalid_rows={invalid.height}, "
+            f"sample={invalid.select(sample_columns).head(5).to_dicts()}"
+        ]
+    return []
 
 
 def get_base_dtype(dtype):
@@ -49,7 +71,6 @@ REQUIRED_BASE_COLUMNS = {
     "cleaned_normalized_intensity": pl.List(pl.Float64),  # From source data
     "cleaned_fragment_formulas": pl.List(pl.Array(pl.Int64, shape=(12,))),  # From source data
     "num_clean_peaks": pl.UInt32,
-    "exact_mass": pl.Float64,  # Neutral exact mass from spectral library (pre-computed)
 }
 
 # Columns that must be numeric (accept any Int/Float variant)

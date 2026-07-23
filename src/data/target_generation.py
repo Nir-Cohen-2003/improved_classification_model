@@ -8,7 +8,11 @@ import polars as pl
 from parallel_rdkit.mol import smiles_to_formula
 
 from ..configs.definitions import FinetuneDataConfig
-from .canonical_mass import canonical_mass_map
+from .canonical_mass import (
+    add_canonical_mass,
+    canonical_mass_map,
+    validate_canonical_mass_column,
+)
 from .class_mass_policy import resolve_all_class_max_mass, resolve_single_class_max_mass
 from .logging_utils import log_function
 from .mol_annotation import (
@@ -35,21 +39,20 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
     # Get the typed column name for this annotation type
     ann_col = annotation_column_name(annotation_type)
 
-    # Class labels require the source-derived canonical neutral mass.  The
-    # annotation pipeline normally carries this column from the canonical
-    # molecule table; accepting exact_mass here also supports standalone use.
+    # Class labels use the minimum precursor_mz-derived canonical mass.
     if annotation_type in ("class", "all_classes", "amphetamine"):
         if "canonical_mass" not in df.columns:
-            if "exact_mass" in df.columns:
-                from .canonical_mass import add_canonical_mass
+            if "precursor_mz" in df.columns:
                 df = add_canonical_mass(df)
             elif df.height == 0:
                 df = df.with_columns(pl.Series("canonical_mass", [], dtype=pl.Float64))
             else:
                 raise ValueError(
                     f"Mass-aware annotation '{annotation_type}' requires canonical_mass "
-                    f"(or source exact_mass); available columns={df.columns}."
+                    f"(or precursor_mz); available columns={df.columns}."
                 )
+        elif "precursor_mz" in df.columns:
+            validate_canonical_mass_column(df)
 
     # Determine annotation type
     if annotation_type == "class":
@@ -158,7 +161,7 @@ _SMILES_HALOGEN_INDICES = (4, 8, 10, 11)
 
 
 def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute canonical (neutral) molecule formula, DBE, and mass from SMILES.
+    """Compute canonical molecular formula, DBE, and precursor-m/z mass from SMILES.
 
     Accepts **all candidate rows** per ``mol_label`` (not pre-deduplicated) and
     deterministically selects one representative per label:
@@ -176,15 +179,8 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
     * **Deterministic SMILES**: Among the surviving integer-DBE rows, sort by
       ``(mol_label, smiles)`` and select the lexicographically lowest as the
       canonical representative.  Its already-derived formula/DBE are used.
-    * **Canonical mass**: Inspect **every** source ``exact_mass`` in the group.
-      Null is excluded.  Any non-null NaN, infinity, zero, or negative value
-      fails.  If all values are null, fail.  For remaining valid values,
-      compute the numeric minimum as ``canonical_mass``.  Never compare values
-      for equality and never use row position as a tie-breaker.
-
-    Args:
-        df: Must contain ``mol_label``, ``smiles``, and ``exact_mass``
-            columns.  May have multiple rows per ``mol_label``.
+    * **Canonical mass**: The minimum finite, positive ``precursor_mz`` across
+      all rows for each ``mol_label``. May have multiple rows per label.
 
     Returns:
         A DataFrame with one row per surviving ``mol_label`` and columns:
@@ -202,11 +198,9 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
             - Null *mol_label* entries (includes counts and deterministic
               samples of affected rows).
             - Null SMILES for a label (includes affected labels).
-            - Missing ``exact_mass`` column.
+            - Missing ``precursor_mz``.
             - Invalid (null) formula from SMILES (includes affected labels).
-            - Non-null non-finite/non-positive ``exact_mass`` values even when
-              another row has a valid mass.
-            - All-null ``exact_mass`` in a group (no canonical mass possible).
+            - Null, non-finite, or non-positive ``precursor_mz`` values.
     """
     if df.height == 0:
         raise ValueError(
@@ -240,16 +234,7 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
             f"SMILES must be non-null for canonical property computation."
         )
 
-    # ---- Validate exact_mass column exists ----
-    if "exact_mass" not in df.columns:
-        raise ValueError(
-            "_compute_canonical_molecule_table: input DataFrame is missing "
-            "'exact_mass' column. This column is required to produce "
-            "canonical_mass. Available columns: "
-            f"{sorted(df.columns)}."
-        )
-    # Validate every source row before any label is generated.  The shared
-    # leaf computes the minimum neutral exact_mass per molecule.
+    # Validate every source row and compute minimum precursor m/z before labels.
     source_canonical_masses = canonical_mass_map(df)
 
     # ------------------------------------------------------------------
@@ -421,7 +406,7 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
     )
 
     # ------------------------------------------------------------------
-    # Step 5: Compute canonical mass — lowest non-null valid exact_mass.
+    # Step 5: Compute canonical mass — lowest valid precursor_mz.
     # ------------------------------------------------------------------
     # Restrict the source-derived canonical map to labels surviving the
     # formula/DBE representative selection.
@@ -610,7 +595,7 @@ def calculate_and_save_bounds(
 def restrict_negatives_to_positive_bounds(
     canonical_df: pl.DataFrame, train_annotation: str, bounds: dict
 ) -> pl.DataFrame:
-    """Compute a per-molecule ``possible_targets`` mask from canonical (neutral) properties.
+    """Compute ``possible_targets`` from canonical properties and precursor-m/z bounds.
 
     Evaluates each molecule once using its canonical formula, DBE, and mass,
     so that all spectra sharing a ``mol_label`` receive an identical mask.

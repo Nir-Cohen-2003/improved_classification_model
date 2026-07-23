@@ -1,51 +1,52 @@
-"""Canonical neutral exact-mass primitives used by class-mass masking.
+"""Canonical precursor-m/z primitives used by class-mass masking.
 
-This module deliberately has no dependency on annotation, splitting, or cache
-modules.  A molecule's mass is the minimum valid source ``exact_mass`` across
-all of its rows; precursor m/z is never used.
+Each molecule receives the minimum finite, positive ``precursor_mz`` across
+all of its spectra.  The resulting ``canonical_mass`` is broadcast to every
+row so splitting, annotations, and target masks use one consistent value.
 """
 
 from __future__ import annotations
 
-import math
 import polars as pl
 
 
+# Changing this policy invalidates universal labels and all derived target caches.
+CANONICAL_MASS_POLICY_VERSION = "canonical-precursor-mz-v1"
 
-def _validated_mass(label: object, value: object) -> float:
-    if value is None:
+
+def _validate_precursor_mz(df: pl.DataFrame, *, context: str) -> None:
+    if "precursor_mz" not in df.columns:
         raise ValueError(
-            f"mol_label={label!r} has null exact_mass; every source row must provide "
-            "a finite, positive neutral exact_mass."
+            f"{context} requires precursor_mz; available columns={df.columns}."
         )
-    if isinstance(value, bool):
+    dtype = df.schema["precursor_mz"]
+    if dtype == pl.Boolean or (dtype != pl.Null and not dtype.is_numeric()):
         raise ValueError(
-            f"mol_label={label!r} has non-numeric exact_mass={value!r}; "
-            "expected a finite positive number."
+            f"{context} precursor_mz has invalid dtype={dtype}; expected a finite, "
+            f"positive numeric value. available columns={df.columns}."
         )
-    try:
-        mass = float(value)
-    except (TypeError, ValueError) as exc:
+    valid = (
+        pl.col("precursor_mz").is_not_null()
+        & pl.col("precursor_mz").cast(pl.Float64).is_finite()
+        & (pl.col("precursor_mz") > 0)
+    )
+    invalid = df.filter(~pl.coalesce([valid, pl.lit(False)]))
+    if invalid.height:
+        sample_columns = [
+            column
+            for column in ("mol_label", "spectrum_id", "precursor_mz")
+            if column in df.columns
+        ]
         raise ValueError(
-            f"mol_label={label!r} has non-numeric exact_mass={value!r}; "
-            "expected a finite positive number."
-        ) from exc
-    if not math.isfinite(mass) or mass <= 0:
-        raise ValueError(
-            f"mol_label={label!r} has invalid exact_mass={value!r}; "
-            "expected a finite positive number."
+            f"{context} precursor_mz must be finite and positive; "
+            f"invalid_rows={invalid.height}, sample="
+            f"{invalid.select(sample_columns).head(5).to_dicts()}."
         )
-    return mass
 
 
 def canonical_mass_map(df: pl.DataFrame) -> pl.DataFrame:
-    """Return one ``(mol_label, canonical_mass)`` row per molecule.
-
-    Null masses are rejected rather than silently allowing a SMARTS positive to
-    pass through unmasked.  Validation is performed before aggregation so a
-    shadowed invalid row cannot evade the policy.
-    """
-    required = {"mol_label", "exact_mass"}
+    """Return one minimum precursor-m/z ``canonical_mass`` per molecule."""
+    required = {"mol_label", "precursor_mz"}
     missing = sorted(required.difference(df.columns))
     if missing:
         raise ValueError(
@@ -54,32 +55,28 @@ def canonical_mass_map(df: pl.DataFrame) -> pl.DataFrame:
         )
     if df.height == 0:
         return pl.DataFrame(
-            {"mol_label": pl.Series([], dtype=df.schema["mol_label"]),
-             "canonical_mass": pl.Series([], dtype=pl.Float64)}
+            {
+                "mol_label": pl.Series([], dtype=df.schema["mol_label"]),
+                "canonical_mass": pl.Series([], dtype=pl.Float64),
+            }
         )
-
-    rows: list[tuple[object, float]] = []
-    for label, value in zip(df["mol_label"].to_list(), df["exact_mass"].to_list()):
-        if label is None:
-            raise ValueError(
-                "Cannot construct canonical masses: mol_label contains null; "
-                f"offending row exact_mass={value!r}."
-            )
-        rows.append((label, _validated_mass(label, value)))
-
-    minima: dict[object, float] = {}
-    for label, mass in rows:
-        previous = minima.get(label)
-        if previous is None or mass < previous:
-            minima[label] = mass
-    return pl.DataFrame(
-        {"mol_label": list(minima.keys()), "canonical_mass": list(minima.values())},
-        schema={"mol_label": df.schema["mol_label"], "canonical_mass": pl.Float64},
+    null_labels = df.filter(pl.col("mol_label").is_null())
+    if null_labels.height:
+        raise ValueError(
+            "Cannot construct canonical masses: mol_label contains null; "
+            f"sample={null_labels.select(["mol_label", "precursor_mz"]).head(5).to_dicts()}."
+        )
+    _validate_precursor_mz(df, context="Cannot construct canonical masses:")
+    return (
+        df.with_columns(pl.col("precursor_mz").cast(pl.Float64).alias("_precursor_mz"))
+        .group_by("mol_label")
+        .agg(pl.col("_precursor_mz").min().alias("canonical_mass"))
+        .select("mol_label", "canonical_mass")
     )
 
 
 def add_canonical_mass(df: pl.DataFrame) -> pl.DataFrame:
-    """Broadcast the source-derived canonical mass to every input row."""
+    """Broadcast minimum precursor m/z to every input row."""
     masses = canonical_mass_map(df)
     result = df.drop("canonical_mass") if "canonical_mass" in df.columns else df
     result = result.join(masses, on="mol_label", how="left")
@@ -88,33 +85,65 @@ def add_canonical_mass(df: pl.DataFrame) -> pl.DataFrame:
             f"Canonical mass join changed row count from {df.height} to {result.height}; "
             "mol_label must identify a molecule consistently."
         )
-    null_rows = result.filter(pl.col("canonical_mass").is_null())
-    if null_rows.height:
-        labels = null_rows["mol_label"].unique().to_list()
-        raise ValueError(
-            f"Canonical mass join produced null masses for mol_labels={labels!r}; "
-            "source exact_mass validation was incomplete."
-        )
     return result
 
 
 build_canonical_mass_map = canonical_mass_map
 
 
-def validate_canonical_mass_column(df: pl.DataFrame) -> None:
-    """Assert an existing broadcast column equals source-derived minima."""
+def validate_persisted_canonical_mass(
+    df: pl.DataFrame, *, context: str = "Persisted canonical_mass"
+) -> None:
+    """Reject invalid cached canonical values and verify precursor_mz availability."""
     if "canonical_mass" not in df.columns:
         raise ValueError(
-            "Expected canonical_mass column before class masking; "
-            f"available columns={df.columns}."
+            f"{context} is missing canonical_mass; available columns={df.columns}."
         )
-    expected = add_canonical_mass(df).select(["mol_label", "canonical_mass"])
-    actual = df.select(["mol_label", "canonical_mass"])
+    _validate_precursor_mz(df, context=context)
+    dtype = df.schema["canonical_mass"]
+    if dtype == pl.Boolean or not dtype.is_numeric():
+        raise ValueError(
+            f"{context} has invalid canonical_mass dtype={dtype}; expected a finite, "
+            f"positive numeric value. sample={df.select(['mol_label', 'canonical_mass']).head(5).to_dicts()}."
+        )
+    valid = (
+        pl.col("canonical_mass").is_not_null()
+        & pl.col("canonical_mass").cast(pl.Float64).is_finite()
+        & (pl.col("canonical_mass") > 0)
+    )
+    invalid = df.filter(~pl.coalesce([valid, pl.lit(False)]))
+    if invalid.height:
+        raise ValueError(
+            f"{context} contains null, non-finite, or non-positive values; "
+            f"invalid_rows={invalid.height}, sample="
+            f"{invalid.select(['mol_label', 'canonical_mass']).head(5).to_dicts()}."
+        )
+    inconsistent = (
+        df.group_by("mol_label", maintain_order=True)
+        .agg(pl.col("canonical_mass").n_unique().alias("_mass_count"))
+        .filter(pl.col("_mass_count") > 1)
+    )
+    if inconsistent.height:
+        raise ValueError(
+            f"{context} has multiple canonical_mass values per mol_label; "
+            f"sample={inconsistent.head(5).to_dicts()}."
+        )
+
+
+def validate_canonical_mass_column(df: pl.DataFrame) -> None:
+    """Assert broadcast canonical mass equals minimum precursor m/z."""
+    validate_persisted_canonical_mass(df)
+    expected = add_canonical_mass(df).select(["mol_label", "canonical_mass"]).unique(
+        "mol_label", maintain_order=True
+    )
+    actual = df.select(["mol_label", "canonical_mass"]).unique(
+        "mol_label", maintain_order=True
+    )
     mismatches = actual.join(expected, on="mol_label", suffix="_expected").filter(
-        pl.col("canonical_mass") != pl.col("canonical_mass_expected")
+        ~pl.col("canonical_mass").eq_missing(pl.col("canonical_mass_expected"))
     )
     if mismatches.height:
         raise ValueError(
-            "canonical_mass does not equal the source-derived minimum exact_mass; "
+            "canonical_mass does not equal the minimum precursor_mz for its molecule; "
             f"sample mismatches={mismatches.head(5).to_dicts()}."
         )

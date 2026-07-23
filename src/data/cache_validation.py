@@ -7,6 +7,11 @@ import lmdb
 import polars as pl
 from parallel_rdkit.fingerprint import FingerprintParams
 
+from .canonical_mass import (
+    CANONICAL_MASS_POLICY_VERSION,
+    add_canonical_mass,
+    validate_persisted_canonical_mass,
+)
 from .logging_utils import log_call, log_function
 from .mol_annotation import FLAT_CLASSES, annotation_column_name
 from .schemas import get_split_schema, validate_schema
@@ -90,8 +95,11 @@ def validate_existing_token_data(
         - ``invalid_reasons``: ``{path_or_key: [errors]}``
         - ``row_counts``: ``{split: int, f"{split}_lmdb": int,
           f"{split}_meta_total": int, "full_tokens": int}``
-        - ``needs_full_regeneration``: bool. ``True`` if ``full_tokens`` is
-          invalid or any core split LMDB/parquet is invalid.
+        - ``logical_empty_splits``: optional val/test splits whose readable
+          schemaful base parquet has zero rows; their downstream artifacts must
+          be absent and are represented as valid with zero counts.
+        - ``needs_full_regeneration``: bool. ``True`` if ``full_tokens``, any
+          required base artifact, or any non-empty split LMDB/parquet is invalid.
     """
     validation_result: dict = {
         "valid": {},
@@ -112,77 +120,112 @@ def validate_existing_token_data(
         "n_bits": n_bits,
     }
 
-    # --- per-split validation: parquet, LMDB, meta ---
+    # --- base-aware per-split validation: base parquet, target parquet, LMDB, meta ---
+    split_dir = lmdb_dir.parent
+    validation_result["logical_empty_splits"] = []
+    split_states = {}
     for split in ["train", "val", "test"]:
+        base_path = split_dir / f"{split}_base.parquet"
         parquet_path = lmdb_dir / f"{split}.parquet"
         lmdb_path = lmdb_paths[split]
         meta_path = lmdb_dir / f"{split}_meta.json"
+        base_valid = True
+        base_count = None
+        if not base_path.is_file():
+            base_valid = False
+            validation_result["invalid_reasons"][str(base_path)] = [
+                "Base parquet does not exist; missing is not an intentional empty split."
+            ]
+        else:
+            try:
+                base_frame = pl.read_parquet(base_path)
+                required_base_columns = {"mol_label", "spectrum_id", "base_inchikey", "precursor_mz"}
+                missing_base_columns = sorted(required_base_columns - set(base_frame.columns))
+                if missing_base_columns:
+                    raise ValueError(
+                        f"base parquet is missing identity/schema columns {missing_base_columns}; "
+                        f"available={base_frame.columns}"
+                    )
+                base_count = base_frame.height
+                if split == "train" and base_count == 0:
+                    base_valid = False
+                    validation_result["invalid_reasons"][str(base_path)] = [
+                        f"Train base parquet is empty (row_count={base_count}); train is required."
+                    ]
+            except Exception as exc:
+                base_valid = False
+                validation_result["invalid_reasons"][str(base_path)] = [
+                    f"Failed to read base parquet/schema: {exc}"
+                ]
+        validation_result["valid"][f"{split}_base"] = base_valid
+        if base_count is not None:
+            validation_result["row_counts"][f"{split}_base"] = base_count
+        split_states[split] = (base_valid, base_count)
 
-        # Validate split parquet.
+        logical_empty = base_valid and base_count == 0 and split in ("val", "test")
+        if logical_empty:
+            validation_result["logical_empty_splits"].append(split)
+            validation_result["row_counts"][split] = 0
+            validation_result["row_counts"][f"{split}_lmdb"] = 0
+            validation_result["row_counts"][f"{split}_meta_total"] = 0
+            for artifact, path in (("parquet", parquet_path), ("lmdb", lmdb_path), ("meta", meta_path)):
+                key = f"{split}_{artifact}"
+                if path.exists():
+                    validation_result["valid"][key] = False
+                    validation_result["invalid_reasons"][str(path)] = [
+                        f"Stale {artifact} exists beside intentional empty {split} base parquet."
+                    ]
+                else:
+                    validation_result["valid"][key] = True
+            continue
+
+        # Non-empty (or invalid) splits retain normal downstream validation.
         if parquet_path.exists():
             try:
-                df = pl.read_parquet(parquet_path)
-                expected_schema = get_split_schema(
-                    train_annotation, **schema_kwargs
-                )
-                errors = validate_schema(df, expected_schema, str(parquet_path))
+                frame = pl.read_parquet(parquet_path)
+                expected_schema = get_split_schema(train_annotation, **schema_kwargs)
+                errors = validate_schema(frame, expected_schema, str(parquet_path))
                 if errors:
                     validation_result["valid"][f"{split}_parquet"] = False
                     validation_result["invalid_reasons"][str(parquet_path)] = errors
                 else:
                     validation_result["valid"][f"{split}_parquet"] = True
-                    validation_result["row_counts"][split] = len(df)
-            except Exception as e:
+                    validation_result["row_counts"][split] = len(frame)
+            except Exception as exc:
                 validation_result["valid"][f"{split}_parquet"] = False
-                validation_result["invalid_reasons"][str(parquet_path)] = [
-                    f"Failed to read: {e}"
-                ]
+                validation_result["invalid_reasons"][str(parquet_path)] = [f"Failed to read: {exc}"]
         else:
             validation_result["valid"][f"{split}_parquet"] = False
-            validation_result["invalid_reasons"][str(parquet_path)] = [
-                "File does not exist"
-            ]
+            validation_result["invalid_reasons"][str(parquet_path)] = ["File does not exist"]
 
-        # Validate split LMDB by counting entries (token format: little-endian int64).
         if lmdb_path.exists():
             try:
                 with log_call("_count_token_lmdb_entries", path=str(lmdb_path)):
                     lmdb_count = _count_token_lmdb_entries(lmdb_path)
                 validation_result["valid"][f"{split}_lmdb"] = True
                 validation_result["row_counts"][f"{split}_lmdb"] = lmdb_count
-            except Exception as e:
+            except Exception as exc:
                 validation_result["valid"][f"{split}_lmdb"] = False
-                validation_result["invalid_reasons"][str(lmdb_path)] = [
-                    f"Failed to open LMDB: {e}"
-                ]
+                validation_result["invalid_reasons"][str(lmdb_path)] = [f"Failed to open LMDB: {exc}"]
         else:
             validation_result["valid"][f"{split}_lmdb"] = False
-            validation_result["invalid_reasons"][str(lmdb_path)] = [
-                "File does not exist"
-            ]
+            validation_result["invalid_reasons"][str(lmdb_path)] = ["File does not exist"]
 
-        # Validate split meta JSON.
         if meta_path.exists():
             try:
                 with open(meta_path, "r") as fh:
                     meta = json.load(fh)
                 validation_result["valid"][f"{split}_meta"] = True
-                validation_result["row_counts"][f"{split}_meta_total"] = meta.get(
-                    "total", 0
-                )
-            except Exception as e:
+                validation_result["row_counts"][f"{split}_meta_total"] = meta.get("total", 0)
+            except Exception as exc:
                 validation_result["valid"][f"{split}_meta"] = False
-                validation_result["invalid_reasons"][str(meta_path)] = [
-                    f"Failed to read meta: {e}"
-                ]
+                validation_result["invalid_reasons"][str(meta_path)] = [f"Failed to read meta: {exc}"]
         else:
             validation_result["valid"][f"{split}_meta"] = False
-            validation_result["invalid_reasons"][str(meta_path)] = [
-                "File does not exist"
-            ]
+            validation_result["invalid_reasons"][str(meta_path)] = ["File does not exist"]
 
     # --- per-split count consistency (parquet vs LMDB vs meta) ---
-    for split in ["train", "test"]:  # val is optional
+    for split in ["train", "val", "test"]:
         parquet_count = validation_result["row_counts"].get(split, 0)
         lmdb_count = validation_result["row_counts"].get(f"{split}_lmdb", 0)
         meta_count = validation_result["row_counts"].get(
@@ -193,12 +236,16 @@ def validate_existing_token_data(
             f"{split}_parquet", False
         ) and validation_result["valid"].get(f"{split}_lmdb", False):
             if parquet_count != lmdb_count:
+                validation_result["valid"][f"{split}_parquet"] = False
+                validation_result["valid"][f"{split}_lmdb"] = False
                 validation_result["invalid_reasons"][
                     f"{split}_count_mismatch"
                 ] = [
                     f"{split}: parquet has {parquet_count} rows, LMDB has {lmdb_count} entries"
                 ]
             if meta_count != lmdb_count:
+                validation_result["valid"][f"{split}_meta"] = False
+                validation_result["valid"][f"{split}_lmdb"] = False
                 validation_result["invalid_reasons"][
                     f"{split}_meta_mismatch"
                 ] = [
@@ -232,6 +279,9 @@ def validate_existing_token_data(
         validation_result["needs_full_regeneration"] = True
     else:
         for split in ["train", "val", "test"]:
+            if not validation_result["valid"].get(f"{split}_base", False):
+                validation_result["needs_full_regeneration"] = True
+                break
             if not validation_result["valid"].get(f"{split}_parquet", True):
                 validation_result["needs_full_regeneration"] = True
                 break
@@ -261,6 +311,11 @@ def preflight_existing_split_dir(
             payload = json.load(handle)
     except Exception as exc:
         raise ValueError(f"Cannot read universal policy marker {manifest}: {exc}") from exc
+    if payload.get("schema") != CANONICAL_MASS_POLICY_VERSION:
+        raise ValueError(
+            f"Existing split policy marker {manifest} has incompatible canonical mass "
+            f"schema={payload.get('schema')!r}; expected {CANONICAL_MASS_POLICY_VERSION!r}."
+        )
     stored = payload.get("fingerprint")
     if stored != universal_policy_fingerprint:
         raise ValueError(
@@ -276,4 +331,54 @@ def preflight_existing_split_dir(
         raise FileNotFoundError(
             f"Existing split directory {split_dir} is missing required base parquet files: {missing}."
         )
+
+    # External splits are read-only. Require precursor_mz and a persisted
+    # canonical value so the active policy can be independently verified.
+    for split_name in required_splits:
+        path = split_dir / f"{split_name}_base.parquet"
+        frame = pl.read_parquet(path)
+        if "precursor_mz" not in frame.columns:
+            raise ValueError(
+                f"Existing split {path} has no precursor_mz column; its canonical_mass "
+                "is unverifiable and the read-only cache must be rebuilt."
+            )
+        if "canonical_mass" not in frame.columns:
+            raise ValueError(
+                f"Existing split {path} has precursor_mz but no persisted canonical_mass; "
+                "read-only cache must be rebuilt."
+            )
+        if frame.height == 0:
+            missing_identity = sorted({"mol_label", "smiles"} - set(frame.columns))
+            if missing_identity:
+                raise ValueError(
+                    f"Existing empty split {path} is missing required identity columns "
+                    f"{missing_identity}; schema={frame.schema}."
+                )
+        validate_persisted_canonical_mass(
+            frame, context=f"Existing split {path} persisted canonical_mass"
+        )
+        if frame.height == 0:
+            if split_name == "train":
+                raise ValueError(
+                    f"Existing split {path} is empty (row_count=0); train must be non-empty."
+                )
+            # Empty optional artifacts still prove policy/schema provenance;
+            # there are no persisted values to compare against the policy.
+            continue
+        expected = (
+            add_canonical_mass(frame.drop("canonical_mass"))
+            .select(["mol_label", "canonical_mass"])
+            .unique("mol_label", maintain_order=True)
+        )
+        stored_mass = frame.select(["mol_label", "canonical_mass"]).unique(
+            "mol_label", maintain_order=True
+        )
+        mismatch = stored_mass.join(expected, on="mol_label", suffix="_expected").filter(
+            ~pl.col("canonical_mass").eq_missing(pl.col("canonical_mass_expected"))
+        )
+        if mismatch.height:
+            raise ValueError(
+                f"Existing split {path} has canonical_mass inconsistent with the "
+                f"minimum precursor_mz policy; sample={mismatch.head(5).to_dicts()}"
+            )
     return {"split_dir": split_dir, "manifest": manifest, "fingerprint": stored}

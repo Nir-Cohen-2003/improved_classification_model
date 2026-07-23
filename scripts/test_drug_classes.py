@@ -14,7 +14,6 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 from rdkit import Chem
-from rdkit.Chem import Descriptors
 
 from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_mass_aware_polars
 from src.configs.definitions import FinetuneDataConfig, load_yaml_to_dataclass
@@ -111,33 +110,24 @@ def _resolve_name_col(df: pl.DataFrame) -> str:
     raise ValueError(f"Could not find name column. Available: {df.columns}")
 
 
-def _resolve_mass_col(df: pl.DataFrame) -> tuple[str | None, pl.DataFrame]:
-    """Return (col_name, df_with_mass_col).  *col_name* is None if computed from SMILES."""
-    # Neutral exact_mass is authoritative for class bounds; precursor m/z is
-    # ion/adduct dependent and must never drive class eligibility.
-    for c in ["exact_mass", "mw"]:
-        if c in df.columns:
-            print(f"Using '{c}' as mass column.")
-            return c, df.with_columns(pl.col(c).cast(pl.Float64).alias("mass"))
-
-    print("Mass column not found. Computing exact mass from SMILES...")
-    smiles_col = _resolve_smiles_col(df)
-
-    def get_mass(smi):
-        if not smi:
-            return None
-        try:
-            mol = Chem.MolFromSmiles(smi)
-            return Descriptors.ExactMolWt(mol) if mol else None
-        except Exception:
-            return None
-
-    df = df.with_columns(
-        pl.col(smiles_col)
-        .map_elements(get_mass, return_dtype=pl.Float64)
-        .alias("mass")
+def _resolve_mass_col(df: pl.DataFrame) -> tuple[str, pl.DataFrame]:
+    """Use the supplied precursor m/z; class bounds never compute another mass."""
+    if "precursor_mz" not in df.columns:
+        raise ValueError(
+            f"Class-bound annotations require precursor_mz; available columns={df.columns}."
+        )
+    valid = (
+        pl.col("precursor_mz").is_not_null()
+        & pl.col("precursor_mz").cast(pl.Float64).is_finite()
+        & (pl.col("precursor_mz") > 0)
     )
-    return None, df
+    invalid = df.filter(~pl.coalesce([valid, pl.lit(False)]))
+    if invalid.height:
+        raise ValueError(
+            "Class-bound annotations require finite, positive precursor_mz; "
+            f"invalid_rows={invalid.height}, sample={invalid.select(['precursor_mz']).head(5).to_dicts()}."
+        )
+    return "precursor_mz", df.with_columns(pl.col("precursor_mz").cast(pl.Float64).alias("mass"))
 
 
 # ---------------------------------------------------------------------------
@@ -152,11 +142,12 @@ def _build_unique_mol_df(df: pl.DataFrame, data_config) -> tuple[pl.DataFrame, s
     one row per unique ``base_inchikey`` plus binary ``{class_name}`` columns.
     """
     df, inchikey_col = _resolve_base_inchikey_col(df)
-    df = df.unique(subset=[inchikey_col], maintain_order=False)
-
     name_col = _resolve_name_col(df)
     smiles_col = _resolve_smiles_col(df)
     _, df = _resolve_mass_col(df)
+    # A molecule may have multiple spectra/adduct rows; use its minimum m/z.
+    df = df.with_columns(pl.col("mass").min().over(inchikey_col).alias("mass"))
+    df = df.unique(subset=[inchikey_col], maintain_order=False)
 
     df = df.select(
         pl.col(name_col).alias("name"),
