@@ -125,9 +125,8 @@ def main():
         # Run subprocess
         env = os.environ.copy()
         env["MKL_THREADING_LAYER"] = "GNU"
-        env["CUSTOM_LOG_DIR"] = "logs"
-        env["CUSTOM_LOG_NAME"] = f"{STUDY_NAME}_{date_str}"
-        env["CUSTOM_LOG_VERSION"] = name
+        env["CUSTOM_LOG_DIR"] = str(master_dir)
+        env["CUSTOM_LOG_NAME"] = name
 
         try:
             subprocess.run(cmd, env=env, check=True)

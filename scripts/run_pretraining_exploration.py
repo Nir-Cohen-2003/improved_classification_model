@@ -86,8 +86,7 @@ def make_temp_config(base_path: Path, overrides: dict, temp_path: Path) -> Path:
 def build_base_env() -> dict:
     env = os.environ.copy()
     env["MKL_THREADING_LAYER"] = "GNU"
-    env["CUSTOM_LOG_DIR"] = "logs"
-    env["CUSTOM_LOG_NAME"] = EXPERIMENT_NAME
+    env["CUSTOM_LOG_DIR"] = str(MASTER_LOG_DIR)
     return env
 
 
@@ -104,7 +103,15 @@ def run_command(cmd: list[str], env: dict, run_name: str) -> None:
 
 
 def get_run_log_dir(run_name: str) -> Path:
-    return MASTER_LOG_DIR / run_name
+    run_root = MASTER_LOG_DIR / run_name
+    versions = [
+        path
+        for path in run_root.glob("version_*")
+        if path.is_dir() and path.name.removeprefix("version_").isdigit()
+    ]
+    if not versions:
+        return run_root
+    return max(versions, key=lambda path: int(path.name.removeprefix("version_")))
 
 
 def find_best_ckpt(log_dir: Path) -> Path | None:
@@ -198,13 +205,14 @@ def run_pretrain(
     ]
 
     run_env = env.copy()
-    run_env["CUSTOM_LOG_VERSION"] = run_name
+    run_env["CUSTOM_LOG_NAME"] = run_name
     run_command(cmd, run_env, run_name)
 
-    ckpt = find_best_ckpt(log_dir)
+    actual_log_dir = get_run_log_dir(run_name)
+    ckpt = find_best_ckpt(actual_log_dir)
     if ckpt is None:
         raise FileNotFoundError(
-            f"Expected checkpoint not found in {log_dir} after pretrain run {run_name}"
+            f"Expected checkpoint not found in {actual_log_dir} after pretrain run {run_name}"
         )
     return ckpt
 
@@ -251,7 +259,7 @@ def run_finetune_from_encoder(encoder_target: str, ckpt_path: Path, env: dict) -
     ]
 
     run_env = env.copy()
-    run_env["CUSTOM_LOG_VERSION"] = run_name
+    run_env["CUSTOM_LOG_NAME"] = run_name
     run_command(cmd, run_env, run_name)
 
 
@@ -295,7 +303,7 @@ def run_finetune_from_scratch(env: dict) -> None:
     ]
 
     run_env = env.copy()
-    run_env["CUSTOM_LOG_VERSION"] = run_name
+    run_env["CUSTOM_LOG_NAME"] = run_name
     run_command(cmd, run_env, run_name)
 
 

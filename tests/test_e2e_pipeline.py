@@ -18,6 +18,8 @@ import types
 import numpy as np
 import polars as pl
 import pytest
+import torch
+import torch.nn as nn
 
 from src.common_tabpfn import fit_independent_binary_tabpfn
 from src.configs.definitions import (
@@ -30,12 +32,78 @@ from src.configs.definitions import (
     load_yaml_to_dataclass,
 )
 from src.data.lightning_spectral_datamodule import SpectralLightningDataModule
-from src.training.trainer import train_from_configs
+from src.training.trainer import _create_csv_logger, load_weights, train_from_configs
 
 
 SOURCE_LIBRARY = Path("data/processed_data/nist_and_open_260705.parquet")
 _ALLOWED_PRECURSOR_TYPES = ["[M+H]+", "[M+Na]+", "[M-H]-"]
 _BAD_IDS = set(range(10))
+
+
+class _EncoderClassifier(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = nn.Sequential(nn.Linear(2, 3), nn.LayerNorm(3))
+        self.classifier = nn.Linear(3, 1)
+
+
+def _save_checkpoint(path: Path, state_dict: dict[str, torch.Tensor]) -> None:
+    torch.save({"state_dict": state_dict}, path)
+
+
+def test_csv_logger_uses_distinct_automatic_versions(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("CUSTOM_LOG_VERSION", raising=False)
+
+    first = _create_csv_logger(str(tmp_path), "run")
+    Path(first.log_dir).mkdir(parents=True)
+    second = _create_csv_logger(str(tmp_path), "run")
+
+    assert first.log_dir != second.log_dir
+    assert first.log_dir.endswith("version_0")
+    assert second.log_dir.endswith("version_1")
+
+
+def test_csv_logger_rejects_explicit_version(monkeypatch) -> None:
+    monkeypatch.setenv("CUSTOM_LOG_VERSION", "version_44")
+
+    with pytest.raises(ValueError, match="CUSTOM_LOG_VERSION.*version_44"):
+        _create_csv_logger("logs", "run")
+
+
+def test_encoder_only_loads_compiled_encoder_keys(tmp_path: Path) -> None:
+    model = _EncoderClassifier()
+    expected = {
+        key: torch.full_like(value, 7.0)
+        for key, value in model.state_dict().items()
+        if key.startswith("encoder.")
+    }
+    compiled_state_dict = {
+        f"model.{key.replace('encoder.', 'encoder._orig_mod.', 1)}": value
+        for key, value in expected.items()
+    }
+    checkpoint_path = tmp_path / "compiled.ckpt"
+    _save_checkpoint(checkpoint_path, compiled_state_dict)
+
+    load_weights(model, str(checkpoint_path), mode="encoder_only")
+
+    for key, value in expected.items():
+        assert torch.equal(model.state_dict()[key], value), key
+
+
+def test_encoder_only_rejects_zero_matching_encoder_keys(tmp_path: Path) -> None:
+    model = _EncoderClassifier()
+    checkpoint_path = tmp_path / "mismatched.ckpt"
+    _save_checkpoint(
+        checkpoint_path,
+        {"model.encoder.not_a_target.weight": torch.ones(3, 2)},
+    )
+
+    with pytest.raises(ValueError, match="No encoder tensors matched") as exc_info:
+        load_weights(model, str(checkpoint_path), mode="encoder_only")
+
+    message = str(exc_info.value)
+    assert "missing_target_encoder_keys" in message
+    assert "unexpected_source_encoder_keys" in message
 
 
 def _artifact_state(paths: list[Path]) -> dict[str, tuple[int, str]]:
