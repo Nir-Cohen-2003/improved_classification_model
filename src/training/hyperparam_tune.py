@@ -22,13 +22,23 @@ from ..configs import (
     TuningConfig,
     load_yaml_to_dataclass,
 )
-from ..configs.validation import validate_config_compatibility
+from ..configs.validation import (
+    FINETUNE_ENCODER_LOADING_MODES,
+    validate_config_compatibility,
+    validate_finetune_data_config_against_checkpoint,
+)
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
 from ..data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from ..model.stage1_model import SpectralTokenRegressor
 from .stage1_module import Stage1LitModule
-from .trainer import GNNLitModule, _LoaderTrackerCallback, compute_class_weight_from_meta, load_weights
+from .trainer import (
+    GNNLitModule,
+    _LoaderTrackerCallback,
+    _load_pretraining_head_from_checkpoint,
+    compute_class_weight_from_meta,
+    load_weights,
+)
 from .tuning_logger import TuningStudyLogger
 
 # Union type for configs that may be either pretrain or finetune variants
@@ -48,6 +58,72 @@ FinetuneLoadMode = Literal[
     "encoder_and_head",
     "head_only",
 ]
+
+
+def _copy_tuned_model_config(
+    base_model_cfg: FinetuneModelConfig,
+    encoder_architecture: EncoderArchitectureConfig,
+) -> FinetuneModelConfig:
+    """Copy the configured model and replace only the tuned architecture."""
+    from copy import deepcopy
+
+    model_cfg = deepcopy(base_model_cfg)
+    model_cfg.encoder_architecture = encoder_architecture
+    return model_cfg
+
+
+def _validate_finetune_checkpoint_before_tuning(
+    data_cfg: FinetuneDataConfig,
+    checkpoint_path: Path | None,
+    load_mode: str | None,
+    model_cfg: FinetuneModelConfig | None = None,
+) -> None:
+    """Validate checkpoint provenance before tuning allocates any data objects.
+
+    ``head`` and ``last_hidden_layer`` consume a pretrained Stage 1 head even
+    when the encoder itself is configured ``from_scratch``.  They therefore
+    require the same provenance validation as explicit encoder load modes.
+    """
+    embedding_source = (
+        model_cfg.classifier.embedding_source if model_cfg is not None else "encoder"
+    )
+    uses_pretrained_head = embedding_source in ("head", "last_hidden_layer")
+    consumes_checkpoint = (
+        load_mode in FINETUNE_ENCODER_LOADING_MODES or uses_pretrained_head
+    )
+    allowed_load_modes = FINETUNE_ENCODER_LOADING_MODES | {"from_scratch"}
+    if load_mode is not None and load_mode not in allowed_load_modes:
+        raise ValueError(
+            f"Invalid load_mode for finetune tuning: {load_mode!r}. "
+            f"Supported modes are {sorted(allowed_load_modes)!r}."
+        )
+
+    if checkpoint_path is not None and load_mode is None:
+        raise ValueError(
+            f"checkpoint_path was provided ({checkpoint_path}) but load_mode is None. "
+            "Please specify a load_mode (e.g., 'encoder_only', 'strict', 'resume')."
+        )
+
+    if consumes_checkpoint and checkpoint_path is None:
+        reason = (
+            f"embedding_source='{embedding_source}' requires a checkpoint"
+            if uses_pretrained_head
+            else f"load_mode='{load_mode}' requires a checkpoint"
+        )
+        raise ValueError(
+            f"Finetune tuning configuration cannot start: {reason}; "
+            f"requires checkpoint_path, but checkpoint_path={checkpoint_path!r}. "
+            "A pretrained path cannot be used without a checkpoint whose data "
+            "provenance can be verified."
+        )
+
+    if consumes_checkpoint:
+        # This runs before logger creation, datamodule construction, and Optuna
+        # study creation so no trial can use unverified pretrained weights.
+        validate_finetune_data_config_against_checkpoint(
+            data_config=data_cfg,
+            checkpoint_path=str(checkpoint_path),
+        )
 
 
 def parse_args():
@@ -87,15 +163,16 @@ def build_objective(
     load_mode: str | None = None,
 ):
 
+    embedding_source = base_model_cfg.classifier.embedding_source
+    uses_pretrained_head = embedding_source in ("head", "last_hidden_layer")
+
     def objective(trial: optuna.Trial):
-        # Determine if we're loading from checkpoint (any mode that loads weights)
-        if checkpoint_path is not None and load_mode is None:
-            raise ValueError(
-                f"checkpoint_path was provided ({checkpoint_path}) but load_mode is None. "
-                f"Please specify a load_mode (e.g., 'encoder_only', 'strict', 'resume')."
-            )
+        # Checkpoint provenance is validated once in main before study creation.
+        # A pretraining-head embedding source consumes checkpoint weights even
+        # when the encoder load mode is explicitly ``from_scratch``.
         loading_from_checkpoint = (
-            checkpoint_path is not None and load_mode != "from_scratch"
+            checkpoint_path is not None
+            and (load_mode != "from_scratch" or uses_pretrained_head)
         )
 
         # Sample hyperparameters
@@ -197,10 +274,11 @@ def build_objective(
                 f"heads_choices in the tuning config."
             )
 
-        # Create model config with nested encoder architecture
-        model_cfg = FinetuneModelConfig(
-            encoder_architecture=encoder_arch_cfg,
-        )
+        # Preserve the complete configured model (classifier embedding source,
+        # legacy head, mask logic, and any auxiliary head) while replacing only
+        # the architecture fields sampled for this trial. Dropping these fields
+        # would silently turn a head/last_hidden_layer trial into encoder mode.
+        model_cfg = _copy_tuned_model_config(base_model_cfg, encoder_arch_cfg)
 
         # Validate load_mode is one of the allowed values
         allowed_load_modes = (
@@ -293,12 +371,28 @@ def build_objective(
 
         norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
         max_dbe = dm.featurizer_meta["max_dbe_val"]
+        pretraining_head = None
+        if uses_pretrained_head:
+            if checkpoint_path is None:
+                raise ValueError(
+                    f"classifier.embedding_source='{embedding_source}' requires "
+                    "checkpoint_path during tuning, but checkpoint_path=None."
+                )
+            pretraining_head = _load_pretraining_head_from_checkpoint(
+                checkpoint_path=str(checkpoint_path),
+                norm_vec=norm_vec,
+                max_dbe=max_dbe,
+                mask_logic=model_cfg.mask_logic,
+                device="cuda" if torch.cuda.is_available() else "cpu",
+            )
+
         model = SimpleTokenClassifier(
             model_cfg,
             norm_vec_formula_elements=norm_vec,
             max_dbe_val=max_dbe,
             num_classes=num_classes,
             mask_logic=model_cfg.mask_logic,
+            pretraining_head=pretraining_head,
         )
 
         # Load weights from checkpoint if specified
@@ -999,16 +1093,26 @@ def main():
 
     tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
 
-    # Resolve spectral library path from CLI or data config
-    spectral_library = args.spectral_library
-    if spectral_library is None:
+    # Stage 3 source paths are configuration-only. Keep the legacy CLI source
+    # argument available for pretraining, but reject it before any setup.
+    if args.stage == "finetune" and args.spectral_library is not None:
+        raise ValueError(
+            "Stage 3 finetuning does not accept --spectral-library. "
+            "Set data_config.spectral_library_path in the FinetuneDataConfig."
+        )
+    if args.stage == "finetune" or args.spectral_library is None:
         if data_cfg.spectral_library_path:
             spectral_library = Path(data_cfg.spectral_library_path)
         else:
             raise ValueError(
-                "spectral_library must be provided either via --spectral-library "
+                "FinetuneDataConfig.spectral_library_path is required for Stage 3 "
+                "finetuning; no --spectral-library override is accepted."
+                if args.stage == "finetune"
+                else "spectral_library must be provided either via --spectral-library "
                 f"or in data config (spectral_library_path), but got None. data_config={args.data_config}"
             )
+    else:
+        spectral_library = args.spectral_library
 
     # Resolve LMDB directory from CLI or data config
     lmdb_dir = args.lmdb_dir
@@ -1017,6 +1121,24 @@ def main():
             lmdb_dir = Path(data_cfg.lmdb_dir)
         else:
             lmdb_dir = Path("data/lmdb_splits")
+
+    effective_checkpoint_path: Path | None = args.checkpoint_path
+    effective_load_mode: str | None = args.load_mode
+    if args.stage == "finetune":
+        finetune_data_cfg = cast(FinetuneDataConfig, data_cfg)
+        finetune_training_cfg = cast(FinetuneTrainingConfig, training_cfg)
+        if effective_checkpoint_path is None and finetune_training_cfg.checkpoint_path:
+            effective_checkpoint_path = Path(finetune_training_cfg.checkpoint_path)
+        if effective_load_mode is None:
+            effective_load_mode = finetune_training_cfg.load_mode
+        # This must remain before study creation and datamodule preparation:
+        # ValueError here must abort tuning, not become a failed Optuna trial.
+        _validate_finetune_checkpoint_before_tuning(
+            data_cfg=finetune_data_cfg,
+            checkpoint_path=effective_checkpoint_path,
+            load_mode=effective_load_mode,
+            model_cfg=cast(FinetuneModelConfig, model_cfg),
+        )
 
     # Create study logger for versioning and structured output
     study_logger = TuningStudyLogger(study_name=tuning_cfg.study_name)
@@ -1116,8 +1238,8 @@ def main():
             finetune_training_cfg,
             tuning_cfg,
             study_logger,
-            args.checkpoint_path,
-            args.load_mode,
+            effective_checkpoint_path,
+            effective_load_mode,
         )
         metric_name = f"fbeta_{finetune_training_cfg.fbeta_beta:.1f}"
 

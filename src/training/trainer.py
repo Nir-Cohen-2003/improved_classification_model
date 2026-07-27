@@ -70,6 +70,10 @@ from ..data.token_dataloader import TokenBatch
 from ..model.head_pretrain_mlp import HeadPretrainMLP
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from ..model.stage1_model import SpectralTokenRegressor
+from ..configs.validation import (
+    FINETUNE_ENCODER_LOADING_MODES,
+    validate_finetune_data_config_against_checkpoint,
+)
 from .head_pretrain_module import HeadPretrainLitModule
 from .losses import AsymmetricLoss
 from .stage1_module import (
@@ -3726,15 +3730,25 @@ def train_from_configs(
             raise ValueError(f"Unknown mode: {ensemble_config.mode}")
         return None, None, None
 
-    # Determine spectral library path
-    if spectral_library is None:
-        if (
-            data_cfg.spectral_library_path
-        ):
+    if stage == "finetune" and spectral_library is not None:
+        raise ValueError(
+            "Stage 3 finetuning does not accept a runtime spectral-library source. "
+            "Set data_config.spectral_library_path in the FinetuneDataConfig; "
+            f"received runtime spectral_library={str(spectral_library)!r}."
+        )
+
+    # The configured data source is authoritative for Stage 3. Other stages
+    # retain the legacy argument because their data config types differ.
+    if stage == "finetune" or spectral_library is None:
+        if data_cfg.spectral_library_path:
             spectral_library = Path(data_cfg.spectral_library_path)
         else:
             raise ValueError(
-                "spectral_library must be provided either as argument or in data_cfg.spectral_library_path"
+                "FinetuneDataConfig.spectral_library_path is required for Stage 3 "
+                "finetuning; no runtime spectral-library source is accepted."
+                if stage == "finetune"
+                else "spectral_library must be provided either as argument or in "
+                "data_cfg.spectral_library_path"
             )
 
     # Determine LMDB directory (ensure it's a string, never None)
@@ -3842,6 +3856,33 @@ def train_from_configs(
         raise ValueError(
             f"Unknown stage '{stage}'. Must be one of: pretrain, head_pretrain, finetune."
         )
+
+    if stage == "finetune":
+        # Validate every checkpoint that can provide encoder or pretraining-head
+        # weights before data preparation or model construction.  In particular,
+        # embedding_source='head'/'last_hidden_layer' loads a checkpoint even
+        # when load_mode='from_scratch'.
+        finetune_data_cfg = cast(FinetuneDataConfig, data_cfg)
+        finetune_model_cfg = cast(FinetuneModelConfig, model_cfg)
+        finetune_training_cfg = cast(FinetuneTrainingConfig, training_cfg)
+        loads_pretrained_weights = (
+            finetune_training_cfg.load_mode in FINETUNE_ENCODER_LOADING_MODES
+            or finetune_model_cfg.classifier.embedding_source
+            in ("head", "last_hidden_layer")
+        )
+        if loads_pretrained_weights:
+            if not finetune_training_cfg.checkpoint_path:
+                raise ValueError(
+                    f"Finetune configuration requires checkpoint_path because "
+                    f"load_mode='{finetune_training_cfg.load_mode}' or "
+                    f"embedding_source='{finetune_model_cfg.classifier.embedding_source}' "
+                    f"loads pretrained encoder/head weights, but checkpoint_path="
+                    f"{finetune_training_cfg.checkpoint_path!r}."
+                )
+            validate_finetune_data_config_against_checkpoint(
+                data_config=finetune_data_cfg,
+                checkpoint_path=finetune_training_cfg.checkpoint_path,
+            )
 
     if use_exclusive_batches:
         print(

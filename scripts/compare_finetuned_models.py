@@ -25,10 +25,17 @@ import numpy as np
 import polars as pl
 import yaml
 
-from src.data.run_dir_manager import get_target_dir_name, resolve_split_dir_from_saved_configs
+from src.data.run_dir_manager import (
+    get_complete_bitbirch_split_cache_candidates,
+    get_target_dir_name,
+    resolve_split_dir_from_saved_configs,
+)
 
 SPLITS = ("val", "test")
 POOLINGS = ("mean", "median")
+# Keep comparison loading aligned with the classifier backend registry.  None is
+# retained for legacy prediction directories that predate the classifier field.
+SUPPORTED_CLASSIFIER_TYPES = ("mlp", "xgboost", "random_forest", "tabpfn", "tabicl", "tabfm")
 _RESERVED_METRIC_KEYS = frozenset({"macro", "global"})
 _SAFE_NAME_RE = re.compile(r"[^\w\-]")
 
@@ -162,7 +169,7 @@ def _load_base_mappings(split_dir: Path) -> dict[str, dict[str, str]]:
     result: dict[str, dict[str, str]] = {}
     for split in ("train", "val", "test"):
         path = split_dir / f"{split}_base.parquet"
-        df = pl.read_parquet(path)
+        df = pl.read_parquet(path, columns=["spectrum_id", "mol_label", "base_inchikey"])
         required = {"spectrum_id", "mol_label", "base_inchikey"}
         missing = sorted(required - set(df.columns))
         if missing:
@@ -319,7 +326,7 @@ def _build_shared_masks(
                 continue
             targets = {}
             for split, path in zip(("train", "val", "test"), paths):
-                target = pl.read_parquet(path)
+                target = pl.read_parquet(path, columns=["spectrum_id", "mol_label", "possible_targets"])
                 required = {"spectrum_id", "mol_label", "possible_targets"}
                 missing = sorted(required - set(target.columns))
                 if missing:
@@ -492,20 +499,137 @@ def _provenance_target_hint(provenance: dict[str, Any], split_dir: Path) -> Path
     return next(iter(hints), None)
 
 
+def _prediction_identity_sets(model_dir: Path, provenance: dict[str, Any]) -> dict[str, tuple[str, set[str], Path]]:
+    """Read only prediction IDs used to disambiguate historical split caches."""
+    manifest = _manifest_for(model_dir)
+    if manifest is not None:
+        prediction_path = model_dir / "predictions.parquet"
+        if not prediction_path.is_file():
+            raise FileNotFoundError(f"Prediction provenance at {model_dir} has a manifest but no predictions.parquet: {prediction_path}")
+        files = {split: prediction_path for split in SPLITS}
+        id_col = manifest["id_col_name"]
+    else:
+        val_path = model_dir / "val_predictions.parquet"
+        test_path = model_dir / "test_predictions.parquet"
+        if val_path.is_file() and test_path.is_file():
+            files = {"val": val_path, "test": test_path}
+        elif (model_dir / "predictions.parquet").is_file():
+            files = {split: model_dir / "predictions.parquet" for split in SPLITS}
+        else:
+            raise FileNotFoundError(
+                f"Model prediction IDs cannot be read from {model_dir}; expected val_predictions.parquet and "
+                f"test_predictions.parquet (or predictions.parquet)."
+            )
+        # MLP outputs historically used either spectrum_id or mol_label.
+        first_columns = pl.scan_parquet(str(files["val"])).collect_schema().names()
+        id_col = "spectrum_id" if "spectrum_id" in first_columns else "mol_label" if "mol_label" in first_columns else None
+        if id_col is None:
+            raise ValueError(f"Prediction file {files['val']} must contain spectrum_id or mol_label; available={first_columns}.")
+    result: dict[str, tuple[str, set[str], Path]] = {}
+    for split in SPLITS:
+        path = files[split]
+        columns = pl.scan_parquet(str(path)).collect_schema().names()
+        missing = sorted({id_col} - set(columns))
+        if missing:
+            raise ValueError(f"Prediction file {path} is missing identity columns {missing}; available={columns}.")
+        projected = [id_col]
+        single = path.name == "predictions.parquet"
+        if single:
+            if "split" not in columns:
+                raise ValueError(f"Prediction file {path} must contain split to identify {split} rows; available={columns}.")
+            projected.append("split")
+        frame = pl.read_parquet(path, columns=projected)
+        if single:
+            frame = frame.filter(pl.col("split") == split)
+        if frame.height == 0:
+            raise ValueError(f"Prediction file {path} has no rows for split={split!r} while resolving split provenance.")
+        if frame.select(pl.col(id_col).is_null().any()).item():
+            raise ValueError(f"Prediction file {path} split={split} contains null {id_col} values; cannot compare split identities.")
+        if frame.select(pl.col(id_col).cast(pl.String).is_duplicated().any()).item():
+            duplicates = frame.filter(pl.col(id_col).cast(pl.String).is_duplicated()).select(id_col).head(10).to_series().to_list()
+            raise ValueError(f"Prediction file {path} split={split} contains duplicate {id_col} values: {duplicates}.")
+        result[split] = (id_col, set(frame[id_col].cast(pl.String).to_list()), path)
+    return result
+
+
+def _candidate_identity_diagnostics(candidate: Path, identities: dict[str, tuple[str, set[str], Path]]) -> tuple[bool, str]:
+    diagnostics: list[str] = []
+    matched = True
+    for split, (id_col, actual, _) in identities.items():
+        path = candidate / f"{split}_base.parquet"
+        columns = pl.scan_parquet(str(path)).collect_schema().names() if path.is_file() else []
+        if id_col not in columns:
+            diagnostics.append(f"{split}: missing base identity column {id_col!r} (available={columns})")
+            matched = False
+            continue
+        base = pl.read_parquet(path, columns=[id_col])
+        if base.select(pl.col(id_col).is_null().any()).item():
+            diagnostics.append(f"{split}: base contains null {id_col} values")
+            matched = False
+            continue
+        expected = set(base[id_col].cast(pl.String).to_list())
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        if missing or extra or len(expected) != len(actual):
+            diagnostics.append(
+                f"{split}: prediction_unique_ids={len(actual)}, base_unique_ids={len(expected)}, "
+                f"missing_base_ids={len(missing)} sample={missing[:3]}, extra_prediction_ids={len(extra)} sample={extra[:3]}"
+            )
+            matched = False
+        else:
+            diagnostics.append(f"{split}: exact {id_col} identity match ({len(actual)} unique IDs)")
+    return matched, "; ".join(diagnostics)
+
+
+def _resolve_comparison_split(name: str, cfg: ModelConfig, provenance: dict[str, Any]) -> Path:
+    """Resolve a model split, using prediction identities only for BitBirch ambiguity."""
+    data_config = provenance.get("data_config")
+    training_config = provenance.get("training_config")
+    try:
+        return resolve_split_dir_from_saved_configs(data_config, training_config, path_root=PROJECT_ROOT)
+    except ValueError as exc:
+        if not str(exc).startswith("Ambiguous complete BitBirch split-cache candidates"):
+            raise
+        candidates = get_complete_bitbirch_split_cache_candidates(
+            data_config, training_config, path_root=PROJECT_ROOT
+        )
+        identities = _prediction_identity_sets(cfg.predictions, provenance)
+        matches: list[Path] = []
+        diagnostics: list[str] = []
+        for candidate in candidates:
+            is_match, detail = _candidate_identity_diagnostics(candidate, identities)
+            diagnostics.append(f"  {candidate}: {'MATCH' if is_match else 'MISMATCH'}; {detail}")
+            if is_match:
+                matches.append(candidate)
+        if len(matches) != 1:
+            raise ValueError(
+                f"Could not uniquely resolve ambiguous BitBirch split cache for model {name!r}; "
+                f"prediction identity evidence from {cfg.predictions}:\n" + "\n".join(diagnostics)
+            ) from exc
+        selected = resolve_split_dir_from_saved_configs(
+            data_config,
+            training_config,
+            path_root=PROJECT_ROOT,
+            selected_split_dir=matches[0],
+        )
+        print(f"[compare-finetuned] model={name} resolved ambiguous BitBirch cache by exact prediction identity: {selected}")
+        return selected
+
+
 def load_model(name: str, cfg: ModelConfig, global_inner: str, split_dir: Path, shared_masks: dict[str, dict[str, pl.DataFrame]]) -> tuple[pl.DataFrame, dict[str, Any]]:
     model_dir = cfg.predictions
     if not model_dir.is_dir():
         raise FileNotFoundError(f"Model {name!r} predictions directory does not exist: {model_dir}")
     provenance = _load_json(model_dir / "configs_used.json", f"Model {name!r} configs_used.json")
-    split = resolve_split_dir_from_saved_configs(provenance.get("data_config"), provenance.get("training_config"))
-    if split != split_dir:
-        raise ValueError(f"Models use different split directories: {name}: {split}; expected shared directory: {split_dir}.")
     mapping = _load_base_mappings(split_dir)
     model_section = provenance.get("model_config")
     classifier = model_section.get("classifier") if isinstance(model_section, dict) else None
     classifier_type = classifier.get("classifier_type") if isinstance(classifier, dict) else None
-    if classifier_type not in (None, "mlp", "tabpfn"):
-        raise ValueError(f"Model {name!r} uses unsupported classifier_type={classifier_type!r}; only 'mlp' and independent-binary 'tabpfn' are supported.")
+    if classifier_type is not None and classifier_type not in SUPPORTED_CLASSIFIER_TYPES:
+        raise ValueError(
+            f"Model {name!r} uses unsupported classifier_type={classifier_type!r}; "
+            f"supported values are None (legacy) or {list(SUPPORTED_CLASSIFIER_TYPES)!r}."
+        )
     manifest = _manifest_for(model_dir)
     if classifier_type == "tabpfn" and manifest is None:
         raise ValueError(f"Model {name!r} is TabPFN but lacks the required tabpfn_manifest.json; refusing categorical or legacy TabPFN predictions.")
@@ -672,11 +796,16 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
     for model in config.models:
         provenance = _load_json(model.predictions / "configs_used.json", f"Model {model.name!r} configs_used.json")
         provenances[model.name] = provenance
-        resolved[model.name] = resolve_split_dir_from_saved_configs(provenance.get("data_config"), provenance.get("training_config"))
+        resolved[model.name] = _resolve_comparison_split(model.name, model, provenance)
+        print(f"[compare-finetuned] model={model.name} split_dir={resolved[model.name]}")
     unique = set(resolved.values())
-    if len(unique) != 1:
+    different_split_dirs = len(unique) != 1
+    if different_split_dirs:
         details = "\n".join(f"  {name}: {path}" for name, path in resolved.items())
-        raise ValueError(f"Models use different split directories; all runs must use exactly one shared directory:\n{details}")
+        print(
+            "[compare-finetuned] NOTICE: models use different resolved split directories; "
+            "split identity is not being treated as equivalent:\n" + details
+        )
     split_dir = next(iter(unique))
     first_provenance = _load_json(config.models[0].predictions / "configs_used.json", f"Model {config.models[0].name!r} configs_used.json")
     first_training = first_provenance.get("training_config")
@@ -690,28 +819,55 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
     train_annotation = first_training.get("train_annotation")
     if not isinstance(train_annotation, str) or not train_annotation:
         raise ValueError(f"Model {config.models[0].name!r} training_config.train_annotation must be a non-empty string; got {train_annotation!r}.")
-    hinted_targets = {
-        name: hint
-        for name, provenance in provenances.items()
-        if (hint := _provenance_target_hint(provenance, split_dir)) is not None
-    }
-    if hinted_targets and len(hinted_targets) != len(provenances):
-        details = "\n".join(
-            f"  {name}: {_provenance_target_hint(provenance, split_dir)}"
-            for name, provenance in provenances.items()
-        )
-        raise ValueError(
-            "Only some models explicitly imply a target directory; all models must "
-            f"imply the same target child or none may do so:\n{details}"
-        )
-    shared_masks, target_dir, target_classes = _build_shared_masks(
-        split_dir, requested_classes, train_annotation, hinted_targets or None
-    )
-    models: dict[str, pl.DataFrame] = {}
-    metadata: dict[str, Any] = {"split_dir": str(split_dir), "target_dir": str(target_dir), "target_classes": target_classes, "models": {}}
+    model_masks: dict[str, dict[str, dict[str, pl.DataFrame]]] = {}
+    model_target_dirs: dict[str, Path] = {}
+    model_target_classes: dict[str, list[str]] = {}
     for model in config.models:
-        models[model.name], model_meta = load_model(model.name, model, config.inner_pooling, split_dir, shared_masks)
-        metadata["models"][model.name] = {"predictions": str(model.predictions), **model_meta}
+        model_split = resolved[model.name]
+        hint = _provenance_target_hint(provenances[model.name], model_split)
+        try:
+            masks, target, target_classes_for_model = _build_shared_masks(
+                model_split,
+                requested_classes,
+                train_annotation,
+                {model.name: hint} if hint is not None else None,
+            )
+        except ValueError as exc:
+            if not different_split_dirs:
+                raise
+            details = "\n".join(f"  {name}: {path}" for name, path in resolved.items())
+            raise ValueError(
+                "Models use different split directories and could not build per-model "
+                f"validity masks; normalized comparison cannot proceed:\n{details}\nCause: {exc}"
+            ) from exc
+        model_masks[model.name] = masks
+        model_target_dirs[model.name] = target
+        model_target_classes[model.name] = target_classes_for_model
+    target_dir = model_target_dirs[config.models[0].name]
+    target_classes = model_target_classes[config.models[0].name]
+    models: dict[str, pl.DataFrame] = {}
+    metadata: dict[str, Any] = {
+        "split_dir": str(split_dir) if not different_split_dirs else None,
+        "split_dirs": {name: str(path) for name, path in resolved.items()},
+        "different_split_dirs": different_split_dirs,
+        "target_dir": str(target_dir),
+        "target_classes": target_classes,
+        "models": {},
+    }
+    for model in config.models:
+        models[model.name], model_meta = load_model(
+            model.name,
+            model,
+            config.inner_pooling,
+            resolved[model.name],
+            model_masks[model.name],
+        )
+        metadata["models"][model.name] = {
+            "predictions": str(model.predictions),
+            "target_dir": str(model_target_dirs[model.name]),
+            "target_classes": model_target_classes[model.name],
+            **model_meta,
+        }
     names = [m.name for m in config.models]
     model_class_sets = {
         name: set(metadata["models"][name]["classes"])
@@ -752,6 +908,7 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
         for split in SPLITS
     }
     weights: dict[str, dict[str, float]] = {}
+    weighting_fallback_classes: list[str] = []
     weighted_df: pl.DataFrame | None = None
     if config.weight_by_val_f1:
         if config.outer_pooling != "mean":
@@ -759,9 +916,14 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
         for cls in classes:
             raw = {name: float(val_metrics[name][cls]["f1"]) for name in names}
             total = sum(raw.values())
-            if total <= 0:
-                raise ValueError(f"All validation F1 weights are zero for class {cls!r}: {raw}.")
-            weights[cls] = {name: value / total for name, value in raw.items()}
+            if total == 0.0:
+                # Validation F1 supplies no signal for this class, so retain
+                # every model's contribution with equal normalized weights.
+                weighting_fallback_classes.append(cls)
+                equal_weight = 1.0 / len(names)
+                weights[cls] = {name: equal_weight for name in names}
+            else:
+                weights[cls] = {name: value / total for name, value in raw.items()}
         weighted_values = []
         for row in aligned.iter_rows(named=True):
             if row["split"] != "test":
@@ -781,13 +943,33 @@ def run(config: EnsembleConfig) -> dict[str, Any]:
     if weighted_df is not None:
         output_rows.append(weighted_df.filter(pl.col("split") == "test").select("split", "base_inchikey", "class", "score", "label", "valid").with_columns(pl.lit("ensemble_weighted_test").alias("source"), (pl.col("score") >= config.threshold).cast(pl.Int8).alias("prediction")))
     canonical = pl.concat(output_rows).select("source", "split", "base_inchikey", "class", "score", "label", "valid", "prediction")
-    report = {"version": config.version, "threshold": config.threshold, "inner_pooling": config.inner_pooling, "outer_pooling": config.outer_pooling, "weight_by_val_f1": config.weight_by_val_f1, "classes": classes, "models": names, "metrics": {"models": {name: {"val": val_metrics[name], "test": test_metrics[name]} for name in names}, "ensemble": ensemble_metrics}, "weights": weights}
-    metadata.update({"threshold": config.threshold, "inner_pooling": config.inner_pooling, "outer_pooling": config.outer_pooling, "weight_by_val_f1": config.weight_by_val_f1, "classes": classes, "weights": weights})
+    metrics = {
+        "models": {name: {"val": val_metrics[name], "test": test_metrics[name]} for name in names},
+        "ensemble": ensemble_metrics,
+        "macro": {
+            "models": {name: {"val": val_metrics[name]["macro"], "test": test_metrics[name]["macro"]} for name in names},
+            "ensemble": {scope: scope_metrics["macro"] for scope, scope_metrics in ensemble_metrics.items()},
+        },
+    }
+    weighting = {
+        "enabled": config.weight_by_val_f1,
+        "method": "validation_f1_per_class" if config.weight_by_val_f1 else "none",
+        "zero_total_validation_f1_policy": "equal_normalized_weights",
+        "zero_total_validation_f1_classes": weighting_fallback_classes,
+    }
+    report = {"version": config.version, "threshold": config.threshold, "inner_pooling": config.inner_pooling, "outer_pooling": config.outer_pooling, "weight_by_val_f1": config.weight_by_val_f1, "classes": classes, "models": names, "split_dirs": {name: str(path) for name, path in resolved.items()}, "different_split_dirs": different_split_dirs, "metrics": metrics, "weights": weights, "weighting": weighting}
+    metadata.update({"threshold": config.threshold, "inner_pooling": config.inner_pooling, "outer_pooling": config.outer_pooling, "weight_by_val_f1": config.weight_by_val_f1, "classes": classes, "weights": weights, "weighting": weighting})
     return {"report": report, "canonical": canonical, "metadata": metadata}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Ensemble two or more finetuned MLP or independent-binary TabPFN prediction logs.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Ensemble finetuned prediction logs from the registered classifier kinds: "
+            + ", ".join(SUPPORTED_CLASSIFIER_TYPES)
+            + "; TabPFN must use independent-binary output."
+        )
+    )
     parser.add_argument(
         "--config",
         type=Path,

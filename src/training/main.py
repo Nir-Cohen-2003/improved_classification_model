@@ -172,9 +172,10 @@ Examples:
     p.add_argument("--config", type=Path, default=None,
                    help="Path to ensemble config YAML file (ensemble stage only)")
 
-    # Optional: Spectral library and LMDB paths (can also be in data config)
+    # Pretraining may still use this legacy source argument. Stage 3
+    # finetuning always reads spectral_library_path from FinetuneDataConfig.
     p.add_argument("--spectral-library", type=Path, default=None,
-                   help="Path to spectral library parquet file (overrides config)")
+                   help="Legacy source path for pretraining only; Stage 3 finetuning uses data_config.spectral_library_path")
     p.add_argument("--lmdb-dir", type=Path, default=None,
                    help="LMDB base directory (overrides config)")
     
@@ -294,6 +295,12 @@ Examples:
             args.training_config, FinetuneTrainingConfig
         )
         
+        if args.spectral_library is not None:
+            raise ValueError(
+                "Stage 3 finetuning does not accept --spectral-library. "
+                "Set data_config.spectral_library_path in the FinetuneDataConfig."
+            )
+
         # Override CLI args for finetune stage
         if args.load_mode is not None:
             training_cfg.load_mode = args.load_mode
@@ -347,9 +354,8 @@ Examples:
         if args.checkpoint_path_override is not None:
             training_cfg.checkpoint_path_override = str(args.checkpoint_path_override)
 
-        # Override data paths if provided via CLI
-        if args.spectral_library is not None:
-            data_cfg.spectral_library_path = str(args.spectral_library)
+        # Keep the configured spectral-library source immutable; Stage 3 uses
+        # only data_cfg.spectral_library_path.
         if args.lmdb_dir is not None:
             data_cfg.lmdb_dir = str(args.lmdb_dir)
 
@@ -401,7 +407,7 @@ Examples:
             model_cfg,
             training_cfg,
             stage=args.stage,
-            spectral_library=args.spectral_library,
+            spectral_library=(args.spectral_library if args.stage == "pretrain" else None),
             lmdb_dir=str(args.lmdb_dir) if args.lmdb_dir else None,
             pubchem=args.pubchem,
             generate_data_only=args.generate_data_only,

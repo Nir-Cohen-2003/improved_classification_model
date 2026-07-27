@@ -1,8 +1,121 @@
 """Cross-config validation for collision energy and other coupled flags."""
 
+import json
 from pathlib import Path
+from typing import Any, Mapping
 
-from .definitions import EnsembleStageConfig
+from .definitions import EnsembleStageConfig, FinetuneDataConfig
+
+
+FINETUNE_ENCODER_LOADING_MODES = frozenset(
+    {
+        "resume",
+        "encoder_only",
+        "encoder_and_head",
+        "strict",
+        "finetuned_encoder",
+        "finetuned_full",
+        # ``head_only`` uses the loose full-state fallback in ``load_weights``
+        # and therefore still loads encoder tensors from the checkpoint.
+        "head_only",
+    }
+)
+
+
+def validate_finetune_data_config_against_checkpoint(
+    data_config: FinetuneDataConfig,
+    checkpoint_path: str,
+) -> None:
+    """Require configured Stage 3 data provenance to match a checkpoint exactly.
+
+    The checkpoint's ``configs_used.json`` is the provenance record written by
+    training. Only the fields that determine which spectra and split are used
+    are compared here; model and training settings are validated elsewhere.
+    The active ``FinetuneDataConfig`` is the sole source of these values.
+    """
+    checkpoint = Path(checkpoint_path)
+    config_path = (
+        checkpoint if checkpoint.is_dir() else checkpoint.parent
+    ) / "configs_used.json"
+    if not config_path.is_file():
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: the saved "
+            f"data configuration is missing. checkpoint_path={str(checkpoint)!r}, "
+            f"expected_config_path={str(config_path)!r}. The encoder checkpoint "
+            "must be accompanied by configs_used.json so its spectral library "
+            "source file, splitting_method, and splitting_seed can be verified."
+        )
+
+    try:
+        with config_path.open("r") as file:
+            payload: Any = json.load(file)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: the saved "
+            f"configuration is not valid JSON. checkpoint_path={str(checkpoint)!r}, "
+            f"config_path={str(config_path)!r}, error={exc}"
+        ) from exc
+
+    if not isinstance(payload, Mapping) or "data_config" not in payload:
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: "
+            f"configs_used.json at {str(config_path)!r} has no 'data_config' "
+            f"mapping. checkpoint_path={str(checkpoint)!r}, payload_keys="
+            f"{list(payload) if isinstance(payload, Mapping) else type(payload).__name__!r}. "
+            "The encoder checkpoint's saved data config is required; no fallback "
+            "is permitted."
+        )
+
+    checkpoint_data_config = payload["data_config"]
+    if not isinstance(checkpoint_data_config, Mapping):
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: "
+            f"'data_config' in {str(config_path)!r} is not a mapping; got "
+            f"{type(checkpoint_data_config).__name__}. checkpoint_path={str(checkpoint)!r}."
+        )
+
+    fields = (
+        ("spectral_library_path", "spectral library source file"),
+        ("splitting_method", "split method"),
+        ("splitting_seed", "split seed"),
+    )
+    missing_fields = [
+        field_name for field_name, _ in fields if field_name not in checkpoint_data_config
+    ]
+    if missing_fields:
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: saved "
+            f"data_config at {str(config_path)!r} is missing required fields "
+            f"{missing_fields!r}. checkpoint_path={str(checkpoint)!r}; required "
+            "fields are spectral_library_path (spectral library source file), "
+            "splitting_method, and splitting_seed."
+        )
+
+    active_values = {
+        "spectral_library_path": data_config.spectral_library_path,
+        "splitting_method": data_config.splitting_method,
+        "splitting_seed": data_config.splitting_seed,
+    }
+
+    mismatches = []
+    for field_name, description in fields:
+        active_value = active_values[field_name]
+        checkpoint_value = checkpoint_data_config[field_name]
+        if active_value != checkpoint_value:
+            mismatches.append(
+                f"{field_name} ({description}): active_config={active_value!r}, "
+                f"checkpoint={checkpoint_value!r}"
+            )
+    if mismatches:
+        raise ValueError(
+            "Stage 3 encoder checkpoint data compatibility validation failed before "
+            "loading encoder weights: the configured FinetuneDataConfig must describe "
+            "the same data as the "
+            f"encoder checkpoint at {str(checkpoint)!r}. Mismatching fields: "
+            + "; ".join(mismatches)
+            + ". An encoder checkpoint trained with a different spectral library "
+            "source file or split assignment cannot be used."
+        )
 
 
 def validate_ensemble_config(config: EnsembleStageConfig) -> None:

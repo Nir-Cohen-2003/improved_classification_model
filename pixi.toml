@@ -58,7 +58,7 @@ test-pretrain-encoder-chemeleon = { cmd = "CUSTOM_LOG_DIR=logs/test python -m sr
 test-pretrain-head = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/test/pretrain_head_training.yaml" }
 
 # Stage 3 (finetune) smoke tests.
-test-finetune-from-scratch = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_finetune.yaml --training-config configs/test/finetune_from_scratch_training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_finetune" }
+test-finetune-from-scratch = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_finetune.yaml --training-config configs/test/finetune_from_scratch_training.yaml --lmdb-dir data/lmdb_splits_test_finetune" }
 # file = "python "
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
@@ -166,6 +166,13 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 [tasks.finetune-random-forest]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_random_forest.yaml --training-config configs/finetune/training_from_encoder.yaml "
 
+
+# Molecule-pooled tree classifier variants.
+[tasks.finetune-xgboost-pooled]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_xgboost_pooled.yaml --training-config configs/finetune/training_from_encoder.yaml "
+
+[tasks.finetune-random-forest-pooled]
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_random_forest_pooled.yaml --training-config configs/finetune/training_from_encoder.yaml "
 
 [tasks.finetune-tabpfn]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabpfn.yaml --training-config configs/finetune/training_from_encoder.yaml"
@@ -410,13 +417,13 @@ args = [
 args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_21/best_model.ckpt" },
 ]
-cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_encoder_training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
+cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_encoder_training.yaml --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
 
 [tasks.test-finetune-from-both]
 args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
 ]
-cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_both_training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
+cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_both_training.yaml --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
 
 # Worker lifecycle tests (approved-plan.md Phase 5).
 [tasks.test-worker-lifecycle]

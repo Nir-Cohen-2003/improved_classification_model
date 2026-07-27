@@ -88,11 +88,132 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     return base
 
 
+def _saved_split_path(data_config: dict, path_root: Path) -> tuple[Path, bool]:
+    """Return the path recorded or derived from saved provenance."""
+    existing = data_config.get("existing_split_dir")
+    existing_split_dir_requested = existing is not None
+    if existing is not None:
+        if not isinstance(existing, str) or not existing:
+            raise ValueError(
+                f"Saved data_config.existing_split_dir must be a non-empty string or null; got {existing!r}."
+            )
+        split_dir = Path(existing)
+        if not split_dir.is_absolute():
+            split_dir = path_root / split_dir
+        return split_dir.resolve(), existing_split_dir_requested
+
+    base_value = data_config.get("lmdb_dir")
+    if base_value is None:
+        base_lmdb = path_root / "data" / "lmdb_splits"
+    elif isinstance(base_value, str) and base_value:
+        base_lmdb = Path(base_value)
+        if not base_lmdb.is_absolute():
+            base_lmdb = path_root / base_lmdb
+    else:
+        raise ValueError(
+            f"Saved data_config.lmdb_dir must be a non-empty string or null; got {base_value!r}."
+        )
+    spectral = data_config.get("spectral_library_path")
+    if not isinstance(spectral, str) or not spectral:
+        raise ValueError(
+            "Saved provenance is inadequate to resolve split directory: "
+            f"data_config.spectral_library_path must be a non-empty string, got {spectral!r}."
+        )
+    spectral_path = Path(spectral)
+    if not spectral_path.is_absolute():
+        spectral_path = path_root / spectral_path
+    from types import SimpleNamespace
+    universal_hash = universal_policy_fingerprint(
+        SimpleNamespace(**data_config), FLAT_CLASSES, CLASS_TO_TOPLEVEL
+    )[:12]
+    token_payload = {
+        "spectral_library_path": str(spectral_path.resolve()),
+        "formula_length": data_config.get("formula_length"),
+        "token_feature_spec": data_config.get("token_feature_spec"),
+        "ion_mode": data_config.get("filter_ion_mode"),
+        "filter_collision_energy": data_config.get("filter_collision_energy"),
+        "universal_mass_policy": universal_hash,
+        "canonical_mass_policy": CANONICAL_MASS_POLICY_VERSION,
+    }
+    token_fingerprint = hashlib.sha256(
+        json.dumps(token_payload, sort_keys=True, default=str).encode()
+    ).hexdigest()[:12]
+    graph_dir = base_lmdb / f"tokens_{token_fingerprint}"
+    return (
+        graph_dir / get_split_dir_name(
+            SimpleNamespace(**data_config),
+            data_config["test_fraction"],
+            data_config["val_fraction"],
+        )
+    ).resolve(), existing_split_dir_requested
+
+
+def _complete_base_dir(path: Path) -> bool:
+    """Require readable, schemaful base files with non-empty train."""
+    if not path.is_dir():
+        return False
+    for split in ("train", "val", "test"):
+        parquet_path = path / f"{split}_base.parquet"
+        if not parquet_path.is_file():
+            return False
+        lazy_frame = None
+        try:
+            lazy_frame = pl.scan_parquet(str(parquet_path))
+            if not lazy_frame.collect_schema().names():
+                return False
+            if split == "train" and lazy_frame.select(pl.len()).collect().item() <= 0:
+                return False
+        except Exception:
+            return False
+        finally:
+            del lazy_frame
+    return True
+
+
+def get_complete_bitbirch_split_cache_candidates(
+    data_config: dict,
+    training_config: dict,
+    *,
+    path_root: Path | None = None,
+) -> tuple[Path, ...]:
+    """Return complete historical BitBirch cache candidates without selecting one."""
+    if not isinstance(data_config, dict) or not isinstance(training_config, dict):
+        raise ValueError(
+            "Saved provenance must contain object-valued data_config and training_config; "
+            f"got data_config={type(data_config).__name__}, training_config={type(training_config).__name__}."
+        )
+    root = (path_root or Path.cwd()).resolve()
+    split_dir, _ = _saved_split_path(data_config, root)
+    if data_config.get("splitting_method") != "bitbirch_stratified":
+        return (split_dir,) if _complete_base_dir(split_dir) else ()
+    if not _complete_base_dir(split_dir) and _complete_base_dir(split_dir.parent):
+        split_dir = split_dir.parent
+    known_suffixes = (
+        f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}",
+        *(f"_{name}" for name in _BITBIRCH_STRATIFIED_LEGACY_SCHEMAS),
+    )
+    unsuffixed_name = split_dir.name
+    for suffix in known_suffixes:
+        if unsuffixed_name.endswith(suffix):
+            unsuffixed_name = unsuffixed_name[: -len(suffix)]
+            break
+    candidates: list[Path] = []
+    for candidate in (
+        split_dir.with_name(unsuffixed_name),
+        *[split_dir.with_name(unsuffixed_name + suffix) for suffix in known_suffixes],
+    ):
+        candidate = candidate.resolve()
+        if candidate not in candidates and _complete_base_dir(candidate):
+            candidates.append(candidate)
+    return tuple(candidates)
+
+
 def resolve_split_dir_from_saved_configs(
     data_config: dict,
     training_config: dict,
     *,
     path_root: Path | None = None,
+    selected_split_dir: Path | None = None,
 ) -> Path:
     """Resolve a previously-created split directory without creating anything.
 
@@ -101,8 +222,6 @@ def resolve_split_dir_from_saved_configs(
     paths relative to the project working directory, so ``path_root`` is explicit rather
     than inferred from the prediction log directory.
     """
-    from types import SimpleNamespace
-
     if not isinstance(data_config, dict) or not isinstance(training_config, dict):
         raise ValueError(
             "Saved provenance must contain object-valued data_config and training_config; "
@@ -121,121 +240,34 @@ def resolve_split_dir_from_saved_configs(
         )
 
     root = (path_root or Path.cwd()).resolve()
-    existing = data_config.get("existing_split_dir")
-    existing_split_dir_requested = existing is not None
-    if existing is not None:
-        if not isinstance(existing, str) or not existing:
-            raise ValueError(
-                f"Saved data_config.existing_split_dir must be a non-empty string or null; got {existing!r}."
-            )
-        split_dir = Path(existing)
-        if not split_dir.is_absolute():
-            split_dir = root / split_dir
-    else:
-        base_value = data_config.get("lmdb_dir")
-        if base_value is None:
-            base_lmdb = root / "data" / "lmdb_splits"
-        elif isinstance(base_value, str) and base_value:
-            base_lmdb = Path(base_value)
-            if not base_lmdb.is_absolute():
-                base_lmdb = root / base_lmdb
-        else:
-            raise ValueError(
-                f"Saved data_config.lmdb_dir must be a non-empty string or null; got {base_value!r}."
-            )
-        spectral = data_config.get("spectral_library_path")
-        if not isinstance(spectral, str) or not spectral:
-            raise ValueError(
-                "Saved provenance is inadequate to resolve split directory: "
-                f"data_config.spectral_library_path must be a non-empty string, got {spectral!r}."
-            )
-        spectral_path = Path(spectral)
-        if not spectral_path.is_absolute():
-            spectral_path = root / spectral_path
-        universal_hash = universal_policy_fingerprint(
-            SimpleNamespace(**data_config), FLAT_CLASSES, CLASS_TO_TOPLEVEL
-        )[:12]
-        token_payload = {
-            "spectral_library_path": str(spectral_path.resolve()),
-            "formula_length": data_config.get("formula_length"),
-            "token_feature_spec": data_config.get("token_feature_spec"),
-            "ion_mode": data_config.get("filter_ion_mode"),
-            "filter_collision_energy": data_config.get("filter_collision_energy"),
-            "universal_mass_policy": universal_hash,
-            "canonical_mass_policy": CANONICAL_MASS_POLICY_VERSION,
-        }
-        token_fingerprint = hashlib.sha256(
-            json.dumps(token_payload, sort_keys=True, default=str).encode()
-        ).hexdigest()[:12]
-        graph_dir = base_lmdb / f"tokens_{token_fingerprint}"
-        split_dir = graph_dir / get_split_dir_name(
-            SimpleNamespace(**data_config),
-            data_config["test_fraction"],
-            data_config["val_fraction"],
-        )
-
-    split_dir = split_dir.resolve()
-
-    def complete_base_dir(path: Path) -> bool:
-        """Require readable, schemaful base files with non-empty train."""
-        if not path.is_dir():
-            return False
-        for split in ("train", "val", "test"):
-            parquet_path = path / f"{split}_base.parquet"
-            if not parquet_path.is_file():
-                return False
-            lazy_frame = None
-            try:
-                lazy_frame = pl.scan_parquet(str(parquet_path))
-                if not lazy_frame.collect_schema().names():
-                    return False
-                if split == "train":
-                    train_rows = lazy_frame.select(pl.len()).collect().item()
-                    if train_rows <= 0:
-                        return False
-            except Exception:
-                return False
-            finally:
-                del lazy_frame
-        return True
+    split_dir, existing_split_dir_requested = _saved_split_path(data_config, root)
 
     if data_config.get("splitting_method") == "bitbirch_stratified":
-        # Target children do not own the authoritative base mapping. Resolve
-        # their split parent before deriving the active/legacy sibling stem so
-        # provenance beneath an active split cannot hide a complete sibling.
-        if not complete_base_dir(split_dir) and complete_base_dir(split_dir.parent):
-            split_dir = split_dir.parent
-
-        known_suffixes = (
-            f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}",
-            *(f"_{name}" for name in _BITBIRCH_STRATIFIED_LEGACY_SCHEMAS),
+        exact_candidates = get_complete_bitbirch_split_cache_candidates(
+            data_config, training_config, path_root=root
         )
-
-        # Resolve the unsuffixed stem first so a saved active/legacy name can
-        # migrate to its one complete exact sibling.  All known names are
-        # candidates: if multiple caches are complete, provenance is ambiguous.
-        unsuffixed_name = split_dir.name
-        for suffix in known_suffixes:
-            if unsuffixed_name.endswith(suffix):
-                unsuffixed_name = unsuffixed_name[: -len(suffix)]
-                break
-        exact_candidates = []
-        for candidate in (
-            split_dir.with_name(unsuffixed_name),
-            *[split_dir.with_name(unsuffixed_name + suffix) for suffix in known_suffixes],
-        ):
-            if candidate not in exact_candidates and complete_base_dir(candidate):
-                exact_candidates.append(candidate)
         if len(exact_candidates) > 1:
-            raise ValueError(
-                "Ambiguous complete BitBirch split-cache candidates for saved "
-                f"provenance {split_dir}: "
-                + ", ".join(
-                    f"{candidate} (schema={'active' if candidate.name.endswith(known_suffixes[0]) else 'legacy/unsuffixed'})"
-                    for candidate in exact_candidates
+            if selected_split_dir is None:
+                known_suffixes = (
+                    f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}",
+                    *(f"_{name}" for name in _BITBIRCH_STRATIFIED_LEGACY_SCHEMAS),
                 )
-            )
-        if len(exact_candidates) == 1:
+                raise ValueError(
+                    "Ambiguous complete BitBirch split-cache candidates for saved "
+                    f"provenance {split_dir}: "
+                    + ", ".join(
+                        f"{candidate} (schema={'active' if candidate.name.endswith(known_suffixes[0]) else 'legacy/unsuffixed'})"
+                        for candidate in exact_candidates
+                    )
+                )
+            selected = selected_split_dir.resolve()
+            if selected not in exact_candidates:
+                raise ValueError(
+                    f"Selected BitBirch split cache {selected} is not one of the complete candidates "
+                    f"for saved provenance {split_dir}: {[str(path) for path in exact_candidates]}."
+                )
+            split_dir = selected
+        elif len(exact_candidates) == 1:
             split_dir = exact_candidates[0]
 
     # configs_used.json may have recorded either the split parent or a target
@@ -243,9 +275,9 @@ def resolve_split_dir_from_saved_configs(
     # do not own the authoritative base_inchikey mapping, so canonicalize only
     # one immediate parent and only when that parent is complete.  In
     # particular, do not search ancestors or create a directory here.
-    if not complete_base_dir(split_dir) and complete_base_dir(split_dir.parent):
+    if not _complete_base_dir(split_dir) and _complete_base_dir(split_dir.parent):
         split_dir = split_dir.parent
-    elif not complete_base_dir(split_dir):
+    elif not _complete_base_dir(split_dir):
         # Historical saved provenance may name the active, known legacy, or
         # unsuffixed sibling. Resolve only that exact sibling; never search.
         schema_suffixes = (_BITBIRCH_STRATIFIED_SPLIT_SCHEMA, *_BITBIRCH_STRATIFIED_LEGACY_SCHEMAS)
@@ -253,7 +285,7 @@ def resolve_split_dir_from_saved_configs(
             suffix = f"_{schema_name}"
             if split_dir.name.endswith(suffix):
                 unsuffixed = split_dir.with_name(split_dir.name[:-len(suffix)])
-                if complete_base_dir(unsuffixed):
+                if _complete_base_dir(unsuffixed):
                     split_dir = unsuffixed
                 break
 
@@ -267,7 +299,7 @@ def resolve_split_dir_from_saved_configs(
         for split in ("train", "val", "test")
         if not (split_dir / f"{split}_base.parquet").is_file()
     ]
-    if missing_files or not complete_base_dir(split_dir):
+    if missing_files or not _complete_base_dir(split_dir):
         raise FileNotFoundError(
             f"Resolved split directory {split_dir} is missing required base parquet files or has an incomplete/corrupt base parquet cache; "
             f"missing_files={missing_files}. "

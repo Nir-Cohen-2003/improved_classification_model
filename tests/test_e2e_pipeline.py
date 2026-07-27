@@ -322,14 +322,10 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
     monkeypatch.delenv("CUSTOM_LOG_VERSION", raising=False)
 
     data, model, training = _configs(e2e_mode, source_path, run_root)
-    trainer, lit, dm = train_from_configs(
-        data,
-        model,
-        training,
-        stage=e2e_mode,
-        spectral_library=source_path,
-        lmdb_dir=str(run_root),
-    )
+    train_kwargs = {"stage": e2e_mode, "lmdb_dir": str(run_root)}
+    if e2e_mode == "pretrain":
+        train_kwargs["spectral_library"] = source_path
+    trainer, lit, dm = train_from_configs(data, model, training, **train_kwargs)
     assert trainer is not None and lit is not None and dm is not None
 
     # Preparation/filter controls: all six injected rows are absent, and all
