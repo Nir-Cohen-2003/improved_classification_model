@@ -1,4 +1,5 @@
 import argparse
+import copy
 import logging
 import os
 import pickle
@@ -72,6 +73,7 @@ from ..model.simple_token_classifier import SimpleTokenClassifier
 from ..model.stage1_model import SpectralTokenRegressor
 from ..configs.validation import (
     FINETUNE_ENCODER_LOADING_MODES,
+    validate_config_compatibility,
     validate_finetune_data_config_against_checkpoint,
 )
 from .head_pretrain_module import HeadPretrainLitModule
@@ -86,6 +88,35 @@ try:
     from torch._inductor.exc import InductorError
 except Exception:
     InductorError = Exception  # type: ignore[misc,assignment]
+
+
+def _stage3_artifact_metadata(
+    model_cfg: FinetuneModelConfig,
+    training_cfg: FinetuneTrainingConfig,
+    resolved_checkpoint: Any,
+) -> dict[str, Any]:
+    """Build self-describing Stage 3 metadata from the effective model."""
+    if resolved_checkpoint is not None:
+        resolved_model = resolved_checkpoint.resolved_model
+        source = {
+            "path": str(resolved_checkpoint.checkpoint_path),
+            "metadata_path": str(resolved_checkpoint.metadata_path),
+            "stage": resolved_checkpoint.stage,
+        }
+    else:
+        resolved_model = {
+            "encoder_architecture": _dataclass_to_dict(model_cfg.encoder_architecture),
+            "mask_logic": model_cfg.mask_logic,
+            "use_collision_energy": model_cfg.use_collision_energy,
+        }
+        source = None
+    return {
+        "schema_version": 1,
+        "stage": "finetune",
+        "load_mode": training_cfg.load_mode,
+        "checkpoint": source,
+        "resolved_model": resolved_model,
+    }
 
 
 def _write_experiment_attempt_marker(log_dir: Path, training_cfg: Any) -> None:
@@ -2050,35 +2081,10 @@ def compute_class_weight_from_meta(
 def _normalize_checkpoint_state_dict_keys(
     state_dict: Dict[str, torch.Tensor],
 ) -> Dict[str, torch.Tensor]:
-    """Normalize wrapper prefixes used by Lightning and ``torch.compile``.
+    """Compatibility wrapper around the shared checkpoint key normalizer."""
+    from ..model.checkpoint_metadata import normalize_state_dict
 
-    Lightning checkpoints contain the wrapped model's ``model.`` prefix.  A
-    compiled submodule adds an ``_orig_mod`` component (for example,
-    ``encoder._orig_mod.input_norm.weight``), which is not present on the
-    uncompiled model that receives the weights.
-    """
-    new_state_dict: Dict[str, torch.Tensor] = {}
-    is_lightning = any(k.startswith("model.") for k in state_dict)
-    for original_key, value in state_dict.items():
-        key = original_key
-        if is_lightning:
-            if not key.startswith("model."):
-                continue
-            key = key.replace("model.", "", 1)
-
-        # ``_orig_mod`` is a torch.compile implementation detail.  Remove the
-        # component, rather than replacing arbitrary occurrences in parameter
-        # names, so ordinary uncompiled checkpoints remain unchanged.
-        if key.startswith("_orig_mod."):
-            key = key.replace("_orig_mod.", "", 1)
-        key = key.replace("._orig_mod.", ".")
-        if key in new_state_dict:
-            raise ValueError(
-                "Checkpoint key normalization produced a duplicate key. "
-                f"original_key={original_key!r}, normalized_key={key!r}."
-            )
-        new_state_dict[key] = value
-    return new_state_dict
+    return normalize_state_dict(state_dict)
 
 
 def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
@@ -2096,9 +2102,10 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
             f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
         )
 
-    # GNNLitModule/Stage1LitModule add ``model.``; torch.compile can add
-    # ``encoder._orig_mod.``. Normalize both before selecting load modes.
-    new_state_dict = _normalize_checkpoint_state_dict_keys(state_dict)
+    # Use the same normalization as metadata resolution so every consumer sees
+    # identical source keys.
+    from ..model.checkpoint_metadata import normalize_state_dict
+    new_state_dict = normalize_state_dict(state_dict)
 
     if mode == "strict":
         model.load_state_dict(new_state_dict, strict=True)
@@ -2179,7 +2186,8 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
         )
 
     elif mode == "encoder_and_head":
-        # Load encoder + pretraining head (fingerprint_head) from a Stage 1 checkpoint.
+        # Load encoder + pretrained representation head (legacy fingerprint_head)
+        # from a Stage 1 checkpoint.
         # The classifier is left randomly initialised for Stage 2 finetuning.
         encoder_dict = {
             k: v for k, v in new_state_dict.items() if k.startswith("encoder.")
@@ -2192,50 +2200,53 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
 
         load_dict = dict(encoder_dict)
 
-        # If checkpoint contains target_heads (multi-target), skip head loading
+        # Multi-target checkpoints are not a valid source for this explicit
+        # single-target representation-head load mode.
         target_heads_keys = [k for k in new_state_dict.keys() if k.startswith("target_heads.")]
         if target_heads_keys:
-            print(
-                f"[load_weights] Found {len(target_heads_keys)} target_heads. keys in checkpoint "
-                f"(multi-target Stage 1). Skipping head load; classifier head will be randomly initialised. "
-                f"Keys: {target_heads_keys[:3]}..."
+            raise ValueError(
+                "encoder_and_head requires a single-target representation head; "
+                f"found target_heads keys={target_heads_keys[:5]!r}, checkpoint_path={checkpoint_path!r}."
             )
-            # Do not attempt to remap; just load encoder weights
-            missing, unexpected = model.load_state_dict(load_dict, strict=False)
-            print(
-                f"[load_weights] Encoder-only load complete (multi-target checkpoint). "
-                f"Missing keys: {len(missing)}, Unexpected keys: {len(unexpected)}"
-            )
-            return
 
         head_dict = {
             k: v for k, v in new_state_dict.items() if k.startswith("fingerprint_head.")
         }
-        if head_dict:
-            if model.pretraining_head is not None:
-                load_dict.update({
-                    k.replace("fingerprint_head.", "pretraining_head.", 1): v
-                    for k, v in head_dict.items()
-                })
-                print(
-                    f"[load_weights] Remapped {len(head_dict)} fingerprint_head keys to pretraining_head."
-                )
-            else:
-                print(
-                    "[load_weights] fingerprint_head keys found in checkpoint but model has no "
-                    "pretraining_head; skipping head load."
-                )
+        if not head_dict:
+            raise ValueError(
+                "encoder_and_head requires fingerprint_head tensors, but none were found; "
+                f"checkpoint_path={checkpoint_path!r}, source_keys={sorted(new_state_dict)[:20]!r}."
+            )
+        if model.pretraining_head is None:
+            raise ValueError(
+                "encoder_and_head requires the target model to construct a pretraining_head; "
+                f"checkpoint_path={checkpoint_path!r}, target_embedding_source="
+                f"{getattr(getattr(model, 'config', None), 'classifier', None)!r}."
+            )
+        load_dict.update({
+            k.replace("fingerprint_head.", "pretraining_head.", 1): v
+            for k, v in head_dict.items()
+        })
 
         missing, unexpected = model.load_state_dict(load_dict, strict=False)
+        missing_head = [key for key in missing if key.startswith("pretraining_head.")]
+        if missing_head:
+            raise ValueError(
+                "encoder_and_head did not load all pretrained head tensors: "
+                f"missing_head_keys={missing_head!r}, checkpoint_path={checkpoint_path!r}."
+            )
         print(
             f"[load_weights] Encoder (+ head) load complete. Missing keys: {len(missing)}, "
             f"Unexpected keys: {len(unexpected)}"
         )
 
     else:
-        # Resume handled by Trainer.fit(ckpt_path=...) usually, but if we want to load weights manually:
-        model.load_state_dict(new_state_dict, strict=False)
-        print("[load_weights] Loose load successful.")
+        raise ValueError(
+            f"Unsupported checkpoint load mode={mode!r}. Supported modes are: "
+            "from_scratch, resume, encoder_only, strict, finetuned_encoder, "
+            "finetuned_full, encoder_and_head. checkpoint_path="
+            f"{checkpoint_path!r}."
+        )
 
 
 def _compute_class_weights_from_labels(
@@ -2325,11 +2336,12 @@ def _load_pretraining_head_from_checkpoint(
     mask_logic: str,
     device: str = "cpu",
 ) -> nn.Module:
-    """Load a pretraining head (fingerprint_head) from a Stage 1 checkpoint.
+    """Load a pretrained representation head (legacy ``fingerprint_head``).
 
-    The checkpoint can be either a Stage 1 ``SpectralTokenRegressor``
-    or a Stage 3 ``SimpleTokenClassifier``.  In the latter case the function
-    returns ``None`` because there is no pretraining head to extract.
+    The checkpoint can be either a Stage 1 ``SpectralTokenRegressor`` or a
+    self-contained Stage 3 ``SimpleTokenClassifier`` artifact.  Stage 3 head
+    reuse is allowed only when its metadata attests a single-target fingerprint
+    or known embedding provenance and its ``pretraining_head`` tensors are present.
 
     Args:
         checkpoint_path: Path to a ``best_model.ckpt`` or ``head_checkpoint.pt``.
@@ -2339,60 +2351,69 @@ def _load_pretraining_head_from_checkpoint(
         device: Device to load the head onto.
 
     Returns:
-        The ``fingerprint_head`` module, or ``None`` if the checkpoint does
-        not contain one.
+        The reconstructed pretrained representation-head module.
     """
     from ..configs.definitions import (
         EncoderArchitectureConfig,
         MLPHeadConfig,
         PretrainEncoderConfig,
     )
+    from ..model.checkpoint_metadata import resolve_checkpoint_metadata
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    state_dict = ckpt.get("state_dict")
-    if state_dict is None:
+    resolved = resolve_checkpoint_metadata(checkpoint_path)
+    provenance = resolved.head_provenance
+    if provenance is None:
         raise ValueError(
-            f"Checkpoint {checkpoint_path} does not contain 'state_dict'. "
-            f"Keys found: {list(ckpt.keys())}"
+            "Head-derived embeddings require explicitly attested single-target "
+            f"fingerprint or known embedding provenance; checkpoint={checkpoint_path!r}, "
+            f"metadata_path={str(resolved.metadata_path)!r}, stage={resolved.stage!r}."
+        )
+    if not any(
+        k.startswith("fingerprint_head.") or k.startswith("pretraining_head.")
+        for k in resolved.state_dict
+    ):
+        raise ValueError(
+            "Attested representation head is absent from checkpoint state_dict: "
+            f"checkpoint={checkpoint_path!r}, available_key_prefixes="
+            f"{sorted({k.split('.', 1)[0] for k in resolved.state_dict})!r}."
         )
 
-    # Strip Lightning "model." prefix if present
-    is_lightning = any(k.startswith("model.") for k in state_dict.keys())
-    if is_lightning:
-        state_dict = {
-            k.replace("model.", "", 1): v
-            for k, v in state_dict.items()
-            if k.startswith("model.")
-        }
+    # Use the resolver's normalized state dictionary so Lightning and
+    # torch.compile wrappers have identical handling across all consumers.
+    state_dict = resolved.state_dict
 
-    # Determine checkpoint type by keys
+    # Stage 1 artifacts use ``fingerprint_head``; self-contained Stage 3
+    # artifacts store the same attested module under ``pretraining_head``.
+    # Provenance was checked above, so the latter is safe to reuse only when it
+    # is explicitly present and single-target.
     has_fingerprint_head = any(k.startswith("fingerprint_head.") for k in state_dict.keys())
+    has_pretraining_head = any(k.startswith("pretraining_head.") for k in state_dict.keys())
     has_target_heads = any(k.startswith("target_heads.") for k in state_dict.keys())
-    has_encoder = any(k.startswith("encoder.") for k in state_dict.keys())
-
-    if has_target_heads and not has_fingerprint_head:
-        logger.warning(
-            f"[_load_pretraining_head] Checkpoint {checkpoint_path} contains target_heads keys "
-            f"(multi-target Stage 1 checkpoint) but no fingerprint_head keys. "
-            f"A multi-target checkpoint cannot be used as a single pretraining head. "
-            f"Returning nn.Identity()."
+    if has_target_heads or (has_fingerprint_head and has_pretraining_head) or not (
+        has_fingerprint_head or has_pretraining_head
+    ):
+        raise ValueError(
+            "Head-derived embeddings require exactly one attested representation head "
+            "and no target_heads; checkpoint="
+            f"{checkpoint_path!r}, has_target_heads={has_target_heads}, "
+            f"has_fingerprint_head={has_fingerprint_head}, "
+            f"has_pretraining_head={has_pretraining_head}."
         )
-        return nn.Identity()
 
-    if not has_fingerprint_head:
-        logger.warning(
-            f"[_load_pretraining_head] No 'fingerprint_head' keys found in {checkpoint_path}. "
-            f"Pretraining head will be None."
-        )
-        # Return a dummy identity module so the architecture stays valid
-        return nn.Identity()
-
-    # We need to reconstruct the fingerprint_head.  Its architecture is
+    # Reconstruct the pretrained representation head.  Its architecture is
     # defined by the PretrainEncoderConfig that produced the checkpoint.
     # Try to load the config from the same directory.
     ckpt_dir = Path(checkpoint_path).parent
-    enc_cfg = None
+    enc_cfg = PretrainEncoderConfig(
+        architecture=resolved.architecture,
+        mask_logic=resolved.mask_logic,
+        use_collision_energy=resolved.use_collision_energy,
+        fingerprint_dim=int(provenance["output_dim"]),
+        fingerprint_head=MLPHeadConfig(**dict(provenance["head_config"])),
+    )
     for cfg_name in ("configs_used.json", "config.json", "encoder_config.yaml"):
+        if enc_cfg is not None:
+            break
         cfg_path = ckpt_dir / cfg_name
         if cfg_path.exists():
             try:
@@ -2446,42 +2467,47 @@ def _load_pretraining_head_from_checkpoint(
             f"the pretraining head. Expected one of: configs_used.json, config.json, encoder_config.yaml"
         )
 
-    # Build a temporary SpectralTokenRegressor to extract the head
+    # Build a temporary SpectralTokenRegressor to extract the head.  Its
+    # encoder is only a construction scaffold; the returned head is loaded
+    # from the attested source tensors below.
     regressor = SpectralTokenRegressor(
         config=enc_cfg,
         norm_vec_formula_elements=norm_vec,
         max_dbe_val=max_dbe,
-        mask_logic=mask_logic,
+        mask_logic=resolved.mask_logic,
         target_dim=enc_cfg.fingerprint_dim,
         projection_dim=enc_cfg.projection_dim,
         use_projection_head=False,
     )
 
-    # Load only fingerprint_head weights
+    source_prefix = "fingerprint_head." if has_fingerprint_head else "pretraining_head."
     head_dict = {
-        k.replace("fingerprint_head.", "", 1): v
+        k.replace(source_prefix, "", 1): v
         for k, v in state_dict.items()
-        if k.startswith("fingerprint_head.")
+        if k.startswith(source_prefix)
     }
-    missing, unexpected = regressor.fingerprint_head.load_state_dict(
-        head_dict, strict=False
-    )
-    if missing:
-        logger.warning(
-            f"[_load_pretraining_head] Missing keys when loading fingerprint_head: {missing}"
-        )
-    if unexpected:
-        logger.warning(
-            f"[_load_pretraining_head] Unexpected keys when loading fingerprint_head: {unexpected}"
-        )
+    try:
+        regressor.fingerprint_head.load_state_dict(head_dict, strict=True)
+    except RuntimeError as exc:
+        raise ValueError(
+            "Attested representation-head state does not match its saved head config: "
+            f"checkpoint_path={checkpoint_path!r}, expected_head_keys="
+            f"{sorted(regressor.fingerprint_head.state_dict())!r}, "
+            f"source_head_keys={sorted(head_dict)!r}, error={exc}"
+        ) from exc
 
     regressor.fingerprint_head.to(device)
     regressor.fingerprint_head.eval()
     for param in regressor.fingerprint_head.parameters():
         param.requires_grad = False
 
-    # Tag the module with its output dimension so SimpleTokenClassifier can read it
+    # Tag the module with attested provenance so SimpleTokenClassifier can
+    # enforce source-specific dimensions without guessing from state keys.
     regressor.fingerprint_head.output_dim = enc_cfg.fingerprint_dim
+    regressor.fingerprint_head.target_kind = provenance["target_kind"]
+    regressor.fingerprint_head.single_target = provenance["single_target"]
+    if "target_name" in provenance:
+        regressor.fingerprint_head.target_name = provenance["target_name"]
     return regressor.fingerprint_head
 
 
@@ -3789,6 +3815,9 @@ def train_from_configs(
     # Ensure lmdb_dir is not None (for type checker)
     assert lmdb_dir is not None, "lmdb_dir should never be None at this point"
 
+    requested_finetune_model_cfg = None
+    resolved_checkpoint = None
+
     # Validate stage and narrow config types before accessing stage-specific fields.
     # Each branch copies data fields into the appropriate architecture config and
     # decides whether molecule-exclusive batches are needed.
@@ -3808,8 +3837,14 @@ def train_from_configs(
                 f"stage='pretrain' requires PretrainEncoderTrainingConfig, "
                 f"got {type(training_cfg).__name__}"
             )
-        # Copy data fields into encoder architecture
-        model_cfg.architecture.formula_length = data_cfg.formula_length
+        # The architecture is authoritative; data/tokenization metadata must
+        # match it rather than silently overwriting it.
+        if model_cfg.architecture.formula_length != data_cfg.formula_length:
+            raise ValueError(
+                "Formula length mismatch for Stage 1: "
+                f"model value={model_cfg.architecture.formula_length!r}, "
+                f"data value={data_cfg.formula_length!r}."
+            )
         use_exclusive_batches = training_cfg.ssl_method == "barlow_twins"
         pooling_strategy = getattr(model_cfg, 'pooling_strategy', None)
         if pooling_strategy is not None and training_cfg.ssl_method == "barlow_twins":
@@ -3836,8 +3871,56 @@ def train_from_configs(
                 f"stage='finetune' requires FinetuneTrainingConfig, "
                 f"got {type(training_cfg).__name__}"
             )
-        # Copy data fields into encoder architecture
-        model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+
+        requested_finetune_model_cfg = cast(FinetuneModelConfig, copy.deepcopy(model_cfg))
+        checkpoint_required = (
+            training_cfg.load_mode != "from_scratch"
+            or model_cfg.classifier.embedding_source in ("head", "last_hidden_layer")
+        )
+        # Resolve checkpoint-owned fields before checking data compatibility,
+        # data preparation, or model construction. This makes metadata errors
+        # and legacy config conflicts deterministic for every entry point.
+        if checkpoint_required:
+            if not training_cfg.checkpoint_path:
+                raise ValueError(
+                    "Checkpoint-backed finetuning requires checkpoint_path; "
+                    f"load_mode={training_cfg.load_mode!r}, "
+                    f"embedding_source={model_cfg.classifier.embedding_source!r}."
+                )
+            from ..model.checkpoint_metadata import (
+                build_effective_finetune_model_config,
+                resolve_checkpoint_metadata,
+            )
+            resolved_checkpoint = resolve_checkpoint_metadata(
+                training_cfg.checkpoint_path,
+                requested_model_config=model_cfg,
+            )
+            model_cfg = build_effective_finetune_model_config(
+                model_cfg,
+                resolved_checkpoint,
+                from_scratch=training_cfg.load_mode == "from_scratch",
+            )
+            validate_finetune_data_config_against_checkpoint(
+                data_config=data_cfg,
+                checkpoint_path=training_cfg.checkpoint_path,
+            )
+        else:
+            from ..model.checkpoint_metadata import build_effective_finetune_model_config
+            model_cfg = build_effective_finetune_model_config(model_cfg, None, from_scratch=True)
+
+        validate_config_compatibility(data_cfg, model_cfg)
+        if model_cfg.encoder_architecture.formula_length != data_cfg.formula_length:
+            checkpoint_source = (
+                str(resolved_checkpoint.metadata_path)
+                if resolved_checkpoint is not None
+                else "finetune model config"
+            )
+            raise ValueError(
+                "Formula length mismatch: "
+                f"checkpoint/config value={model_cfg.encoder_architecture.formula_length!r} "
+                f"from {checkpoint_source!r}, data value={data_cfg.formula_length!r}. "
+                f"data_config path={getattr(data_cfg, '_source_path', '<in-memory>')!r}."
+            )
         if training_cfg.embedding_loss_fraction > 0:
             if model_cfg.classifier.classifier_type != "mlp":
                 raise ValueError(
@@ -3898,18 +3981,13 @@ def train_from_configs(
             or finetune_model_cfg.classifier.embedding_source
             in ("head", "last_hidden_layer")
         )
-        if loads_pretrained_weights:
-            if not finetune_training_cfg.checkpoint_path:
-                raise ValueError(
-                    f"Finetune configuration requires checkpoint_path because "
-                    f"load_mode='{finetune_training_cfg.load_mode}' or "
-                    f"embedding_source='{finetune_model_cfg.classifier.embedding_source}' "
-                    f"loads pretrained encoder/head weights, but checkpoint_path="
-                    f"{finetune_training_cfg.checkpoint_path!r}."
-                )
-            validate_finetune_data_config_against_checkpoint(
-                data_config=finetune_data_cfg,
-                checkpoint_path=finetune_training_cfg.checkpoint_path,
+        if loads_pretrained_weights and not finetune_training_cfg.checkpoint_path:
+            raise ValueError(
+                f"Finetune configuration requires checkpoint_path because "
+                f"load_mode='{finetune_training_cfg.load_mode}' or "
+                f"embedding_source='{finetune_model_cfg.classifier.embedding_source}' "
+                f"loads pretrained encoder/head weights, but checkpoint_path="
+                f"{finetune_training_cfg.checkpoint_path!r}."
             )
 
     if use_exclusive_batches:
@@ -4253,8 +4331,11 @@ def train_from_configs(
             configs_path = ckpt_dir / "configs_used.json"
             cfg_payload = {
                 "data_config": _dataclass_to_dict(data_cfg),
-                "model_config": _dataclass_to_dict(model_cfg),
+                "model_config": _dataclass_to_dict(requested_finetune_model_cfg),
                 "training_config": _dataclass_to_dict(training_cfg),
+                "artifact_metadata": _stage3_artifact_metadata(
+                    model_cfg, training_cfg, resolved_checkpoint
+                ),
             }
             if not configs_path.exists():
                 with open(configs_path, "w") as fh:
@@ -4382,9 +4463,17 @@ def train_from_configs(
     configs_path = ckpt_dir / "configs_used.json"
     cfg_payload = {
         "data_config": _dataclass_to_dict(data_cfg),
-        "model_config": _dataclass_to_dict(model_cfg),
+        "model_config": (
+            _dataclass_to_dict(requested_finetune_model_cfg)
+            if stage == "finetune"
+            else _dataclass_to_dict(model_cfg)
+        ),
         "training_config": _dataclass_to_dict(training_cfg),
     }
+    if stage == "finetune":
+        cfg_payload["artifact_metadata"] = _stage3_artifact_metadata(
+            model_cfg, training_cfg, resolved_checkpoint
+        )
     if not configs_path.exists():
         with open(configs_path, "w") as fh:
             json.dump(cfg_payload, fh, indent=2)

@@ -338,6 +338,21 @@ class SpectralTokenEncoder(nn.Module):
         mask_logic: str,
         include_dbe: bool = False,
     ):
+        # Fail before allocating any encoder modules when a checkpoint-owned
+        # finetune config was not resolved by the canonical trainer path.
+        if isinstance(config, FinetuneModelConfig):
+            missing = [
+                name for name, value in (
+                    ("encoder_architecture", config.encoder_architecture),
+                    ("mask_logic", config.mask_logic),
+                    ("use_collision_energy", config.use_collision_energy),
+                ) if value is None
+            ]
+            if missing:
+                raise ValueError(
+                    "SpectralTokenEncoder received an unresolved FinetuneModelConfig; "
+                    f"missing={missing!r}, active_load_mode requires checkpoint resolution first."
+                )
         super().__init__()
         self.mask_logic = mask_logic
 
@@ -350,6 +365,10 @@ class SpectralTokenEncoder(nn.Module):
                 f"Expected PretrainEncoderConfig or FinetuneModelConfig, got {type(config).__name__}"
             )
 
+        if arch is None:
+            raise ValueError(
+                "SpectralTokenEncoder requires a resolved encoder architecture, got None."
+            )
         self.formula_length = arch.formula_length
         self.hidden_dim = arch.hidden_dim
         self.depth = arch.depth

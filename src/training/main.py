@@ -193,7 +193,7 @@ Examples:
     p.add_argument("--checkpoint-path", type=Path, default=None, 
                    help="Optional checkpoint path for resume/transfer")
     p.add_argument("--load-mode", type=str, default=None, 
-                   help="Load mode: from_scratch/resume/encoder_only/strict/encoder_and_head/head_only")
+                   help="Load mode: from_scratch/resume/encoder_only/strict/encoder_and_head/finetuned_encoder/finetuned_full")
     p.add_argument("--encoder-checkpoint-dir", type=str, default=None,
                    help="Path to encoder checkpoint directory (for finetune)")
     p.add_argument("--head-checkpoint-dir", type=str, default=None,
@@ -333,11 +333,9 @@ Examples:
     else:
         raise ValueError(f"Unknown stage: {args.stage}")
 
-    # Cross-config validation for stages that use collision-energy-aware configs
-    if args.stage in ("pretrain", "finetune"):
-        assert data_cfg is not None and model_cfg is not None  # type: narrow
-        validate_config_compatibility(data_cfg, model_cfg)
-
+    # Encoder-owned finetune fields are validated after checkpoint resolution
+    # in train_from_configs; architecture-free checkpoint-backed YAML must be
+    # accepted by this CLI boundary.
     # Common CLI overrides (not applicable to ensemble stages)
     if args.stage not in ("ensemble", "pretrained_encoder_ensemble"):
         assert data_cfg is not None and training_cfg is not None  # type: narrow

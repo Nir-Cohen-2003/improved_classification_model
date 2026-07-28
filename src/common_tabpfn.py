@@ -39,8 +39,12 @@ from src.data.token_dataloader import (
     pack_samples,
 )
 from src.model.simple_token_classifier import SimpleTokenClassifier
+from src.model.checkpoint_metadata import (
+    build_effective_finetune_model_config,
+    resolve_checkpoint_metadata,
+)
 from src.model.stage1_model import SpectralTokenRegressor
-from src.training.trainer import load_weights
+from src.training.trainer import load_weights, _load_pretraining_head_from_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +164,32 @@ def load_configs_from_checkpoint(checkpoint_dir: Path) -> dict:
     }
 
 
+def _get_finetuned_embedding_extractor(
+    model: SimpleTokenClassifier, embedding_source: str, checkpoint_path: Path
+):
+    """Return a source-aware embedding extractor for a finetuned classifier.
+
+    The source is supplied by the caller (for example ``ensemble_stage``), so
+    it must not be silently replaced by ``model.config.classifier``.  The model
+    validates head provenance and dimensions for the explicit source.
+    """
+    if model.encoder is None:
+        raise ValueError(
+            f"Encoder is None in checkpoint {checkpoint_path}. "
+            f"Expected model.encoder to be a non-None submodule when "
+            f"embedding_source={embedding_source!r}. The checkpoint may be missing "
+            f"the encoder weights or was not saved correctly."
+        )
+    # Validate the requested source before returning a callable.  Calling the
+    # model method with the explicit source is essential: get_embedding's
+    # no-override behavior intentionally follows the model configuration.
+    embed_dim = model.embedding_dim_for_source(embedding_source)
+    return (
+        lambda batch: model.get_embedding(batch, embedding_source=embedding_source),
+        embed_dim,
+    )
+
+
 def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
     ckpt_path = checkpoint_dir / "best_model.ckpt"
     if not ckpt_path.exists():
@@ -173,28 +203,25 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
     model_kwargs = configs["model_config"]
     training_kwargs = configs.get("training_config", {})
 
+    # Resolve checkpoint-owned metadata before touching mask semantics.  The
+    # configs_used payload for cleaned Stage 3 artifacts intentionally omits
+    # duplicated encoder fields, including mask_logic.
+    resolved_checkpoint = resolve_checkpoint_metadata(ckpt_path)
+    mask_logic = resolved_checkpoint.mask_logic
     norm_vec = configs["norm_vec"]
     max_dbe = configs["max_dbe"]
-    mask_logic = configs["mask_logic"]
     if norm_vec is None or max_dbe is None:
         raise ValueError(
             f"featurizer_meta.json in {checkpoint_dir} is malformed. "
             f"Missing 'norm_vec_formula_elements' or 'max_dbe_val'. "
             f"Got keys: {list(configs.keys()) if isinstance(configs, dict) else 'N/A'}"
         )
-    if mask_logic is None:
-        raise ValueError(
-            f"configs_used.json in {checkpoint_dir} is missing 'model_config.mask_logic'. "
-            f"This field is required to instantiate token-based models. "
-            f"Got model_config keys: {list(configs.get('model_config', {}).keys()) if isinstance(configs, dict) else 'N/A'}"
-        )
-
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
     max_dbe_val = float(max_dbe)
     mask_logic_str = str(mask_logic)
 
-    is_finetuned = "encoder_architecture" in model_kwargs
-    is_pretrain = "architecture" in model_kwargs and "fingerprint_dim" in model_kwargs
+    is_finetuned = resolved_checkpoint.stage == "finetune"
+    is_pretrain = resolved_checkpoint.stage == "pretrain"
 
     if not is_finetuned and not is_pretrain:
         raise ValueError(
@@ -224,43 +251,46 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         model_cfg = FinetuneModelConfig(
             **_filter_kwargs(FinetuneModelConfig, model_kwargs)
         )
+        model_cfg = build_effective_finetune_model_config(
+            model_cfg, resolved_checkpoint
+        )
 
-        if isinstance(model_cfg, FinetuneModelConfig):
-            model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+        if model_cfg.encoder_architecture.formula_length != data_cfg.formula_length:
+            raise ValueError(
+                "Formula length mismatch while loading TabPFN artifact: "
+                f"checkpoint value={model_cfg.encoder_architecture.formula_length!r} "
+                f"from {str(resolved_checkpoint.metadata_path)!r}, "
+                f"data value={data_cfg.formula_length!r}."
+            )
 
         target_names = training_kwargs.get("target_classes")
         if target_names is None and "all_classes" in data_cfg.annotations_to_generate:
             target_names = FLAT_CLASSES
 
         num_classes = len(target_names) if target_names is not None else 0
+        pretraining_head = None
+        if embedding_source in ("head", "last_hidden_layer"):
+            pretraining_head = _load_pretraining_head_from_checkpoint(
+                checkpoint_path=str(ckpt_path),
+                norm_vec=max_formula_vec,
+                max_dbe=max_dbe_val,
+                mask_logic=mask_logic_str,
+                device=device,
+            )
         model = SimpleTokenClassifier(
             model_cfg,
             norm_vec_formula_elements=max_formula_vec,
             max_dbe_val=max_dbe_val,
             num_classes=num_classes,
             mask_logic=mask_logic_str,
+            pretraining_head=pretraining_head,
         )
         load_weights(model, str(ckpt_path), mode="finetuned_full")
         model_type = "finetuned"
 
-        if embedding_source == "encoder":
-            if model.encoder is None:
-                raise ValueError(
-                    f"Encoder is None in checkpoint {ckpt_path}. "
-                    f"Expected model.encoder to be a non-None submodule when "
-                    f"embedding_source='encoder'. The checkpoint may be missing "
-                    f"the encoder weights or was not saved correctly."
-                )
-            extract_fn = lambda batch: model.encoder(batch)
-            embed_dim = model.encoder.output_dim
-        elif embedding_source == "head":
-            extract_fn = lambda batch: model(batch)
-            embed_dim = num_classes
-        elif embedding_source == "last_hidden_layer":
-            extract_fn = lambda batch: model.get_embedding(batch)
-            embed_dim = model.classifier_input_dim
-        else:
-            raise ValueError(f"Unknown embedding_source: {embedding_source}")
+        extract_fn, embed_dim = _get_finetuned_embedding_extractor(
+            model, embedding_source, ckpt_path
+        )
 
     else:
         if "architecture" in model_kwargs and isinstance(
@@ -289,8 +319,26 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             **_filter_kwargs(PretrainEncoderConfig, model_kwargs)
         )
 
-        if isinstance(model_cfg, PretrainEncoderConfig):
-            model_cfg.architecture.formula_length = data_cfg.formula_length
+        if embedding_source in ("head", "last_hidden_layer"):
+            has_target_heads = any(
+                key.startswith("target_heads.") for key in resolved_checkpoint.state_dict
+            )
+            if resolved_checkpoint.head_provenance is None or has_target_heads:
+                raise ValueError(
+                    "Head-derived embeddings require explicitly attested single-target "
+                    "fingerprint or known embedding representation-head provenance and "
+                    "no target_heads; "
+                    f"checkpoint={str(ckpt_path)!r}, "
+                    f"metadata_path={str(resolved_checkpoint.metadata_path)!r}, "
+                    f"has_target_heads={has_target_heads}."
+                )
+
+        if model_cfg.architecture.formula_length != data_cfg.formula_length:
+            raise ValueError(
+                "Formula length mismatch while loading Stage 1 artifact: "
+                f"checkpoint value={model_cfg.architecture.formula_length!r}, "
+                f"data value={data_cfg.formula_length!r}."
+            )
 
         target_names = training_kwargs.get("target_classes")
         train_ann = training_kwargs.get("train_annotation")
@@ -560,21 +608,25 @@ _resolve_graphs_dir = _resolve_tokens_dir
 
 def _build_data_config_for_lmdb(
     data_cfg_dict: Dict[str, Any],
+    *,
+    artifact_stage: str,
 ) -> Union[EncoderPretrainDataConfig, FinetuneDataConfig]:
-    """Reconstruct a token data config from the raw checkpoint dict.
+    """Reconstruct token data config using resolved artifact stage.
 
-    The token LMDB reader needs ``formula_length`` and ``store_mask``;
-    ``mask_logic`` now lives on the model config and is no longer a
-    field of the data config. We pick ``FinetuneDataConfig`` when
-    ``encoder_architecture`` is present in the model config (Stage 3
-    finetuned checkpoint) and ``EncoderPretrainDataConfig`` otherwise (Stage 1
-    pretrain checkpoint). Fail fast if a critical field is missing rather
-    than guessing a default.
+    Encoder architecture ownership belongs to model metadata and may be absent
+    from both checkpoint-backed Stage-3 model and data configs. Stage identity
+    must therefore come from the shared checkpoint resolver, never from the
+    presence of an unrelated config key.
     """
-    if "encoder_architecture" in (data_cfg_dict or {}):
+    if artifact_stage == "finetune":
         cls = FinetuneDataConfig
-    else:
+    elif artifact_stage == "pretrain":
         cls = EncoderPretrainDataConfig
+    else:
+        raise ValueError(
+            "Unsupported checkpoint artifact stage for token data config: "
+            f"{artifact_stage!r}; expected 'pretrain' or 'finetune'."
+        )
     cfg = cls(**_filter_kwargs(cls, data_cfg_dict))
     return cfg
 
@@ -2421,6 +2473,7 @@ def fit_tab_classifiers(
     split_dir = _resolve_split_dir(lmdb_tokens_dir, data_config_dict)
 
     ckpt_configs = load_configs_from_checkpoint(checkpoint_path)
+    resolved_artifact = resolve_checkpoint_metadata(checkpoint_path)
     training_kwargs = ckpt_configs.get("training_config", {})
     train_annotation = training_kwargs.get("train_annotation")
 
@@ -2488,7 +2541,10 @@ def fit_tab_classifiers(
     # Reconstruct the token data config (FinetuneDataConfig for finetuned
     # checkpoints, EncoderPretrainDataConfig for pretrain checkpoints) so we
     # can pass it to LMDBTokenDataset / get_tokens_batch downstream.
-    token_data_config = _build_data_config_for_lmdb(ckpt_configs["data_config"])
+    token_data_config = _build_data_config_for_lmdb(
+        ckpt_configs["data_config"],
+        artifact_stage=resolved_artifact.stage,
+    )
 
     # Resolve split directory (contains LMDBs)
     split_dir = _resolve_split_dir(lmdb_tokens_dir, ckpt_configs["data_config"])

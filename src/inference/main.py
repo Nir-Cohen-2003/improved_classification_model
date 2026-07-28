@@ -24,6 +24,10 @@ from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
 from ..data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 from ..data.token_dataloader import TokenBatch, pack_samples
 from ..model.simple_token_classifier import SimpleTokenClassifier
+from ..model.checkpoint_metadata import (
+    build_effective_finetune_model_config,
+    resolve_checkpoint_metadata,
+)
 from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
 
 
@@ -96,6 +100,15 @@ def _load_configs(ckpt_dir: Path):
 
     model_cfg = FinetuneModelConfig(**_filter_kwargs(FinetuneModelConfig, model_kwargs))
 
+    checkpoint_candidates = sorted(ckpt_dir.glob("*.ckpt"))
+    if not checkpoint_candidates:
+        raise FileNotFoundError(
+            f"No checkpoint file found in artifact directory {str(ckpt_dir)!r}; "
+            "cannot resolve checkpoint-owned encoder metadata."
+        )
+    resolved = resolve_checkpoint_metadata(checkpoint_candidates[0], model_cfg)
+    model_cfg = build_effective_finetune_model_config(model_cfg, resolved)
+
     # Cross-config validation for collision energy flags
     validate_config_compatibility(data_cfg, model_cfg)
 
@@ -112,7 +125,13 @@ def _load_configs(ckpt_dir: Path):
             f"Expected model_cfg to be FinetuneModelConfig, got {type(model_cfg).__name__}. "
             f"checkpoint_dir_loaded_from={ckpt_dir}"
         )
-    model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+    if model_cfg.encoder_architecture.formula_length != data_cfg.formula_length:
+        raise ValueError(
+            "Formula length mismatch while loading Stage 3 artifact: "
+            f"checkpoint value={model_cfg.encoder_architecture.formula_length!r} "
+            f"from {str(resolved.metadata_path)!r}, data value={data_cfg.formula_length!r}, "
+            f"data_config path={str(cfg_path)!r}."
+        )
 
     # Resolve target_names (logic mirror from trainer.py)
     if training_cfg.target_classes is not None:

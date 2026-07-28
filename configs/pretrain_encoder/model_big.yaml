@@ -30,7 +30,7 @@ model_config:
     use_layer_norm: true
     dropout: 0.1
 
-  # Fingerprint prediction head
+  # Pretrained representation head (legacy fingerprint_head/fingerprint_dim names)
   fingerprint_dim: 2048
   fingerprint_head:
     hidden_layers_sizes: [80, 403]

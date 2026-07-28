@@ -38,7 +38,7 @@ data_config:
   #   - ["fentanyl_common", "fentanyl_weird_tails"]
   #   - ["fentanyl_common", "fentanyl_car_oct_remi"]
   #   - ["amphetamine_common", "amphetamine_MDA"]
-  splitting_seed: 0
+  splitting_seed: 1
   test_fraction: 0.1
   val_fraction: 0.1
 

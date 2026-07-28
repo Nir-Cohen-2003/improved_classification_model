@@ -2,25 +2,12 @@
 # This config uses XGBoost's Random Forest implementation on frozen encoder embeddings.
 
 model_config:
-  mask_logic: formula_dominance
-  use_collision_energy: when_available
 
   # Whether the encoder consumes the 4-D cls_cont (includes energy).
   # Set to false to slice out the energy slot and use a 3-D projection.
   # use_collision_energy: true
 
   # Encoder architecture (should match pretrained encoder)
-  encoder_architecture:
-    formula_featurizer_type: learned
-    hidden_dim: 256
-    depth: 2
-    pooling: cls
-    dropout: 0.1
-    heads: 4
-    flex_attention_backend: TRITON
-    cls_layer_concat: true
-    flex_attention_compile: true
-
   # NEW: classifier backend configuration
   classifier:
     classifier_type: random_forest

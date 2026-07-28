@@ -31,6 +31,7 @@ from src.common_tabpfn import (
 from src.configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
 from src.data.mol_annotation import FLAT_CLASSES
 from src.inference.main import _prepare_chromatogram
+from src.model.checkpoint_metadata import resolve_checkpoint_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -395,7 +396,9 @@ def main():
     data_kwargs = configs["data_config"]
     model_kwargs = configs["model_config"]
 
-    is_finetuned = "encoder_architecture" in model_kwargs
+    is_finetuned = resolve_checkpoint_metadata(
+        Path(args.checkpoint_path) / "best_model.ckpt"
+    ).stage == "finetune"
     if is_finetuned:
         data_cfg = FinetuneDataConfig(**_filter_kwargs(FinetuneDataConfig, data_kwargs))
     else:

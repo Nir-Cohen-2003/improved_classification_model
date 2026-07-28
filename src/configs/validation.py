@@ -15,9 +15,6 @@ FINETUNE_ENCODER_LOADING_MODES = frozenset(
         "strict",
         "finetuned_encoder",
         "finetuned_full",
-        # ``head_only`` uses the loose full-state fallback in ``load_weights``
-        # and therefore still loads encoder tensors from the checkpoint.
-        "head_only",
     }
 )
 

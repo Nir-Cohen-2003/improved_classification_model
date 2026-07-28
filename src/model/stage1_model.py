@@ -48,7 +48,7 @@ class SpectralTokenRegressor(nn.Module):
                 )
             self.target_names = list(self.target_heads.keys())
         else:
-            # Single-target mode: single fingerprint head
+            # Single-target mode: one pretrained representation head (legacy name)
             self.fingerprint_head = create_mlp_head(
                 input_dim=self.encoder.output_dim,
                 output_dim=target_dim,
@@ -129,7 +129,7 @@ class SpectralTokenRegressor(nn.Module):
         """Return the logits from the specified head (no sigmoid).
 
         In single-target mode, ``target`` is ignored and returns from the
-        single fingerprint head.
+        single pretrained representation head.
         In multi-target mode, ``target`` must specify which head to use.
         """
         self.eval()

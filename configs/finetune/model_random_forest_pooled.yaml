@@ -1,0 +1,19 @@
+# Stage 3: Finetuning - Random Forest Classifier (molecule-pooled)
+# This is the explicit molecule-level pooling variant of model_random_forest.yaml.
+
+model_config:
+
+  # Whether the encoder consumes the 4-D cls_cont (includes energy).
+  # Set to false to slice out the energy slot and use a 3-D projection.
+  # use_collision_energy: true
+
+  classifier:
+    classifier_type: random_forest
+    embedding_source: head
+    pooling_strategy: mean
+    random_forest_params:
+      tree_method: hist
+      device: cuda
+      eval_metric: logloss
+      max_depth: 5
+      n_estimators: 100

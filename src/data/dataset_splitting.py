@@ -776,13 +776,21 @@ def _assign_clusters_to_splits(
     validate_fraction: float,
     *,
     deterministic_ties: bool = False,
+    random_seed: Optional[int] = None,
 ) -> np.ndarray:
     """Assign indivisible clusters using explicitly supplied item weights.
 
-    ``deterministic_ties`` is enabled only by the global split path.  The OOD
-    path intentionally retains NumPy's historical default ``argsort`` tie
-    ordering so existing OOD allocations do not change.
+    The OOD path intentionally retains NumPy's historical default ``argsort``
+    tie ordering when neither tie option is enabled. ``deterministic_ties``
+    retains the stable cluster-ID ordering used by the prior global allocator;
+    ``random_seed`` instead reproducibly shuffles only equal-weight clusters.
+    Descending cluster weight remains the primary ordering key.
     """
+    if deterministic_ties and random_seed is not None:
+        raise ValueError(
+            "Cluster allocation tie ordering received both deterministic_ties=True "
+            f"and random_seed={random_seed}; choose exactly one tie-order mode."
+        )
     M = len(cluster_ids)
     if len(item_weights) != M:
         raise ValueError(
@@ -792,7 +800,24 @@ def _assign_clusters_to_splits(
     has_val = validate_fraction > 0
     _, cluster_inverse = np.unique(cluster_ids, return_inverse=True)
     cluster_weights = np.bincount(cluster_inverse, weights=item_weights)
-    if deterministic_ties:
+    if random_seed is not None:
+        # Keep descending cluster weight as the primary key, and use a local
+        # RNG only to resolve equal-weight cluster ordering. This leaves
+        # BitBirch formation and all non-global callers untouched. Normalize
+        # Python ints because NumPy rejects negative generator seeds.
+        rng = np.random.default_rng(random_seed % (2**64))
+        weighted_order = np.argsort(-cluster_weights, kind="stable")
+        sorted_order = weighted_order.copy()
+        start = 0
+        while start < len(sorted_order):
+            weight = cluster_weights[sorted_order[start]]
+            end = start + 1
+            while end < len(sorted_order) and cluster_weights[sorted_order[end]] == weight:
+                end += 1
+            if end - start > 1:
+                sorted_order[start:end] = rng.permutation(sorted_order[start:end])
+            start = end
+    elif deterministic_ties:
         sorted_order = np.argsort(-cluster_weights, kind="stable")
     else:
         # Preserve the pre-global-path OOD allocation semantics, including
@@ -1257,7 +1282,7 @@ def _global_bitbirch_assignment(
     # alter global cluster allocation.
     return _assign_clusters_to_splits(
         cluster_ids, np.ones(M, dtype=np.int64), test_fraction, validate_fraction,
-        deterministic_ties=True,
+        random_seed=random_seed,
     )
 
 

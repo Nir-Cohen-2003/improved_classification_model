@@ -312,8 +312,20 @@ def _rates(rows: pl.DataFrame) -> dict[str, float | None]:
 
 def metrics(root: str | Path, output: str | Path | None = None) -> Path:
     root=Path(root); normalized=root / "analysis" / "normalized"; out=Path(output) if output else root / "analysis" / "metrics"; global_rows=[]; class_rows=[]
-    for source in sorted(normalized.glob("seed_*/predictions.parquet")):
-        frame=pl.read_parquet(source); seed=int(source.parent.name.split("_")[1])
+    manifest = json.loads((root / "experiment_manifest.json").read_text())
+    sources = sorted(normalized.glob("seed_*/predictions.parquet"))
+    all_frames = {int(source.parent.name.split("_")[1]): pl.read_parquet(source) for source in sources}
+    configured_seeds = _configured_seeds(manifest, root, all_frames)
+    missing = [seed for seed in configured_seeds if seed not in all_frames]
+    if missing:
+        raise ValueError(
+            f"Configured seeds are missing normalized artifacts: {missing!r}; "
+            f"available={sorted(all_frames)!r}."
+        )
+    # Normalized directories can contain stale artifacts from previous runs.
+    # Metrics are a publication for the configured seed contract only.
+    frames = {seed: all_frames[seed] for seed in configured_seeds}
+    for seed, frame in sorted(frames.items()):
         for method in frame.get_column("method").unique().to_list():
             method_frame = frame.filter(pl.col("method") == method)
             for split in ("validation", "val", "test"):
@@ -464,7 +476,8 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     _validate_ensemble_validation_coverage(frames, subsets, configured_seeds)
     validation=[]; validation_class=[]
     for subset in subsets:
-        for seed, frame in frames.items():
+        for seed in configured_seeds:
+            frame = frames[seed]
             chosen=frame.filter(pl.col("method").is_in(list(subset)))
             grouped = _ensemble_rows(chosen, subset, seed)
             for split in ("validation", "val"):
@@ -495,7 +508,8 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     # Test is intentionally read only after selection.json is frozen.
     test=[]
     subset=tuple(selected.split("+"))
-    for seed, frame in frames.items():
+    for seed in configured_seeds:
+        frame = frames[seed]
         chosen=frame.filter(pl.col("method").is_in(list(subset)))
         grouped = _ensemble_rows(chosen, subset, seed)
         part=grouped.filter(pl.col("split")=="test")

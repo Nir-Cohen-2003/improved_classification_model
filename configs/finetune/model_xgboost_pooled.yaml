@@ -1,0 +1,15 @@
+# Stage 3: Finetuning - XGBoost Classifier (molecule-pooled)
+# This is the explicit molecule-level pooling variant of model_xgboost.yaml.
+
+model_config:
+  classifier:
+    classifier_type: xgboost
+    embedding_source: head
+    pooling_strategy: mean
+    xgboost_params:
+      tree_method: hist
+      device: cuda
+      eval_metric: logloss
+      max_depth: 5
+      learning_rate: 0.05
+      n_estimators: 100

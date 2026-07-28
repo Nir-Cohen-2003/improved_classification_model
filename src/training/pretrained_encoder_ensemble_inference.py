@@ -155,7 +155,11 @@ def run_single_checkpoint(
     logger.info("[single_checkpoint] Tokens dir: %s", tokens_dir)
 
     from src.common_tabpfn import _build_data_config_for_lmdb
-    token_data_config = _build_data_config_for_lmdb(data_cfg)
+    from src.model.checkpoint_metadata import resolve_checkpoint_metadata
+    token_data_config = _build_data_config_for_lmdb(
+        data_cfg,
+        artifact_stage=resolve_checkpoint_metadata(finetune_ckpt_dir).stage,
+    )
     annotation_dir = lmdb_dir  # annotation parquets live alongside LMDB
     batch_size: int = training_cfg["batch_size"]
 

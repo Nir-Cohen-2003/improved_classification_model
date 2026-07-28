@@ -668,7 +668,11 @@ def main():
         raise ValueError(f"data_config '{args.data_config}' is empty.")
 
     data_config_dict = raw_config.get("data_config", raw_config)
-    token_data_config = _build_data_config_for_lmdb(data_config_dict)
+    from src.model.checkpoint_metadata import resolve_checkpoint_metadata
+    token_data_config = _build_data_config_for_lmdb(
+        data_config_dict,
+        artifact_stage=resolve_checkpoint_metadata(args.checkpoint_dir).stage,
+    )
 
     lmdb_dir_str = data_config_dict.get("lmdb_dir")
     if lmdb_dir_str:

@@ -56,7 +56,6 @@ FinetuneLoadMode = Literal[
     "finetuned_encoder",
     "finetuned_full",
     "encoder_and_head",
-    "head_only",
 ]
 
 
@@ -68,7 +67,10 @@ def _copy_tuned_model_config(
     from copy import deepcopy
 
     model_cfg = deepcopy(base_model_cfg)
-    model_cfg.encoder_architecture = encoder_architecture
+    # Checkpoint-backed encoder ownership is resolved by train_from_configs;
+    # do not reintroduce a duplicated architecture into generated configs.
+    if base_model_cfg.encoder_architecture is not None:
+        model_cfg.encoder_architecture = encoder_architecture
     return model_cfg
 
 
@@ -203,8 +205,15 @@ def build_objective(
         fbeta_beta = base_training_cfg.fbeta_beta
         freeze_encoder = base_training_cfg.freeze_encoder
 
-        # Get encoder architecture config
+        # Scratch tuning samples an explicit architecture. Checkpoint-backed
+        # tuning uses a temporary resolved snapshot only for validation; the
+        # generated model config remains architecture-free.
         encoder_arch = base_model_cfg.encoder_architecture
+        if encoder_arch is None:
+            from ..model.checkpoint_metadata import resolve_checkpoint_metadata
+            if checkpoint_path is None:
+                raise ValueError("Checkpoint-backed tuning requires checkpoint_path.")
+            encoder_arch = resolve_checkpoint_metadata(checkpoint_path).architecture
 
         # Helper: only sample categorical if explicit choices are provided
         def _tune_cat(trial, name, choices, base_value):
@@ -259,10 +268,9 @@ def build_objective(
             pooling=pooling,
             dropout=dropout,
             heads=heads,
+            formula_length=data_cfg.formula_length,
         )
 
-        # Copy data-config-driven values onto the architecture config
-        encoder_arch_cfg.formula_length = data_cfg.formula_length
 
         # Validate architecture compatibility before model construction
         if encoder_arch_cfg.hidden_dim % encoder_arch_cfg.heads != 0:
@@ -289,7 +297,6 @@ def build_objective(
             "finetuned_encoder",
             "finetuned_full",
             "encoder_and_head",
-            "head_only",
         )
         if load_mode is not None and load_mode not in allowed_load_modes:
             raise ValueError(
@@ -329,9 +336,21 @@ def build_objective(
         # If datamodule caches loaders, re-run setup
         dm.setup()
 
-        # Build model + class weights
-        # Update encoder architecture with data config values
-        model_cfg.encoder_architecture.formula_length = data_cfg.formula_length
+        # Build model + class weights. Checkpoint-backed architecture is
+        # resolved from the source metadata; scratch architecture is explicit.
+        if loading_from_checkpoint:
+            from ..model.checkpoint_metadata import (
+                build_effective_finetune_model_config,
+                resolve_checkpoint_metadata,
+            )
+            resolved = resolve_checkpoint_metadata(checkpoint_path, model_cfg)
+            model_cfg = build_effective_finetune_model_config(model_cfg, resolved)
+        if model_cfg.encoder_architecture.formula_length != data_cfg.formula_length:
+            raise ValueError(
+                "Formula length mismatch in tuning: "
+                f"model={model_cfg.encoder_architecture.formula_length!r}, "
+                f"data={data_cfg.formula_length!r}."
+            )
 
         target_indices = None
         num_classes = 2  # Default
@@ -613,10 +632,9 @@ def build_pretrain_objective(
             pooling=pooling,
             dropout=dropout,
             heads=heads,
+            formula_length=data_cfg.formula_length,
         )
 
-        # Copy data-config-driven values onto the architecture config
-        encoder_arch_cfg.formula_length = data_cfg.formula_length
 
         # Validate architecture compatibility before model construction
         if encoder_arch_cfg.hidden_dim % encoder_arch_cfg.heads != 0:
@@ -884,26 +902,61 @@ def run_test_evaluation(
     def _best_or_base(name, base_value):
         return best_params[name] if name in best_params else base_value
 
-    # Model config - use base or tuned values
-    # Build encoder architecture config with token-only tuned parameters
-    base_arch = base_model_cfg.encoder_architecture
-    encoder_arch_cfg = EncoderArchitectureConfig(
-        formula_featurizer_type=_best_or_base(
-            "formula_featurizer_type", base_arch.formula_featurizer_type
-        ),
-        hidden_dim=_best_or_base("hidden_dim", base_arch.hidden_dim),
-        depth=_best_or_base("depth", base_arch.depth),
-        pooling=_best_or_base("pooling", base_arch.pooling),
-        dropout=_best_or_base("dropout", base_arch.dropout),
-        heads=_best_or_base("heads", base_arch.heads),
-        formula_length=data_cfg.formula_length,
+    # Resolve the effective checkpoint-owned model before reading the
+    # architecture. Cleaned configs intentionally have no architecture triple.
+    # Keep classifier and encoder-owned semantics from the resolved artifact;
+    # only scratch runs may use tuned architecture values.
+    from copy import deepcopy
+    from ..model.checkpoint_metadata import (
+        build_effective_finetune_model_config,
+        resolve_checkpoint_metadata,
     )
+
+    # The trial checkpoint is the weights to evaluate, while the configured
+    # source checkpoint owns encoder/mask/collision semantics.  Prefer that
+    # source when available; self-contained Stage 3 artifacts are the fallback.
+    source_checkpoint = (
+        Path(base_training_cfg.checkpoint_path)
+        if base_training_cfg.checkpoint_path
+        else checkpoint_path
+    )
+    checkpoint_backed = source_checkpoint is not None and (
+        base_model_cfg.encoder_architecture is None
+        or base_training_cfg.load_mode != "from_scratch"
+        or base_model_cfg.classifier.embedding_source in ("head", "last_hidden_layer")
+    )
+    if checkpoint_backed:
+        resolved_checkpoint = resolve_checkpoint_metadata(source_checkpoint)
+        effective_base_model_cfg = build_effective_finetune_model_config(
+            base_model_cfg, resolved_checkpoint
+        )
+    else:
+        effective_base_model_cfg = deepcopy(base_model_cfg)
+
+    base_arch = effective_base_model_cfg.encoder_architecture
+    if base_arch is None:
+        raise ValueError(
+            "Test evaluation requires an effective encoder architecture, but both "
+            f"base config and checkpoint are missing it; checkpoint={source_checkpoint!r}."
+        )
+    if checkpoint_backed:
+        encoder_arch_cfg = deepcopy(base_arch)
+    else:
+        encoder_arch_cfg = EncoderArchitectureConfig(
+            formula_featurizer_type=_best_or_base(
+                "formula_featurizer_type", base_arch.formula_featurizer_type
+            ),
+            hidden_dim=_best_or_base("hidden_dim", base_arch.hidden_dim),
+            depth=_best_or_base("depth", base_arch.depth),
+            pooling=_best_or_base("pooling", base_arch.pooling),
+            dropout=_best_or_base("dropout", base_arch.dropout),
+            heads=_best_or_base("heads", base_arch.heads),
+            formula_length=data_cfg.formula_length,
+        )
 
     validate_architecture_config(encoder_arch_cfg)
-
-    model_cfg = FinetuneModelConfig(
-        encoder_architecture=encoder_arch_cfg,
-    )
+    model_cfg = deepcopy(effective_base_model_cfg)
+    model_cfg.encoder_architecture = encoder_arch_cfg
 
     training_cfg = FinetuneTrainingConfig(
         epochs=base_training_cfg.epochs,  # Use full epochs for test, not tuning epochs
@@ -966,12 +1019,29 @@ def run_test_evaluation(
 
     norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
     max_dbe = dm.featurizer_meta["max_dbe_val"]
+    pretraining_head = None
+    if model_cfg.classifier.embedding_source in ("head", "last_hidden_layer"):
+        if source_checkpoint is None:
+            raise ValueError(
+                "Test evaluation with head-derived embeddings requires a source "
+                "checkpoint for attested pretraining-head reconstruction; "
+                f"source_checkpoint={source_checkpoint!r}."
+            )
+        pretraining_head = _load_pretraining_head_from_checkpoint(
+            checkpoint_path=str(source_checkpoint),
+            norm_vec=norm_vec,
+            max_dbe=max_dbe,
+            mask_logic=model_cfg.mask_logic,
+            device="cuda" if torch.cuda.is_available() else "cpu",
+        )
+
     model = SimpleTokenClassifier(
         model_cfg,
         norm_vec_formula_elements=norm_vec,
         max_dbe_val=max_dbe,
         num_classes=num_classes,
         mask_logic=model_cfg.mask_logic,
+        pretraining_head=pretraining_head,
     )
 
     # Load checkpoint

@@ -4,29 +4,8 @@
 # This config defines the GNN architecture and projection heads
 
 model_config:
-  # Token masking strategy (moved from data config)
-  mask_logic: formula_dominance
-
-  # Whether the encoder consumes the 4-D cls_cont (includes energy).
-  # Set to false to slice out the energy slot and use a 3-D projection.
-  # use_collision_energy: true
-  use_collision_energy: when_available
 
   # Token Encoder Architecture
-  encoder_architecture:
-    formula_featurizer_type: learned
-    hidden_dim: 256
-    depth: 2
-    pooling: cls
-    dropout: 0.1
-    heads: 8
-    # Flex Attention backend: TRITON is the stable Triton Flex kernel. AUTO can
-    # select the experimental FLASH path, which is currently less stable for this
-    # use case. Set to FLASH only if you want to force flash-attn explicitly.
-    flex_attention_backend: TRITON
-    flex_attention_compile: true
-    cls_layer_concat: true
-
   classifier:
     classifier_type: tabpfn
     output_mode: independent_binary

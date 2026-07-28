@@ -43,6 +43,7 @@ from src.configs.definitions import (
 from src.configs.validation import validate_ensemble_config
 from src.data.lightning_spectral_datamodule import SpectralLightningDataModule
 from src.model.classifier_backends import create_classifier_backend
+from src.model.checkpoint_metadata import resolve_checkpoint_metadata
 from src.training.feature_extraction import (
     build_tabular_feature_matrix,
     load_mlp_predictions_long,
@@ -61,66 +62,26 @@ logger = logging.getLogger(__name__)
 # =========================================================================
 
 
-def _is_pretrain_checkpoint(model_config: dict) -> bool:
-    """Detect whether *model_config* came from a pretrain (Stage 1) checkpoint.
-
-    A pretrain checkpoint has ``"architecture"`` + ``"fingerprint_dim"`` keys;
-    a finetuned checkpoint has ``"encoder_architecture"``.
-    """
-    return "architecture" in model_config and "fingerprint_dim" in model_config
-
-
-def _is_single_target_fingerprint_pretrain(
-    model_config: dict,
-    training_config: dict,
-) -> bool:
-    """Detect whether a pretrain checkpoint is a single-target fingerprint model.
-
-    Single-target fingerprint pretrain has ``train_annotation == "fingerprint"``
-    in its training config and ``fingerprint_head`` in its model config.
-    Multi-target or embedding-target pretrain checkpoints return ``False``.
-    """
-    if not _is_pretrain_checkpoint(model_config):
-        return False
-    train_ann = training_config.get("train_annotation")
-    if train_ann != "fingerprint":
-        return False
-    # Must have a fingerprint_head with last_hidden_layer_dim
-    fp_head = model_config.get("fingerprint_head")
-    if fp_head is None:
-        return False
-    return True
-
-
 def _resolve_embedding_source(
     effective_source: str,
-    is_pretrain: bool,
-    is_single_target_fingerprint: bool = False,
+    is_pretrain: Optional[bool] = None,
+    is_attested_representation_head: bool = False,
     fallback_source_description: Optional[str] = None,
 ) -> None:
-    """Validate *effective_source* against the encoder checkpoint type.
+    """Validate an embedding source against attested checkpoint provenance.
 
-    For a **pretrain** encoder checkpoint:
-    - ``"encoder"`` — universally valid.
-    - ``"head"`` — raises ``ValueError`` (semantic mismatch: on a pretrain
-      SpectralTokenRegressor, ``head`` yields fingerprint predictions, not
-      class logits).  The user must explicitly set ``embedding_source="encoder"``
-      (or ``"last_hidden_layer"`` where valid).
-    - ``"last_hidden_layer"`` — valid only for single-target fingerprint
-      pretrain checkpoints (requires ``fingerprint_head``).  Raises
-      ``ValueError`` otherwise.
-
-    For a **finetuned** encoder checkpoint, all three settings retain their
-    current semantics (no guard applies).
+    Encoder embeddings are always valid. Both head-derived sources require the
+    resolver to have attested a single-target fingerprint or known embedding
+    representation head; target names outside the authoritative allowlist,
+    architecture keys, and tensor shapes are not provenance evidence.
 
     Parameters
     ----------
     effective_source:
         The resolved embedding source (after MLP-fallback resolution).
-    is_pretrain:
-        Whether the encoder checkpoint is a pretrain (Stage 1) type.
-    is_single_target_fingerprint:
-        Whether the pretrain checkpoint is single-target fingerprint.
+    is_attested_representation_head:
+        Whether the checkpoint has attested single-target fingerprint or known
+        embedding representation-head provenance.
     fallback_source_description:
         If the effective source was resolved via MLP fallback, a short
         description of the fallback source (e.g. ``"MLP classifier.embedding_source"``).
@@ -131,41 +92,22 @@ def _resolve_embedding_source(
         If the combination is invalid, with a detailed message naming values,
         paths, and the recommended fix.
     """
-    if not is_pretrain:
-        # Finetuned encoder: all sources valid per current semantics
+    if effective_source == "encoder":
         return
 
-    if effective_source == "encoder":
-        return  # universally valid for pretrain
-
-    if effective_source == "head":
-        detail = (
-            f"Cannot use embedding_source='head' with a pretrain encoder checkpoint. "
-            f"On a SpectralTokenRegressor, 'head' yields fingerprint/embedding "
-            f"predictions, not class logits (semantic mismatch). "
-        )
-        if fallback_source_description:
-            detail += (
-                f"The value 'head' was resolved via fallback from "
-                f"{fallback_source_description}. "
+    if effective_source in ("head", "last_hidden_layer"):
+        if not is_attested_representation_head:
+            detail = (
+                f"Cannot use embedding_source={effective_source!r}: the encoder "
+                "checkpoint lacks attested single-target fingerprint or known "
+                "embedding representation-head provenance. Multi-target, "
+                "non-representation, and legacy artifacts without explicit "
+                "provenance are rejected."
             )
-        detail += (
-            f"To fix: explicitly set embedding_source='encoder' "
-            f"(or 'last_hidden_layer' for single-target fingerprint pretrain) "
-            f"in the ensemble feature config."
-        )
-        raise ValueError(detail)
-
-    if effective_source == "last_hidden_layer":
-        if not is_single_target_fingerprint:
-            raise ValueError(
-                f"Cannot use embedding_source='last_hidden_layer' with a "
-                f"non-single-target-fingerprint pretrain checkpoint. "
-                f"'last_hidden_layer' requires a single-target fingerprint "
-                f"pretrain model with a fingerprint_head. "
-                f"Use embedding_source='encoder' instead."
-            )
-        return  # valid for single-target fingerprint pretrain
+            if fallback_source_description:
+                detail += f" Resolved via {fallback_source_description}."
+            raise ValueError(detail)
+        return
 
     raise ValueError(f"Unknown embedding_source: {effective_source!r}")
 
@@ -706,26 +648,24 @@ def _create_datamodule_and_extract_embeddings(
 
     # b. Determine encoder checkpoint type from the encoder checkpoint's own
     #    config (loaded from encoder_checkpoint_dir).
-    enc_configs_dict = load_configs_from_checkpoint(encoder_checkpoint_dir)
-    enc_model_cfg: dict = enc_configs_dict.get("model_config", {})
-    enc_training_cfg: dict = enc_configs_dict.get("training_config", {})
-    is_pretrain = _is_pretrain_checkpoint(enc_model_cfg)
-    is_single_target_fp = _is_single_target_fingerprint_pretrain(
-        enc_model_cfg, enc_training_cfg,
-    )
+    # Stage and head provenance come from the shared checkpoint resolver. Do
+    # not infer either from architecture keys or tensor shapes: head-derived
+    # embeddings require explicitly attested representation-head provenance.
+    resolved_encoder = resolve_checkpoint_metadata(encoder_checkpoint_dir)
+    is_pretrain = resolved_encoder.stage == "pretrain"
+    is_attested_representation_head = resolved_encoder.head_provenance is not None
 
     logger.info(
         "[_create_datamodule] Encoder checkpoint type: %s%s",
         "pretrain" if is_pretrain else "finetuned",
-        " (single-target fingerprint)" if is_single_target_fp else "",
+        " (single-target representation head)" if is_attested_representation_head else "",
     )
 
     # c. Validate embedding_source against encoder checkpoint type.
     #    Raises ValueError for invalid combinations (B.5).
     _resolve_embedding_source(
         effective_embedding_source,
-        is_pretrain=is_pretrain,
-        is_single_target_fingerprint=is_single_target_fp,
+        is_attested_representation_head=is_attested_representation_head,
         fallback_source_description=fallback_source_desc,
     )
 
@@ -773,7 +713,7 @@ def _create_datamodule_and_extract_embeddings(
 
             for batch in loader:
                 batch = batch.to(device)
-                emb = model.get_embedding(batch)
+                emb = extract_fn(batch)
                 all_X.append(emb.cpu().numpy())
 
                 y = batch.y.cpu().numpy()

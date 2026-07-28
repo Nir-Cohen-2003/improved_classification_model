@@ -8,10 +8,14 @@ backend, consuming :class:`~src.data.token_dataloader.TokenBatch` inputs.
 
 from typing import List, Optional
 
+
+_VALID_EMBEDDING_SOURCES = ("encoder", "head", "last_hidden_layer")
+
 import torch
 import torch.nn as nn
 
 from ..configs import FinetuneModelConfig, MLPHeadConfig
+from ..data.mol_annotation import EMBEDDING_DIMS
 from .mlp_heads import create_mlp_head
 from .spectral_token_encoder import SpectralTokenEncoder
 
@@ -66,22 +70,14 @@ class SimpleTokenClassifier(nn.Module):
 
         # Optional pretraining head (e.g. fingerprint predictor from Stage 1)
         self.pretraining_head = pretraining_head
+        self._validate_injected_embedding_provenance()
 
-        # Determine classifier input dimension
-        if self.config.classifier.embedding_source == "head":
-            if self.pretraining_head is None:
-                raise ValueError(
-                    "embedding_source='head' requires a pretraining_head, but got None."
-                )
-            self._classifier_input_dim = self.pretraining_head.output_dim
-        elif self.config.classifier.embedding_source == "last_hidden_layer":
-            if self.pretraining_head is None:
-                raise ValueError(
-                    "embedding_source='last_hidden_layer' requires a pretraining_head, but got None."
-                )
-            self._classifier_input_dim = self.pretraining_head.last_hidden_layer_dim
-        else:
-            self._classifier_input_dim = self.encoder.output_dim
+        # Determine classifier input dimension.  Validate the configured source
+        # here, while also keeping the same contract available to explicit
+        # extraction overrides used by ensemble feature generation.
+        self._classifier_input_dim = self.embedding_dim_for_source(
+            self.config.classifier.embedding_source
+        )
 
         # Classifier backend
         if classifier_backend is not None:
@@ -164,14 +160,84 @@ class SimpleTokenClassifier(nn.Module):
         # For non-MLP backends, return the embedding vector
         return x
 
-    def get_embedding(self, batch) -> torch.Tensor:
-        """Extract the embedding vector that classifiers consume."""
+    def _validate_injected_embedding_provenance(self) -> None:
+        """Validate embedding-head provenance even when the configured source is encoder."""
+        if self.pretraining_head is None:
+            return
+        target_kind = getattr(self.pretraining_head, "target_kind", None)
+        if target_kind != "EMBEDDING":
+            return
+        single_target = getattr(self.pretraining_head, "single_target", None)
+        if single_target is not True:
+            raise ValueError(
+                "Head-derived embeddings require attested single-target "
+                "fingerprint or known embedding provenance; discovered "
+                f"target_kind={target_kind!r}, single_target={single_target!r}."
+            )
+        target_name = getattr(self.pretraining_head, "target_name", None)
+        expected_dim = EMBEDDING_DIMS.get(target_name) if isinstance(target_name, str) else None
+        if expected_dim is None:
+            raise ValueError(
+                "Embedding representation-head provenance must name a known "
+                f"embedding target; got target_name={target_name!r}. "
+                f"Known targets={sorted(EMBEDDING_DIMS)!r}."
+            )
+        output_dim = getattr(self.pretraining_head, "output_dim", None)
+        if output_dim != expected_dim:
+            raise ValueError(
+                "Embedding representation-head output_dim does not match its "
+                f"attested target: target_name={target_name!r}, "
+                f"expected_dim={expected_dim}, got output_dim={output_dim!r}."
+            )
+
+    def _validate_embedding_source(self, embedding_source: str) -> str:
+        """Validate and resolve a configured or explicitly overridden source."""
+        if embedding_source not in _VALID_EMBEDDING_SOURCES:
+            raise ValueError(
+                f"Unknown embedding_source={embedding_source!r}; "
+                f"expected one of {_VALID_EMBEDDING_SOURCES!r}."
+            )
+        if embedding_source in ("head", "last_hidden_layer"):
+            if self.pretraining_head is None:
+                raise ValueError(
+                    f"embedding_source={embedding_source!r} requires an attested "
+                    "pretraining_head, but got None."
+                )
+            target_kind = getattr(self.pretraining_head, "target_kind", None)
+            single_target = getattr(self.pretraining_head, "single_target", None)
+            if target_kind not in {"FINGERPRINT", "EMBEDDING"} or single_target is not True:
+                raise ValueError(
+                    "Head-derived embeddings require attested single-target "
+                    "fingerprint or known embedding provenance; discovered "
+                    f"target_kind={target_kind!r}, single_target={single_target!r}."
+                )
+            self._validate_injected_embedding_provenance()
+        return embedding_source
+
+    def embedding_dim_for_source(self, embedding_source: str) -> int:
+        """Return the output dimension for a configured extraction source."""
+        source = self._validate_embedding_source(embedding_source)
+        if source == "encoder":
+            return self.encoder.output_dim
+        if source == "head":
+            return self.pretraining_head.output_dim
+        return self.pretraining_head.last_hidden_layer_dim
+
+    def get_embedding(self, batch, embedding_source: Optional[str] = None) -> torch.Tensor:
+        """Extract an embedding, optionally overriding the configured source.
+
+        ``None`` preserves the classifier configuration.  An explicit source
+        is validated independently so callers cannot accidentally request a
+        head-derived representation without a valid single-target representation
+        head contract.
+        """
+        source = self.config.classifier.embedding_source if embedding_source is None else embedding_source
+        self._validate_embedding_source(source)
         x = self.encoder(batch)
-        if self.pretraining_head is not None:
-            if self.config.classifier.embedding_source == "head":
-                x = self.pretraining_head(x)
-            elif self.config.classifier.embedding_source == "last_hidden_layer":
-                x = self.pretraining_head.get_last_hidden_layer(x)
+        if source == "head":
+            x = self.pretraining_head(x)
+        elif source == "last_hidden_layer":
+            x = self.pretraining_head.get_last_hidden_layer(x)
         return x
 
     @property

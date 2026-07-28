@@ -198,69 +198,6 @@ def is_in_bounds(formula_arrays, min_arr, max_arr):
     return is_in_bounds
 
 
-@log_function
-def filter_metadata(spectral_library: pl.DataFrame) -> pl.DataFrame:
-    """
-    [DEPRECATED] Use filter_spectral_data() instead.
-    Filter metadata based on instrument type, collision energy, and precursor type.
-
-    Keeps spectra whose precursor_type is one of [M+H]+, [M+Na]+, or [M-H]-.
-    Ion_mode is filtered separately in the data module before this function runs.
-    """
-    precursor_filter = pl.col("precursor_type").is_in(["[M+H]+", "[M+Na]+", "[M-H]-"])
-
-    instrument_filter = pl.col("is_orbitrap")
-    if "is_TOF" in spectral_library.columns:
-        instrument_filter = instrument_filter | pl.col("is_TOF")
-
-    condition_counts = {
-        "collision_energy_NCE not null": spectral_library.filter(
-            pl.col("collision_energy_NCE").is_not_null()
-        ).height,
-        "num_clean_peaks >= 3": spectral_library.filter(
-            pl.col("num_clean_peaks").ge(3)
-        ).height,
-        "instrument_filter": spectral_library.filter(instrument_filter).height,
-        "precursor_type matches ion mode": spectral_library.filter(
-            precursor_filter
-        ).height,
-        "all metadata filters combined": spectral_library.filter(
-            pl.col("collision_energy_NCE").is_not_null(),
-            pl.col("num_clean_peaks").ge(3),
-            instrument_filter,
-            precursor_filter,
-        ).height,
-    }
-    print(f"[filter_metadata] per-condition counts: {condition_counts}")
-
-    spectral_library = spectral_library.filter(
-        pl.col("collision_energy_NCE").is_not_null(),
-        pl.col("num_clean_peaks").ge(
-            3
-        ),  # this ensures that there is the minimal information needed, maybe
-        instrument_filter,
-        precursor_filter,
-    )
-    return spectral_library
-
-
-@log_function
-def filter_spectra(spectral_library: pl.DataFrame) -> pl.DataFrame:
-    """
-    [DEPRECATED] Use filter_spectral_data() instead.
-    Filter spectra based on mass and element composition.
-    precursor_formula_array elements (12 total): H(0), C(1), N(2), O(3), F(4), Na(5), P(6), S(7), Cl(8), K(9), Br(10), I(11)
-    Filters out: B(not present), Na(5), Si(not present), K(9), As(not present)
-    """
-    spectral_library = spectral_library.filter(
-        pl.col("precursor_mz").cast(dtype=pl.Float64).le(900.0),
-        # Filter out unwanted elements based on new 12-element formula array
-        pl.col("precursor_formula_array").arr.get(5).eq(0)  # Na (index 5)
-        & pl.col("precursor_formula_array").arr.get(9).eq(0),  # K (index 9)
-        # Note: B, Si, As are not in the new element list, so no filtering needed for them
-    )
-    return spectral_library
-
 
 @log_function
 def filter_spectral_data(
@@ -321,7 +258,7 @@ def filter_spectral_data(
 
     # 5. Precursor type
     if precursor_type:
-        df = df.filter(pl.col("precursor_type").is_in(["[M+H]+", "[M+Na]+", "[M-H]-"]))
+        df = df.filter(pl.col("precursor_type").is_in(["[M+H]+", "[M-H]-"]))
         print(f"[filter_spectral_data] After precursor type filter: {df.height} rows")
         n_before = df.height
 

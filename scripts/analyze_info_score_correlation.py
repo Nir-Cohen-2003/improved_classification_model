@@ -337,7 +337,11 @@ def main():
 
     # Reconstruct the token data config (EncoderPretrainDataConfig) so we
     # can construct LMDBTokenDataset / AnnotatedLMDBTokenDataset.
-    token_data_config = _build_data_config_for_lmdb(ckpt_configs["data_config"])
+    from src.model.checkpoint_metadata import resolve_checkpoint_metadata
+    token_data_config = _build_data_config_for_lmdb(
+        ckpt_configs["data_config"],
+        artifact_stage=resolve_checkpoint_metadata(args.checkpoint_dir).stage,
+    )
 
     results_all = []
     targets_all = []

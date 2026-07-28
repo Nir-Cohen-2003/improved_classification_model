@@ -153,7 +153,10 @@ def run_full_cross_validation(
     lmdb_dir = Path(data_cfg_fields["lmdb_dir"])
     tokens_dir = _resolve_tokens_dir(lmdb_dir)
     from src.common_tabpfn import _build_data_config_for_lmdb
-    token_data_config = _build_data_config_for_lmdb(data_cfg_fields)
+    token_data_config = _build_data_config_for_lmdb(
+        data_cfg_fields,
+        artifact_stage="finetune",
+    )
     # Derive batch_size from the training_config section
     training_cfg_fields = ft_yaml.get("training_config", ft_yaml)
     batch_size: int = training_cfg_fields["batch_size"]

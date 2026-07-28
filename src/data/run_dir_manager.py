@@ -16,8 +16,13 @@ from .logging_utils import log_function
 from .mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
 
 
-_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "global-bitbirch-molecule-allocation-v1"
-_BITBIRCH_STRATIFIED_LEGACY_SCHEMAS = frozenset({"primary-positive-allocation-v2"})
+_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "global-bitbirch-molecule-allocation-v2"
+_BITBIRCH_STRATIFIED_LEGACY_SCHEMAS = frozenset(
+    {
+        "global-bitbirch-molecule-allocation-v1",
+        "primary-positive-allocation-v2",
+    }
+)
 
 
 def get_target_dir_name(train_annotation: str, data_config) -> str:
@@ -68,8 +73,8 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     seed = data_config.splitting_seed
     base = f"{method}_{test_fraction}_{val_fraction}_{seed}"
     if method == "bitbirch_stratified":
-        # The positive-class allocator changed from independent random draws
-        # to deterministic per-class quotas. Keep legacy split caches isolated.
+        # Seeded global cluster tie-breaking changes assignments; keep previous
+        # global and per-class allocation caches read-only and isolated.
         return f"{base}_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"
     if method == "bitbirch_ood" and getattr(data_config, "ood_class_pairs", None):
         # Hash the exact ordered directed OOD pair list to distinguish configurations.

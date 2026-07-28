@@ -452,7 +452,7 @@ class PretrainEncoderConfig:
     projection_dim: int = 128
     projection_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
 
-    # Fingerprint prediction head
+    # Pretrained representation head (legacy serialized names retained for compatibility)
     fingerprint_dim: int = 2048
     fingerprint_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
 
@@ -1047,10 +1047,9 @@ class FinetuneDataConfig:
 class FinetuneModelConfig:
     """Model configuration for finetuning (Stage 3)."""
 
-    # Encoder architecture
-    encoder_architecture: EncoderArchitectureConfig = field(
-        default_factory=EncoderArchitectureConfig
-    )
+    # Checkpoint-backed runs resolve this from checkpoint metadata. from_scratch
+    # validation requires it explicitly.
+    encoder_architecture: Optional[EncoderArchitectureConfig] = None
 
     # Token masking strategy (moved from FinetuneDataConfig — model-level concern)
     mask_logic: Optional[Literal["formula_dominance", "none"]] = None
@@ -1071,7 +1070,7 @@ class FinetuneModelConfig:
     encoder_checkpoint_dir: Optional[str] = None
     head_checkpoint_dir: Optional[str] = None
 
-    use_collision_energy: Literal["always", "never", "when_available"] = "always"
+    use_collision_energy: Optional[Literal["always", "never", "when_available"]] = None
     # Controls how the encoder consumes the 5-D cls_cont vector
     # [precursor_mz, energy, ion_mode_P, ion_mode_N, has_energy]:
     #   "always"         — 4-D: drop has_energy (requires filter_collision_energy=True).
@@ -1088,61 +1087,12 @@ class FinetuneModelConfig:
             )
             self.use_collision_energy = coerced
         _VALID_ENERGY_MODES = ("always", "never", "when_available")
-        if self.use_collision_energy not in _VALID_ENERGY_MODES:
+        if self.use_collision_energy is not None and self.use_collision_energy not in _VALID_ENERGY_MODES:
             raise ValueError(
-                f"use_collision_energy must be one of {_VALID_ENERGY_MODES}, "
+                f"use_collision_energy must be one of {_VALID_ENERGY_MODES} or None, "
                 f"got {self.use_collision_energy!r}. (Legacy bool values are "
                 f"auto-coerced: True->'always', False->'never'.)"
             )
-        if self.mask_logic is None:
-            raise ValueError(
-                "FinetuneModelConfig.mask_logic is required (no default — "
-                "choose one of: formula_dominance, none). "
-                f"Config: {self}"
-            )
-
-    def validate_against_encoder_config(
-        self, encoder_config: PretrainEncoderConfig
-    ) -> None:
-        """Validate that this config is compatible with a pretrained encoder."""
-        enc_arch = encoder_config.architecture
-        ft_arch = self.encoder_architecture
-
-        mismatches = []
-        if enc_arch.hidden_dim != ft_arch.hidden_dim:
-            mismatches.append(
-                f"hidden_dim: encoder={enc_arch.hidden_dim}, finetune={ft_arch.hidden_dim}"
-            )
-        if enc_arch.depth != ft_arch.depth:
-            mismatches.append(
-                f"depth: encoder={enc_arch.depth}, finetune={ft_arch.depth}"
-            )
-        if enc_arch.formula_featurizer_type != ft_arch.formula_featurizer_type:
-            mismatches.append(
-                f"formula_featurizer_type: encoder={enc_arch.formula_featurizer_type}, "
-                f"finetune={ft_arch.formula_featurizer_type}"
-            )
-        if enc_arch.heads != ft_arch.heads:
-            mismatches.append(
-                f"heads: encoder={enc_arch.heads}, finetune={ft_arch.heads}"
-            )
-        if enc_arch.cls_layer_concat != ft_arch.cls_layer_concat:
-            mismatches.append(
-                f"cls_layer_concat: encoder={enc_arch.cls_layer_concat}, "
-                f"finetune={ft_arch.cls_layer_concat}"
-            )
-        if enc_arch.cls_concat_include_input != ft_arch.cls_concat_include_input:
-            mismatches.append(
-                f"cls_concat_include_input: encoder={enc_arch.cls_concat_include_input}, "
-                f"finetune={ft_arch.cls_concat_include_input}"
-            )
-
-        if mismatches:
-            raise ValueError(
-                f"Encoder architecture mismatch detected:\n"
-                + "\n".join(f"  - {m}" for m in mismatches)
-            )
-
 
 @dataclass
 class FinetuneTrainingConfig:
@@ -1211,7 +1161,6 @@ class FinetuneTrainingConfig:
         "finetuned_encoder",
         "finetuned_full",
         "encoder_and_head",
-        "head_only",
     ] = "from_scratch"
     checkpoint_path: Optional[str] = None
     encoder_checkpoint: Optional[str] = None
@@ -1227,6 +1176,20 @@ class FinetuneTrainingConfig:
     precomputed_embeddings_path: Optional[str] = None
 
     def __post_init__(self):
+        valid_load_modes = (
+            "from_scratch",
+            "resume",
+            "encoder_only",
+            "strict",
+            "finetuned_encoder",
+            "finetuned_full",
+            "encoder_and_head",
+        )
+        if self.load_mode not in valid_load_modes:
+            raise ValueError(
+                "FinetuneTrainingConfig.load_mode must be one of "
+                f"{valid_load_modes}, got {self.load_mode!r}."
+            )
         if self.random_seed is None or isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or self.random_seed < 0:
             raise ValueError(
                 "FinetuneTrainingConfig.random_seed must be a non-boolean integer >= 0; "
@@ -1692,6 +1655,7 @@ def load_yaml_to_dataclass(
         if cls is PretrainedEncoderEnsembleConfig:
             from .pretrained_encoder_ensemble import resolve_stage_d_paths
             config = resolve_stage_d_paths(config, path)  # type: ignore[arg-type]
+        setattr(config, "_source_path", str(path))
         return config  # type: ignore[bad-return]
 
     # ---- Non-strict path (legacy behavior) ----
@@ -1724,7 +1688,9 @@ def load_yaml_to_dataclass(
                     f"[warning] Unknown field in {path} for {cls.__name__}: '{k}' (ignoring)"
                 )
 
-    return cast(T, cls(**filtered_data))
+    config = cast(T, cls(**filtered_data))
+    setattr(config, "_source_path", str(path))
+    return config
 
 
 def load_yaml_to_dataclass_dict(data: Dict[str, Any], cls: Type[T]) -> T:

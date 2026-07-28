@@ -13,7 +13,6 @@ from .configs import (
     FinetuneTrainingConfig,
     load_yaml_to_dataclass,
 )
-from .configs.validation import validate_config_compatibility
 from .training.trainer import train_from_configs
 
 def load_config_from_yaml(path: Path, cls):
@@ -43,9 +42,6 @@ def run_stage(
     data_cfg = load_config_from_yaml(data_config_path, FinetuneDataConfig)
     model_cfg = load_config_from_yaml(model_config_path, FinetuneModelConfig)
     training_cfg = load_config_from_yaml(training_config_path, FinetuneTrainingConfig)
-
-    # Cross-config validation for collision energy flags
-    validate_config_compatibility(data_cfg, model_cfg)
 
     # Apply Overrides
     if load_mode is not None:

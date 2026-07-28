@@ -1230,8 +1230,10 @@ def main() -> None:
         # EncoderPretrainDataConfig) from the checkpoint so we can pass it
         # to LMDBTokenDataset / AnnotatedLMDBTokenDataset.
         ckpt_configs_for_dc = load_configs_from_checkpoint(args.checkpoint_dir)
+        from src.model.checkpoint_metadata import resolve_checkpoint_metadata
         token_data_config = _build_data_config_for_lmdb(
-            ckpt_configs_for_dc["data_config"]
+            ckpt_configs_for_dc["data_config"],
+            artifact_stage=resolve_checkpoint_metadata(args.checkpoint_dir).stage,
         )
         pred_embeddings, spectrum_ids = run_inference(
             model,
