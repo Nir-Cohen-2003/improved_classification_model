@@ -15,71 +15,23 @@ preview = ["pixi-build"]
 [tasks]
 test_drug_classes = {   cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input "}
 check = {   cmd = "pyrefly check"}
-test-graphs = {   cmd = "PYTHONPATH=. python tests/test_graph_correctness.py"}
-test-token-masks = {   cmd = "python -m pytest tests/test_token_mask_builders.py -v"}
-test-validation-safety = {   cmd = "PYTHONPATH=. python tests/test_data_validation_safety.py"}
-test-dataset-splitting = {   cmd = "PYTHONPATH=. python tests/test_dataset_splitting.py"}
-test-ood-cache-reuse = { cmd = "PYTHONPATH=. python tests/test_ood_cache_reuse.py" }
 # Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).
 test-e2e = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m e2e -v -s --log-cli-level=INFO" }
 test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v -s --log-cli-level=INFO" }
 
-# Streaming annotation pipeline tests (approved-plan.md implementation).
-test-lazy-annotation-flow = { cmd = "python -m pytest tests/test_lazy_annotation_flow.py -v" }
-
-# AsymmetricLoss reduction regression tests (approved-plan.md Phase 3).
-test-losses = { cmd = "python -m pytest tests/test_losses.py -v" }
-
-# GNNLitModule _compute_loss masking tests (approved-plan.md Phase 3).
-test-trainer-mask = { cmd = "python -m pytest tests/test_trainer.py -v" }
-
-# Fast end-to-end smoke test using a 50k-row subset of the spectral library.
-create-test-dataset = { cmd = "python scripts/create_test_dataset.py" }
-
-# Create a 1000-spectra test dataset for quick CUDAGraph validation.
-create-test-dataset-1000 = { cmd = "python scripts/create_test_dataset_1000.py" }
-
-# 1000-spectra encoder smoke test (chemeleon path) — exercises the full
-# training+validation loop to verify the CUDAGraph tensor-overwrite fix.
-test-pretrain-1000 = { cmd = "CUSTOM_LOG_DIR=logs/test_1000 python -m src.training.main --stage pretrain --data-config configs/test_1000/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test_1000/training.yaml --spectral-library test_1000.parquet --lmdb-dir data/lmdb_splits_test_1000" }
-
-# Migrate legacy parquet column names to canonical lowercase names.
-migrate-parquet-columns = { cmd = "python scripts/migrate_parquet_columns.py" }
-
-# Stage 1 (encoder) smoke test.
-test-pretrain-encoder = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
-test-pipeline = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/test/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test" }
-
-# Stage 1 (encoder) chemeleon smoke test — exercises the mse_cosine embedding loss
-# path that reproduced the Inf gradient issue.
-test-pretrain-encoder-chemeleon = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage pretrain --data-config configs/test_chemeleon/data.yaml --model-config configs/pretrain_encoder/model_big.yaml --training-config configs/test_chemeleon/training.yaml --spectral-library test.parquet --lmdb-dir data/lmdb_splits_test_chemeleon" }
-
-# Stage 2 (head) smoke test. Requires a SMILES dataset; override --source-file as needed.
-test-pretrain-head = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/test/pretrain_head_training.yaml" }
-
-# Stage 3 (finetune) smoke tests.
-test-finetune-from-scratch = { cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_finetune.yaml --training-config configs/test/finetune_from_scratch_training.yaml --lmdb-dir data/lmdb_splits_test_finetune" }
-# file = "python "
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 ensemble_test = "python scripts/evaluate_ensemble.py"
 compare-finetuned = "PYTHONPATH=. python scripts/compare_finetuned_models.py --config configs/ensemble/compare_finetuned_models.yaml"
 evaluate-finetuned-class-metrics = "python scripts/evaluate_finetuned_class_metrics.py"
 score_ood = "python scripts/score_ood.py"
-# =============================================================================
-# Build the Rust token_loader extension (prerequisite for all token-based
-# pipelines).
-# =============================================================================
-[tasks.build-token-loader]
-cmd = "cd rust/token_loader && PYO3_PYTHON=/data/nirc/dev/improved_classification_model/.pixi/envs/default/bin/python cargo build --release"
-
 
 # =============================================================================
 # Stage 1: Pretrain Encoder (was train-stage1)
 # =============================================================================
-[tasks.train-pretrain-encoder]
+[tasks.pretrain-encoder]
 cmd = "python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml"
-[tasks.train-pretrain-encoder-ood]
+[tasks.pretrain-encoder-ood]
 cmd = "python -m src.training.main --stage pretrain --data-config configs/pretrain_encoder/data_ood.yaml --model-config configs/pretrain_encoder/model.yaml --training-config configs/pretrain_encoder/training.yaml"
 
 
@@ -91,7 +43,7 @@ cmd = "python -m src.training.hyperparam_tune --stage pretrain --data-config con
 # =============================================================================
 # Stage 2: Pretrain Head (NEW)
 # =============================================================================
-[tasks.train-pretrain-head]
+[tasks.pretrain-head]
 cmd = "python -m src.training.main --stage head_pretrain --data-config configs/pretrain_head/data.yaml --model-config configs/pretrain_head/model.yaml --training-config configs/pretrain_head/training.yaml"
 
 
@@ -130,22 +82,6 @@ args = [
   { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
 ]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --checkpoint-path {{ checkpoint_path }} --load-mode resume"
-
-
-[tasks.explore-finetune-losses]
-cmd = "python scripts/explore_finetune_losses.py"
-
-
-[tasks.view-exploration-results]
-cmd = "marimo run notebooks/exploration_results.py"
-
-
-[tasks.view-embedding-similarity]
-cmd = "marimo edit notebooks/analyze_embedding_similarity.py"
-
-
-[tasks.run-pretraining-exploration]
-cmd = "python scripts/run_pretraining_exploration.py"
 
 
 [tasks.tune-finetune]
@@ -187,14 +123,6 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 
 
-[tasks.finetune-tabicl-monitored]
-cmd = "./scripts/run_with_monitor.sh python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
-
-
-[tasks.finetune-tabicl-tsp]
-cmd = "tsp ./scripts/run_with_monitor.sh pixi run finetune-tabicl"
-
-
 # =============================================================================
 # Stage 3c: Finetune MLP on Pretraining Head Output (predicted fingerprints/embeddings)
 # =============================================================================
@@ -224,173 +152,6 @@ args = [
 
 
 # =============================================================================
-# Stage D: Build fold manifests (Phase 1 — prerequisite for the two modes below)
-# =============================================================================
-[tasks.pretrained-encoder-ensemble-build-manifests]
-args = [{ arg = "config" }]
-cmd = "python -m src.training.pretrained_encoder_ensemble_manifests --config {{ config }}"
-
-[tasks.test-pretrained-encoder-ensemble]
-cmd = "python -m pytest tests/test_pretrained_encoder_ensemble -v"
-
-# =============================================================================
-# Stage D: Single-checkpoint validation-stacking (Phase 2)
-#   Uses two pre-trained checkpoints: finetuned classifier gate +
-#   distinct pretrained encoder. TabPFN fits on held-out validation.
-#   config= path to a strict-mode YAML with mode='single_checkpoint'.
-# =============================================================================
-[tasks.pretrained-encoder-ensemble-infer]
-args = [{ arg = "config" }]
-cmd = "python -m src.training.main --stage pretrained_encoder_ensemble --config {{ config }}"
-
-# =============================================================================
-# Stage D: Full cross-validation (Phase 3)
-#   Consumes Phase 1 fold manifests, drives per-fold retraining, accumulates
-#   OOF gated positives for TabPFN context, emits score-only test predictions.
-#   config= path to a strict-mode YAML with mode='full_cross_validation'.
-# =============================================================================
-[tasks.pretrained-encoder-ensemble-cv]
-args = [{ arg = "config" }]
-cmd = "python -m src.training.main --stage pretrained_encoder_ensemble --config {{ config }}"
-
-# =============================================================================
-# Stage C: Ensemble Stage (DEPRECATED — use pretrained_encoder_ensemble instead)
-# =============================================================================
-[tasks.train-ensemble]
-cmd = "python -m src.training.main --stage ensemble --config configs/ensemble/default.yaml"
-args = [
-  { "arg" = "config", "default" = "configs/ensemble/default.yaml" },
-]
-
-# =============================================================================
-# TabPFN / TabICL Chromatogram Inference with Pre-Fitted Classifiers
-# =============================================================================
-[tasks.tabpfn-chromatogram]
-cmd = "PYTHONPATH=. python scripts/tabpfn_chromatogram.py --checkpoint-path logs/gnn_pretrain/version_17 --fitted-classifiers-dir tabpfn_results/fitted_classifiers --input data/chromatogram.txt --output tabpfn_chromatogram_results --backend tabicl --device cuda --batch-size 256 --predict-batch-size 4096 --threshold 0.5"
-
-
-# =============================================================================
-# Fingerprint Ablation Study: Compare pred_FP vs true_FP training for TabPFN/TabICL
-# =============================================================================
-[tasks.tabpfn-fp-ablation]
-cmd = "PYTHONPATH=. python scripts/tabpfn_fp_ablation.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --backend {{ backend }} --negatives-per-instance {{ negatives_per_instance }} --force"
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_17" },
-  { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
-  { "arg" = "output_dir",     "default" = "fp_ablation_results" },
-  { "arg" = "negatives_per_instance", "default" = "50000" },
-  { "arg" = "backend",        "default" = "tabicl" },
-]
-
-
-# =============================================================================
-# TabPFN / TabICL Hard Negative Mining (predicted or ground-truth modes)
-# =============================================================================
-[tasks.tabpfn-hard-negatives]
-cmd = "PYTHONPATH=. python scripts/tabpfn_hard_negatives.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --hard-negative-mode {{ hard_negative_mode }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_17" },
-  { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
-  { "arg" = "output_dir",     "default" = "tabpfn_hard_neg_results" },
-  { "arg" = "hard_negative_mode", "default" = "predicted" },
-  { "arg" = "negatives_per_instance", "default" = "50000" },
-  { "arg" = "backend",        "default" = "tabicl" },
-]
-
-
-# =============================================================================
-# Run all 3 hard-negative modes: baseline, predicted, ground_truth
-# =============================================================================
-[tasks.run-hard-negative-modes]
-cmd = "PYTHONPATH=. python scripts/run_tabpfn_hard_negative_modes.py --checkpoint-path {{ checkpoint_path }} --data-config {{ data_config }} --output-dir {{ output_dir }} --negatives-per-instance {{ negatives_per_instance }} --backend {{ backend }} --force"
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_17" },
-  { "arg" = "data_config",    "default" = "configs/finetune/data.yaml" },
-  { "arg" = "output_dir",     "default" = "tabpfn_hard_neg_modes" },
-  { "arg" = "negatives_per_instance", "default" = "50000" },
-  { "arg" = "backend",        "default" = "tabicl" },
-]
-
-
-# =============================================================================
-# Fingerprint Ablation Analysis: Run analysis on a specific case
-# =============================================================================
-[tasks.tabpfn-fp-ablation-analyze]
-cmd = "PYTHONPATH=. python scripts/analyze_fp_ablation.py --results-dir {{ results_dir }} --fingerprint-data-dir {{ fingerprint_data_dir }} --output-dir {{ output_dir }} --case-name {{ case_name }} --force"
-args = [
-  { "arg" = "results_dir",         "default" = "fp_ablation_results/case_1_pred_fp" },
-  { "arg" = "fingerprint_data_dir", "default" = "fp_ablation_results/fingerprint_data" },
-  { "arg" = "output_dir",          "default" = "fp_ablation_results/analysis/case_1_pred_fp" },
-  { "arg" = "case_name",           "default" = "case_1_pred_fp" },
-]
-
-
-
-# =============================================================================
-# Check TabPFN Ensemble Performance (one-off)
-# =============================================================================
-[tasks.check-tabpfn-amphetamine]
-cmd = "PYTHONPATH=. python scripts/check_tabpfn_amphetamine_perf.py"
-
-
-# =============================================================================
-# Analyze Information Score Correlation
-# =============================================================================
-[tasks.analyze-info-score-correlation]
-cmd = "PYTHONPATH=. python scripts/analyze_info_score_correlation.py --checkpoint-dir {{ checkpoint_dir }} --data-config {{ data_config }} --library-path {{ library_path }} --out-dir {{ out_dir }} --batch-size {{ batch_size }}"
-args = [
-  { "arg" = "checkpoint_dir", "default" = "logs/gnn_pretrain/version_0" },
-  { "arg" = "data_config",    "default" = "configs/pretrain_encoder/data.yaml" },
-  { "arg" = "library_path",   "default" = "data/processed_data/combined_library.parquet" },
-  { "arg" = "out_dir",        "default" = "analysis_results" },
-  { "arg" = "batch_size",     "default" = "32" },
-]
-
-
-# =============================================================================
-# Plot Information Score Correlations
-# =============================================================================
-[tasks.plot-info-score-correlations]
-cmd = "PYTHONPATH=. python scripts/plot_info_score_correlations.py --results-parquet {{ results_parquet }} --out-dir {{ out_dir }} --corr-type {{ corr_type }} --plot-kind {{ plot_kind }} --min-spectra {{ min_spectra }} --loss-bin-size {{ loss_bin_size }} --loss-xlim {{ loss_xlim }} --targets-parquet {{ targets_parquet }}"
-args = [
-  { "arg" = "results_parquet", "default" = "analysis_results/info_score_prediction_errors.parquet" },
-  { "arg" = "out_dir",         "default" = "analysis_results/plots" },
-  { "arg" = "corr_type",       "default" = "pearson" },
-  { "arg" = "plot_kind",       "default" = "histogram" },
-  { "arg" = "min_spectra",     "default" = "4" },
-  { "arg" = "loss_bin_size",   "default" = "0.001" },
-  { "arg" = "loss_xlim",       "default" = "-0.1 0.1" },
-  { "arg" = "targets_parquet", "default" = "analysis_results/molecule_targets.parquet" },
-]
-
-# =============================================================================
-# Analyze Embedding Similarity Distributions
-# =============================================================================
-[tasks.analyze-embedding-similarity]
-cmd = "PYTHONPATH=. python scripts/analyze_embedding_similarity.py {{ parquet }} --embedding {{ embedding }} --batch-size {{ batch_size }} --sample-size {{ sample_size }} --n-pairs {{ n_pairs }} --output {{ output }}"
-args = [
-  { "arg" = "parquet",       "default" = "data/processed_data/combined_library.parquet" },
-  { "arg" = "embedding",     "default" = "fingerprint" },
-  { "arg" = "batch_size",    "default" = "500000" },
-  { "arg" = "sample_size",   "default" = "50000" },
-  { "arg" = "n_pairs",       "default" = "500000" },
-  { "arg" = "output",        "default" = "similarity_distributions.txt" },
-]
-
-
-# =============================================================================
-# PubChem MS-Ready Deduplication
-# =============================================================================
-[tasks.dedup-pubchem-msready]
-cmd = "PYTHONPATH=. python scripts/dedup_pubchem_msready.py --input {{ input }} --output {{ output }} --batch-size {{ batch_size }}"
-args = [
-  { "arg" = "input",      "default" = "data/pubchem_sorted.parquet" },
-  { "arg" = "output",     "default" = "data/pubchem_msready_deduped.parquet" },
-  { "arg" = "batch_size", "default" = "1000000" },
-]
-
-
-# =============================================================================
 # PubChem Retrieval using Pretrained Encoder
 # =============================================================================
 [tasks.retrieval-from-pubchem]
@@ -409,28 +170,6 @@ args = [
   { "arg" = "molecule_id_col",        "default" = "base_inchikey" },
   { "arg" = "output",                 "default" = "retrieval_results.json" },
 ]
-
-
-# Test tasks that need arguments must be defined as explicit tables and are
-# therefore placed after the inline [tasks] section.
-[tasks.test-finetune-from-encoder]
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_pretrain/version_21/best_model.ckpt" },
-]
-cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_encoder_training.yaml --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
-
-[tasks.test-finetune-from-both]
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
-]
-cmd = "CUSTOM_LOG_DIR=logs/test python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/test/finetune_from_both_training.yaml --lmdb-dir data/lmdb_splits_test_finetune --checkpoint-path {{ checkpoint_path }}"
-
-# Worker lifecycle tests (approved-plan.md Phase 5).
-[tasks.test-worker-lifecycle]
-cmd = "python -m pytest tests/test_worker_lifecycle.py -v"
-
-[tasks.test-worker-lifecycle-ddp]
-cmd = "CUDA_VISIBLE_DEVICES=0,1 python -m pytest tests/test_worker_lifecycle.py -m ddp -v"
 
 
 [dependencies]
