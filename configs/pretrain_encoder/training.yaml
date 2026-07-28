@@ -2,6 +2,7 @@
 # This config defines training hyperparameters and loss weights
 
 training_config:
+  random_seed: 0
   # Basic training parameters
   epochs: 30
   lr: 0.0005

@@ -3,6 +3,7 @@
 # reproducing the CUDAGraph tensor-overwrite error in minimal time.
 
 training_config:
+  random_seed: 0
   epochs: 1
   lr: 0.0005
   optimizer: muon

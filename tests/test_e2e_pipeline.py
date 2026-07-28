@@ -512,15 +512,36 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
             ((cls, support) for cls, support in supported_classes if support < test_predictions.height),
             supported_classes[0],
         )
-        target_class, target_support = target_choice
+        target_class, _ = target_choice
         assert f"prob_{target_class}" in test_predictions.columns
         assert f"pred_{target_class}" in test_predictions.columns
 
-        # Independently calculate the report's confusion matrix and metrics from
-        # the exported prediction rows; do not use the reporting implementation to
-        # derive these expected values.
-        y_true = [int(value) for value in test_predictions[f"target_{target_class}"].to_list()]
-        y_pred = [int(value) for value in test_predictions[f"pred_{target_class}"].to_list()]
+        # Independently calculate the report's molecule-level confusion matrix
+        # from exported rows; do not use the reporting implementation to derive
+        # these expected values.
+        assert "base_inchikey" in test_predictions.columns
+        valid_column = f"valid_{target_class}"
+        assert valid_column in test_predictions.columns
+        report_threshold = 0.5
+        molecule_predictions = (
+            test_predictions.select(
+                "base_inchikey",
+                pl.col(f"target_{target_class}").alias("y_true"),
+                pl.col(f"prob_{target_class}").cast(pl.Float64).alias("score"),
+                pl.col(valid_column).cast(pl.Boolean).alias("valid"),
+            )
+            .group_by("base_inchikey")
+            .agg(
+                pl.col("score").mean().alias("score"),
+                pl.col("y_true").first(),
+                pl.col("valid").first(),
+            )
+            .filter(pl.col("valid"))
+            .with_columns((pl.col("score") >= report_threshold).alias("y_pred"))
+        )
+        y_true = [int(value) for value in molecule_predictions["y_true"].to_list()]
+        y_pred = [int(value) for value in molecule_predictions["y_pred"].to_list()]
+        target_support = sum(y_true)
         tp = sum(actual == 1 and predicted == 1 for actual, predicted in zip(y_true, y_pred))
         fp = sum(actual == 0 and predicted == 1 for actual, predicted in zip(y_true, y_pred))
         tn = sum(actual == 0 and predicted == 0 for actual, predicted in zip(y_true, y_pred))
@@ -539,7 +560,9 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
         # Exercise the real reporting CLI (not only report.write_csv) against the
         # produced test predictions and retain its machine-readable output.
         report_config = tmp_path / "report.yaml"
-        report_config.write_text(f"target_classes:\n  - {target_class}\nfbeta_beta: 2.0\n")
+        report_config.write_text(
+            f"target_classes:\n  - {target_class}\nfbeta_beta: 2.0\npositive_threshold: {report_threshold}\n"
+        )
         report_path = log_dir / "test_class_metrics.csv"
         cli = subprocess.run(
             [
@@ -564,7 +587,7 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
         class_report = report.filter(pl.col("scope") == "class")
         assert class_report.height == 1 and class_report["class"][0] == target_class
         assert int(class_report["support_positive"][0]) == target_support
-        assert int(class_report["support_negative"][0]) == test_predictions.height - target_support
+        assert int(class_report["support_negative"][0]) == molecule_predictions.height - target_support
         expected_report_metrics = {
             "tp": tp,
             "fp": fp,

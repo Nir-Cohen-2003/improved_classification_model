@@ -88,6 +88,22 @@ except Exception:
     InductorError = Exception  # type: ignore[misc,assignment]
 
 
+def _write_experiment_attempt_marker(log_dir: Path, training_cfg: Any) -> None:
+    """Write the runner provenance marker before training artifacts appear."""
+    attempt_id = os.environ.get("EXPERIMENT_ATTEMPT_ID")
+    if not attempt_id:
+        return
+    marker = {
+        "attempt_id": attempt_id,
+        "phase": os.environ.get("EXPERIMENT_PHASE"),
+        "phase_digest": os.environ.get("EXPERIMENT_PHASE_DIGEST"),
+        "random_seed": training_cfg.random_seed,
+        "upstream_checkpoint": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT"),
+        "upstream_checkpoint_sha256": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256"),
+    }
+    (log_dir / "experiment_attempt.json").write_text(json.dumps(marker, indent=2) + "\n")
+
+
 def _create_csv_logger(save_dir: str, log_name: str) -> CSVLogger:
     if "CUSTOM_LOG_VERSION" in os.environ:
         requested_version = os.environ["CUSTOM_LOG_VERSION"]
@@ -3730,6 +3746,18 @@ def train_from_configs(
             raise ValueError(f"Unknown mode: {ensemble_config.mode}")
         return None, None, None
 
+    # Seed before resolving splits, constructing datamodules, or constructing models.
+    # Experiment runs always provide this field explicitly; legacy checkpoint
+    # readers do not call this training entrypoint.
+    if stage in {"pretrain", "finetune"}:
+        random_seed = training_cfg.random_seed
+        if random_seed is None or isinstance(random_seed, bool) or not isinstance(random_seed, int) or random_seed < 0:
+            raise ValueError(
+                f"training_config.random_seed must be a non-boolean integer >= 0 for stage={stage!r}; "
+                f"received {random_seed!r}."
+            )
+        ptl.seed_everything(random_seed, workers=True)
+
     if stage == "finetune" and spectral_library is not None:
         raise ValueError(
             "Stage 3 finetuning does not accept a runtime spectral-library source. "
@@ -4209,6 +4237,7 @@ def train_from_configs(
             logger_csv = _create_csv_logger(save_dir=save_dir, log_name=log_name)
             ckpt_dir = Path(logger_csv.log_dir)
             ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_experiment_attempt_marker(ckpt_dir, training_cfg)
 
             # Save metadata
             target_bounds_path = ckpt_dir / "bounds_meta.json"
@@ -4321,6 +4350,23 @@ def train_from_configs(
     # CHANGED: place checkpoints directly in logger.log_dir (next to metrics.csv)
     ckpt_dir = Path(logger.log_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # Publish the attempt marker before substantive artifacts.  The runner uses
+    # this marker, together with its generated config and provenance, to adopt a
+    # complete orphan safely after a process crash.
+    attempt_id = os.environ.get("EXPERIMENT_ATTEMPT_ID")
+    if attempt_id:
+        marker = {
+            "attempt_id": attempt_id,
+            "phase": os.environ.get("EXPERIMENT_PHASE"),
+            "phase_digest": os.environ.get("EXPERIMENT_PHASE_DIGEST"),
+            "seed": int(training_cfg.random_seed),
+            "log_dir": str(ckpt_dir),
+            "upstream_checkpoint": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT"),
+            "upstream_checkpoint_sha256": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256"),
+        }
+        marker_path = ckpt_dir / "experiment_attempt.json"
+        marker_path.write_text(json.dumps(marker, indent=2) + "\n")
 
     # --- Save bounds + configs BEFORE training ---
     target_bounds_path = ckpt_dir / "bounds_meta.json"

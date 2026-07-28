@@ -2,6 +2,7 @@
 # This config is used when loading a pretrained encoder and training a new head
 
 training_config:
+  random_seed: 0
   # Basic training parameters
   epochs: 50
   lr: 0.0005

@@ -515,6 +515,10 @@ class PretrainEncoderConfig:
 class PretrainEncoderTrainingConfig:
     """Training configuration for encoder pretraining (Stage 1)."""
 
+    # Direct legacy dataclass construction retains seed 0; YAML loading below
+    # rejects omission for a new training execution.
+    random_seed: Optional[int] = 0
+
     # Basic training params
     epochs: int = 100
     lr: float = 1e-3
@@ -591,6 +595,11 @@ class PretrainEncoderTrainingConfig:
     )
 
     def __post_init__(self):
+        if self.random_seed is None or isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or self.random_seed < 0:
+            raise ValueError(
+                "PretrainEncoderTrainingConfig.random_seed must be a non-boolean integer >= 0; "
+                f"received {self.random_seed!r}."
+            )
         if self.multi_target is not None:
             # ------------------------------------------------------------------
             # Multi-target mode validation
@@ -1139,6 +1148,10 @@ class FinetuneModelConfig:
 class FinetuneTrainingConfig:
     """Training configuration for finetuning (Stage 3)."""
 
+    # Direct legacy dataclass construction retains seed 0; YAML loading below
+    # rejects omission for a new training execution.
+    random_seed: Optional[int] = 0
+
     # Basic training params
     epochs: int = 100
     lr: float = 1e-3
@@ -1214,6 +1227,11 @@ class FinetuneTrainingConfig:
     precomputed_embeddings_path: Optional[str] = None
 
     def __post_init__(self):
+        if self.random_seed is None or isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or self.random_seed < 0:
+            raise ValueError(
+                "FinetuneTrainingConfig.random_seed must be a non-boolean integer >= 0; "
+                f"received {self.random_seed!r}."
+            )
         valid_losses = ("cosine", "mse", "cosine_mse", "none")
         if self.embedding_loss not in valid_losses:
             raise ValueError(
@@ -1633,6 +1651,15 @@ def load_yaml_to_dataclass(
     }
 
     if cls in key_map and key_map[cls] in data:
+        # New Stage 1/3 executions must declare their RNG seed in YAML.  The
+        # dataclass default exists only for legacy programmatic/checkpoint reads.
+        if cls in (PretrainEncoderTrainingConfig, FinetuneTrainingConfig):
+            training_payload = data[key_map[cls]]
+            if isinstance(training_payload, dict) and "random_seed" not in training_payload:
+                raise ValueError(
+                    f"Missing required field {key_map[cls]}.random_seed in {path}; "
+                    "expected a non-boolean integer >= 0 for new training execution."
+                )
         # When strict and the wrapper key is used, verify no unknown sibling keys
         if strict:
             wrapper_key = key_map[cls]
@@ -1646,6 +1673,15 @@ def load_yaml_to_dataclass(
                     f"{wrapper_key!r} is permitted for {cls.__name__}."
                 )
         data = data[key_map[cls]]
+    elif cls in (PretrainEncoderTrainingConfig, FinetuneTrainingConfig):
+        # Flat YAML is also a real training execution.  Keep this check here,
+        # rather than changing dataclass defaults, so legacy programmatic and
+        # read-only metadata construction continues to use seed 0.
+        if not isinstance(data, dict) or "random_seed" not in data:
+            raise ValueError(
+                f"Missing required field random_seed in {path}; expected a "
+                "non-boolean integer >= 0 for new training execution."
+            )
 
     if not is_dataclass(cls):
         raise RuntimeError(f"{cls} is not a dataclass")

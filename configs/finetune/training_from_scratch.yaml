@@ -2,6 +2,7 @@
 # This config is used when training the entire model from scratch
 
 training_config:
+  random_seed: 0
   # Basic training parameters
   epochs: 50
   lr: 0.0005

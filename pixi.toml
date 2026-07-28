@@ -18,11 +18,17 @@ check = {   cmd = "pyrefly check"}
 # Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).
 test-e2e = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m e2e -v -s --log-cli-level=INFO" }
 test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v -s --log-cli-level=INFO" }
+multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml" }
+multiple-seeds-normalize = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase normalize" }
+multiple-seeds-metrics = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase metrics" }
+multiple-seeds-summary = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase summary" }
+multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase ensemble" }
 
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 ensemble_test = "python scripts/evaluate_ensemble.py"
 compare-finetuned = "PYTHONPATH=. python scripts/compare_finetuned_models.py --config configs/ensemble/compare_finetuned_models.yaml"
+compare-finetuned-all = "PYTHONPATH=. python scripts/compare_all_finetuned_models.py --config configs/ensemble/compare_all_finetuned_models.yaml"
 evaluate-finetuned-class-metrics = "python scripts/evaluate_finetuned_class_metrics.py"
 score_ood = "python scripts/score_ood.py"
 

@@ -1,0 +1,50 @@
+# Stage 1: Encoder Pretraining - Data Configuration
+# This config defines how to prepare and load data for encoder pretraining
+
+data_config:
+  formula_length: 7
+  per_class_max_mass:
+    aminoindane: 300
+    cathines: 400
+    cathinone: 400
+    piprazine_phenyl: 300
+    piprazine_benzyl: 300
+    benzodiazepine_thein: 500
+    "benzodiazepine_1,4": 400
+    amphetamine: 400
+    phencyclidine: 400
+    phenethylamine: 300
+    tryptamine: 300
+
+  # Data loading settings
+  # filter_ion_mode: P
+  filter_collision_energy: false
+  # filter_collision_energy: true (default) — set to false when use_collision_energy=False
+  #   to retain spectra with null collision energy (filled with 0.0 in Rust builder).
+  # # Data splitting
+  splitting_method: bitbirch_stratified
+  splitting_seed: 0
+  test_fraction: 0.1
+  val_fraction: 0.1
+  # What annotations to generate during data preparation
+  annotations_to_generate:
+    # - all_classes
+    - fingerprint
+    - chemberta-v3
+    # - chemberta-v2
+    # - chemberta-v1
+    # - molformer
+    # - cddd
+    - chemeleon
+    # - mist-1.8B
+    # - mist-28M
+  embedding_batch_size: 4096
+  # Fingerprint parameters for molecular representation
+  # fingerprint_params:
+  #   fpSize: 2048
+  #   fp_type: morgan
+
+
+  spectral_library_path: data/processed_data/iibr_260708.parquet
+  embedding_batch_size: 4096
+  embedding_device: cuda

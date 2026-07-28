@@ -1,0 +1,39 @@
+# Stage 1: Encoder Pretraining - Training Configuration
+# This config defines training hyperparameters and loss weights
+
+training_config:
+  random_seed: 0
+  # Basic training parameters
+  epochs: 30
+  lr: 0.0005
+  optimizer: muon
+  batch_size: 64
+  precision: bf16-mixed
+
+  # Early stopping
+  early_stop_patience: 10
+  min_delta: 0
+
+  # Which annotation to train on (must be in annotations_to_generate)
+  train_annotation: chemberta-v3
+  embedding_loss_type: mse_cosine # Options: mse, cosine
+
+  # Fingerprint loss parameters
+  fingerprint_loss_type: cosine # Options: bce, tanimoto, cosine, asl
+  asl_gamma_neg: 4.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
+  prediction_clip: 0.0 # Disabled for non-fingerprint targets
+  # Data augmentation
+  aug_prob: 0.5
+  aug_noise_std: 0.05
+  tanimoto_threshold: 0.15
+  # Checkpoint directory
+  # checkpoint_dir: logs/gnn_pretrain
+  # SSL (Self-Supervised Learning) parameters
+  use_ssl: false
+  ssl_method: contrastive
+  ssl_weight: 0.0 # Set to >0 to enable SSL
+  ssl_start_epoch: 0
+  temperature: 0.1
+  positive_mode: both

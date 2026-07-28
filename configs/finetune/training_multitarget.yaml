@@ -1,5 +1,6 @@
 # Optional Stage 3 joint class + embedding/fingerprint finetuning.
 training_config:
+  random_seed: 0
   epochs: 50
   lr: 0.0005
   optimizer: muon

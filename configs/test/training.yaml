@@ -2,6 +2,7 @@
 # Runs a single epoch so data preparation and one training step are exercised.
 
 training_config:
+  random_seed: 0
   epochs: 1
   lr: 0.0005
   optimizer: muon

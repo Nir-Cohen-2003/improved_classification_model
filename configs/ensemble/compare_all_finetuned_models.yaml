@@ -1,0 +1,20 @@
+# Compare every non-empty subset of these explicitly ordered finetuned runs.
+# Relative paths resolve from the project root containing pixi.toml.
+version: 1
+threshold: 0.5
+inner_pooling: mean
+outer_pooling: mean
+weight_by_val_f1: true
+overwrite: true
+output: logs/ensemble/compare_all_finetuned_models.json
+models:
+  - name: from_scratch_mlp
+    predictions: logs/gnn_finetune/version_53
+  - name: pretrained_mlp
+    predictions: logs/gnn_finetune/version_45
+  - name: tabpfn_last_hidden_layer
+    predictions: logs/gnn_finetune/version_46
+  - name: tabpfn_head
+    predictions: logs/gnn_finetune/version_57
+  # - name: xgboost
+  #   predictions: logs/gnn_finetune/version_56

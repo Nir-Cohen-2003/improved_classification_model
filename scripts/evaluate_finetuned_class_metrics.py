@@ -10,8 +10,9 @@ The config YAML must contain::
 
 By default the script reads ``{split}_predictions.parquet`` from the finetuned
 run directory and uses existing ``pred_{class}`` columns. If
-``positive_threshold`` is present in the YAML, predictions are recomputed from
-``prob_{class} >= positive_threshold``.
+``positive_threshold`` is present in the YAML, scores are read from
+``prob_{class}`` and thresholded after pooling. In both cases, spectrum scores
+are mean-pooled per required ``base_inchikey`` before metrics are computed.
 """
 
 from __future__ import annotations
@@ -143,6 +144,17 @@ def _metrics_from_counts(tp: int, fp: int, tn: int, fn: int, betas: list[float])
 
 
 def _class_counts(df: pl.DataFrame, cls: str, positive_threshold: float | None) -> tuple[int, int, int, int, str]:
+    if "base_inchikey" not in df.columns:
+        raise ValueError(
+            "Prediction exports must contain required molecule identity column 'base_inchikey'. "
+            f"Available columns: {df.columns}"
+        )
+    if df.select(pl.col("base_inchikey").is_null().any()).item():
+        raise ValueError(
+            f"Prediction exports contain null base_inchikey values for class {cls!r}; "
+            f"rows={df.height}."
+        )
+
     target_col = _target_col(df, cls)
     pred_col = f"pred_{cls}"
     prob_col = f"prob_{cls}"
@@ -153,16 +165,18 @@ def _class_counts(df: pl.DataFrame, cls: str, positive_threshold: float | None) 
                 f"Missing prediction column {pred_col!r} for class {cls!r}. Add 'positive_threshold' "
                 f"to the YAML to compute predictions from probabilities. Available columns: {df.columns}"
             )
-        pred_expr = pl.col(pred_col)
-        source = pred_col
+        score_expr = pl.col(pred_col).cast(pl.Float64).alias("score")
+        score_source = pred_col
+        threshold = 0.5
     else:
         if prob_col not in df.columns:
             raise ValueError(
                 f"Missing probability column {prob_col!r} for class {cls!r}; required because "
                 f"positive_threshold={positive_threshold} was provided. Available columns: {df.columns}"
             )
-        pred_expr = (pl.col(prob_col) >= positive_threshold).cast(pl.Int8)
-        source = f"{prob_col} >= {positive_threshold:g}"
+        score_expr = pl.col(prob_col).cast(pl.Float64).alias("score")
+        score_source = f"{prob_col} >= {positive_threshold:g}"
+        threshold = positive_threshold
 
     valid_col = f"valid_{cls}"
     if valid_col not in df.columns:
@@ -170,24 +184,51 @@ def _class_counts(df: pl.DataFrame, cls: str, positive_threshold: float | None) 
             f"Missing mandatory validity column {valid_col!r} for class {cls!r}. "
             "Prediction exports must include validity masks."
         )
-    expressions = [
+    raw = df.select(
+        pl.col("base_inchikey").cast(pl.String),
         pl.col(target_col).alias("y_true"),
-        pred_expr.alias("y_pred"),
+        score_expr,
         pl.col(valid_col).cast(pl.Boolean).alias("valid"),
-    ]
-    tmp = df.select(expressions).filter(pl.col("valid"))
-    null_counts = tmp.select("y_true", "y_pred").null_count().row(0)
-    if null_counts != (0, 0):
+    )
+    null_counts = raw.select("y_true", "score", "valid").null_count().row(0)
+    if null_counts != (0, 0, 0):
         raise ValueError(
-            f"Null labels/predictions for class {cls!r}: y_true nulls={null_counts[0]}, "
-            f"y_pred nulls={null_counts[1]}, rows={tmp.height}."
+            f"Null labels/scores/validity for class {cls!r}: y_true nulls={null_counts[0]}, "
+            f"score nulls={null_counts[1]}, valid nulls={null_counts[2]}, rows={raw.height}."
         )
-    bad_values = tmp.filter(~pl.col("y_true").is_in([0, 1]) | ~pl.col("y_pred").is_in([0, 1]))
-    if bad_values.height:
+    bad_labels = raw.filter(~pl.col("y_true").is_in([0, 1]))
+    if bad_labels.height:
         raise ValueError(
-            f"Labels and predictions must be binary 0/1 for class {cls!r}; first bad rows: "
-            f"{bad_values.head(10).to_dicts()}"
+            f"Labels must be binary 0/1 for class {cls!r}; first bad rows: "
+            f"{bad_labels.head(10).to_dicts()}"
         )
+    bad_scores = raw.filter(
+        (pl.col("score") < 0) | (pl.col("score") > 1) | pl.col("score").is_nan()
+    )
+    if bad_scores.height:
+        raise ValueError(
+            f"Prediction scores must be finite values in [0, 1] for class {cls!r}; "
+            f"first bad rows: {bad_scores.head(10).to_dicts()}"
+        )
+
+    # Match compare_all_finetuned_models.py: validate labels/masks within each
+    # molecule, then mean-pool spectrum scores before applying the threshold.
+    grouped = raw.group_by("base_inchikey").agg(
+        pl.col("y_true").n_unique().alias("labels"),
+        pl.col("valid").n_unique().alias("valids"),
+    )
+    inconsistent = grouped.filter((pl.col("labels") != 1) | (pl.col("valids") != 1))
+    if inconsistent.height:
+        raise ValueError(
+            f"Prediction exports have disagreeing labels or valid masks within molecules for class {cls!r}: "
+            f"{inconsistent.head(10).to_dicts()}"
+        )
+    molecule = raw.group_by("base_inchikey").agg(
+        pl.col("score").mean().alias("score"),
+        pl.col("y_true").first(),
+        pl.col("valid").first(),
+    ).with_columns((pl.col("score") >= threshold).cast(pl.Int8).alias("y_pred"))
+    tmp = molecule.filter(pl.col("valid"))
 
     counts = tmp.select(
         ((pl.col("y_true") == 1) & (pl.col("y_pred") == 1)).sum().alias("tp"),
@@ -195,7 +236,7 @@ def _class_counts(df: pl.DataFrame, cls: str, positive_threshold: float | None) 
         ((pl.col("y_true") == 0) & (pl.col("y_pred") == 0)).sum().alias("tn"),
         ((pl.col("y_true") == 1) & (pl.col("y_pred") == 0)).sum().alias("fn"),
     ).row(0, named=True)
-    return int(counts["tp"]), int(counts["fp"]), int(counts["tn"]), int(counts["fn"]), source
+    return int(counts["tp"]), int(counts["fp"]), int(counts["tn"]), int(counts["fn"]), score_source
 
 
 def evaluate(finetuned_dir: Path, config_path: Path, split: str) -> pl.DataFrame:

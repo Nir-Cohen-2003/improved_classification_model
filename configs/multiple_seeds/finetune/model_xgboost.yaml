@@ -1,0 +1,41 @@
+# Stage 3: Finetuning - Model Configuration for XGBoost Classifier
+# This config uses XGBoost gradient-boosted trees on frozen encoder embeddings.
+
+
+model_config:
+  mask_logic: formula_dominance
+  use_collision_energy: when_available
+  encoder_architecture:
+    formula_featurizer_type: learned
+    hidden_dim: 256
+    depth: 2
+    pooling: cls
+    dropout: 0.1
+    heads: 4
+    # Flex Attention backend: TRITON is the stable Triton Flex kernel. AUTO can
+    # select the experimental FLASH path, which is currently less stable for this
+    # use case. Set to FLASH only if you want to force flash-attn explicitly.
+    flex_attention_backend: TRITON
+    flex_attention_compile: true
+    cls_layer_concat: true
+  # NEW: classifier backend configuration
+  classifier:
+    classifier_type: xgboost
+    embedding_source: head
+    # Molecule-level pooling: aggregate spectra of the same molecule into one
+    # embedding before the classifier. One of: mean, median, density, robust,
+    # cluster. Omit / null for per-spectrum (current behavior). For MLP, this
+    # auto-enables MoleculeGroupingBatchSampler (batch_size becomes max spectra
+    # per batch; no molecule is split across batches).
+    # IMPORTANT: when pooling is enabled, metrics are computed per-molecule,
+    # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
+    # metrics from prior runs.
+    # Explicit per-spectrum mode; use model_xgboost_pooled.yaml for molecule pooling.
+    pooling_strategy: null
+    xgboost_params:
+      tree_method: hist
+      device: cuda
+      eval_metric: logloss
+      max_depth: 5
+      learning_rate: 0.05
+      n_estimators: 100

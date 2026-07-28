@@ -1,6 +1,7 @@
 # Minimal test config for finetuning from scratch (single epoch).
 
 training_config:
+  random_seed: 0
   epochs: 1
   lr: 0.001
   optimizer: adam

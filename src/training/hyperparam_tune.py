@@ -1088,10 +1088,21 @@ def main():
             args.training_config, FinetuneTrainingConfig
         )
 
+    # Explicit phase RNG must precede split/datamodule/model construction.
+    phase_seed = training_cfg.random_seed
+    if isinstance(phase_seed, bool) or not isinstance(phase_seed, int) or phase_seed < 0:
+        raise ValueError(
+            "training_config.random_seed must be a non-boolean integer >= 0; "
+            f"received {phase_seed!r}."
+        )
+    pl.seed_everything(phase_seed, workers=True)
+
     # Cross-config validation for collision energy flags
     validate_config_compatibility(data_cfg, model_cfg)
 
     tuning_cfg = load_yaml_to_dataclass(args.tuning_config, TuningConfig)
+    # Use the phase seed as the deterministic base for every tuning trial.
+    tuning_cfg.seed = phase_seed
 
     # Stage 3 source paths are configuration-only. Keep the legacy CLI source
     # argument available for pretraining, but reject it before any setup.

@@ -3,6 +3,7 @@
 # mse_cosine loss (the configuration that reproduced the NaN).
 
 training_config:
+  random_seed: 0
   epochs: 1
   lr: 0.0005
   optimizer: muon
