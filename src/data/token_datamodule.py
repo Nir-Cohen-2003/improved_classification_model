@@ -45,7 +45,7 @@ from .dataset_splitting import (
     split_by_mces_stratified,
 )
 from .lmdb_token_ops import (
-    build_full_tokens,
+    build_full_tokens_from_parquet,
     compute_featurizer_meta_tokens,
     compute_split_metadata,
     split_tokens_to_lmdb,
@@ -1431,15 +1431,18 @@ class TokenDataEngine:
         # Phase 1: Base token preparation & base split loading
         df = self._prepare_base_tokens(t0)
 
-        # Compute & cache per-class spectra/molecule stats (idempotent).
-        compute_class_stats(
-            df,
-            self.graph_dir,
-            policy_fingerprint=universal_policy_fingerprint(
-                self.data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
-            ),
-        )
-        del df
+        # Compute & cache per-class spectra/molecule stats (idempotent). New
+        # path-backed BitBirch generation computes this before releasing the
+        # eager source; all other splitters return their required frame here.
+        if df is not None:
+            compute_class_stats(
+                df,
+                self.graph_dir,
+                policy_fingerprint=universal_policy_fingerprint(
+                    self.data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+                ),
+            )
+            del df
 
         # ---- Validate configuration before mutating the annotation list ----
         if not hasattr(self.data_config, "embedding_batch_size"):
@@ -2100,7 +2103,7 @@ class TokenDataEngine:
     # _prepare_base_tokens
     # ---------------------------------------------------------------------
 
-    def _prepare_base_tokens(self, t0: float) -> pl.DataFrame:
+    def _prepare_base_tokens(self, t0: float) -> pl.DataFrame | None:
         """Build the base token LMDB and per-split base parquets.
 
         This is the token-aware analog of the legacy
@@ -2111,6 +2114,7 @@ class TokenDataEngine:
         train_base_path = self.split_dir / "train_base.parquet"
         val_base_path = self.split_dir / "val_base.parquet"
         test_base_path = self.split_dir / "test_base.parquet"
+        class_stats_precomputed = False
 
         base_tokens_exist = (
             base_parquet_path.exists()
@@ -2280,18 +2284,32 @@ class TokenDataEngine:
             with open(featurizer_meta_path, "w") as fh:
                 json.dump(featurizer_meta, fh)
 
-            # Build full token LMDB
+            # BitBirch owns the path-backed split and does not need the eager
+            # source after this point. Compute the one downstream artifact that
+            # consumes the full source before releasing it, so no reload is
+            # needed after the streaming token pass.
+            if self.data_config.splitting_method == "bitbirch_stratified":
+                compute_class_stats(
+                    df,
+                    self.graph_dir,
+                    policy_fingerprint=universal_policy_fingerprint(
+                        self.data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+                    ),
+                )
+                class_stats_precomputed = True
+            # Release the eager source before scanning the prepared parquet;
+            # token construction must retain only one Polars batch at a time.
+            del df
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Building full_tokens.lmdb..."
             )
             with log_call(
                 "build_full_tokens",
-                n_rows=len(df),
                 path=str(self.full_tokens_path),
                 dataprep_batch_size=self.data_config.dataprep_batch_size,
             ):
-                build_full_tokens(
-                    df,
+                build_full_tokens_from_parquet(
+                    base_parquet_path,
                     self.data_config,
                     self.full_tokens_path,
                     mask_logic=self.mask_logic,
@@ -2316,6 +2334,10 @@ class TokenDataEngine:
                     "bitbirch_branching_factor": int(self.data_config.bitbirch_branching_factor),
                     "bitbirch_tolerance": float(self.data_config.bitbirch_tolerance),
                 })
+
+            if "df" not in locals():
+                with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                    df = pl.read_parquet(base_parquet_path)
 
             def get_split_from_existing(split_name: str):
                 split_path = existing_dir / f"{split_name}_base.parquet"
@@ -2364,6 +2386,8 @@ class TokenDataEngine:
                 else:
                     self.ood_meta = None
         elif self.data_config.splitting_method == "multilabel_stratified":
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                df = pl.read_parquet(base_parquet_path)
             train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
                 df,
                 column=self.split_column,
@@ -2373,6 +2397,8 @@ class TokenDataEngine:
                 random_seed=self.data_config.splitting_seed,
             )
         elif self.data_config.splitting_method == "mces":
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                df = pl.read_parquet(base_parquet_path)
             train_df, val_df, test_df = split_by_mces(
                 df,
                 column=self.split_column,
@@ -2383,6 +2409,8 @@ class TokenDataEngine:
                 min_ratio=self.data_config.mces_min_ratio,
             )
         elif self.data_config.splitting_method == "mces_stratified":
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                df = pl.read_parquet(base_parquet_path)
             train_df, val_df, test_df = split_by_mces_stratified(
                 df,
                 column=self.split_column,
@@ -2396,9 +2424,8 @@ class TokenDataEngine:
             )
         elif self.data_config.splitting_method == "bitbirch_stratified":
             # The prepared, mass-masked source parquet is authoritative. The
-            # splitter owns lazy source reads and sinks; do not retain the
-            # eager full source while it builds the molecule control plane.
-            del df
+            # splitter owns lazy source reads and sinks; do not reload the
+            # eager full source for this path.
             sink_result = split_by_bitbirch_stratified(
                 base_parquet_path,
                 self.split_dir,
@@ -2415,6 +2442,8 @@ class TokenDataEngine:
             )
             train_df = val_df = test_df = None
         elif self.data_config.splitting_method == "bitbirch_ood":
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                df = pl.read_parquet(base_parquet_path)
             train_df, val_df, test_df = split_by_bitbirch_ood(
                 df,
                 column=self.split_column,
@@ -2430,6 +2459,8 @@ class TokenDataEngine:
                 ood_class_pairs=self.data_config.ood_class_pairs,
             )
         else:
+            with log_call("pl.read_parquet", path=str(base_parquet_path)):
+                df = pl.read_parquet(base_parquet_path)
             train_df, val_df, test_df = split_by_given_column_balanced_positives(
                 df,
                 column=self.split_column,
@@ -2666,8 +2697,10 @@ class TokenDataEngine:
                     )
                 del filtered
             del surviving, non_empty_paths, sid_to_idx
-            # _prepare_base_tokens returns an eager frame for class statistics.
-            # Reload it only after all split frames have been released.
+            if class_stats_precomputed:
+                return None
+            # Existing/prepared caches may still need an eager frame for the
+            # caller's class-statistics compatibility path.
             df = pl.read_parquet(base_parquet_path)
             return df
 

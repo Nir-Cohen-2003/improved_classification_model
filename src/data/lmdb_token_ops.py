@@ -163,6 +163,111 @@ def _build_sid_to_idx(env: lmdb.Environment, num_records: int) -> dict[int, int]
 
 
 @log_function
+def _write_full_tokens_batches(
+    batches,
+    expected_rows: int,
+    data_config,
+    full_tokens_path: Path,
+    mask_logic: str,
+    write_batch_size: int,
+    dataprep_batch_size: int,
+) -> None:
+    """Write ordered DataFrame batches to the full token LMDB.
+
+    ``batches`` is deliberately an iterator so callers can feed Polars
+    ``collect_batches`` output without materialising the source parquet.
+    """
+    if expected_rows == 0:
+        print("[lmdb_token_ops] full token input is empty, skipping.")
+        return
+    if write_batch_size <= 0:
+        raise ValueError(
+            f"full token writer write_batch_size must be positive, got {write_batch_size}."
+        )
+    if dataprep_batch_size <= 0:
+        raise ValueError(
+            f"full token writer dataprep_batch_size must be positive, got {dataprep_batch_size}."
+        )
+
+    formula_length = int(data_config.formula_length)
+    store_mask = bool(data_config.store_mask)
+    path_str = str(full_tokens_path)
+    if full_tokens_path.exists():
+        if full_tokens_path.is_dir():
+            shutil.rmtree(path_str)
+        else:
+            full_tokens_path.unlink()
+
+    writer = token_loader.TokenWriter(
+        path_str, formula_length, mask_logic, store_mask, write_batch_size
+    )
+    total = 0
+    try:
+        for batch_idx, batch_df in enumerate(batches, start=1):
+            if "precursor_formula_array" in batch_df.columns:
+                batch_df = batch_df.with_columns(
+                    pl.col("precursor_formula_array").cast(
+                        pl.Array(pl.Int64, formula_length)
+                    )
+                )
+            if "cleaned_fragment_formulas" in batch_df.columns:
+                batch_df = batch_df.with_columns(
+                    pl.col("cleaned_fragment_formulas").cast(
+                        pl.List(pl.Array(pl.Int64, formula_length))
+                    )
+                )
+            writer.write_chunk(batch_df)
+            total += batch_df.height
+            print(
+                f"[lmdb_token_ops] full token writer: processed batch {batch_idx} "
+                f"({batch_df.height} rows, total={total}/{expected_rows})"
+            )
+    finally:
+        recorded = writer.finalize()
+
+    if total != expected_rows or recorded != expected_rows or recorded != total:
+        raise ValueError(
+            "Full token row-count mismatch after TokenWriter.finalize(): "
+            f"expected_rows={expected_rows}, input_rows={total}, "
+            f"recorded_rows={recorded}, lmdb_path={path_str!r}."
+        )
+
+    print(f"[lmdb_token_ops] full token writer: finished {recorded} rows to {path_str}")
+
+
+@log_function
+def build_full_tokens_from_parquet(
+    base_parquet_path: Path,
+    data_config,
+    full_tokens_path: Path,
+    mask_logic: str,
+    write_batch_size: int = 1000,
+    dataprep_batch_size: int = 500_000,
+) -> None:
+    """Build full tokens from an ordered, batched parquet scan.
+
+    The row count is collected as a scalar and each source batch is released
+    after being handed to the writer; no eager full-spectrum frame is read.
+    """
+    source = pl.scan_parquet(str(base_parquet_path))
+    expected_rows = int(
+        source.select(pl.len().alias("expected_rows")).collect().item()
+    )
+    _write_full_tokens_batches(
+        source.collect_batches(
+            chunk_size=dataprep_batch_size,
+            maintain_order=True,
+        ),
+        expected_rows,
+        data_config,
+        full_tokens_path,
+        mask_logic,
+        write_batch_size,
+        dataprep_batch_size,
+    )
+
+
+@log_function
 def build_full_tokens(
     df: pl.DataFrame,
     data_config,
@@ -703,6 +808,7 @@ def compute_split_metadata(
 
 __all__ = [
     "build_full_tokens",
+    "build_full_tokens_from_parquet",
     "split_tokens_to_lmdb",
     "compute_featurizer_meta_tokens",
     "compute_split_metadata",

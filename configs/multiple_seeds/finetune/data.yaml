@@ -23,29 +23,14 @@ data_config:
     tryptamine: 300
 
   # Data loading settings
-  # filter_ion_mode: P
   filter_collision_energy: false
-  # filter_collision_energy: true (default) — set to false when use_collision_energy=False
-  #   to retain spectra with null collision energy (filled with 0.0 in Rust builder).
-  # # Data splitting
+
   splitting_method: bitbirch_stratified
-  # ood_class_pairs:
-  #   - ["benzodiazepine_1,4", "benzodiazepine_1,5"]
-  #   - ["benzodiazepine_1,4", "benzodiazepine_2,3"]
-  #   - ["benzodiazepine_thein", "benzodiazepine_1,5"]
-  #   - ["benzodiazepine_thein", "benzodiazepine_2,3"]
-  #   - ["fentanyl_common", "fentanyl_benzyl"]
-  #   - ["fentanyl_common", "fentanyl_weird_tails"]
-  #   - ["fentanyl_common", "fentanyl_car_oct_remi"]
-  #   - ["amphetamine_common", "amphetamine_MDA"]
   splitting_seed: 0
   test_fraction: 0.1
   val_fraction: 0.1
 
-  # existing_split_dir: data/lmdb_splits/tokens_c94ded998bcf/bitbirch_stratified_0.1_0.1_42
 
-  # REQUIRED: Path to spectral library (no default, must be provided)
   spectral_library_path: data/processed_data/iibr_260708.parquet
-  # Embedding generation settings
   embedding_batch_size: 4096
   embedding_device: cuda

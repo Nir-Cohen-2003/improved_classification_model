@@ -39,10 +39,6 @@ data_config:
     # - mist-1.8B
     # - mist-28M
   embedding_batch_size: 4096
-  # Fingerprint parameters for molecular representation
-  # fingerprint_params:
-  #   fpSize: 2048
-  #   fp_type: morgan
 
 
   spectral_library_path: data/processed_data/iibr_260708.parquet
