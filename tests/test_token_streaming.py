@@ -1,9 +1,11 @@
 from types import SimpleNamespace
+from pathlib import Path
 
 import polars as pl
 import pytest
 
 from src.data import lmdb_token_ops
+from src.data import token_datamodule
 
 
 class _FakeTokenWriter:
@@ -23,6 +25,50 @@ class _FakeTokenWriter:
 
 def _config():
     return SimpleNamespace(formula_length=2, store_mask=False)
+
+
+def test_train_dataloaders_use_nonpersistent_forkserver_workers(monkeypatch, tmp_path):
+    """All train-loader variants keep workers only for an active iteration."""
+    captured = []
+
+    class FakeLoader:
+        def __init__(self, dataset, **kwargs):
+            self.dataset = dataset
+            self.kwargs = kwargs
+
+    class FakeSampler:
+        num_unique_molecules = 2
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(token_datamodule, "DataLoader", FakeLoader)
+    monkeypatch.setattr(token_datamodule, "MoleculeGroupingBatchSampler", FakeSampler)
+    monkeypatch.setattr(token_datamodule, "MoleculeExclusiveSampler", FakeSampler)
+    monkeypatch.setattr(
+        token_datamodule.pl,
+        "read_parquet",
+        lambda *args, **kwargs: pl.DataFrame({"mol_label": [1]}),
+    )
+
+    engine = token_datamodule.TokenDataEngine.__new__(token_datamodule.TokenDataEngine)
+    engine.datasets = {"train": SimpleNamespace(collate=lambda batch: batch)}
+    engine.batch_size = 2
+    engine.lmdb_dir = Path(tmp_path)
+    engine.lmdb_dir.joinpath("train.parquet").touch()
+
+    for pooling_strategy, barlow_exclusive_batches in (("mean", False), (None, True), (None, False)):
+        engine.pooling_strategy = pooling_strategy
+        engine.barlow_exclusive_batches = barlow_exclusive_batches
+        captured.append(engine.train_dataloader().kwargs)
+
+    assert len(captured) == 3
+    for kwargs in captured:
+        assert kwargs["num_workers"] == 4
+        assert kwargs["prefetch_factor"] == 4
+        assert kwargs["pin_memory"] is True
+        assert kwargs["persistent_workers"] is False
+        assert kwargs["multiprocessing_context"] == "forkserver"
 
 
 def test_full_token_parquet_scan_preserves_order_across_batches(tmp_path, monkeypatch):

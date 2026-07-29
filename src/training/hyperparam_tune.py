@@ -35,7 +35,6 @@ from ..model.stage1_model import SpectralTokenRegressor
 from .stage1_module import Stage1LitModule
 from .trainer import (
     GNNLitModule,
-    _LoaderTrackerCallback,
     _load_pretraining_head_from_checkpoint,
     compute_class_weight_from_meta,
     load_weights,
@@ -469,8 +468,7 @@ def build_objective(
             filename="best_model",
         )
 
-        # Trainer with checkpoint callback and loader tracker (but no logger to keep it fast)
-        loader_tracker_cb = _LoaderTrackerCallback()
+        # Trainer with checkpoint callback (but no logger to keep it fast)
         trainer = pl.Trainer(
             max_epochs=training_cfg.epochs,
             accelerator="auto",
@@ -478,25 +476,11 @@ def build_objective(
             precision=training_cfg.precision,
             enable_progress_bar=False,
             logger=False,
-            callbacks=[trial_ckpt_cb, loader_tracker_cb],
+            callbacks=[trial_ckpt_cb],
         )
-        # Per-trial terminal boundary: drain persistent loaders after
-        # fit+validate so workers do not accumulate across the reused-DataModule
-        # trial loop, while preserving in-trial worker persistence.
-        try:
-            trainer.fit(lit, datamodule=dm)
-            # Ensure validation was run and get ALL validation metrics
-            val_results = trainer.validate(lit, datamodule=dm, verbose=False)
-        finally:
-            _failures = dm.release_all_persistent_train_loaders()
-            if _failures:
-                import sys as _sys
-                _msg = f"Persistent loader shutdown failures: {_failures}"
-                if _sys.exc_info()[0] is None:
-                    raise RuntimeError(_msg)
-                logger.error(
-                    "Cleanup failure (suppressed due to active exception): %s", _msg
-                )
+        trainer.fit(lit, datamodule=dm)
+        # Ensure validation was run and get ALL validation metrics
+        val_results = trainer.validate(lit, datamodule=dm, verbose=False)
         val_metrics_raw = (
             val_results[0]
             if isinstance(val_results, (list, tuple)) and len(val_results) > 0
@@ -799,24 +783,10 @@ def build_pretrain_objective(
             precision=training_cfg.precision,
             enable_progress_bar=False,
             logger=False,
-            callbacks=[trial_ckpt_cb, _LoaderTrackerCallback()],
+            callbacks=[trial_ckpt_cb],
         )
-        # Per-trial terminal boundary: drain persistent loaders after
-        # fit+validate so workers do not accumulate across the reused-DataModule
-        # trial loop, while preserving in-trial worker persistence.
-        try:
-            trainer.fit(lit, datamodule=dm)
-            val_results = trainer.validate(lit, datamodule=dm, verbose=False)
-        finally:
-            _failures = dm.release_all_persistent_train_loaders()
-            if _failures:
-                import sys as _sys
-                _msg = f"Persistent loader shutdown failures: {_failures}"
-                if _sys.exc_info()[0] is None:
-                    raise RuntimeError(_msg)
-                logger.error(
-                    "Cleanup failure (suppressed due to active exception): %s", _msg
-                )
+        trainer.fit(lit, datamodule=dm)
+        val_results = trainer.validate(lit, datamodule=dm, verbose=False)
         val_metrics_raw = (
             val_results[0]
             if isinstance(val_results, (list, tuple)) and len(val_results) > 0

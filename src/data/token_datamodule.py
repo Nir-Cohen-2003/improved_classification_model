@@ -890,155 +890,12 @@ class TokenDataEngine:
         self._bounds: dict = {}
         self._prepare_data_done = False
 
-        # Rank-local persistent train-loader registry.
-        # Keyed by loader object identity (id(loader)). Each entry holds the
-        # strong reference plus diagnostics: registration source, rank, worker
-        # count, persistence flag, and the loader identity.
-        # Do NOT add worker shutdown to teardown(); this is owned by the
-        # terminal try/finally in train_from_configs or the scoped finally
-        # around direct embedding-export loaders.
-        self._persistent_train_loader_registry: dict[int, dict] = {}
-
         targets_str = self.multi_target if self.multi_target else self.train_annotation
         print(
             f"[TokenDataEngine] __init__ completed — fixed molecule key=base_inchikey, "
             f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}, "
             f"targets={targets_str}"
         )
-
-    # ---------------------------------------------------------------------
-    # Persistent train-loader registry
-    # ---------------------------------------------------------------------
-
-    def register_persistent_train_loader(
-        self, loader: DataLoader, source: str
-    ) -> None:
-        """Register a persistent multiprocess train DataLoader.
-
-        Validates the loader is a concrete persistent multiprocess
-        ``DataLoader``.  Fails fast if the contract is violated.
-        Registration is idempotent by loader object identity.
-        """
-        if not isinstance(loader, DataLoader):
-            raise TypeError(
-                f"Expected a torch.utils.data.DataLoader, got {type(loader).__name__} "
-                f"(source={source})"
-            )
-        if loader.num_workers < 1 or not loader.persistent_workers:
-            raise ValueError(
-                f"Loader must have persistent_workers=True and num_workers >= 1; "
-                f"got persistent_workers={loader.persistent_workers}, "
-                f"num_workers={loader.num_workers} (source={source})"
-            )
-        import torch.distributed as dist
-
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        loader_id = id(loader)
-        self._persistent_train_loader_registry[loader_id] = {
-            "loader": loader,
-            "source": source,
-            "rank": rank,
-            "num_workers": loader.num_workers,
-            "persistent_workers": loader.persistent_workers,
-            "multiprocessing_context": str(loader.multiprocessing_context),
-        }
-
-    def release_persistent_train_loader(self, loader_id: int) -> None:
-        """Shut down workers for a single registered loader.
-
-        Only removes the loader from the registry *after* a successful
-        shutdown, so callers can inspect the registry and retry on failure.
-        Uses PyTorch's internal ``_shutdown_workers`` on the live iterator
-        and clears ``loader._iterator``.
-        """
-        entry = self._persistent_train_loader_registry.get(loader_id)
-        if entry is None:
-            return
-        loader = entry["loader"]
-        iterator = getattr(loader, "_iterator", None)
-        if iterator is not None:
-            iterator._shutdown_workers()
-            loader._iterator = None
-        self._persistent_train_loader_registry.pop(loader_id, None)
-
-    def release_all_persistent_train_loaders(self) -> list[dict]:
-        """Drain the entire rank-local persistent loader registry.
-
-        Every tracked loader is attempted in a best-effort loop.  On
-        success the entry is removed from the registry.  On failure the
-        entry is retained (with a ``_last_error`` key) so callers can
-        inspect or retry.  Returns a list of failure diagnostic dicts —
-        empty on complete success.
-
-        The caller (typically a ``finally`` block) is responsible for
-        deciding whether to raise, log, or suppress the failures based
-        on whether an original workflow exception is already propagating.
-        """
-        failures: list[dict] = []
-        loader_ids = list(self._persistent_train_loader_registry.keys())
-        for lid in loader_ids:
-            entry = self._persistent_train_loader_registry.get(lid)
-            try:
-                self.release_persistent_train_loader(lid)
-            except Exception as exc:
-                ctx = {
-                    "loader_id": lid,
-                    "source": entry["source"] if entry else "unknown",
-                    "rank": entry["rank"] if entry else -1,
-                    "num_workers": entry["num_workers"] if entry else -1,
-                    "error": str(exc),
-                }
-                failures.append(ctx)
-                logger.error(
-                    "Failed to release persistent train loader "
-                    "loader_id=%s source=%s rank=%s: %s",
-                    ctx["loader_id"], ctx["source"], ctx["rank"], exc,
-                )
-                # Retain the entry in the registry so callers can inspect
-                # or retry.  Tag it with the failure for diagnostics.
-                if entry is not None:
-                    entry["_last_error"] = str(exc)
-        return failures
-
-    @property
-    def registered_loader_count(self) -> int:
-        """Number of currently registered persistent train loaders."""
-        return len(self._persistent_train_loader_registry)
-
-    def registered_loader_diagnostics(self) -> list[dict]:
-        """Return diagnostic info for every registered loader.
-
-        For loaders that have been iterated, also includes numeric PIDs and
-        alive state for each worker process from the live ``_iterator``.
-        Raises ``AttributeError`` if an unexpected iterator type is
-        encountered (no broad exception suppression).
-        """
-        result = []
-        for lid, entry in self._persistent_train_loader_registry.items():
-            diag = {
-                "loader_id": lid,
-                "source": entry["source"],
-                "rank": entry["rank"],
-                "num_workers": entry["num_workers"],
-                "persistent_workers": entry["persistent_workers"],
-                "multiprocessing_context": entry["multiprocessing_context"],
-            }
-            iterator = getattr(entry["loader"], "_iterator", None)
-            if iterator is not None:
-                diag["has_iterator"] = True
-                workers = getattr(iterator, "_workers", None)
-                if workers is not None:
-                    diag["worker_info"] = [
-                        {"pid": w.pid, "alive": w.is_alive()}
-                        for w in workers
-                    ]
-                else:
-                    diag["worker_info"] = []
-            else:
-                diag["has_iterator"] = False
-                diag["worker_info"] = []
-            result.append(diag)
-        return result
 
     # ---------------------------------------------------------------------
     # Base-split loader for canonical table construction
@@ -2887,7 +2744,7 @@ class TokenDataEngine:
                 collate_fn=self.datasets["train"].collate,
                 num_workers=4,
                 prefetch_factor=4,
-                persistent_workers=True,
+                persistent_workers=False,
                 pin_memory=True,
                 multiprocessing_context="forkserver",
             )
@@ -2924,7 +2781,7 @@ class TokenDataEngine:
                 collate_fn=self.datasets["train"].collate,
                 num_workers=4,
                 prefetch_factor=4,
-                persistent_workers=True,
+                persistent_workers=False,
                 pin_memory=True,
                 multiprocessing_context="forkserver",
             )
@@ -2938,15 +2795,11 @@ class TokenDataEngine:
                 collate_fn=self.datasets["train"].collate,
                 num_workers=4,
                 prefetch_factor=4,
-                persistent_workers=True,
+                persistent_workers=False,
                 pin_memory=True,
                 multiprocessing_context="forkserver",
             )
         elapsed = perf_counter() - t0
-        # Register this persistent train loader so its workers are deterministically
-        # shut down at the terminal workflow boundary (outer finally in
-        # train_from_configs) or immediately after a direct embedding export.
-        self.register_persistent_train_loader(dl, "engine.train_dataloader")
         print(
             f"[TokenDataEngine] train_dataloader: returning dataloader — took {elapsed:.3f}s"
         )

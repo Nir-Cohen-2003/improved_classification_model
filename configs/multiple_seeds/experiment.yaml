@@ -1,5 +1,5 @@
 schema_version: 1
-output_root: logs/multiple_seeds_2
+output_root: logs/multiple_seeds
 seeds: [0, 1, 2]
 split:
   method: bitbirch_stratified
