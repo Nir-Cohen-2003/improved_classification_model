@@ -3780,7 +3780,6 @@ def train_from_configs(
     pubchem: Optional[Path] = None,
     lmdb_dir: Optional[str] = None,
     generate_data_only: bool = False,
-    ensemble_config=None,  # EnsembleStageConfig, for stage="ensemble"
     reverse_config=None,  # ReverseAblationConfig, for stage="reverse_ablation"
 ) -> Tuple[
     Optional[ptl.Trainer],
@@ -3797,32 +3796,6 @@ def train_from_configs(
         if reverse_config is None:
             raise ValueError("stage='reverse_ablation' requires reverse_config.")
         run_reverse_ablation(reverse_config)
-        return None, None, None
-
-    # Early return for ensemble stages — delegates to separate execution paths
-    # that do not use PyTorch Lightning.
-    if stage == "ensemble":
-        from .ensemble_stage import run_ensemble_stage
-
-        run_ensemble_stage(ensemble_config)
-        return None, None, None
-
-    if stage == "pretrained_encoder_ensemble":
-        from src.configs.pretrained_encoder_ensemble import PretrainedEncoderEnsembleConfig
-
-        assert isinstance(ensemble_config, PretrainedEncoderEnsembleConfig), (
-            f"Expected PretrainedEncoderEnsembleConfig for stage='pretrained_encoder_ensemble', "
-            f"got {type(ensemble_config).__name__}"
-        )
-
-        if ensemble_config.mode == "single_checkpoint":
-            from .pretrained_encoder_ensemble_inference import run_single_checkpoint
-            run_single_checkpoint(ensemble_config)
-        elif ensemble_config.mode == "full_cross_validation":
-            from .pretrained_encoder_ensemble_orchestrator import run_full_cross_validation
-            run_full_cross_validation(ensemble_config)
-        else:
-            raise ValueError(f"Unknown mode: {ensemble_config.mode}")
         return None, None, None
 
     # Seed before resolving splits, constructing datamodules, or constructing models.

@@ -172,9 +172,9 @@ def _get_finetuned_embedding_extractor(
 ):
     """Return a source-aware embedding extractor for a finetuned classifier.
 
-    The source is supplied by the caller (for example ``ensemble_stage``), so
-    it must not be silently replaced by ``model.config.classifier``.  The model
-    validates head provenance and dimensions for the explicit source.
+    The source is supplied by the caller, so it must not be silently replaced
+    by ``model.config.classifier``.  The model validates head provenance and
+    dimensions for the explicit source.
     """
     if model.encoder is None:
         raise ValueError(

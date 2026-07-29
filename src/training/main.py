@@ -1,11 +1,7 @@
 import argparse
-import logging
-import warnings
 from pathlib import Path
 from dataclasses import asdict, is_dataclass, fields as dataclass_fields, MISSING as DATACLASS_MISSING, Field
 from typing import get_origin, get_args, Union
-
-logger = logging.getLogger(__name__)
 
 from ..configs import (
     EncoderPretrainDataConfig,
@@ -20,11 +16,10 @@ from ..configs import (
     ReverseAblationConfig,
     load_yaml_to_dataclass,
 )
-from ..configs.validation import validate_config_compatibility
 from .trainer import train_from_configs
 
 
-def validate_configs(data_cfg, model_cfg, training_cfg, stage: str, ensemble_config=None):
+def validate_configs(data_cfg, model_cfg, training_cfg, stage: str):
     """
     Dynamically validate dataclass-based configs.
 
@@ -35,19 +30,6 @@ def validate_configs(data_cfg, model_cfg, training_cfg, stage: str, ensemble_con
 
     This avoids hardcoding field names and adapts to changes in the config dataclasses.
     """
-    # Ensemble stages use a single-stage config — validate separately and
-    # skip the three-config missing-field checks.
-    if stage in ("ensemble", "pretrained_encoder_ensemble"):
-        if ensemble_config is not None and stage == "ensemble":
-            try:
-                from src.configs.validation import validate_ensemble_config
-
-                validate_ensemble_config(ensemble_config)
-            except ImportError:
-                pass
-        print(f"[config validation] Single-stage config validated for stage '{stage}'.")
-        return True
-
     missing = {"data": [], "model": [], "training": []}
 
     for name, cfg in (("data", data_cfg), ("model", model_cfg), ("training", training_cfg)):
@@ -157,21 +139,21 @@ Examples:
         "--stage",
         type=str,
         required=True,
-    choices=["pretrain", "head_pretrain", "finetune", "reverse_ablation", "ensemble", "pretrained_encoder_ensemble"],
-    help="Training stage: pretrain (encoder), head_pretrain (head), finetune, ensemble (legacy Stage C), or pretrained_encoder_ensemble (Stage D)"
+    choices=["pretrain", "head_pretrain", "finetune", "reverse_ablation"],
+    help="Training stage: pretrain (encoder), head_pretrain (head), finetune, or reverse_ablation"
     )
     
-    # Config file paths (YAML format) — required for non-ensemble stages
+    # Config file paths (YAML format) — required for training stages
     p.add_argument("--data-config", type=Path, default=None,
-                   help="Path to data config YAML file (required except for ensemble)")
+                   help="Path to data config YAML file (required except for reverse_ablation)")
     p.add_argument("--model-config", type=Path, default=None,
-                   help="Path to model config YAML file (required except for ensemble)")
+                   help="Path to model config YAML file (required except for reverse_ablation)")
     p.add_argument("--training-config", type=Path, default=None,
-                   help="Path to training config YAML file (required except for ensemble)")
+                   help="Path to training config YAML file (required except for reverse_ablation)")
     
-    # Ensemble stage config (replaces the three stage-specific configs above)
+    # Reverse ablation uses a single stage-specific config.
     p.add_argument("--config", type=Path, default=None,
-                   help="Path to ensemble config YAML file (ensemble stage only)")
+                   help="Path to reverse ablation config YAML file")
 
     # Pretraining may still use this legacy source argument. Stage 3
     # finetuning always reads spectral_library_path from FinetuneDataConfig.
@@ -202,14 +184,6 @@ Examples:
     p.add_argument("--generate-data-only", action="store_true",
                    help="Only generate data, do not train")
     
-    # Fold-isolated training overrides (for Stage D cross-validation subprocess)
-    p.add_argument("--fold-id", type=int, default=None,
-                   help="Fold index for fold-isolated training (0-based, Stage D CV only)")
-    p.add_argument("--output-dir-override", type=str, default=None,
-                   help="Override output directory for fold-isolated training")
-    p.add_argument("--checkpoint-path-override", type=str, default=None,
-                   help="Override checkpoint path for fold-local init (Stage D CV)")
-
     # Stage 2 specific arguments
     group_stage2 = p.add_argument_group("Stage 2: Head Pretraining")
     group_stage2.add_argument(
@@ -235,8 +209,6 @@ Examples:
 
     args = p.parse_args()
 
-    # Single-stage config placeholders.
-    ensemble_config = None
     reverse_config = None
 
     # Load appropriate config classes based on stage
@@ -317,48 +289,19 @@ Examples:
         reverse_config = load_yaml_to_dataclass(args.config, ReverseAblationConfig, strict=True)
         data_cfg = model_cfg = training_cfg = None
 
-    elif args.stage == "ensemble":
-        from ..configs import EnsembleStageConfig
-
-        if args.config is None:
-            raise ValueError("--config is required for ensemble stage")
-        ensemble_config = load_config_with_fallback(args.config, EnsembleStageConfig)
-        logger.warning(
-            "[DEPRECATED] Stage C ensemble (stage='ensemble') is deprecated. "
-            "Use stage='pretrained_encoder_ensemble' for the new gated ensemble."
-        )
-        data_cfg = model_cfg = training_cfg = None
-
-    elif args.stage == "pretrained_encoder_ensemble":
-        if args.config is None:
-            raise ValueError("--config is required for pretrained_encoder_ensemble stage")
-        from ..configs import PretrainedEncoderEnsembleConfig
-        ensemble_config = load_yaml_to_dataclass(
-            args.config, PretrainedEncoderEnsembleConfig, strict=True,
-        )
-        data_cfg = model_cfg = training_cfg = None
-
     else:
         raise ValueError(f"Unknown stage: {args.stage}")
 
     # Encoder-owned finetune fields are validated after checkpoint resolution
     # in train_from_configs; architecture-free checkpoint-backed YAML must be
     # accepted by this CLI boundary.
-    # Common CLI overrides (not applicable to ensemble stages)
-    if args.stage not in ("ensemble", "pretrained_encoder_ensemble", "reverse_ablation"):
+    # Common CLI overrides (not applicable to reverse ablation)
+    if args.stage != "reverse_ablation":
         assert data_cfg is not None and training_cfg is not None  # type: narrow
         if args.checkpoint_path is not None:
             # Only set checkpoint_path if load_mode is not resume or if explicitly provided
             if training_cfg.load_mode != "resume":
                 training_cfg.checkpoint_path = str(args.checkpoint_path)
-
-        # Fold-indexed overrides for Stage D CV subprocess
-        if args.fold_id is not None:
-            training_cfg.fold_id = args.fold_id
-        if args.output_dir_override is not None:
-            training_cfg.output_dir_override = str(args.output_dir_override)
-        if args.checkpoint_path_override is not None:
-            training_cfg.checkpoint_path_override = str(args.checkpoint_path_override)
 
         # Keep the configured spectral-library source immutable; Stage 3 uses
         # only data_cfg.spectral_library_path.
@@ -368,7 +311,6 @@ Examples:
     # Validate configs
     valid = True if args.stage == "reverse_ablation" else validate_configs(
         data_cfg, model_cfg, training_cfg, args.stage,
-        ensemble_config=ensemble_config if args.stage in ("ensemble", "pretrained_encoder_ensemble") else None,
     )
     if not valid:
         print("[error] Abort: please fix missing configuration fields before running.")
@@ -378,7 +320,7 @@ Examples:
     if args.stage == "reverse_ablation":
         assert reverse_config is not None
         print("  reverse_ablation_config:", asdict(reverse_config))
-    elif args.stage not in ("ensemble", "pretrained_encoder_ensemble"):
+    elif args.stage != "reverse_ablation":
         assert data_cfg is not None and model_cfg is not None and training_cfg is not None
         print("  data_config:", asdict(data_cfg))
         print("  model_config:", asdict(model_cfg))
@@ -397,22 +339,11 @@ Examples:
             lmdb_dir=None,
             pubchem=None,
             generate_data_only=args.generate_data_only,
-            ensemble_config=ensemble_config,
         )
     elif args.stage == "reverse_ablation":
         train_from_configs(
             None, None, None,  # type: ignore[arg-type]
             stage=args.stage, reverse_config=reverse_config,
-        )
-    elif args.stage in ("ensemble", "pretrained_encoder_ensemble"):
-        # For ensemble stages, data/model/training configs are None;
-        # train_from_configs handles dispatching.
-        train_from_configs(
-            data_cfg,  # type: ignore[arg-type]  # intentionally None
-            model_cfg,  # type: ignore[arg-type]
-            training_cfg,  # type: ignore[arg-type]
-            stage=args.stage,
-            ensemble_config=ensemble_config,
         )
     else:
         assert data_cfg is not None and model_cfg is not None and training_cfg is not None  # type: narrow
@@ -425,7 +356,6 @@ Examples:
             lmdb_dir=str(args.lmdb_dir) if args.lmdb_dir else None,
             pubchem=args.pubchem,
             generate_data_only=args.generate_data_only,
-            ensemble_config=ensemble_config,
         )
 
 

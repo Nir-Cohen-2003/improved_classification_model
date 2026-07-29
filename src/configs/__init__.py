@@ -39,20 +39,6 @@ from .definitions import (
     ReverseAblationConfig,
 )
 
-# Stage C: Ensemble
-from .definitions import (
-    EnsembleStageConfig,
-)
-
-# Stage D: Pretrained Encoder Ensemble (two-stage TabPFN)
-from .pretrained_encoder_ensemble import (
-    PretrainedEncoderEnsembleConfig,
-    PretrainedEncoderAnnotationSourceConfig,
-    PretrainedEncoderTabPFNConfig,
-    PretrainedEncoderSingleCheckpointConfig,
-    PretrainedEncoderFullCVConfig,
-)
-
 # Shared configs
 from .definitions import (
     ClassifierConfig,
@@ -83,14 +69,6 @@ __all__ = [
     "FinetuneModelConfig",
     "FinetuneTrainingConfig",
     "ReverseAblationConfig",
-    # Stage C
-    "EnsembleStageConfig",
-    # Stage D
-    "PretrainedEncoderEnsembleConfig",
-    "PretrainedEncoderAnnotationSourceConfig",
-    "PretrainedEncoderTabPFNConfig",
-    "PretrainedEncoderSingleCheckpointConfig",
-    "PretrainedEncoderFullCVConfig",
     # Shared
     "ClassifierConfig",
     "EncoderArchitectureConfig",

@@ -1,163 +1,16 @@
 """
-Stage C schema transformation utilities for MLP predictions.
+Prediction identity mapping utilities for analysis outputs.
 
-Transforms wide-format MLP predictions parquet files (one row per sample with
-per-class columns like target_*, pred_*, prob_*) into long-format DataFrames
-(one row per spectrum_id x class) suitable for downstream ensemble/analysis.
-
-Provides:
-- unpivot_mlp_predictions:  Wide -> long reshape
-- join_base_inchikey:       Recover base_inchikey from annotation or base splits
-- load_and_transform_all_splits: Load + transform all three splits at once
+Provides the shared ``join_base_inchikey`` mapping used by analysis tools.
 """
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Optional, Union
 
 import polars as pl
 
 logger = logging.getLogger(__name__)
-
-
-def unpivot_mlp_predictions(
-    predictions_path: Union[str, Path],
-    class_names: List[str],
-) -> pl.DataFrame:
-    """Transform MLP predictions from wide format to long format.
-
-    The MLP finetune path (GNNLitModule) saves predictions in **wide format**:
-    one row per sample with columns ``spectrum_id`` (or ``mol_label`` when
-    pooling is enabled), ``target_{class}``, ``pred_{class}``, and
-    ``prob_{class}`` for each class.
-
-    This function transforms to **long format**: one row per
-    (spectrum_id x class) with columns required for downstream ensemble work.
-
-    Args:
-        predictions_path: Path to a predictions parquet file (e.g.,
-            ``train_predictions.parquet`` or ``val_predictions.parquet``).
-        class_names: Ordered list of target class names.  Used to locate
-            the ``prob_{c}``, ``pred_{c}``, and ``target_{c}`` columns.
-
-    Returns:
-        A DataFrame with columns:
-            - ``spectrum_id`` (Int64)  — sample identifier.
-            - ``class`` (Utf8)         — class name.
-            - ``mlp_score`` (Float64)  — sigmoid probability from the MLP.
-            - ``mlp_pred`` (Int64)     — binary prediction (0/1).
-            - ``label`` (Float64)      — ground-truth label (0/1), null if
-                                        ``target_{c}`` column is absent.
-        If the source parquet contains a ``mol_label`` column (e.g. when
-        pooling was enabled), it is included as an additional column in the
-        output.
-
-    Raises:
-        ValueError: If neither ``spectrum_id`` nor ``mol_label`` is found,
-            or if a ``prob_{class}`` column is missing.
-    """
-    predictions_path = Path(predictions_path)
-    if not predictions_path.exists():
-        raise FileNotFoundError(
-            f"Predictions file not found: '{predictions_path}'. "
-            f"Check that the path is correct."
-        )
-
-    df = pl.read_parquet(predictions_path)
-    available = set(df.columns)
-
-    # ---- Identify the ID column -------------------------------------------
-    if "spectrum_id" in available:
-        id_col = "spectrum_id"
-    elif "mol_label" in available:
-        id_col = "mol_label"
-    else:
-        raise ValueError(
-            f"Predictions file '{predictions_path}' has neither 'spectrum_id' "
-            f"nor 'mol_label' column. Available columns: {sorted(available)}"
-        )
-
-    # Whether a separate mol_label column (distinct from the ID) should be
-    # preserved in the output.  When pooling is on the ID *is* mol_label,
-    # so we do not duplicate it.
-    has_mol_label = "mol_label" in available and id_col != "mol_label"
-
-    # ---- Unpivot: one frame per class, then stack -------------------------
-    frames: List[pl.DataFrame] = []
-
-    for c in class_names:
-        prob_col = f"prob_{c}"
-        pred_col = f"pred_{c}"
-        target_col = f"target_{c}"
-
-        if prob_col not in available:
-            raise ValueError(
-                f"Missing probability column '{prob_col}' for class '{c}' in "
-                f"predictions file '{predictions_path}'. "
-                f"Available columns: {sorted(available)}"
-            )
-
-        # Collect the columns we need for this class
-        cols_to_select = [id_col, prob_col]
-
-        if pred_col in available:
-            cols_to_select.append(pred_col)
-        if target_col in available:
-            cols_to_select.append(target_col)
-        if has_mol_label and id_col != "mol_label":
-            # Include mol_label as an extra column when it exists separately
-            cols_to_select.append("mol_label")
-
-        sub = df.select(*cols_to_select)
-
-        # Rename probability -> mlp_score
-        sub = sub.rename({prob_col: "mlp_score"})
-
-        # prediction column
-        if pred_col in available:
-            sub = sub.rename({pred_col: "mlp_pred"})
-        else:
-            sub = sub.with_columns(
-                (pl.col("mlp_score") >= 0.5).cast(pl.Int64).alias("mlp_pred")
-            )
-
-        # target / label column
-        if target_col in available:
-            sub = sub.rename({target_col: "label"})
-        else:
-            sub = sub.with_columns(
-                pl.lit(None, dtype=pl.Float64).alias("label")
-            )
-
-        # class identifier
-        sub = sub.with_columns(pl.lit(c, dtype=pl.Utf8).alias("class"))
-
-        # If the source ID was mol_label, rename to spectrum_id for
-        # interface consistency (the column *represents* the sample identity)
-        if id_col == "mol_label":
-            sub = sub.rename({"mol_label": "spectrum_id"})
-
-        frames.append(sub)
-
-    result = pl.concat(frames)
-
-    # Enforce dtypes as declared in the return contract
-    result = result.with_columns(
-        [
-            pl.col("spectrum_id").cast(pl.Int64),
-            pl.col("mlp_score").cast(pl.Float64),
-            pl.col("mlp_pred").cast(pl.Int64),
-            pl.col("label").cast(pl.Float64),
-        ]
-    )
-
-    # Maintain predictable column order
-    output_cols = ["spectrum_id", "class", "mlp_score", "mlp_pred", "label"]
-    if has_mol_label:
-        output_cols.append("mol_label")
-    result = result.select(output_cols)
-
-    return result
 
 
 def join_base_inchikey(
@@ -182,8 +35,8 @@ def join_base_inchikey(
        ``mol_label``).
 
     Args:
-        long_predictions: Long-format DataFrame from
-            :func:`unpivot_mlp_predictions`.
+        long_predictions: Prediction DataFrame containing ``spectrum_id``
+            or ``mol_label``.
         annotation_parquet_path: Path to a split annotation parquet
             (e.g. ``{lmdb_dir}/train.parquet``), a base-split parquet
             (``{split_dir}/train_base.parquet``), or the raw spectral
@@ -279,88 +132,6 @@ def join_base_inchikey(
         f"  - A processed annotation parquet that still carries "
         f"'base_inchikey'"
     )
-
-
-def load_and_transform_all_splits(
-    mlp_log_dir: Union[str, Path],
-    class_names: List[str],
-    annotation_dir: Optional[Union[str, Path]] = None,
-) -> Dict[str, pl.DataFrame]:
-    """Load and transform all three split prediction files.
-
-    Convenience wrapper that discovers ``train_predictions.parquet``,
-    ``val_predictions.parquet``, and ``test_predictions.parquet`` in
-    ``mlp_log_dir``, unpivots each, and joins ``base_inchikey``.
-
-    Args:
-        mlp_log_dir: Directory containing the prediction parquet files
-            (typically ``<logger.log_dir>/``).
-        class_names: Ordered list of target class names passed to
-            :func:`unpivot_mlp_predictions`.
-        annotation_dir: Directory containing split annotation parquets
-            (``train.parquet``, ``val.parquet``, ``test.parquet``).
-            If ``None``, attempts to infer by looking at
-            ``mlp_log_dir`` itself (which may be the LMDB directory).
-
-    Returns:
-        Dictionary mapping split name (``"train"``, ``"val"``,
-        ``"test"``) to its long-format DataFrame.  Splits without a
-        predictions file are silently omitted (a warning is logged).
-
-    Raises:
-        FileNotFoundError: If none of the three prediction files exist.
-    """
-    mlp_log_dir = Path(mlp_log_dir)
-    if not mlp_log_dir.is_dir():
-        raise NotADirectoryError(
-            f"MLP log directory does not exist or is not a directory: "
-            f"'{mlp_log_dir}'"
-        )
-
-    # Infer annotation dir if not provided
-    if annotation_dir is None:
-        annotation_dir = mlp_log_dir
-        logger.info(
-            "annotation_dir not provided, using mlp_log_dir as fallback: %s",
-            annotation_dir,
-        )
-    annotation_dir = Path(annotation_dir)
-
-    results: Dict[str, pl.DataFrame] = {}
-    found_any = False
-
-    for split in ("train", "val", "test"):
-        pred_path = mlp_log_dir / f"{split}_predictions.parquet"
-        if not pred_path.exists():
-            logger.warning(
-                "No predictions file found for split '%s': %s",
-                split, pred_path,
-            )
-            continue
-        found_any = True
-
-        ann_path = annotation_dir / f"{split}.parquet"
-        long_df = unpivot_mlp_predictions(pred_path, class_names)
-        if ann_path.exists():
-            long_df = join_base_inchikey(long_df, ann_path)
-        else:
-            logger.warning(
-                "Annotation file not found at '%s' — skipping "
-                "base_inchikey join for split '%s'.",
-                ann_path, split,
-            )
-
-        results[split] = long_df
-
-    if not found_any:
-        raise FileNotFoundError(
-            f"No prediction parquet files found in '{mlp_log_dir}'.  "
-            f"Expected at least one of: "
-            f"train_predictions.parquet, val_predictions.parquet, "
-            f"test_predictions.parquet."
-        )
-
-    return results
 
 
 # ---------------------------------------------------------------------------
