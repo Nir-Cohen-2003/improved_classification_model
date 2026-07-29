@@ -56,6 +56,7 @@ from .canonical_mass import (
     validate_persisted_canonical_mass,
 )
 from .class_mass_policy import universal_policy_fingerprint
+from .split_manifest import read_and_validate as validate_split_manifest
 
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
@@ -2121,6 +2122,17 @@ class TokenDataEngine:
         )
 
         if base_tokens_exist and splits_exist:
+            if self.data_config.splitting_method == "bitbirch_stratified":
+                validate_split_manifest(self.split_dir, expected_config={
+                    "seed": int(self.data_config.splitting_seed),
+                    "test_fraction": float(self.test_fraction),
+                    "validate_fraction": float(self.val_fraction),
+                    "bitbirch_threshold": float(self.data_config.bitbirch_threshold),
+                    "bitbirch_fp_kind": self.data_config.bitbirch_fp_kind,
+                    "bitbirch_fp_size": int(self.data_config.bitbirch_fp_size),
+                    "bitbirch_branching_factor": int(self.data_config.bitbirch_branching_factor),
+                    "bitbirch_tolerance": float(self.data_config.bitbirch_tolerance),
+                })
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Base tokens and splits already exist; "
                 "validating/recomputing mass-masked universal labels."
@@ -2293,6 +2305,17 @@ class TokenDataEngine:
             print(
                 f"[TokenDataEngine] _prepare_base_tokens: Using existing splits from {existing_dir}"
             )
+            if self.data_config.splitting_method == "bitbirch_stratified":
+                validate_split_manifest(existing_dir, expected_config={
+                    "seed": int(self.data_config.splitting_seed),
+                    "test_fraction": float(self.test_fraction),
+                    "validate_fraction": float(self.val_fraction),
+                    "bitbirch_threshold": float(self.data_config.bitbirch_threshold),
+                    "bitbirch_fp_kind": self.data_config.bitbirch_fp_kind,
+                    "bitbirch_fp_size": int(self.data_config.bitbirch_fp_size),
+                    "bitbirch_branching_factor": int(self.data_config.bitbirch_branching_factor),
+                    "bitbirch_tolerance": float(self.data_config.bitbirch_tolerance),
+                })
 
             def get_split_from_existing(split_name: str):
                 split_path = existing_dir / f"{split_name}_base.parquet"

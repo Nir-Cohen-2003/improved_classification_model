@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .definitions import EnsembleStageConfig, FinetuneDataConfig
+from ..data.run_dir_manager import is_complete_base_split
+from ..data.split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, read_and_validate as validate_split_manifest
 
 
 FINETUNE_ENCODER_LOADING_MODES = frozenset(
@@ -22,13 +24,14 @@ FINETUNE_ENCODER_LOADING_MODES = frozenset(
 def validate_finetune_data_config_against_checkpoint(
     data_config: FinetuneDataConfig,
     checkpoint_path: str,
+    requested_split_dir: Path | str | None = None,
 ) -> None:
     """Require configured Stage 3 data provenance to match a checkpoint exactly.
 
     The checkpoint's ``configs_used.json`` is the provenance record written by
-    training. Only the fields that determine which spectra and split are used
-    are compared here; model and training settings are validated elsewhere.
-    The active ``FinetuneDataConfig`` is the sole source of these values.
+    training. The exact canonical split path is mandatory and is compared
+    before any checkpoint/model or datamodule side effects. The active
+    ``FinetuneDataConfig`` is the sole source of requested data settings.
     """
     checkpoint = Path(checkpoint_path)
     config_path = (
@@ -70,6 +73,90 @@ def validate_finetune_data_config_against_checkpoint(
             f"'data_config' in {str(config_path)!r} is not a mapping; got "
             f"{type(checkpoint_data_config).__name__}. checkpoint_path={str(checkpoint)!r}."
         )
+
+    requested = (
+        Path(requested_split_dir).expanduser().resolve()
+        if requested_split_dir is not None
+        else None
+    )
+    if requested is None:
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: requested split "
+            f"directory was not pre-resolved. checkpoint={str(checkpoint)!r}; "
+            "pretrained encoder weights cannot be used without an exact requested split."
+        )
+
+    if "resolved_split_dir" not in payload:
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: checkpoint "
+            f"{str(checkpoint)!r} has no resolved_split_dir provenance; encoder split "
+            "is '<missing>', requested split "
+            f"is {str(requested)!r}. Historical checkpoints cannot be used because "
+            "pretrained encoder weights cannot be used with a different split."
+        )
+    recorded_raw = payload["resolved_split_dir"]
+    if not isinstance(recorded_raw, str) or not recorded_raw:
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: checkpoint "
+            f"{str(checkpoint)!r} has invalid resolved_split_dir={recorded_raw!r}; "
+            "encoder split is invalid, requested split "
+            f"is {str(requested)!r}. Pretrained encoder weights cannot be used "
+            "with a different split."
+        )
+    recorded = Path(recorded_raw).expanduser().resolve()
+    if not is_complete_base_split(recorded):
+        raise ValueError(
+            "Cannot validate Stage 3 checkpoint data compatibility: checkpoint "
+            f"{str(checkpoint)!r} records encoder split {str(recorded)!r}, but it "
+            "does not exist or is not a complete base split; requested split is "
+            f"{str(requested)!r}. Pretrained encoder weights cannot be used with "
+            "a missing or incomplete split."
+        )
+    if recorded != requested:
+        raise ValueError(
+            "Stage 3 encoder checkpoint data compatibility validation failed before "
+            f"loading checkpoint {str(checkpoint)!r}: encoder split {str(recorded)!r} "
+            f"does not match requested split {str(requested)!r}. Pretrained encoder "
+            "weights cannot be used with a different split."
+        )
+
+    if data_config.splitting_method == "bitbirch_stratified":
+        required_manifest_fields = {
+            "split_manifest_schema": BITBIRCH_SPLIT_SCHEMA,
+            "split_publication_id": None,
+            "split_manifest_id": None,
+            "split_assignment_digest": None,
+        }
+        missing_manifest = [name for name in required_manifest_fields if name not in payload]
+        if missing_manifest:
+            raise ValueError(
+                f"Encoder checkpoint {checkpoint!r} has incomplete BitBirch split provenance: "
+                f"missing={missing_manifest}. Historical checkpoints cannot be used."
+            )
+        if payload["split_manifest_schema"] != BITBIRCH_SPLIT_SCHEMA:
+            raise ValueError(f"Encoder checkpoint {checkpoint!r} records split schema {payload['split_manifest_schema']!r}, expected {BITBIRCH_SPLIT_SCHEMA!r}; pretrained encoder weights cannot be used with a different split.")
+        live_manifest = validate_split_manifest(requested, expected_config={
+            "seed": int(data_config.splitting_seed),
+            "test_fraction": float(data_config.test_fraction),
+            "validate_fraction": float(data_config.val_fraction),
+            "bitbirch_threshold": float(data_config.bitbirch_threshold),
+            "bitbirch_fp_kind": data_config.bitbirch_fp_kind,
+            "bitbirch_fp_size": int(data_config.bitbirch_fp_size),
+            "bitbirch_branching_factor": int(data_config.bitbirch_branching_factor),
+            "bitbirch_tolerance": float(data_config.bitbirch_tolerance),
+        })
+        manifest_fields = {
+            "split_publication_id": "publication_id",
+            "split_manifest_id": "manifest_id",
+            "split_assignment_digest": "assignment_digest",
+        }
+        for checkpoint_field, manifest_field in manifest_fields.items():
+            if payload[checkpoint_field] != live_manifest[manifest_field]:
+                raise ValueError(
+                    f"Stage 3 encoder checkpoint split provenance mismatch for {checkpoint_field}: "
+                    f"checkpoint={payload[checkpoint_field]!r}, live_split={live_manifest[manifest_field]!r}. "
+                    "Pretrained encoder weights cannot be used with a different split."
+                )
 
     fields = (
         ("spectral_library_path", "spectral library source file"),

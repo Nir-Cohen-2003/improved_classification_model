@@ -17,7 +17,7 @@ from rdkit import Chem
 
 from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_mass_aware_polars
 from src.configs.definitions import FinetuneDataConfig, load_yaml_to_dataclass
-from src.data.data_preprocessing import filter_metadata, filter_spectra
+from src.data.data_preprocessing import filter_spectral_data
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +274,7 @@ def _write_filtering_report(
         lines.append(f"  [{i}] {name}: {n_mol} molecules")
     lines.append("")
     lines.append(
-        "Filters replicate: filter_metadata() + filter_spectra() from "
+        "Filters replicate the staged filter_spectral_data() pipeline from "
         "src/data/data_preprocessing.py, plus optional ion_mode filter."
     )
 
@@ -442,8 +442,8 @@ def main():
 
     remaining = spectra
 
-    # num_clean_peaks is required by filter_metadata but may be absent from
-    # the raw parquet (it is normally computed in _prepare_base_tokens).
+    # num_clean_peaks is required by filter_spectral_data but may be absent
+    # from the raw parquet (it is normally computed in _prepare_base_tokens).
     if "num_clean_peaks" not in remaining.columns:
         remaining = remaining.with_columns(
             pl.col("cleaned_fragment_formulas").list.len().alias("num_clean_peaks")
@@ -460,22 +460,40 @@ def main():
         )
     stage_masks.append(_surviving_inchikeys(remaining, inchikey_col))
 
-    # Stage 2: filter_metadata
+    # Stage 2: metadata-level filtering from the current single-source API.
     before = remaining.height
-    remaining = filter_metadata(remaining)
+    remaining = filter_spectral_data(
+        remaining,
+        filter_collision_energy=True,
+        min_peaks=True,
+        instrument_type=False,
+        precursor_type=False,
+        mass_ceiling=False,
+        remove_na_k=False,
+        sanitize_smiles=False,
+    )
     after = remaining.height
     print(
-        f"[filter_metadata]        spectra: {before} → {after} "
+        f"[filter_spectral_data:metadata] spectra: {before} → {after} "
         f"({before - after} dropped)"
     )
     stage_masks.append(_surviving_inchikeys(remaining, inchikey_col))
 
-    # Stage 3: filter_spectra
+    # Stage 3: instrument, precursor, mass, salt, and molecule-validity filters.
     before = remaining.height
-    remaining = filter_spectra(remaining)
+    remaining = filter_spectral_data(
+        remaining,
+        filter_collision_energy=False,
+        min_peaks=False,
+        instrument_type=True,
+        precursor_type=True,
+        mass_ceiling=True,
+        remove_na_k=True,
+        sanitize_smiles=True,
+    )
     after = remaining.height
     print(
-        f"[filter_spectra]         spectra: {before} → {after} "
+        f"[filter_spectral_data:spectra] spectra: {before} → {after} "
         f"({before - after} dropped)"
     )
     stage_masks.append(_surviving_inchikeys(remaining, inchikey_col))
@@ -486,8 +504,8 @@ def main():
         stage_names.append(f"ion_mode={args.ion_mode}")
     else:
         stage_names.append("ion_mode=all")
-    stage_names.append("+filter_metadata")
-    stage_names.append("+filter_spectra")
+    stage_names.append("+filter_spectral_data:metadata")
+    stage_names.append("+filter_spectral_data:spectra")
 
     # Write report
     report_path = outdir / "filtering_report.txt"
@@ -505,7 +523,7 @@ def main():
     # molecules, not just the final tally.
     # ------------------------------------------------------------------
     stage_col_names = [s.replace("=", "_").replace("+", "after_") for s in stage_names]
-    # Normalise names into clean column headers (e.g. "after_filter_metadata")
+    # Normalise names into clean column headers.
     clean_names: list[str] = []
     for s in stage_col_names:
         s = s.replace(" ", "_").replace("-", "_")
@@ -570,8 +588,8 @@ def main():
     # --- FILTERED spectra ---
     filtered_parquet_dir = outdir / "filtered_spectra"
     filtered_parquet_dir.mkdir(parents=True, exist_ok=True)
-    # 'remaining' is the spectrum-level df after all filters (ion_mode +
-    # filter_metadata + filter_spectra).
+    # 'remaining' is the spectrum-level df after all filters (ion mode plus
+    # the staged filter_spectral_data calls).
     remaining_annotated = remaining.join(class_lookup, on=inchikey_col, how="inner")
 
     print(f"\nSaving FILTERED per-class spectra to {filtered_parquet_dir}/ ...")

@@ -76,6 +76,8 @@ from ..configs.validation import (
     validate_config_compatibility,
     validate_finetune_data_config_against_checkpoint,
 )
+from ..data.run_dir_manager import resolve_requested_split_dir
+from ..data.split_manifest import read_and_validate as validate_split_manifest
 from .head_pretrain_module import HeadPretrainLitModule
 from .losses import AsymmetricLoss
 from .stage1_module import (
@@ -3724,6 +3726,29 @@ def _dataclass_to_dict(obj):
         return obj
 
 
+def _split_checkpoint_provenance(dm, data_cfg) -> dict:
+    """Persist exact split identity for encoder-producing checkpoints."""
+    payload = {"resolved_split_dir": str(Path(dm.split_dir).resolve())}
+    if data_cfg.splitting_method == "bitbirch_stratified":
+        manifest = validate_split_manifest(Path(dm.split_dir), expected_config={
+            "seed": int(data_cfg.splitting_seed),
+            "test_fraction": float(data_cfg.test_fraction),
+            "validate_fraction": float(data_cfg.val_fraction),
+            "bitbirch_threshold": float(data_cfg.bitbirch_threshold),
+            "bitbirch_fp_kind": data_cfg.bitbirch_fp_kind,
+            "bitbirch_fp_size": int(data_cfg.bitbirch_fp_size),
+            "bitbirch_branching_factor": int(data_cfg.bitbirch_branching_factor),
+            "bitbirch_tolerance": float(data_cfg.bitbirch_tolerance),
+        })
+        payload.update({
+            "split_manifest_schema": manifest["schema"],
+            "split_publication_id": manifest["publication_id"],
+            "split_manifest_id": manifest["manifest_id"],
+            "split_assignment_digest": manifest["assignment_digest"],
+        })
+    return payload
+
+
 def train_from_configs(
     data_cfg: EncoderPretrainDataConfig
     | HeadPretrainDataConfig
@@ -3817,6 +3842,7 @@ def train_from_configs(
 
     requested_finetune_model_cfg = None
     resolved_checkpoint = None
+    requested_split_dir = None
 
     # Validate stage and narrow config types before accessing stage-specific fields.
     # Each branch copies data fields into the appropriate architecture config and
@@ -3837,6 +3863,13 @@ def train_from_configs(
                 f"stage='pretrain' requires PretrainEncoderTrainingConfig, "
                 f"got {type(training_cfg).__name__}"
             )
+        requested_split_dir = resolve_requested_split_dir(
+            Path(lmdb_dir), data_cfg, spectral_library
+        )
+        logging.getLogger(__name__).info(
+            "Resolved split directory: %s", requested_split_dir
+        )
+        print(f"[train_from_configs] Resolved split directory: {requested_split_dir}")
         # The architecture is authoritative; data/tokenization metadata must
         # match it rather than silently overwriting it.
         if model_cfg.architecture.formula_length != data_cfg.formula_length:
@@ -3872,6 +3905,13 @@ def train_from_configs(
                 f"got {type(training_cfg).__name__}"
             )
 
+        requested_split_dir = resolve_requested_split_dir(
+            Path(lmdb_dir), data_cfg, spectral_library
+        )
+        logging.getLogger(__name__).info(
+            "Resolved split directory: %s", requested_split_dir
+        )
+        print(f"[train_from_configs] Resolved split directory: {requested_split_dir}")
         requested_finetune_model_cfg = cast(FinetuneModelConfig, copy.deepcopy(model_cfg))
         checkpoint_required = (
             training_cfg.load_mode != "from_scratch"
@@ -3887,6 +3927,13 @@ def train_from_configs(
                     f"load_mode={training_cfg.load_mode!r}, "
                     f"embedding_source={model_cfg.classifier.embedding_source!r}."
                 )
+            # Validate exact split provenance before checkpoint metadata/model
+            # loading, datamodule construction, or any split generation.
+            validate_finetune_data_config_against_checkpoint(
+                data_config=data_cfg,
+                checkpoint_path=training_cfg.checkpoint_path,
+                requested_split_dir=requested_split_dir,
+            )
             from ..model.checkpoint_metadata import (
                 build_effective_finetune_model_config,
                 resolve_checkpoint_metadata,
@@ -3899,10 +3946,6 @@ def train_from_configs(
                 model_cfg,
                 resolved_checkpoint,
                 from_scratch=training_cfg.load_mode == "from_scratch",
-            )
-            validate_finetune_data_config_against_checkpoint(
-                data_config=data_cfg,
-                checkpoint_path=training_cfg.checkpoint_path,
             )
         else:
             from ..model.checkpoint_metadata import build_effective_finetune_model_config
@@ -4014,6 +4057,13 @@ def train_from_configs(
         ),
         pooling_strategy=pooling_strategy,
     )
+    assert requested_split_dir is not None
+    actual_split_dir = Path(dm.split_dir).resolve()
+    if actual_split_dir != requested_split_dir:
+        raise AssertionError(
+            "Datamodule resolved a different split directory than the preflight "
+            f"path: requested={requested_split_dir}, actual={actual_split_dir}."
+        )
 
     dm.prepare_data()
     dm.setup()
@@ -4330,6 +4380,7 @@ def train_from_configs(
 
             configs_path = ckpt_dir / "configs_used.json"
             cfg_payload = {
+                **_split_checkpoint_provenance(dm, data_cfg),
                 "data_config": _dataclass_to_dict(data_cfg),
                 "model_config": _dataclass_to_dict(requested_finetune_model_cfg),
                 "training_config": _dataclass_to_dict(training_cfg),
@@ -4462,6 +4513,7 @@ def train_from_configs(
 
     configs_path = ckpt_dir / "configs_used.json"
     cfg_payload = {
+        **_split_checkpoint_provenance(dm, data_cfg),
         "data_config": _dataclass_to_dict(data_cfg),
         "model_config": (
             _dataclass_to_dict(requested_finetune_model_cfg)

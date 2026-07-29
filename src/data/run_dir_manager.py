@@ -14,15 +14,10 @@ from .class_mass_policy import (
 )
 from .logging_utils import log_function
 from .mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
+from .split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, read_and_validate as validate_split_manifest
 
 
-_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "global-bitbirch-molecule-allocation-v2"
-_BITBIRCH_STRATIFIED_LEGACY_SCHEMAS = frozenset(
-    {
-        "global-bitbirch-molecule-allocation-v1",
-        "primary-positive-allocation-v2",
-    }
-)
+_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "primary-class-bitbirch-molecule-allocation-v2"
 
 
 def get_target_dir_name(train_annotation: str, data_config) -> str:
@@ -73,8 +68,8 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     seed = data_config.splitting_seed
     base = f"{method}_{test_fraction}_{val_fraction}_{seed}"
     if method == "bitbirch_stratified":
-        # Seeded global cluster tie-breaking changes assignments; keep previous
-        # global and per-class allocation caches read-only and isolated.
+        # The v2 ordering contract changes cluster processing and invalidates
+        # every prior primary-class/global/tie-mode cache identity.
         return f"{base}_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"
     if method == "bitbirch_ood" and getattr(data_config, "ood_class_pairs", None):
         # Hash the exact ordered directed OOD pair list to distinguish configurations.
@@ -91,6 +86,60 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
         ood_hash = hashlib.md5(pairs_key.encode()).hexdigest()[:8]
         return f"{base}_{ood_hash}"
     return base
+
+
+def _token_graph_dir(
+    base_lmdb_dir: Path, data_config, spectral_library_path: Path
+) -> Path:
+    """Return the token graph directory without touching the filesystem."""
+    universal_hash = universal_policy_fingerprint(
+        data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+    )[:12]
+    token_payload = {
+        "spectral_library_path": str(spectral_library_path.resolve()),
+        "formula_length": data_config.formula_length,
+        "token_feature_spec": data_config.token_feature_spec,
+        "ion_mode": data_config.filter_ion_mode,
+        "filter_collision_energy": data_config.filter_collision_energy,
+        "universal_mass_policy": universal_hash,
+        "canonical_mass_policy": CANONICAL_MASS_POLICY_VERSION,
+    }
+    token_fingerprint = hashlib.sha256(
+        json.dumps(token_payload, sort_keys=True, default=str).encode()
+    ).hexdigest()[:12]
+    return base_lmdb_dir.resolve() / f"tokens_{token_fingerprint}"
+
+
+def resolve_requested_split_dir(
+    base_lmdb_dir: Path | str,
+    data_config,
+    spectral_library_path: Path | str,
+) -> Path:
+    """Resolve the active split path without creating or inspecting anything.
+
+    This is the single canonical path calculation used by provenance gates and
+    the token data engine. An explicit ``existing_split_dir`` is authoritative;
+    otherwise the path is derived from the same token fingerprint and split
+    naming used by :func:`select_or_create_run_dir`.
+    """
+    existing = data_config.existing_split_dir
+    if existing is not None:
+        if not isinstance(existing, str) or not existing:
+            raise ValueError(
+                "data_config.existing_split_dir must be a non-empty string or null; "
+                f"got {existing!r}."
+            )
+        return Path(existing).expanduser().resolve()
+
+    base_lmdb = Path(base_lmdb_dir)
+    spectral_path = Path(spectral_library_path)
+    graph_dir = _token_graph_dir(base_lmdb, data_config, spectral_path)
+    return (
+        graph_dir
+        / get_split_dir_name(
+            data_config, data_config.test_fraction, data_config.val_fraction
+        )
+    ).resolve()
 
 
 def _saved_split_path(data_config: dict, path_root: Path) -> tuple[Path, bool]:
@@ -153,6 +202,29 @@ def _saved_split_path(data_config: dict, path_root: Path) -> tuple[Path, bool]:
     ).resolve(), existing_split_dir_requested
 
 
+def _bitbirch_manifest_config(data_config: dict) -> dict:
+    required = (
+        "splitting_seed", "test_fraction", "val_fraction", "bitbirch_threshold",
+        "bitbirch_fp_kind", "bitbirch_fp_size", "bitbirch_branching_factor",
+        "bitbirch_tolerance",
+    )
+    missing = [field for field in required if field not in data_config]
+    if missing:
+        raise ValueError(
+            f"BitBirch split provenance is missing assignment-affecting config fields: "
+            f"missing={missing}, data_config_keys={sorted(data_config)}."
+        )
+    return {
+        "seed": int(data_config["splitting_seed"]),
+        "test_fraction": float(data_config["test_fraction"]),
+        "validate_fraction": float(data_config["val_fraction"]),
+        "bitbirch_threshold": float(data_config["bitbirch_threshold"]),
+        "bitbirch_fp_kind": data_config["bitbirch_fp_kind"],
+        "bitbirch_fp_size": int(data_config["bitbirch_fp_size"]),
+        "bitbirch_branching_factor": int(data_config["bitbirch_branching_factor"]),
+        "bitbirch_tolerance": float(data_config["bitbirch_tolerance"]),
+    }
+
 def _complete_base_dir(path: Path) -> bool:
     """Require readable, schemaful base files with non-empty train."""
     if not path.is_dir():
@@ -175,13 +247,18 @@ def _complete_base_dir(path: Path) -> bool:
     return True
 
 
+def is_complete_base_split(path: Path) -> bool:
+    """Return whether ``path`` contains a complete readable base split."""
+    return _complete_base_dir(path.resolve())
+
+
 def get_complete_bitbirch_split_cache_candidates(
     data_config: dict,
     training_config: dict,
     *,
     path_root: Path | None = None,
 ) -> tuple[Path, ...]:
-    """Return complete historical BitBirch cache candidates without selecting one."""
+    """Return only the exact active, manifest-backed BitBirch cache."""
     if not isinstance(data_config, dict) or not isinstance(training_config, dict):
         raise ValueError(
             "Saved provenance must contain object-valued data_config and training_config; "
@@ -191,26 +268,15 @@ def get_complete_bitbirch_split_cache_candidates(
     split_dir, _ = _saved_split_path(data_config, root)
     if data_config.get("splitting_method") != "bitbirch_stratified":
         return (split_dir,) if _complete_base_dir(split_dir) else ()
-    if not _complete_base_dir(split_dir) and _complete_base_dir(split_dir.parent):
-        split_dir = split_dir.parent
-    known_suffixes = (
-        f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}",
-        *(f"_{name}" for name in _BITBIRCH_STRATIFIED_LEGACY_SCHEMAS),
-    )
-    unsuffixed_name = split_dir.name
-    for suffix in known_suffixes:
-        if unsuffixed_name.endswith(suffix):
-            unsuffixed_name = unsuffixed_name[: -len(suffix)]
-            break
-    candidates: list[Path] = []
-    for candidate in (
-        split_dir.with_name(unsuffixed_name),
-        *[split_dir.with_name(unsuffixed_name + suffix) for suffix in known_suffixes],
-    ):
-        candidate = candidate.resolve()
-        if candidate not in candidates and _complete_base_dir(candidate):
-            candidates.append(candidate)
-    return tuple(candidates)
+    if not split_dir.name.endswith(f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"):
+        return ()
+    if not _complete_base_dir(split_dir) or not (split_dir / "split_manifest.json").is_file():
+        return ()
+    try:
+        validate_split_manifest(split_dir, expected_config=_bitbirch_manifest_config(data_config))
+    except (OSError, ValueError, FileNotFoundError):
+        return ()
+    return (split_dir,)
 
 
 def resolve_split_dir_from_saved_configs(
@@ -248,51 +314,23 @@ def resolve_split_dir_from_saved_configs(
     split_dir, existing_split_dir_requested = _saved_split_path(data_config, root)
 
     if data_config.get("splitting_method") == "bitbirch_stratified":
-        exact_candidates = get_complete_bitbirch_split_cache_candidates(
-            data_config, training_config, path_root=root
-        )
-        if len(exact_candidates) > 1:
-            if selected_split_dir is None:
-                known_suffixes = (
-                    f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}",
-                    *(f"_{name}" for name in _BITBIRCH_STRATIFIED_LEGACY_SCHEMAS),
-                )
-                raise ValueError(
-                    "Ambiguous complete BitBirch split-cache candidates for saved "
-                    f"provenance {split_dir}: "
-                    + ", ".join(
-                        f"{candidate} (schema={'active' if candidate.name.endswith(known_suffixes[0]) else 'legacy/unsuffixed'})"
-                        for candidate in exact_candidates
-                    )
-                )
-            selected = selected_split_dir.resolve()
-            if selected not in exact_candidates:
-                raise ValueError(
-                    f"Selected BitBirch split cache {selected} is not one of the complete candidates "
-                    f"for saved provenance {split_dir}: {[str(path) for path in exact_candidates]}."
-                )
-            split_dir = selected
-        elif len(exact_candidates) == 1:
-            split_dir = exact_candidates[0]
+        if not split_dir.name.endswith(f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"):
+            raise ValueError(
+                f"Saved BitBirch provenance names {split_dir}, but only schema "
+                f"{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA!r} is supported; old or unsuffixed caches cannot be selected."
+            )
+        if selected_split_dir is not None and selected_split_dir.resolve() != split_dir:
+            raise ValueError(f"Selected BitBirch split {selected_split_dir.resolve()} does not exactly match saved split {split_dir}.")
+        if not (split_dir / "split_manifest.json").is_file():
+            raise FileNotFoundError(f"Saved BitBirch split {split_dir} has no split_manifest.json; unmanifested caches cannot be selected.")
+        validate_split_manifest(split_dir, expected_config=_bitbirch_manifest_config(data_config))
 
-    # configs_used.json may have recorded either the split parent or a target
-    # child (including an obsolete target-suffixed split name).  Target children
-    # do not own the authoritative base_inchikey mapping, so canonicalize only
-    # one immediate parent and only when that parent is complete.  In
-    # particular, do not search ancestors or create a directory here.
-    if not _complete_base_dir(split_dir) and _complete_base_dir(split_dir.parent):
-        split_dir = split_dir.parent
-    elif not _complete_base_dir(split_dir):
-        # Historical saved provenance may name the active, known legacy, or
-        # unsuffixed sibling. Resolve only that exact sibling; never search.
-        schema_suffixes = (_BITBIRCH_STRATIFIED_SPLIT_SCHEMA, *_BITBIRCH_STRATIFIED_LEGACY_SCHEMAS)
-        for schema_name in schema_suffixes:
-            suffix = f"_{schema_name}"
-            if split_dir.name.endswith(suffix):
-                unsuffixed = split_dir.with_name(split_dir.name[:-len(suffix)])
-                if _complete_base_dir(unsuffixed):
-                    split_dir = unsuffixed
-                break
+    # BitBirch provenance is exact: never canonicalize to a parent, sibling,
+    # legacy directory, or target child. Other split methods retain historical
+    # immediate-parent handling.
+    if data_config.get("splitting_method") != "bitbirch_stratified":
+        if not _complete_base_dir(split_dir) and _complete_base_dir(split_dir.parent):
+            split_dir = split_dir.parent
 
     if not split_dir.is_dir():
         raise FileNotFoundError(
@@ -339,13 +377,26 @@ def select_or_create_run_dir(
     )
     universal_hash = universal_policy_id[:12]
     existing_split_dir = data_config.existing_split_dir
-    if existing_split_dir:
-        existing_split_path = Path(existing_split_dir)
+    if existing_split_dir is not None:
+        existing_split_path = resolve_requested_split_dir(
+            base_lmdb_dir, data_config, spectral_library_path
+        )
         if not existing_split_path.exists():
             raise FileNotFoundError(
                 f"existing_split_dir does not exist: {existing_split_path}"
             )
         preflight_existing_split_dir(existing_split_path, universal_policy_id)
+        if data_config.splitting_method == "bitbirch_stratified":
+            validate_split_manifest(existing_split_path, expected_config={
+                "seed": int(data_config.splitting_seed),
+                "test_fraction": float(data_config.test_fraction),
+                "validate_fraction": float(data_config.val_fraction),
+                "bitbirch_threshold": float(data_config.bitbirch_threshold),
+                "bitbirch_fp_kind": data_config.bitbirch_fp_kind,
+                "bitbirch_fp_size": int(data_config.bitbirch_fp_size),
+                "bitbirch_branching_factor": int(data_config.bitbirch_branching_factor),
+                "bitbirch_tolerance": float(data_config.bitbirch_tolerance),
+            })
         for split_name in ("train", "test"):
             split_path = existing_split_path / f"{split_name}_base.parquet"
             if not split_path.exists():
@@ -371,20 +422,7 @@ def select_or_create_run_dir(
         )
 
     # 1. Token Hash — only stuff that impacts token creation
-    token_payload = {
-        "spectral_library_path": str(spectral_library_path.resolve()),
-        "formula_length": data_config.formula_length,
-        "token_feature_spec": data_config.token_feature_spec,
-        "ion_mode": data_config.filter_ion_mode,
-        "filter_collision_energy": data_config.filter_collision_energy,
-        "universal_mass_policy": universal_hash,
-        "canonical_mass_policy": CANONICAL_MASS_POLICY_VERSION,
-    }
-    token_fingerprint = hashlib.sha256(
-        json.dumps(token_payload, sort_keys=True, default=str).encode()
-    ).hexdigest()[:12]
-
-    graph_dir = base_lmdb_dir / f"tokens_{token_fingerprint}"
+    graph_dir = _token_graph_dir(base_lmdb_dir, data_config, spectral_library_path)
     graph_dir.mkdir(parents=True, exist_ok=True)
     policy_manifest = graph_dir / "universal_class_policy.json"
     manifest_payload = {
@@ -414,18 +452,22 @@ def select_or_create_run_dir(
             json.dump(manifest_payload, handle, indent=2, sort_keys=True)
 
     # 2. Splitting subdir — named, not hashed
-    split_dir_name = get_split_dir_name(
-        data_config,
-        data_config.test_fraction,
-        data_config.val_fraction,
+    split_dir = resolve_requested_split_dir(
+        base_lmdb_dir, data_config, spectral_library_path
     )
-    split_dir = graph_dir / split_dir_name
-    split_dir.mkdir(parents=True, exist_ok=True)
+    # BitBirch publication requires the final split directory to be absent until
+    # validated base parquets are ready; the splitter creates it as an atomic
+    # publication lock. Other methods retain their historical eager directories.
+    if data_config.splitting_method == "bitbirch_stratified":
+        split_dir.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        split_dir.mkdir(parents=True, exist_ok=True)
 
     # 3. Target subdir — per target, with optional hash for fingerprint/all_classes
     target_dir_name = get_target_dir_name(train_annotation, data_config)
     lmdb_dir = split_dir / target_dir_name
-    lmdb_dir.mkdir(parents=True, exist_ok=True)
+    if data_config.splitting_method != "bitbirch_stratified":
+        lmdb_dir.mkdir(parents=True, exist_ok=True)
 
     print(
         f"[run_dir_manager] graph_dir={graph_dir}, "

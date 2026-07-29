@@ -163,19 +163,21 @@ def _source_fixture(tmp_path: Path) -> tuple[Path, dict[int, str]]:
             "cannot construct the required 1,000-spectrum fixture."
         )
 
-    # The production finetune split is OOD by configured classes.  Select one
-    # real source molecule for every configured OOD endpoint before filling the
-    # fixture, so a 1,000-row sample remains data-rich for that split (and for
-    # the pretrain stratified split) without changing either YAML config.
+    # If the production finetune split configures OOD classes, select one real
+    # source molecule for every endpoint before filling the fixture, so a
+    # 1,000-row sample remains data-rich for that split (and for the pretrain
+    # stratified split) without changing either YAML config.
     from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_mass_aware_polars
 
     finetune_data = load_yaml_to_dataclass(Path("configs/finetune/data.yaml"), FinetuneDataConfig)
-    assert finetune_data.ood_class_pairs is not None
-    # The splitter requires every train/validation endpoint (the first item
-    # in each pair); a held-out endpoint may legitimately have no rows in a
-    # finite fixture and is therefore not required here.
-    trainval_classes = sorted({pair[0] for pair in finetune_data.ood_class_pairs})
-    test_classes = sorted({pair[1] for pair in finetune_data.ood_class_pairs})
+    assert finetune_data.splitting_method == "bitbirch_stratified"
+    # The checked-in finetune config currently has no OOD class pairs. When
+    # pairs are enabled, the splitter requires every train/validation endpoint
+    # (the first item in each pair); a held-out endpoint may legitimately have
+    # no rows in a finite fixture and is therefore not required here.
+    ood_pairs = finetune_data.ood_class_pairs
+    trainval_classes = sorted({pair[0] for pair in ood_pairs}) if ood_pairs is not None else []
+    test_classes = sorted({pair[1] for pair in ood_pairs}) if ood_pairs is not None else []
     test_class_indices = {FLAT_CLASSES.index(name) for name in test_classes}
     class_vectors = np.asarray(
         is_all_classes_mass_aware_polars(
@@ -367,19 +369,43 @@ def test_real_1000_spectrum_pipeline_lifecycle(tmp_path, monkeypatch, e2e_mode):
     assert log_dir.is_relative_to(tmp_path)
     assert log_dir != Path("logs")
 
-    # The trainer persists the resolved dataclasses.  Comparing them with the
-    # same YAML loads used above proves that only the explicitly temporary input
-    # and cache paths differ from the production triplet.
+    # The trainer persists the resolved dataclasses plus exact split
+    # provenance. Compare each required config section independently so this
+    # test catches payload drift without rejecting the manifest/artifact fields
+    # that make checkpoint reuse safe.
     config_payload = json.loads((log_dir / "configs_used.json").read_text())
-    expected_config_payload = {
-        "data_config": asdict(data),
-        "model_config": asdict(model),
-        "training_config": asdict(training),
+    expected_top_level = {
+        "resolved_split_dir", "split_manifest_schema", "split_publication_id",
+        "split_manifest_id", "split_assignment_digest", "data_config",
+        "model_config", "training_config",
     }
-    assert config_payload == expected_config_payload, (
-        f"resolved configs differ from the selected production triplet: "
-        f"expected={expected_config_payload}, actual={config_payload}"
+    if e2e_mode == "finetune":
+        expected_top_level.add("artifact_metadata")
+    assert set(config_payload) == expected_top_level, (
+        f"configs_used.json fields drifted: expected={sorted(expected_top_level)}, "
+        f"actual={sorted(config_payload)}"
     )
+    assert config_payload["resolved_split_dir"] == str(dm.split_dir.resolve())
+    assert config_payload["data_config"] == asdict(data)
+    assert config_payload["model_config"] == asdict(model)
+    assert config_payload["training_config"] == asdict(training)
+
+    from src.data.split_manifest import read_and_validate
+
+    split_manifest = read_and_validate(dm.split_dir)
+    assert config_payload["split_manifest_schema"] == split_manifest["schema"]
+    assert config_payload["split_publication_id"] == split_manifest["publication_id"]
+    assert config_payload["split_manifest_id"] == split_manifest["manifest_id"]
+    assert config_payload["split_assignment_digest"] == split_manifest["assignment_digest"]
+    if e2e_mode == "finetune":
+        artifact_metadata = config_payload["artifact_metadata"]
+        assert set(artifact_metadata) == {
+            "schema_version", "stage", "load_mode", "checkpoint", "resolved_model"
+        }
+        assert artifact_metadata["schema_version"] == 1
+        assert artifact_metadata["stage"] == "finetune"
+        assert artifact_metadata["load_mode"] == training.load_mode
+        assert isinstance(artifact_metadata["resolved_model"], dict)
 
     prediction_frames = {}
     if e2e_mode == "finetune":

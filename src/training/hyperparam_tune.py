@@ -28,6 +28,7 @@ from ..configs.validation import (
     validate_finetune_data_config_against_checkpoint,
 )
 from ..data.lightning_spectral_datamodule import SpectralLightningDataModule
+from ..data.run_dir_manager import resolve_requested_split_dir
 from ..data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from ..model.stage1_model import SpectralTokenRegressor
@@ -79,6 +80,7 @@ def _validate_finetune_checkpoint_before_tuning(
     checkpoint_path: Path | None,
     load_mode: str | None,
     model_cfg: FinetuneModelConfig | None = None,
+    requested_split_dir: Path | str | None = None,
 ) -> None:
     """Validate checkpoint provenance before tuning allocates any data objects.
 
@@ -125,6 +127,7 @@ def _validate_finetune_checkpoint_before_tuning(
         validate_finetune_data_config_against_checkpoint(
             data_config=data_cfg,
             checkpoint_path=str(checkpoint_path),
+            requested_split_dir=requested_split_dir,
         )
 
 
@@ -441,6 +444,20 @@ def build_objective(
         # Create checkpoint callback for this trial
         trial_ckpt_dir = study_logger.get_log_dir() / f"trial_{trial.number}"
         trial_ckpt_dir.mkdir(parents=True, exist_ok=True)
+        # Persist provenance before training can emit a checkpoint, matching
+        # direct training's configs_used.json contract.
+        resolved_split_dir = Path(dm.split_dir).expanduser().resolve()
+        print(
+            f"[Tuning] Trial {trial.number} resolved split directory: "
+            f"{resolved_split_dir}"
+        )
+        study_logger.save_trial_config(
+            trial_number=trial.number,
+            data_cfg=data_cfg,
+            model_cfg=model_cfg,
+            training_cfg=training_cfg,
+            resolved_split_dir=resolved_split_dir,
+        )
         fbeta_metric_name = f"fbeta_{fbeta_beta:.1f}"
         val_fbeta_key = f"val/{fbeta_metric_name}"
 
@@ -541,14 +558,6 @@ def build_objective(
             params=trial_params,
             val_metrics=val_metrics,
             checkpoint_path=checkpoint_path_str,
-        )
-
-        # Save trial config separately
-        study_logger.save_trial_config(
-            trial_number=trial.number,
-            data_cfg=data_cfg,
-            model_cfg=model_cfg,
-            training_cfg=training_cfg,
         )
 
         return fbeta_value
@@ -754,6 +763,20 @@ def build_pretrain_objective(
 
         trial_ckpt_dir = study_logger.get_log_dir() / f"trial_{trial.number}"
         trial_ckpt_dir.mkdir(parents=True, exist_ok=True)
+        # Persist provenance before training can emit a checkpoint, matching
+        # direct training's configs_used.json contract.
+        resolved_split_dir = Path(dm.split_dir).expanduser().resolve()
+        print(
+            f"[Tuning] Trial {trial.number} resolved split directory: "
+            f"{resolved_split_dir}"
+        )
+        study_logger.save_trial_config(
+            trial_number=trial.number,
+            data_cfg=data_cfg,
+            model_cfg=model_cfg,
+            training_cfg=training_cfg,
+            resolved_split_dir=resolved_split_dir,
+        )
         if training_cfg.multi_target:
             monitor_metric = "val/loss"
             monitor_mode = "min"
@@ -842,13 +865,6 @@ def build_pretrain_objective(
             params=trial_params,
             val_metrics=val_metrics,
             checkpoint_path=checkpoint_path_str,
-        )
-
-        study_logger.save_trial_config(
-            trial_number=trial.number,
-            data_cfg=data_cfg,
-            model_cfg=model_cfg,
-            training_cfg=training_cfg,
         )
 
         return cosine_value
@@ -1203,6 +1219,11 @@ def main():
         else:
             lmdb_dir = Path("data/lmdb_splits")
 
+    requested_split_dir = resolve_requested_split_dir(
+        lmdb_dir, data_cfg, spectral_library
+    )
+    print(f"[Tuning] Resolved split directory: {requested_split_dir}")
+
     effective_checkpoint_path: Path | None = args.checkpoint_path
     effective_load_mode: str | None = args.load_mode
     if args.stage == "finetune":
@@ -1219,6 +1240,7 @@ def main():
             checkpoint_path=effective_checkpoint_path,
             load_mode=effective_load_mode,
             model_cfg=cast(FinetuneModelConfig, model_cfg),
+            requested_split_dir=requested_split_dir,
         )
 
     # Create study logger for versioning and structured output
@@ -1279,6 +1301,12 @@ def main():
             lmdb_dir=str(lmdb_dir),
             train_annotation=finetune_training_cfg.train_annotation,
             target_classes=finetune_training_cfg.target_classes,
+        )
+    actual_split_dir = Path(dm.split_dir).resolve()
+    if actual_split_dir != requested_split_dir:
+        raise AssertionError(
+            "Datamodule resolved a different split directory than the preflight "
+            f"path: requested={requested_split_dir}, actual={actual_split_dir}."
         )
     dm.prepare_data()
     dm.setup()
@@ -1364,18 +1392,37 @@ def main():
         n_trials=len(study.trials),
     )
 
-    # Copy best model checkpoint to study root
+    # Revalidate the winning trial's captured identity immediately before
+    # publishing anything at study scope. Never derive a replacement split from
+    # the current datamodule/configuration at this boundary.
+    winning_trial_dir = study_logger.get_log_dir() / f"trial_{study.best_trial.number}"
+    winning_configs_path = winning_trial_dir / "configs_used.json"
+    if not winning_configs_path.is_file():
+        raise FileNotFoundError(
+            f"Winning trial {study.best_trial.number} is missing captured split provenance: "
+            f"{winning_configs_path}."
+        )
+    winning_payload = json.loads(winning_configs_path.read_text())
+    study_logger.validate_captured_split_provenance(winning_payload)
     best_ckpt_path = study_logger.copy_checkpoint_to_study(
         trial_number=study.best_trial.number,
-        trial_checkpoint_path=str(
-            study_logger.get_log_dir()
-            / f"trial_{study.best_trial.number}"
-            / "best_model.ckpt"
-        ),
+        trial_checkpoint_path=str(winning_trial_dir / "best_model.ckpt"),
     )
 
     if best_ckpt_path:
+        # Check again after the copy and publish the exact winning payload;
+        # metadata is never reconstructed from a potentially changed live path.
+        study_logger.validate_captured_split_provenance(winning_payload)
+        study_logger.save_best_trial_config(
+            trial_number=study.best_trial.number,
+            data_cfg=data_cfg,
+            model_cfg=model_cfg,
+            training_cfg=training_cfg,
+            resolved_split_dir=actual_split_dir,
+            captured_provenance=winning_payload,
+        )
         print(f"[Tuning] Copied best model checkpoint to: {best_ckpt_path}")
+        print(f"[Tuning] Best checkpoint resolved split directory: {actual_split_dir}")
     else:
         print(
             f"[Tuning] Warning: Could not find best model checkpoint for trial {study.best_trial.number}"

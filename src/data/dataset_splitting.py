@@ -2,6 +2,9 @@ import polars as pl
 import numpy as np
 import random
 import math
+import os
+import shutil
+import tempfile
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
@@ -13,6 +16,7 @@ from rdkit import Chem
 import bblean
 
 from .mol_annotation import FLAT_CLASSES
+from .split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, assignment_digest, class_order_digest, publish as publish_split_manifest
 
 
 def split_by_given_column(
@@ -775,21 +779,27 @@ def _assign_clusters_to_splits(
     test_fraction: float,
     validate_fraction: float,
     *,
-    deterministic_ties: bool = False,
     random_seed: Optional[int] = None,
+    ordering_contract: str = "legacy",
 ) -> np.ndarray:
     """Assign indivisible clusters using explicitly supplied item weights.
 
-    The OOD path intentionally retains NumPy's historical default ``argsort``
-    tie ordering when neither tie option is enabled. ``deterministic_ties``
-    retains the stable cluster-ID ordering used by the prior global allocator;
-    ``random_seed`` instead reproducibly shuffles only equal-weight clusters.
-    Descending cluster weight remains the primary ordering key.
+    The OOD path intentionally retains its historical ordering when no
+    ``ordering_contract`` is supplied. The active primary-class BitBirch path
+    uses ``primary-class-v2``: clusters strictly larger than three percent of
+    the stratum are processed first by descending molecule count and stable
+    cluster ID, while all remaining clusters are seed-permuted (including
+    unequal sizes).
     """
-    if deterministic_ties and random_seed is not None:
+    if ordering_contract not in {"legacy", "primary-class-v2"}:
         raise ValueError(
-            "Cluster allocation tie ordering received both deterministic_ties=True "
-            f"and random_seed={random_seed}; choose exactly one tie-order mode."
+            f"Unsupported BitBirch cluster ordering contract {ordering_contract!r}; "
+            "expected 'legacy' or 'primary-class-v2'."
+        )
+    if ordering_contract == "legacy" and random_seed is not None:
+        raise ValueError(
+            "Seeded BitBirch ordering is available only through the active "
+            "primary-class-v2 contract; legacy ordering cannot be used for stratified splits."
         )
     M = len(cluster_ids)
     if len(item_weights) != M:
@@ -800,28 +810,28 @@ def _assign_clusters_to_splits(
     has_val = validate_fraction > 0
     _, cluster_inverse = np.unique(cluster_ids, return_inverse=True)
     cluster_weights = np.bincount(cluster_inverse, weights=item_weights)
-    if random_seed is not None:
-        # Keep descending cluster weight as the primary key, and use a local
-        # RNG only to resolve equal-weight cluster ordering. This leaves
-        # BitBirch formation and all non-global callers untouched. Normalize
-        # Python ints because NumPy rejects negative generator seeds.
+    if ordering_contract == "primary-class-v2":
+        if random_seed is None:
+            raise ValueError(
+                "primary-class-v2 cluster ordering requires a local random seed."
+            )
+        # Use integer arithmetic for the boundary: a cluster is large iff
+        # 100 * size > 3 * stratum_size. Thus exactly 3% is small, as required.
+        total_weight = int(item_weights.sum())
+        large = [
+            ci for ci, weight in enumerate(cluster_weights)
+            if 100 * int(weight) > 3 * total_weight
+        ]
+        small = [
+            ci for ci, weight in enumerate(cluster_weights)
+            if 100 * int(weight) <= 3 * total_weight
+        ]
+        large.sort(key=lambda ci: (-int(cluster_weights[ci]), ci))
         rng = np.random.default_rng(random_seed % (2**64))
-        weighted_order = np.argsort(-cluster_weights, kind="stable")
-        sorted_order = weighted_order.copy()
-        start = 0
-        while start < len(sorted_order):
-            weight = cluster_weights[sorted_order[start]]
-            end = start + 1
-            while end < len(sorted_order) and cluster_weights[sorted_order[end]] == weight:
-                end += 1
-            if end - start > 1:
-                sorted_order[start:end] = rng.permutation(sorted_order[start:end])
-            start = end
-    elif deterministic_ties:
-        sorted_order = np.argsort(-cluster_weights, kind="stable")
+        small = rng.permutation(np.asarray(small, dtype=np.int64)).tolist() if small else []
+        sorted_order = np.asarray(large + small, dtype=np.int64)
     else:
-        # Preserve the pre-global-path OOD allocation semantics, including
-        # NumPy's default ordering for equal-weight clusters.
+        # Preserve the OOD allocator's historical NumPy ordering.
         sorted_order = np.argsort(-cluster_weights)
     total_weight = item_weights.sum()
     targets = np.array([
@@ -1231,59 +1241,37 @@ def _validate_cluster_partition(clusters, molecule_count: int) -> list[list[int]
     return validated
 
 
-def _global_bitbirch_assignment(
-    controls: pl.DataFrame,
-    test_fraction: float,
-    validate_fraction: float,
-    random_seed: int,
-    bitbirch_threshold: float,
-    bitbirch_fp_kind: str,
-    bitbirch_fp_size: int,
-    bitbirch_branching_factor: int,
-    bitbirch_tolerance: float,
-) -> np.ndarray:
-    """Fingerprint and cluster the complete molecule control table once."""
-    M = controls.height
-    rnd = random.Random(random_seed)
-    if M <= 2:
-        # This is deliberately before fingerprint construction. It is not a
-        # fallback for a sole BitBirch cluster (that cluster remains whole).
-        return _random_assign(M, test_fraction, validate_fraction, rnd)
+def _is_harmless_directory_structure(
+    path: Path,
+    *,
+    allowed_files: set[str] | None = None,
+) -> bool:
+    """Return whether ``path`` has no files that publication could overwrite.
 
-    smiles = controls["representative_smiles"].to_list()
-    fps = bblean.fps_from_smiles(
-        smiles, kind=bitbirch_fp_kind, n_features=bitbirch_fp_size, pack=True
-    )
-    if not isinstance(fps, np.ndarray) or fps.ndim != 2:
-        raise ValueError(
-            f"BitBirch packed fingerprint output must be a 2-D numpy array, "
-            f"got type={type(fps).__name__}, shape={getattr(fps, 'shape', None)}."
-        )
-    expected_shape = (M, (bitbirch_fp_size + 7) // 8)
-    if fps.shape != expected_shape or fps.dtype != np.uint8:
-        raise ValueError(
-            f"BitBirch packed fingerprints have invalid shape/type: got "
-            f"shape={fps.shape}, dtype={fps.dtype}; expected shape={expected_shape}, "
-            f"dtype=uint8 for {M} molecules and fp_size={bitbirch_fp_size}."
-        )
-
-    tree = bblean.BitBirch(
-        threshold=bitbirch_threshold,
-        branching_factor=bitbirch_branching_factor,
-        merge_criterion="tolerance-diameter",
-        tolerance=bitbirch_tolerance,
-    )
-    tree.fit(fps, input_is_packed=True, n_features=bitbirch_fp_size)
-    clusters = _validate_cluster_partition(tree.get_cluster_mol_ids(sort=True), M)
-    cluster_ids = np.empty(M, dtype=np.int32)
-    for cluster_id, indices in enumerate(clusters):
-        cluster_ids[indices] = cluster_id
-    # Unit molecule weights are intentional: spectrum multiplicity must not
-    # alter global cluster allocation.
-    return _assign_clusters_to_splits(
-        cluster_ids, np.ones(M, dtype=np.int64), test_fraction, validate_fraction,
-        random_seed=random_seed,
-    )
+    The run-directory manager can leave an empty split directory and empty
+    target subdirectories behind. Only those empty scaffolding directories are
+    harmless: a nested cache file (even one with an allowed basename) is
+    rejected because publication must never overwrite stale target artifacts.
+    Symlinks and every other file are treated as cache artifacts.
+    """
+    if not path.is_dir() or path.is_symlink():
+        return False
+    allowed = set() if allowed_files is None else allowed_files
+    for entry in path.iterdir():
+        if entry.is_symlink():
+            return False
+        if entry.is_dir():
+            # Allowed published files apply only at the target root. Nested
+            # directories may be retained as empty engine scaffolding, but no
+            # nested directory may contain a cache artifact.
+            if not _is_harmless_directory_structure(entry, allowed_files=set()):
+                return False
+        elif entry.is_file():
+            if entry.name not in allowed or entry.parent != path:
+                return False
+        else:
+            return False
+    return True
 
 
 def _empty_or_invalid_annotation_error(controls: pl.DataFrame, positive_column: str) -> None:
@@ -1292,6 +1280,105 @@ def _empty_or_invalid_annotation_error(controls: pl.DataFrame, positive_column: 
             f"No molecules were projected from the source; positive column={positive_column!r}, "
             f"control schema={controls.schema}."
         )
+
+
+def _stable_subset_seed(random_seed: int, subset_key: object) -> int:
+    """Derive a process-independent seed for one molecule stratum."""
+    import hashlib
+    digest = hashlib.sha256(f"{int(random_seed)}\\0{str(subset_key)}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def _bitbirch_subset_assignment(
+    keys: list,
+    smiles: list[str],
+    random_seed: int,
+    subset_key: object,
+    test_fraction: float,
+    validate_fraction: float,
+    threshold: float,
+    fp_kind: str,
+    fp_size: int,
+    branching_factor: int,
+    tolerance: float,
+    *,
+    positive: bool,
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Cluster one stratum by molecule and apply the positive-only quality gate."""
+    molecule_count = len(keys)
+    if molecule_count == 0:
+        raise ValueError(f"Cannot split empty BitBirch stratum {subset_key!r}.")
+    local_seed = _stable_subset_seed(random_seed, subset_key)
+    # Every stratum is clustered, including tiny negative strata. This keeps
+    # BitBirch failures visible and preserves the whole-cluster contract.
+    fps = bblean.fps_from_smiles(smiles, kind=fp_kind, n_features=fp_size, pack=True)
+    expected_shape = (molecule_count, (fp_size + 7) // 8)
+    if not isinstance(fps, np.ndarray) or fps.shape != expected_shape or fps.dtype != np.uint8:
+        raise ValueError(f"BitBirch fingerprint output for stratum {subset_key!r} is invalid: type={type(fps).__name__}, shape={getattr(fps, 'shape', None)}, dtype={getattr(fps, 'dtype', None)}, expected_shape={expected_shape}, expected_dtype=uint8.")
+    tree = bblean.BitBirch(threshold=threshold, branching_factor=branching_factor, merge_criterion="tolerance-diameter", tolerance=tolerance)
+    tree.fit(fps, input_is_packed=True, n_features=fp_size)
+    clusters = _validate_cluster_partition(tree.get_cluster_mol_ids(sort=True), molecule_count)
+    cluster_ids = np.empty(molecule_count, dtype=np.int32)
+    for cid, indices in enumerate(clusters):
+        cluster_ids[indices] = cid
+    molecule_weights = np.ones(molecule_count, dtype=np.int64)
+    assignment = _assign_clusters_to_splits(
+        cluster_ids, molecule_weights, test_fraction, validate_fraction,
+        random_seed=local_seed, ordering_contract="primary-class-v2",
+    )
+    fractions = np.array([1.0 - test_fraction - validate_fraction, validate_fraction, test_fraction])
+    actual = np.bincount(assignment, minlength=3).astype(int)
+    errors = {}
+    for fold, fraction in enumerate(fractions):
+        target = molecule_count * fraction
+        if target > 0:
+            errors[str(fold)] = abs(int(actual[fold]) - target) / target
+    bitbirch_counts = actual.tolist()
+    fallback = bool(positive and any(error > 0.50 for error in errors.values()))
+    if fallback:
+        assignment = _allocate_positive_groups(molecule_count, test_fraction, validate_fraction, random.Random(local_seed))
+        outcome = "random_fallback_gt_50_percent"
+    else:
+        outcome = "bitbirch"
+    final_counts = np.bincount(assignment, minlength=3).astype(int).tolist()
+    cluster_sizes = np.asarray([len(cluster) for cluster in clusters], dtype=np.int64)
+    large_mask = (100 * cluster_sizes) > (3 * molecule_count)
+    return assignment, {
+        "outcome": outcome,
+        "molecule_count": molecule_count,
+        "cluster_count": len(clusters),
+        "fold_counts": final_counts,
+        "bitbirch_fold_counts": bitbirch_counts,
+        "fold_relative_errors": errors,
+        "local_seed": local_seed,
+        "large_cluster_count": int(large_mask.sum()),
+        "small_cluster_count": int((~large_mask).sum()),
+        "large_cluster_molecules": int(cluster_sizes[large_mask].sum()),
+        "small_cluster_molecules": int(cluster_sizes[~large_mask].sum()),
+    }
+
+
+def _primary_class_bitbirch_assignment(
+    controls: pl.DataFrame, test_fraction: float, validate_fraction: float, random_seed: int,
+    bitbirch_threshold: float, bitbirch_fp_kind: str, bitbirch_fp_size: int,
+    bitbirch_branching_factor: int, bitbirch_tolerance: float, column: str,
+) -> tuple[np.ndarray, dict[str, object]]:
+    """Split each primary-positive class and the negative stratum independently."""
+    assignments = np.empty(controls.height, dtype=np.int32)
+    outcomes: dict[str, object] = {}
+    for subset in sorted(controls["primary_class"].unique().to_list(), key=lambda value: (-1 if value is None else int(value))):
+        mask = controls["primary_class"].is_null() if subset is None else (controls["primary_class"] == subset)
+        indices = np.flatnonzero(mask.to_numpy())
+        keys = controls[indices][column].to_list()
+        smiles = controls[indices]["representative_smiles"].to_list()
+        result, outcome = _bitbirch_subset_assignment(
+            keys, smiles, random_seed, "negative" if subset is None else f"class:{int(subset)}",
+            test_fraction, validate_fraction, bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
+            bitbirch_branching_factor, bitbirch_tolerance, positive=subset is not None,
+        )
+        assignments[indices] = result
+        outcomes["negative" if subset is None else str(int(subset))] = outcome
+    return assignments, outcomes
 
 
 @log_function
@@ -1309,7 +1396,7 @@ def split_by_bitbirch_stratified(
     bitbirch_branching_factor: int = 50,
     bitbirch_tolerance: float = 0.8,
 ) -> BitBirchSplitSinkResult:
-    """Create deterministic global molecule-weighted BitBirch split sinks."""
+    """Create the active primary-class, molecule-weighted BitBirch split sinks."""
     base_dataset_path = Path(base_dataset_path)
     split_dir = Path(split_dir)
     if not base_dataset_path.is_file():
@@ -1342,9 +1429,10 @@ def split_by_bitbirch_stratified(
             f"column={positive_column!r}, dtype={ann_dtype}, schema={source_schema}."
         )
     class_width = ann_dtype.shape[0]
-    if class_width <= 0:
+    if class_width != len(FLAT_CLASSES):
         raise ValueError(
-            f"BitBirch class annotation array must have positive width, got {class_width}; "
+            f"BitBirch class annotation width must equal len(FLAT_CLASSES): "
+            f"column={positive_column!r}, width={class_width}, expected={len(FLAT_CLASSES)}, "
             f"dtype={ann_dtype}."
         )
 
@@ -1399,7 +1487,7 @@ def split_by_bitbirch_stratified(
     bit_values = controls.select(bit_columns).to_numpy()
     min_values = controls.select(min_columns).to_numpy()
     if (not np.isfinite(bit_values).all() or not np.isfinite(min_values).all()
-            or (min_values < 0).any() or (bit_values > 1).any()):
+            or (min_values < 0).any() or (bit_values < 0).any() or (bit_values > 1).any()):
         raise ValueError(
             f"BitBirch class annotations contain invalid values; expected finite values "
             f"in [0, 1], sample={controls.select([column, *bit_columns, *min_columns]).head(5).to_dicts()}."
@@ -1416,10 +1504,10 @@ def split_by_bitbirch_stratified(
             )
     controls = controls.with_columns(pl.Series("primary_class", primary))
 
-    assignments = _global_bitbirch_assignment(
+    assignments, subset_outcomes = _primary_class_bitbirch_assignment(
         controls, test_fraction, validate_fraction, random_seed,
         bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
-        bitbirch_branching_factor, bitbirch_tolerance,
+        bitbirch_branching_factor, bitbirch_tolerance, column,
     )
     if np.any((assignments < 0) | (assignments > 2)):
         raise RuntimeError(f"BitBirch produced invalid split IDs: {assignments.tolist()}")
@@ -1432,15 +1520,13 @@ def split_by_bitbirch_stratified(
     if expected[column].n_unique() != controls.height:
         raise RuntimeError(f"Assignment relation has duplicate molecule keys: {expected.head(5).to_dicts()}")
 
-    split_dir.mkdir(parents=True, exist_ok=True)
+    split_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{split_dir.name}.staging-", dir=str(split_dir.parent)))
     paths = {
-        0: split_dir / "train_base.parquet",
-        1: split_dir / "val_base.parquet",
-        2: split_dir / "test_base.parquet",
+        0: stage_dir / "train_base.parquet",
+        1: stage_dir / "val_base.parquet",
+        2: stage_dir / "test_base.parquet",
     }
-    for path in paths.values():
-        if path.exists():
-            path.unlink()
     for sid in (0, 1, 2):
         selected = expected.filter(pl.col("split_id") == sid)
         if selected.height == 0:
@@ -1522,8 +1608,139 @@ def split_by_bitbirch_stratified(
     molecule_counts = [
         int(expected.filter(pl.col("split_id") == sid).height) for sid in (0, 1, 2)
     ]
+    assignment_map = {
+        str(key): int(fold)
+        for key, fold in zip(expected[column].to_list(), expected["split_id"].to_list())
+    }
+    subset_counts: dict[str, dict[str, object]] = {}
+    for subset in sorted(controls["primary_class"].unique().to_list(), key=lambda value: (-1 if value is None else int(value))):
+        subset_name = "negative" if subset is None else str(int(subset))
+        subset_rows = controls.filter(
+            pl.col("primary_class").is_null() if subset is None else pl.col("primary_class") == subset
+        )
+        subset_fold_molecules = [
+            int(subset_rows.filter(pl.col("split_id") == sid).height) for sid in (0, 1, 2)
+        ]
+        subset_fold_spectra = [
+            int(subset_rows.filter(pl.col("split_id") == sid)["spectrum_count"].sum())
+            for sid in (0, 1, 2)
+        ]
+        subset_counts[subset_name] = {
+            "molecules": int(subset_rows.height),
+            "spectra": int(subset_rows["spectrum_count"].sum()),
+            "fold_molecules": subset_fold_molecules,
+            "fold_spectra": subset_fold_spectra,
+        }
+    payload = {
+        "schema": BITBIRCH_SPLIT_SCHEMA,
+        "molecule_key": column,
+        "splitting_config": {
+            "seed": int(random_seed), "test_fraction": float(test_fraction),
+            "validate_fraction": float(validate_fraction),
+            "bitbirch_threshold": float(bitbirch_threshold),
+            "bitbirch_fp_kind": bitbirch_fp_kind, "bitbirch_fp_size": int(bitbirch_fp_size),
+            "bitbirch_branching_factor": int(bitbirch_branching_factor),
+            "bitbirch_tolerance": float(bitbirch_tolerance),
+        },
+        "flat_classes": list(FLAT_CLASSES),
+        "class_order_digest": class_order_digest(list(FLAT_CLASSES)),
+        "annotation_width": len(FLAT_CLASSES),
+        "primary_class_rule": "OR spectra vectors per molecule; lowest positive FLAT_CLASSES index",
+        "fallback_contract": "positive strata only; fallback when any enabled fold relative error is strictly greater than 0.50; equality retains BitBirch; negative clusters remain whole",
+        "ordering_contract": (
+            "primary-class-v2: clusters >3% of each molecule stratum are processed first "
+            "in descending size with stable cluster-ID tiebreak; clusters <=3% are "
+            "seed-permuted; greedy largest-deficit allocation; whole clusters"
+        ),
+        "subset_outcomes": subset_outcomes,
+        "subset_counts": subset_counts,
+        "totals": {
+            "molecules": controls.height, "spectra": int(controls["spectrum_count"].sum()),
+            "fold_molecules": molecule_counts, "fold_spectra": row_counts,
+        },
+        "assignment_digest": assignment_digest(assignment_map),
+    }
+    # Publication is exclusive: track only artifacts linked by this invocation
+    # so a validation/fault-injection failure cannot delete another writer's
+    # cache. TokenDataEngine may have created harmless empty scaffolding first.
+    from .split_manifest import read_and_validate as validate_staged_manifest
+    published_parquets: list[Path] = []
+    manifest_published = False
+    split_dir_created = False
+    try:
+        if split_dir.exists() and not _is_harmless_directory_structure(split_dir):
+            raise FileExistsError(
+                f"Refusing to publish BitBirch split {split_dir}: existing cache artifacts "
+                "must be reused only after manifest validation or removed explicitly."
+            )
+        publish_split_manifest(payload, stage_dir)
+        validate_staged_manifest(stage_dir, expected_config=payload["splitting_config"])
+        (stage_dir / "split_manifest.json").unlink()
+        try:
+            split_dir.mkdir(parents=True, exist_ok=False)
+            split_dir_created = True
+        except FileExistsError:
+            # The directory may be harmless scaffolding created by the data
+            # engine. Recheck immediately before linking staged files so a
+            # concurrent writer cannot turn it into an overwrite target.
+            if not _is_harmless_directory_structure(split_dir):
+                raise FileExistsError(
+                    f"Concurrent writer created cache artifacts in BitBirch split {split_dir}; "
+                    "refusing to overwrite them."
+                )
+        for sid in (0, 1, 2):
+            # Hard-link then unlink, rather than os.replace: this publishes each
+            # parquet without ever overwriting a file created concurrently.
+            destination = split_dir / paths[sid].name
+            try:
+                os.link(stage_dir / paths[sid].name, destination)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    f"Concurrent writer created {destination}; refusing to overwrite it."
+                ) from exc
+            published_parquets.append(destination)
+            (stage_dir / paths[sid].name).unlink()
+        # Recheck the publication lock before the manifest becomes visible.
+        if (
+            sorted(path.name for path in split_dir.glob("*_base.parquet"))
+            != ["test_base.parquet", "train_base.parquet", "val_base.parquet"]
+            or (split_dir / "split_manifest.json").exists()
+            or not _is_harmless_directory_structure(
+                split_dir,
+                allowed_files={"train_base.parquet", "val_base.parquet", "test_base.parquet"},
+            )
+        ):
+            raise FileExistsError(
+                f"BitBirch split publication changed concurrently at {split_dir}; manifest was not published."
+            )
+        publish_split_manifest(payload, split_dir)
+        manifest_published = True
+        validate_staged_manifest(split_dir, expected_config=payload["splitting_config"])
+    except BaseException:
+        # The manifest is published last. If its validation fails, remove only
+        # the manifest and parquet links made above by this invocation.
+        if manifest_published:
+            try:
+                (split_dir / "split_manifest.json").unlink()
+            except FileNotFoundError:
+                pass
+        for artifact in published_parquets:
+            try:
+                artifact.unlink()
+            except FileNotFoundError:
+                pass
+        if split_dir_created:
+            try:
+                split_dir.rmdir()
+            except OSError:
+                # A concurrent writer may have populated this directory; never
+                # recursively remove it as part of our cleanup.
+                pass
+        raise
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
     return BitBirchSplitSinkResult(
-        paths[0], paths[1], paths[2], row_counts[0], row_counts[1], row_counts[2],
+        split_dir / "train_base.parquet", split_dir / "val_base.parquet", split_dir / "test_base.parquet", row_counts[0], row_counts[1], row_counts[2],
         molecule_counts[0], molecule_counts[1], molecule_counts[2],
         int(controls["spectrum_count"].sum()), controls.height,
     )
