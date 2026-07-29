@@ -1,0 +1,30 @@
+reverse_ablation_config:
+  embedding_annotation: chemberta-v3
+  feature_source: ground_truth_molecular_embedding
+  output_dir: logs/reverse_ablation/chemberta-v3_xgboost
+  data_config:
+    formula_length: 7
+    annotations_to_generate: [all_classes, chemberta-v3]
+    per_class_max_mass: {aminoindane: 300, cathines: 400, cathinone: 400, piprazine_phenyl: 300, piprazine_benzyl: 300, benzodiazepine_thein: 500, "benzodiazepine_1,4": 400, amphetamine: 400, phencyclidine: 400, phenethylamine: 300, tryptamine: 300}
+    filter_collision_energy: false
+    splitting_method: bitbirch_stratified
+    splitting_seed: 1
+    test_fraction: 0.1
+    val_fraction: 0.1
+    spectral_library_path: data/processed_data/iibr_260708.parquet
+    lmdb_dir: data/lmdb_splits
+    embedding_batch_size: 4096
+    embedding_device: cuda
+  classifier:
+    classifier_type: xgboost
+    embedding_source: encoder
+    xgboost_params: {tree_method: hist, device: cuda, eval_metric: logloss, max_depth: 5, learning_rate: 0.05, n_estimators: 100}
+  training_config:
+    random_seed: 0
+    epochs: 1
+    batch_size: 256
+    precision: 32-true
+    target_classes: [amphetamine_common, amphetamine_MDA, aminoindane, cathinone, cathines, tryptamine, phenethylamine, piprazine_benzyl, piprazine_phenyl, phencyclidine_common, fentanyl_common, fentanyl_weird_tails, fentanyl_benzyl, cannabinoid_aminoalkylindole, "benzodiazepine_1,4", benzodiazepine_thein, utipioiod_phenyl, utipioiod_benzyl]
+    train_annotation: all_classes
+    positive_threshold: 0.5
+    fbeta_beta: 1.0
