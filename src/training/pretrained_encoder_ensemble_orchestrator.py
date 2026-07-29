@@ -151,7 +151,7 @@ def run_full_cross_validation(
     # Extract data_config section from the finetune YAML
     data_cfg_fields = ft_yaml.get("data_config", ft_yaml)
     lmdb_dir = Path(data_cfg_fields["lmdb_dir"])
-    tokens_dir = _resolve_tokens_dir(lmdb_dir)
+    tokens_dir = _resolve_tokens_dir(lmdb_dir, data_cfg_fields)
     from src.common_tabpfn import _build_data_config_for_lmdb
     token_data_config = _build_data_config_for_lmdb(
         data_cfg_fields,
@@ -722,9 +722,9 @@ def _build_lock_mapping(
 # =========================================================================
 
 
-def _resolve_tokens_dir(lmdb_dir: Path) -> Path:
+def _resolve_tokens_dir(lmdb_dir: Path, data_config: dict) -> Path:
     from src.common_tabpfn import _resolve_tokens_dir as _rtd
-    return _rtd(lmdb_dir)
+    return _rtd(lmdb_dir, data_config)
 
 
 def _extract_class_scores(

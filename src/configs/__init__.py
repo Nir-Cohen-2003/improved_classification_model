@@ -36,6 +36,7 @@ from .definitions import (
     FinetuneDataConfig,
     FinetuneModelConfig,
     FinetuneTrainingConfig,
+    ReverseAblationConfig,
 )
 
 # Stage C: Ensemble
@@ -81,6 +82,7 @@ __all__ = [
     "FinetuneDataConfig",
     "FinetuneModelConfig",
     "FinetuneTrainingConfig",
+    "ReverseAblationConfig",
     # Stage C
     "EnsembleStageConfig",
     # Stage D

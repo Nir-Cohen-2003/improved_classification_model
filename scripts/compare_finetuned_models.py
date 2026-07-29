@@ -473,7 +473,7 @@ def _provenance_target_hint(provenance: dict[str, Any], split_dir: Path) -> Path
         return None
     values = [
         data_config.get(key)
-        for key in ("target_dir", "target_directory", "annotation_dir", "existing_split_dir", "lmdb_dir")
+        for key in ("target_dir", "target_directory", "annotation_dir", "lmdb_dir")
     ]
     hints: set[Path] = set()
     for value in values:

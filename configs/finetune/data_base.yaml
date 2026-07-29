@@ -28,7 +28,6 @@ data_config:
   test_fraction: 0.1
   val_fraction: 0.1
 
-  # existing_split_dir: data/lmdb_splits/tokens_c94ded998bcf/bitbirch_stratified_0.1_0.1_42
 
   # REQUIRED: Path to spectral library (no default, must be provided)
   spectral_library_path: data/processed_data/nist_and_open_260705.parquet

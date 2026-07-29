@@ -2920,11 +2920,13 @@ def _extract_embeddings_for_classifier(
 
 def _train_non_mlp_classifier(
     model: SimpleTokenClassifier,
-    datamodule: SpectralLightningDataModule,
+    datamodule: SpectralLightningDataModule | None,
     training_cfg: FinetuneTrainingConfig,
     target_names: List[str],
     ckpt_dir: Path,
     device: str = "cuda",
+    embedding_results: Optional[Dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Any]]] = None,
+    force_molecule_ids: bool = False,
 ) -> Dict[str, Any]:
     """Train non-MLP classifier backends on frozen encoder embeddings.
 
@@ -2954,8 +2956,12 @@ def _train_non_mlp_classifier(
     # ------------------------------------------------------------------
     # 1. Extract embeddings
     # ------------------------------------------------------------------
-    embeddings = _extract_embeddings_for_classifier(
-        model, datamodule, training_cfg=training_cfg, device=device
+    embeddings = (
+        embedding_results
+        if embedding_results is not None
+        else _extract_embeddings_for_classifier(
+            model, datamodule, training_cfg=training_cfg, device=device
+        )
     )
     X_train, y_train, pt_train, ids_train, mol_labels_train = embeddings["train"]
     X_val, y_val, pt_val, ids_val, mol_labels_val = embeddings["val"]
@@ -2964,12 +2970,13 @@ def _train_non_mlp_classifier(
     if ctype == "tabpfn" and classifier_cfg.output_mode == "independent_binary":
         from src.common_tabpfn import fit_independent_binary_tabpfn
 
+        use_molecule_ids = force_molecule_ids or classifier_cfg.pooling_strategy is not None
         ids_by_split = {
-            "train": mol_labels_train if classifier_cfg.pooling_strategy is not None else ids_train,
-            "val": mol_labels_val if classifier_cfg.pooling_strategy is not None else ids_val,
-            "test": mol_labels_test if classifier_cfg.pooling_strategy is not None else ids_test,
+            "train": mol_labels_train if use_molecule_ids else ids_train,
+            "val": mol_labels_val if use_molecule_ids else ids_val,
+            "test": mol_labels_test if use_molecule_ids else ids_test,
         }
-        id_col_name = "mol_label" if classifier_cfg.pooling_strategy is not None else "spectrum_id"
+        id_col_name = "mol_label" if use_molecule_ids else "spectrum_id"
         per_class, predictions, aggregate = fit_independent_binary_tabpfn(
             X_by_split={"train": X_train, "val": X_val, "test": X_test},
             y_by_split={"train": y_train, "val": y_val, "test": y_test},
@@ -3069,7 +3076,11 @@ def _train_non_mlp_classifier(
         # Instantiate backend
         backend = create_classifier_backend(
             classifier_type=ctype,
-            input_dim=model.classifier_input_dim,
+            input_dim=(
+                int(X_train.shape[1])
+                if embedding_results is not None
+                else model.classifier_input_dim
+            ),
             num_classes=2,  # binary per class
             mlp_head_config=classifier_cfg.mlp_head,
             xgboost_params=classifier_cfg.xgboost_params,
@@ -3318,7 +3329,14 @@ def _train_non_mlp_classifier(
     # Save predictions parquet
     # When pooling is enabled, save mol_label (per-molecule ID) instead of spectrum_id.
     pooling_strategy = classifier_cfg.pooling_strategy
-    if pooling_strategy is not None:
+    if force_molecule_ids:
+        ids_per_split = {
+            "train": mol_labels_train,
+            "val": mol_labels_val,
+            "test": mol_labels_test,
+        }
+        id_col_name = "mol_label"
+    elif pooling_strategy is not None:
         ids_per_split = {
             "train": mol_labels_train,
             "val": mol_labels_val,
@@ -3763,6 +3781,7 @@ def train_from_configs(
     lmdb_dir: Optional[str] = None,
     generate_data_only: bool = False,
     ensemble_config=None,  # EnsembleStageConfig, for stage="ensemble"
+    reverse_config=None,  # ReverseAblationConfig, for stage="reverse_ablation"
 ) -> Tuple[
     Optional[ptl.Trainer],
     Optional[ptl.LightningModule],
@@ -3771,6 +3790,15 @@ def train_from_configs(
     """
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
     """
+    # Reverse ablation is deliberately isolated from the encoder/token training
+    # branches. It consumes only published molecular target parquets.
+    if stage == "reverse_ablation":
+        from .reverse_ablation import run_reverse_ablation
+        if reverse_config is None:
+            raise ValueError("stage='reverse_ablation' requires reverse_config.")
+        run_reverse_ablation(reverse_config)
+        return None, None, None
+
     # Early return for ensemble stages — delegates to separate execution paths
     # that do not use PyTorch Lightning.
     if stage == "ensemble":

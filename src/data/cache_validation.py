@@ -7,11 +7,6 @@ import lmdb
 import polars as pl
 from parallel_rdkit.fingerprint import FingerprintParams
 
-from .canonical_mass import (
-    CANONICAL_MASS_POLICY_VERSION,
-    add_canonical_mass,
-    validate_persisted_canonical_mass,
-)
 from .logging_utils import log_call, log_function
 from .mol_annotation import FLAT_CLASSES, annotation_column_name
 from .schemas import get_split_schema, validate_schema
@@ -290,95 +285,3 @@ def validate_existing_token_data(
                 break
 
     return validation_result
-
-
-def preflight_existing_split_dir(
-    split_dir: Path,
-    universal_policy_fingerprint: str,
-    *,
-    required_splits: tuple[str, ...] = ("train", "val", "test"),
-) -> dict:
-    """Read-only semantic preflight for externally supplied split artifacts."""
-    split_dir = Path(split_dir).resolve()
-    manifest = split_dir.parent / "universal_class_policy.json"
-    if not manifest.is_file():
-        raise ValueError(
-            f"Existing split directory {split_dir} has no universal class policy marker "
-            f"at {manifest}; legacy/unmarked caches must be rebuilt."
-        )
-    try:
-        with manifest.open("r") as handle:
-            payload = json.load(handle)
-    except Exception as exc:
-        raise ValueError(f"Cannot read universal policy marker {manifest}: {exc}") from exc
-    if payload.get("schema") != CANONICAL_MASS_POLICY_VERSION:
-        raise ValueError(
-            f"Existing split policy marker {manifest} has incompatible canonical mass "
-            f"schema={payload.get('schema')!r}; expected {CANONICAL_MASS_POLICY_VERSION!r}."
-        )
-    stored = payload.get("fingerprint")
-    if stored != universal_policy_fingerprint:
-        raise ValueError(
-            f"Existing split policy mismatch at {manifest}: stored fingerprint={stored!r}, "
-            f"active fingerprint={universal_policy_fingerprint!r}."
-        )
-    missing = [
-        str(split_dir / f"{name}_base.parquet")
-        for name in required_splits
-        if not (split_dir / f"{name}_base.parquet").is_file()
-    ]
-    if missing:
-        raise FileNotFoundError(
-            f"Existing split directory {split_dir} is missing required base parquet files: {missing}."
-        )
-
-    # External splits are read-only. Require precursor_mz and a persisted
-    # canonical value so the active policy can be independently verified.
-    for split_name in required_splits:
-        path = split_dir / f"{split_name}_base.parquet"
-        frame = pl.read_parquet(path)
-        if "precursor_mz" not in frame.columns:
-            raise ValueError(
-                f"Existing split {path} has no precursor_mz column; its canonical_mass "
-                "is unverifiable and the read-only cache must be rebuilt."
-            )
-        if "canonical_mass" not in frame.columns:
-            raise ValueError(
-                f"Existing split {path} has precursor_mz but no persisted canonical_mass; "
-                "read-only cache must be rebuilt."
-            )
-        if frame.height == 0:
-            missing_identity = sorted({"mol_label", "smiles"} - set(frame.columns))
-            if missing_identity:
-                raise ValueError(
-                    f"Existing empty split {path} is missing required identity columns "
-                    f"{missing_identity}; schema={frame.schema}."
-                )
-        validate_persisted_canonical_mass(
-            frame, context=f"Existing split {path} persisted canonical_mass"
-        )
-        if frame.height == 0:
-            if split_name == "train":
-                raise ValueError(
-                    f"Existing split {path} is empty (row_count=0); train must be non-empty."
-                )
-            # Empty optional artifacts still prove policy/schema provenance;
-            # there are no persisted values to compare against the policy.
-            continue
-        expected = (
-            add_canonical_mass(frame.drop("canonical_mass"))
-            .select(["mol_label", "canonical_mass"])
-            .unique("mol_label", maintain_order=True)
-        )
-        stored_mass = frame.select(["mol_label", "canonical_mass"]).unique(
-            "mol_label", maintain_order=True
-        )
-        mismatch = stored_mass.join(expected, on="mol_label", suffix="_expected").filter(
-            ~pl.col("canonical_mass").eq_missing(pl.col("canonical_mass_expected"))
-        )
-        if mismatch.height:
-            raise ValueError(
-                f"Existing split {path} has canonical_mass inconsistent with the "
-                f"minimum precursor_mz policy; sample={mismatch.head(5).to_dicts()}"
-            )
-    return {"split_dir": split_dir, "manifest": manifest, "fingerprint": stored}

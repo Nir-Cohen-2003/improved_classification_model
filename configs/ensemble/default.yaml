@@ -69,6 +69,7 @@ ensemble_config:
     k_folds: 5
     full: false                   # If true, retrain encoder per fold (expensive)
     encoder_epochs: null
+    # LEGACY Stage C CV splitter; planned for removal.
     splitting_method: multilabel_stratified
 
   # Imbalance correction

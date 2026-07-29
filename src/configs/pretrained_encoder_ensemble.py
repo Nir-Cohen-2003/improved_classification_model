@@ -177,7 +177,8 @@ class PretrainedEncoderFullCVConfig:
 
     All path fields must be non-empty strings.  ``k_folds`` must be >= 2.
     ``inner_validation_fraction`` must be in ``(0, 1)``.
-    Both splitting methods must be exactly ``"multilabel_stratified"``.
+    LEGACY Stage C/D CV: both splitting methods must be exactly ``"multilabel_stratified"``.
+    This independent CV path is retained temporarily and planned for removal.
     """
 
     source_split_manifest_path: str
@@ -215,7 +216,7 @@ class PretrainedEncoderFullCVConfig:
                 f"got {self.k_folds!r}"
             )
 
-        # Splitting methods — must be exactly multilabel_stratified
+        # LEGACY Stage C/D CV splitter; planned for removal. Must remain exactly multilabel_stratified.
         if self.outer_splitting_method != "multilabel_stratified":
             errors.append(
                 f"full_cross_validation.outer_splitting_method must be "

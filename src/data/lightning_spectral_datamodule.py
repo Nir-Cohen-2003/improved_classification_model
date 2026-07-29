@@ -71,7 +71,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             mask_logic=mask_logic,
             target_classes=target_classes,
             multi_target=multi_target,
-            split_column="base_inchikey",
             test_fraction=test_fraction,
             val_fraction=val_fraction,
             batch_size=batch_size,
@@ -90,7 +89,6 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.mask_logic = self.engine.mask_logic
         self.target_classes = target_classes
         self.multi_target = self.engine.multi_target
-        self.split_column = self.engine.split_column
         self.test_fraction = test_fraction
         self.val_fraction = val_fraction
         self.batch_size = batch_size
@@ -111,7 +109,7 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         self.bounds: dict = {}
 
         print(
-            f"[SpectralLightningDataModule] __init__ completed — split_column={self.split_column}, "
+            f"[SpectralLightningDataModule] __init__ completed — fixed molecule key=base_inchikey, "
             f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}"
         )
 

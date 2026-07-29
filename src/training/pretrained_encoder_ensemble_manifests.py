@@ -75,6 +75,7 @@ class FoldManifest:
     # Fold identity
     fold_id: int = -1
 
+    # LEGACY Stage D CV splitter; retained temporarily and planned for removal.
     # Outer split (eligible-pool partition)
     outer_train_ids: List[int] = field(default_factory=list)
     outer_validation_ids: List[int] = field(default_factory=list)
@@ -83,6 +84,7 @@ class FoldManifest:
     outer_seed: int = 0
     source_split_checksum: str = ""
 
+    # LEGACY Stage D inner CV splitter; retained temporarily and planned for removal.
     # Inner split (from outer_train_ids only, via derived seed)
     inner_train_ids: List[int] = field(default_factory=list)
     inner_validation_ids: List[int] = field(default_factory=list)
@@ -955,6 +957,7 @@ def _iterative_multilabel_partition(
     return [[ids[i] for i in sorted(pi)] for pi in partition_indices]
 
 
+# LEGACY Stage D iterative multilabel CV splitter; retained temporarily and planned for removal.
 def _iterative_multilabel_split(
     label_matrix: np.ndarray,
     ids: List[int],
@@ -1086,6 +1089,7 @@ def _iterative_multilabel_split(
     return result
 
 
+# LEGACY Stage D inner multilabel CV splitter; retained temporarily and planned for removal.
 def _compute_inner_split(
     outer_train_ids: List[int],
     label_matrix: np.ndarray,
@@ -1567,6 +1571,7 @@ def _verify_output_overlap_transitive(
 # ---------------------------------------------------------------------------
 
 
+# LEGACY Stage D manifest orchestration; retained temporarily and planned for removal.
 def build_all_manifests(
     config: PretrainedEncoderEnsembleConfig,
 ) -> Dict[str, Any]:

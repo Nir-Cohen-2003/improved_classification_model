@@ -22,7 +22,7 @@ data_config:
 
   filter_ion_mode: P
 
-  splitting_method: multilabel_stratified
+  splitting_method: bitbirch_stratified
   splitting_seed: 42
   test_fraction: 0.1
   val_fraction: 0.1

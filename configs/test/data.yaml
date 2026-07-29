@@ -27,7 +27,7 @@ data_config:
   # Set use_collision_energy: false in the model config when enabling this.
   # filter_collision_energy: false
 
-  splitting_method: multilabel_stratified
+  splitting_method: bitbirch_stratified
   splitting_seed: 42
   test_fraction: 0.1
   val_fraction: 0.1

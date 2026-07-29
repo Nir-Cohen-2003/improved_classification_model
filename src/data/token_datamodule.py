@@ -39,10 +39,6 @@ from .dataset_splitting import (
     _resolve_ood_pairs,
     split_by_bitbirch_ood,
     split_by_bitbirch_stratified,
-    split_by_given_column_balanced_positives,
-    split_by_given_column_multilabel_stratified,
-    split_by_mces,
-    split_by_mces_stratified,
 )
 from .lmdb_token_ops import (
     build_full_tokens_from_parquet,
@@ -57,6 +53,7 @@ from .canonical_mass import (
 )
 from .class_mass_policy import universal_policy_fingerprint
 from .split_manifest import read_and_validate as validate_split_manifest
+from .ood_split_metadata import build_metadata as build_ood_metadata, validate_ood_cache
 
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
@@ -101,7 +98,6 @@ class TokenDataSpec:
     multi_target: Optional[list[str]] = None
     pubchem_path: Optional[Path] = None
     target_classes: Optional[list[str]] = None
-    split_column: str = "base_inchikey"
     test_fraction: float = 0.1
     val_fraction: float = 0.1
     batch_size: int = 32
@@ -115,93 +111,6 @@ class TokenDataSpec:
     lmdb_dir: Optional[Path] = field(init=False, default=None)
     lmdb_paths: dict[str, Path] = field(init=False, default_factory=dict)
     full_tokens_path: Optional[Path] = field(init=False, default=None)
-
-
-# ---------------------------------------------------------------------------
-# OOD metadata compatibility helper
-# ---------------------------------------------------------------------------
-
-
-def _validate_existing_ood_pair_metadata(
-    meta_path: Path,
-    metadata: dict,
-    expected_pairs: list[list[str]],
-) -> None:
-    """Validate that persisted OOD metadata exactly matches the active config.
-
-    Args:
-        meta_path: Path to ood_meta.json (included in error messages).
-        metadata: Parsed ood_meta.json content.
-        expected_pairs: Active config ood_class_pairs list.
-
-    Raises:
-        ValueError: If metadata is missing required keys, has structurally
-            invalid pair entries, or the ordered pair list does not match.
-        FileNotFoundError: (not raised here — caller handles).
-    """
-    # Require top-level ood_class_pairs
-    if "ood_class_pairs" not in metadata:
-        raise ValueError(
-            f"OOD metadata {meta_path} is missing top-level 'ood_class_pairs'. "
-            f"Expected ordered pairs: {expected_pairs}. "
-            f"Available keys: {sorted(metadata.keys())}."
-        )
-
-    persisted_top = metadata["ood_class_pairs"]
-    if not isinstance(persisted_top, list):
-        raise ValueError(
-            f"OOD metadata {meta_path} 'ood_class_pairs' must be a list, "
-            f"got {type(persisted_top).__name__}: {persisted_top!r}. "
-            f"Expected: {expected_pairs}."
-        )
-
-    # Compare top-level list with exact sequence equality
-    if persisted_top != expected_pairs:
-        raise ValueError(
-            f"OOD metadata mismatch at {meta_path}: "
-            f"persisted ood_class_pairs={persisted_top} "
-            f"does not match active config ood_class_pairs={expected_pairs}. "
-            f"Direction reversal, pair reordering, duplicate addition/removal, "
-            f"or endpoint changes require regenerating the split."
-        )
-
-    # Require detailed pairs list
-    if "pairs" not in metadata:
-        raise ValueError(
-            f"OOD metadata {meta_path} is missing 'pairs' list. "
-            f"Expected {len(expected_pairs)} detailed pair entries. "
-            f"Available keys: {sorted(metadata.keys())}."
-        )
-
-    persisted_pairs = metadata["pairs"]
-    if not isinstance(persisted_pairs, list):
-        raise ValueError(
-            f"OOD metadata {meta_path} 'pairs' must be a list, "
-            f"got {type(persisted_pairs).__name__}."
-        )
-
-    # Extract ordered pair values from detailed entries
-    observed_detailed: list[list[str]] = []
-    for i, entry in enumerate(persisted_pairs):
-        if not isinstance(entry, dict):
-            raise ValueError(
-                f"OOD metadata {meta_path} 'pairs[{i}]' must be a dict, "
-                f"got {type(entry).__name__}: {entry!r}."
-            )
-        if "pair" not in entry:
-            raise ValueError(
-                f"OOD metadata {meta_path} 'pairs[{i}]' is missing 'pair' key. "
-                f"Available keys: {sorted(entry.keys())}."
-            )
-        observed_detailed.append(entry["pair"])
-
-    # Detailed pairs must exactly mirror the top-level list
-    if observed_detailed != persisted_top:
-        raise ValueError(
-            f"OOD metadata {meta_path}: detailed entry 'pair' values "
-            f"{observed_detailed} do not match top-level ood_class_pairs "
-            f"{persisted_top}. Metadata is internally inconsistent."
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -934,7 +843,6 @@ class TokenDataEngine:
         self.mask_logic = spec.mask_logic
         self.target_classes = spec.target_classes
         self.primary_annotation = spec.train_annotation
-        self.split_column = spec.split_column
         self.test_fraction = spec.test_fraction
         self.val_fraction = spec.val_fraction
         self.batch_size = spec.batch_size
@@ -993,7 +901,7 @@ class TokenDataEngine:
 
         targets_str = self.multi_target if self.multi_target else self.train_annotation
         print(
-            f"[TokenDataEngine] __init__ completed — split_column={self.split_column}, "
+            f"[TokenDataEngine] __init__ completed — fixed molecule key=base_inchikey, "
             f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}, "
             f"targets={targets_str}"
         )
@@ -2137,6 +2045,8 @@ class TokenDataEngine:
                     "bitbirch_branching_factor": int(self.data_config.bitbirch_branching_factor),
                     "bitbirch_tolerance": float(self.data_config.bitbirch_tolerance),
                 })
+            elif self.data_config.splitting_method == "bitbirch_ood":
+                self.ood_meta = validate_ood_cache(self.split_dir, self.data_config)
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Base tokens and splits already exist; "
                 "validating/recomputing mass-masked universal labels."
@@ -2144,12 +2054,7 @@ class TokenDataEngine:
             with log_call("pl.read_parquet", path=str(base_parquet_path)):
                 df = pl.read_parquet(base_parquet_path)
             masked = _mass_mask_universal_classes(df, self.data_config)
-            # Automatic caches may be repaired only after recomputation. An
-            # externally supplied split is strictly read-only and must already
-            # contain the expected vector.
-            externally_supplied = bool(self.data_config.existing_split_dir)
-            if not externally_supplied:
-                masked.write_parquet(base_parquet_path)
+            masked.write_parquet(base_parquet_path)
             mass_by_label = masked.select(["mol_label", "canonical_mass"]).unique("mol_label")
             for split_name in ("train", "val", "test"):
                 split_path = self.split_dir / f"{split_name}_base.parquet"
@@ -2162,15 +2067,7 @@ class TokenDataEngine:
                     )
                 split_df = split_df.drop("canonical_mass") if "canonical_mass" in split_df.columns else split_df
                 split_df = split_df.join(mass_by_label, on="mol_label", how="left")
-                expected_split = _mass_mask_universal_classes(split_df, self.data_config)
-                if externally_supplied:
-                    if "universal_all_classes" not in split_df.columns or split_df["universal_all_classes"].to_list() != expected_split["universal_all_classes"].to_list():
-                        raise ValueError(
-                            f"Externally supplied split {split_path} contains a raw or non-compliant universal_all_classes vector; "
-                            "the directory is read-only and must be rebuilt."
-                        )
-                else:
-                    expected_split.write_parquet(split_path)
+                _mass_mask_universal_classes(split_df, self.data_config).write_parquet(split_path)
             return masked
 
         t_prep = perf_counter()
@@ -2318,118 +2215,13 @@ class TokenDataEngine:
 
         print("[TokenDataEngine] _prepare_base_tokens: Splitting dataset...")
         sink_result = None
-        if self.data_config.existing_split_dir:
-            existing_dir = Path(self.data_config.existing_split_dir)
-            print(
-                f"[TokenDataEngine] _prepare_base_tokens: Using existing splits from {existing_dir}"
-            )
-            if self.data_config.splitting_method == "bitbirch_stratified":
-                validate_split_manifest(existing_dir, expected_config={
-                    "seed": int(self.data_config.splitting_seed),
-                    "test_fraction": float(self.test_fraction),
-                    "validate_fraction": float(self.val_fraction),
-                    "bitbirch_threshold": float(self.data_config.bitbirch_threshold),
-                    "bitbirch_fp_kind": self.data_config.bitbirch_fp_kind,
-                    "bitbirch_fp_size": int(self.data_config.bitbirch_fp_size),
-                    "bitbirch_branching_factor": int(self.data_config.bitbirch_branching_factor),
-                    "bitbirch_tolerance": float(self.data_config.bitbirch_tolerance),
-                })
-
-            if "df" not in locals():
-                with log_call("pl.read_parquet", path=str(base_parquet_path)):
-                    df = pl.read_parquet(base_parquet_path)
-
-            def get_split_from_existing(split_name: str):
-                split_path = existing_dir / f"{split_name}_base.parquet"
-                if not split_path.exists():
-                    if split_name == "val":
-                        return None
-                    raise FileNotFoundError(f"Existing split {split_path} not found.")
-                with log_call("pl.read_parquet", path=str(split_path)):
-                    existing_split_df = pl.read_parquet(split_path)
-                keys = existing_split_df[self.split_column].unique()
-                return df.filter(pl.col(self.split_column).is_in(keys))
-
-            train_df = get_split_from_existing("train")
-            val_df = get_split_from_existing("val")
-            test_df = get_split_from_existing("test")
-
-            # Load and validate OOD metadata from existing split dir
-            ood_meta_path = existing_dir / "ood_meta.json"
-            if self.data_config.splitting_method == "bitbirch_ood":
-                if not ood_meta_path.exists():
-                    raise FileNotFoundError(
-                        f"existing_split_dir {existing_dir} is missing required "
-                        f"ood_meta.json for splitting_method='bitbirch_ood'. "
-                        f"Cannot reuse this split directory."
-                    )
-                with log_call("json.load", path=str(ood_meta_path)):
-                    with open(ood_meta_path) as f:
-                        self.ood_meta = json.load(f)
-                print(f"[TokenDataEngine] Loaded OOD metadata from {ood_meta_path}: "
-                      f"{len(self.ood_meta.get('pairs', []))} OOD pairs.")
-                # Persisted metadata must exactly match the active config's ordered
-                # directed pair list. Direction reversal, reordering, duplicate
-                # addition/removal, or endpoint changes produce incompatible
-                # per-pair indices and output — reject before reuse.
-                _validate_existing_ood_pair_metadata(
-                    ood_meta_path,
-                    self.ood_meta,
-                    self.data_config.ood_class_pairs,
-                )
-            else:
-                # Non-OOD methods: load metadata if present but do not require it.
-                if ood_meta_path.exists():
-                    with log_call("json.load", path=str(ood_meta_path)):
-                        with open(ood_meta_path) as f:
-                            self.ood_meta = json.load(f)
-                else:
-                    self.ood_meta = None
-        elif self.data_config.splitting_method == "multilabel_stratified":
-            with log_call("pl.read_parquet", path=str(base_parquet_path)):
-                df = pl.read_parquet(base_parquet_path)
-            train_df, val_df, test_df = split_by_given_column_multilabel_stratified(
-                df,
-                column=self.split_column,
-                test_fraction=self.test_fraction,
-                validate_fraction=self.val_fraction,
-                positive_column="universal_all_classes",
-                random_seed=self.data_config.splitting_seed,
-            )
-        elif self.data_config.splitting_method == "mces":
-            with log_call("pl.read_parquet", path=str(base_parquet_path)):
-                df = pl.read_parquet(base_parquet_path)
-            train_df, val_df, test_df = split_by_mces(
-                df,
-                column=self.split_column,
-                test_fraction=self.test_fraction,
-                validate_fraction=self.val_fraction,
-                initial_distinction_threshold=self.data_config.mces_initial_threshold,
-                min_distinction_threshold=self.data_config.mces_min_threshold,
-                min_ratio=self.data_config.mces_min_ratio,
-            )
-        elif self.data_config.splitting_method == "mces_stratified":
-            with log_call("pl.read_parquet", path=str(base_parquet_path)):
-                df = pl.read_parquet(base_parquet_path)
-            train_df, val_df, test_df = split_by_mces_stratified(
-                df,
-                column=self.split_column,
-                test_fraction=self.test_fraction,
-                validate_fraction=self.val_fraction,
-                positive_column="universal_all_classes",
-                random_seed=self.data_config.splitting_seed,
-                initial_distinction_threshold=self.data_config.mces_initial_threshold,
-                min_distinction_threshold=self.data_config.mces_min_threshold,
-                min_ratio=self.data_config.mces_min_ratio,
-            )
-        elif self.data_config.splitting_method == "bitbirch_stratified":
+        if self.data_config.splitting_method == "bitbirch_stratified":
             # The prepared, mass-masked source parquet is authoritative. The
             # splitter owns lazy source reads and sinks; do not reload the
             # eager full source for this path.
             sink_result = split_by_bitbirch_stratified(
                 base_parquet_path,
                 self.split_dir,
-                column=self.split_column,
                 test_fraction=self.test_fraction,
                 validate_fraction=self.val_fraction,
                 positive_column="universal_all_classes",
@@ -2446,7 +2238,6 @@ class TokenDataEngine:
                 df = pl.read_parquet(base_parquet_path)
             train_df, val_df, test_df = split_by_bitbirch_ood(
                 df,
-                column=self.split_column,
                 test_fraction=self.test_fraction,
                 validate_fraction=self.val_fraction,
                 positive_column="universal_all_classes",
@@ -2459,54 +2250,33 @@ class TokenDataEngine:
                 ood_class_pairs=self.data_config.ood_class_pairs,
             )
         else:
-            with log_call("pl.read_parquet", path=str(base_parquet_path)):
-                df = pl.read_parquet(base_parquet_path)
-            train_df, val_df, test_df = split_by_given_column_balanced_positives(
-                df,
-                column=self.split_column,
-                test_fraction=self.test_fraction,
-                validate_fraction=self.val_fraction,
-                positive_column="universal_all_classes",
-                random_seed=self.data_config.splitting_seed,
+            raise ValueError(
+                f"Unsupported ordinary splitting_method={self.data_config.splitting_method!r}; "
+                "allowed values are ('bitbirch_stratified', 'bitbirch_ood')."
             )
 
-        if sink_result is None and not self.data_config.existing_split_dir:
+        if sink_result is None:
             print("[TokenDataEngine] _prepare_base_tokens: Saving base splits...")
-            # Only write non-empty base parquets.  An empty split (0 rows)
-            # is treated as absent to avoid downstream validation failures
-            # when the parquet lacks column metadata.
-            if train_df is not None and len(train_df) > 0:
+            # Keep empty role partitions as schemaful DataFrames.  OOD metadata
+            # validation requires all three canonical artifacts, including a
+            # valid empty train/validation/test partition.
+            empty_base = df.head(0)
+            train_df = empty_base if train_df is None else train_df
+            val_df = empty_base if val_df is None else val_df
+            test_df = empty_base if test_df is None else test_df
+            for split_name, split_frame in (("train", train_df), ("val", val_df), ("test", test_df)):
+                split_path = self.split_dir / f"{split_name}_base.parquet"
                 with log_call(
                     "df.write_parquet",
-                    path=str(self.split_dir / "train_base.parquet"),
-                    shape=(train_df.height, train_df.width),
+                    path=str(split_path),
+                    shape=(split_frame.height, split_frame.width),
                 ):
-                    train_df.write_parquet(self.split_dir / "train_base.parquet")
-            else:
-                train_df = None
-            if val_df is not None and len(val_df) > 0:
-                with log_call(
-                    "df.write_parquet",
-                    path=str(self.split_dir / "val_base.parquet"),
-                    shape=(val_df.height, val_df.width),
-                ):
-                    val_df.write_parquet(self.split_dir / "val_base.parquet")
-            else:
-                val_df = None
-            if test_df is not None and len(test_df) > 0:
-                with log_call(
-                    "df.write_parquet",
-                    path=str(self.split_dir / "test_base.parquet"),
-                    shape=(test_df.height, test_df.width),
-                ):
-                    test_df.write_parquet(self.split_dir / "test_base.parquet")
-            else:
-                test_df = None
+                    split_frame.write_parquet(split_path)
 
             # --- OOD-specific outputs for bitbirch_ood ---
             if (
                 self.data_config.splitting_method == "bitbirch_ood"
-                and getattr(self.data_config, "ood_class_pairs", None)
+                and self.data_config.ood_class_pairs
             ):
                 ood_trainval_indices, ood_test_indices, ood_pair_specs = _resolve_ood_pairs(
                     self.data_config.ood_class_pairs,
@@ -2521,20 +2291,20 @@ class TokenDataEngine:
                     ood_test_subset = test_df.filter(
                         pl.col("universal_all_classes").arr.get(b_idx) > 0.5
                     )
-                    n_test_mol = ood_test_subset.select(self.split_column).unique().height
+                    n_test_mol = ood_test_subset.select("base_inchikey").unique().height
                     n_test_spec = ood_test_subset.height
 
                     # --- Count OOD trainval molecules/spectra ---
                     tv_train = train_df.filter(
                         pl.col("universal_all_classes").arr.get(a_idx) > 0.5
                     )
-                    n_tv_mol = tv_train.select(self.split_column).unique().height
+                    n_tv_mol = tv_train.select("base_inchikey").unique().height
                     n_tv_spec = tv_train.height
                     if val_df is not None:
                         tv_val = val_df.filter(
                             pl.col("universal_all_classes").arr.get(a_idx) > 0.5
                         )
-                        n_tv_mol += tv_val.select(self.split_column).unique().height
+                        n_tv_mol += tv_val.select("base_inchikey").unique().height
                         n_tv_spec += tv_val.height
 
                     ood_meta_pairs.append({
@@ -2565,7 +2335,7 @@ class TokenDataEngine:
                     group_vectors: dict = {}
                     n_class_dims = len(ood_rows["universal_all_classes"][0])
                     for row in ood_rows.iter_rows(named=True):
-                        gk = row[self.split_column]
+                        gk = row["base_inchikey"]
                         vec = row["universal_all_classes"]
                         if gk not in group_vectors:
                             group_vectors[gk] = [0.0] * n_class_dims
@@ -2579,7 +2349,7 @@ class TokenDataEngine:
                         for gk, gv in group_vectors.items()
                     }
                     purity_flags = [
-                        mol_purity.get(row[self.split_column], False)
+                        mol_purity.get(row["base_inchikey"], False)
                         for row in ood_rows.iter_rows(named=True)
                     ]
                     ood_rows = ood_rows.with_columns([
@@ -2588,32 +2358,35 @@ class TokenDataEngine:
 
                     ood_test_pieces.append(ood_rows)
 
-                # Save ood_meta.json
-                self.ood_meta = {
-                    "splitting_method": "bitbirch_ood",
-                    "ood_class_pairs": self.data_config.ood_class_pairs,
-                    "pairs": ood_meta_pairs,
-                }
+                # Save the required OOD artifact even when no rows match a pair;
+                # cache reuse must never infer completeness from metadata alone.
+                ood_test_df = pl.concat(ood_test_pieces) if ood_test_pieces else pl.DataFrame({
+                    "base_inchikey": pl.Series([], dtype=pl.String),
+                    "universal_all_classes": pl.Series([], dtype=pl.Array(pl.Float32, len(FLAT_CLASSES))),
+                    "ood_pair_id": pl.Series([], dtype=pl.Int32),
+                    "ood_source_class": pl.Series([], dtype=pl.Utf8),
+                    "ood_target_class": pl.Series([], dtype=pl.Utf8),
+                    "ood_is_pure": pl.Series([], dtype=pl.Boolean),
+                })
+                del ood_test_pieces
+                ood_test_path = self.split_dir / "ood_test_base.parquet"
+                with log_call("df.write_parquet", path=str(ood_test_path), shape=(ood_test_df.height, ood_test_df.width)):
+                    ood_test_df.write_parquet(ood_test_path)
+                del ood_test_df
+
+                # Build metadata only after base and OOD artifacts are present so
+                # the digest covers the exact published assignment.
+                self.ood_meta = build_ood_metadata(
+                    self.split_dir,
+                    self.data_config,
+                    self.data_config.ood_class_pairs,
+                    ood_meta_pairs,
+                )
                 ood_meta_path = self.split_dir / "ood_meta.json"
                 with log_call("json.dump", path=str(ood_meta_path)):
                     with open(ood_meta_path, "w") as f:
-                        json.dump(self.ood_meta, f, indent=2)
+                        json.dump(self.ood_meta, f, indent=2, sort_keys=True)
                 print(f"[TokenDataEngine] Saved OOD metadata to {ood_meta_path}")
-
-                # Save ood_test_base.parquet
-                if ood_test_pieces:
-                    ood_test_df = pl.concat(ood_test_pieces)
-                    del ood_test_pieces  # release list of row-level frames
-                    ood_test_path = self.split_dir / "ood_test_base.parquet"
-                    with log_call(
-                        "df.write_parquet",
-                        path=str(ood_test_path),
-                        shape=(ood_test_df.height, ood_test_df.width),
-                    ):
-                        ood_test_df.write_parquet(ood_test_path)
-                    print(f"[TokenDataEngine] Saved OOD test base to {ood_test_path} "
-                          f"({ood_test_df.height} spectra)")
-                    del ood_test_df
         else:
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Using existing split, skipping base split save."

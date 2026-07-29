@@ -151,7 +151,7 @@ def run_single_checkpoint(
     training_cfg = ft_configs["training_config"]
     lmdb_dir_str: str = data_cfg["lmdb_dir"]
     lmdb_dir = Path(lmdb_dir_str)
-    tokens_dir = _resolve_tokens_dir(lmdb_dir)
+    tokens_dir = _resolve_tokens_dir(lmdb_dir, data_cfg)
     logger.info("[single_checkpoint] Tokens dir: %s", tokens_dir)
 
     from src.common_tabpfn import _build_data_config_for_lmdb
@@ -481,10 +481,10 @@ def _mlp_only_predictions(
     }
 
 
-def _resolve_tokens_dir(lmdb_dir: Path) -> Path:
-    """Resolve tokens_* directory under *lmdb_dir* (reused from common_tabpfn)."""
+def _resolve_tokens_dir(lmdb_dir: Path, data_config: dict) -> Path:
+    """Resolve the canonical token directory using saved data provenance."""
     from src.common_tabpfn import _resolve_tokens_dir as _rtd
-    return _rtd(lmdb_dir)
+    return _rtd(lmdb_dir, data_config)
 
 
 def _save_inference_results(

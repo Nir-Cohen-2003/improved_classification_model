@@ -19,7 +19,8 @@ from sklearn.metrics import (
 # ------------------------------------------------------------------
 VERSION_DIR = Path("logs/gnn_finetune/version_76")
 ENSEMBLE_DIR = VERSION_DIR / "ensemble_instances" / "amphetamine"
-SPLIT_DIR = Path("data/lmdb_splits/graphs_c1f3f78da977/multilabel_stratified_0.1_0.1_42")
+# Historical one-off path migrated to the retained ordinary method naming.
+SPLIT_DIR = Path("data/lmdb_splits/tokens_<source-hash>/bitbirch_stratified_<fractions>_<seed>")
 ANN_DIR = SPLIT_DIR / "all_classes_941e2a20"
 
 CLASS_NAME = "amphetamine"

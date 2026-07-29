@@ -17,6 +17,7 @@ from ..configs import (
     HeadPretrainDataConfig,
     PretrainHeadConfig,
     PretrainHeadTrainingConfig,
+    ReverseAblationConfig,
     load_yaml_to_dataclass,
 )
 from ..configs.validation import validate_config_compatibility
@@ -156,7 +157,7 @@ Examples:
         "--stage",
         type=str,
         required=True,
-    choices=["pretrain", "head_pretrain", "finetune", "ensemble", "pretrained_encoder_ensemble"],
+    choices=["pretrain", "head_pretrain", "finetune", "reverse_ablation", "ensemble", "pretrained_encoder_ensemble"],
     help="Training stage: pretrain (encoder), head_pretrain (head), finetune, ensemble (legacy Stage C), or pretrained_encoder_ensemble (Stage D)"
     )
     
@@ -234,8 +235,9 @@ Examples:
 
     args = p.parse_args()
 
-    # Ensemble config placeholder (set only when stage == "ensemble")
+    # Single-stage config placeholders.
     ensemble_config = None
+    reverse_config = None
 
     # Load appropriate config classes based on stage
     if args.stage == "pretrain":
@@ -309,6 +311,12 @@ Examples:
         if args.head_checkpoint_dir is not None:
             model_cfg.head_checkpoint_dir = args.head_checkpoint_dir
 
+    elif args.stage == "reverse_ablation":
+        if args.config is None:
+            raise ValueError("--config is required for reverse_ablation stage")
+        reverse_config = load_yaml_to_dataclass(args.config, ReverseAblationConfig, strict=True)
+        data_cfg = model_cfg = training_cfg = None
+
     elif args.stage == "ensemble":
         from ..configs import EnsembleStageConfig
 
@@ -337,7 +345,7 @@ Examples:
     # in train_from_configs; architecture-free checkpoint-backed YAML must be
     # accepted by this CLI boundary.
     # Common CLI overrides (not applicable to ensemble stages)
-    if args.stage not in ("ensemble", "pretrained_encoder_ensemble"):
+    if args.stage not in ("ensemble", "pretrained_encoder_ensemble", "reverse_ablation"):
         assert data_cfg is not None and training_cfg is not None  # type: narrow
         if args.checkpoint_path is not None:
             # Only set checkpoint_path if load_mode is not resume or if explicitly provided
@@ -358,7 +366,7 @@ Examples:
             data_cfg.lmdb_dir = str(args.lmdb_dir)
 
     # Validate configs
-    valid = validate_configs(
+    valid = True if args.stage == "reverse_ablation" else validate_configs(
         data_cfg, model_cfg, training_cfg, args.stage,
         ensemble_config=ensemble_config if args.stage in ("ensemble", "pretrained_encoder_ensemble") else None,
     )
@@ -367,7 +375,10 @@ Examples:
         raise SystemExit(2)
 
     print(f"[run] Starting training run for stage: {args.stage}")
-    if args.stage not in ("ensemble", "pretrained_encoder_ensemble"):
+    if args.stage == "reverse_ablation":
+        assert reverse_config is not None
+        print("  reverse_ablation_config:", asdict(reverse_config))
+    elif args.stage not in ("ensemble", "pretrained_encoder_ensemble"):
         assert data_cfg is not None and model_cfg is not None and training_cfg is not None
         print("  data_config:", asdict(data_cfg))
         print("  model_config:", asdict(model_cfg))
@@ -387,6 +398,11 @@ Examples:
             pubchem=None,
             generate_data_only=args.generate_data_only,
             ensemble_config=ensemble_config,
+        )
+    elif args.stage == "reverse_ablation":
+        train_from_configs(
+            None, None, None,  # type: ignore[arg-type]
+            stage=args.stage, reverse_config=reverse_config,
         )
     elif args.stage in ("ensemble", "pretrained_encoder_ensemble"):
         # For ensemble stages, data/model/training configs are None;

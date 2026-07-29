@@ -32,6 +32,9 @@ from src.configs.definitions import (
     PretrainEncoderConfig,
 )
 from src.data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES, annotation_column_name
+from src.data.ood_split_metadata import validate_ood_cache
+from src.data.run_dir_manager import _token_graph_dir, get_split_dir_name
+from src.data.split_manifest import read_and_validate as validate_split_manifest
 from src.data.token_dataloader import (
     AnnotatedLMDBTokenDataset,
     LMDBTokenDataset,
@@ -505,104 +508,48 @@ def _resolve_targets_dir(
             return best[0]
         matches = best
 
-    # Disambiguation strategy 3: recency fallback
-    most_recent = max(matches, key=lambda p: p.stat().st_mtime)
-    logger.warning(
-        f"Multiple target directories contain annotation '{expected_ann_col}'. "
-        f"Choosing the most recent: {most_recent.name}. "
-        f"To override, pass --targets-dir {most_recent}."
+    raise ValueError(
+        f"Multiple target directories under {split_dir} contain annotation {expected_ann_col!r}; "
+        f"canonical target provenance is ambiguous: {[str(path) for path in matches]}. "
+        "Select the exact canonical target directory explicitly with --targets-dir."
     )
-    return most_recent
 
 
 def _resolve_split_dir(graphs_dir: Path, data_config: Dict[str, Any]) -> Path:
-    """Resolve the split directory inside the graphs directory.
-
-    The split directory contains train.lmdb, val.lmdb, test.lmdb.
-    It is a direct subdirectory of graphs_dir.
-    """
-    if not graphs_dir.exists():
-        raise FileNotFoundError(f"graphs_dir not found: {graphs_dir}")
-
-    # Search for directories inside graphs_dir that contain train.lmdb
-    candidates = [
-        p
-        for p in graphs_dir.iterdir()
-        if p.is_dir() and (p / "train.lmdb").exists()
-    ]
-
-    if not candidates:
-        raise FileNotFoundError(
-            f"No split directory found under {graphs_dir}. "
-            f"Expected a subdirectory containing train.lmdb. "
-            f"Please run the data preparation pipeline first."
-        )
-
-    if len(candidates) == 1:
-        logger.info(f"Resolved split directory: {candidates[0]}")
-        return candidates[0]
-
-    # Disambiguate by splitting method if possible
-    splitting_method = data_config.get("splitting_method", "multilabel_stratified")
-    matching = [c for c in candidates if c.name.startswith(splitting_method)]
-    if len(matching) == 1:
-        logger.info(f"Resolved split directory via method match: {matching[0]}")
-        return matching[0]
-
-    most_recent = max(candidates, key=lambda p: p.stat().st_mtime)
-    logger.warning(
-        f"Multiple split directories found under {graphs_dir}. "
-        f"Choosing the most recent: {most_recent.name}."
-    )
-    return most_recent
+    """Resolve and validate the one canonical retained-method split directory."""
+    if not graphs_dir.is_dir():
+        raise FileNotFoundError(f"Canonical token directory does not exist: {graphs_dir}")
+    method = data_config["splitting_method"]
+    if method not in {"bitbirch_stratified", "bitbirch_ood"}:
+        raise ValueError(f"Unsupported ordinary splitting_method={method!r}; only BitBirch methods have canonical provenance")
+    from types import SimpleNamespace
+    config = SimpleNamespace(**data_config)
+    split_dir = (graphs_dir / get_split_dir_name(config, config.test_fraction, config.val_fraction)).resolve()
+    missing_lmdb = [str(split_dir / f"{split}.lmdb") for split in ("train", "val", "test") if not (split_dir / f"{split}.lmdb").exists()]
+    if missing_lmdb:
+        raise FileNotFoundError(f"Canonical split {split_dir} is missing LMDB artifacts={missing_lmdb}; refusing to select another cache")
+    if method == "bitbirch_stratified":
+        validate_split_manifest(split_dir, expected_config={"seed": int(config.splitting_seed), "test_fraction": float(config.test_fraction), "validate_fraction": float(config.val_fraction), "bitbirch_threshold": float(config.bitbirch_threshold), "bitbirch_fp_kind": config.bitbirch_fp_kind, "bitbirch_fp_size": int(config.bitbirch_fp_size), "bitbirch_branching_factor": int(config.bitbirch_branching_factor), "bitbirch_tolerance": float(config.bitbirch_tolerance)})
+    else:
+        validate_ood_cache(split_dir, config)
+    return split_dir
 
 
-def _resolve_tokens_dir(lmdb_dir: Path) -> Path:
-    """Resolve the tokens_<hash> directory under ``lmdb_dir``.
-
-    The token data pipeline (see :func:`src.data.run_dir_manager.select_or_create_run_dir`)
-    stores prepared datasets under ``tokens_<hash>/`` rather than the legacy
-    ``graphs_<hash>/`` directory used by the PyG pipeline. We accept both
-    prefixes for backward compatibility with on-disk data from earlier
-    pipeline runs.
-    """
-    if not lmdb_dir.exists():
-        raise FileNotFoundError(
-            f"lmdb_dir not found: {lmdb_dir}. "
-            f"Please ensure the data preparation step has been run."
-        )
-
-    candidates = [
-        p for p in lmdb_dir.iterdir()
-        if p.is_dir() and (p.name.startswith("tokens_") or p.name.startswith("graphs_"))
-    ]
-
-    if not candidates:
-        raise FileNotFoundError(
-            f"No tokens_* (or legacy graphs_*) directory found under {lmdb_dir}. "
-            f"Expected a subdirectory starting with 'tokens_' (or 'graphs_' for "
-            f"legacy data). Please run the data preparation pipeline first."
-        )
-
-    # Prefer the new tokens_ prefix when both are present.
-    tokens_only = [p for p in candidates if p.name.startswith("tokens_")]
-    if tokens_only:
-        candidates = tokens_only
-
-    if len(candidates) == 1:
-        logger.info(f"Resolved tokens directory: {candidates[0]}")
-        return candidates[0]
-
-    most_recent = max(candidates, key=lambda p: p.stat().st_mtime)
-    logger.warning(
-        f"Multiple token directories found under {lmdb_dir}. "
-        f"Choosing the most recent: {most_recent.name}."
-    )
-    return most_recent
+def _resolve_tokens_dir(lmdb_dir: Path, data_config: Dict[str, Any]) -> Path:
+    """Resolve token storage from complete canonical source provenance."""
+    if not lmdb_dir.is_dir():
+        raise FileNotFoundError(f"lmdb_dir not found: {lmdb_dir}; data preparation must run first")
+    from types import SimpleNamespace
+    config = SimpleNamespace(**data_config)
+    spectral = Path(config.spectral_library_path)
+    if not spectral.is_absolute():
+        spectral = Path.cwd() / spectral
+    tokens_dir = _token_graph_dir(lmdb_dir, config, spectral)
+    if not tokens_dir.is_dir():
+        raise FileNotFoundError(f"Canonical token directory does not exist: {tokens_dir}; refusing to walk candidate directories")
+    return tokens_dir
 
 
-# Backwards-compat alias (the function was renamed during the
-# graph -> tokens migration). New callers should use ``_resolve_tokens_dir``.
 _resolve_graphs_dir = _resolve_tokens_dir
 
 
@@ -2469,7 +2416,7 @@ def fit_tab_classifiers(
             f"Please ensure the data preparation step has been run."
         )
 
-    lmdb_tokens_dir = _resolve_tokens_dir(lmdb_dir)
+    lmdb_tokens_dir = _resolve_tokens_dir(lmdb_dir, data_config_dict)
     split_dir = _resolve_split_dir(lmdb_tokens_dir, data_config_dict)
 
     ckpt_configs = load_configs_from_checkpoint(checkpoint_path)

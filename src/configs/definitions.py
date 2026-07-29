@@ -337,21 +337,13 @@ class EncoderPretrainDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal[
-        "random", "mces", "mces_stratified", "multilabel_stratified",
-        "bitbirch_stratified", "bitbirch_ood",
-    ] = "random"
+    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood"] = "bitbirch_stratified"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
 
     # Number of spectra to process per in-memory batch during LMDB data preparation.
     dataprep_batch_size: int = 500_000
-
-    # MCES splitting configuration (only lower_bound_only is supported)
-    mces_initial_threshold: int = 10
-    mces_min_threshold: int = 2
-    mces_min_ratio: float = 0.7
 
     # BitBirch stratified splitting configuration (CPU-only, via bblean).
     # Jaccard-Tanimoto similarity threshold for cluster merging.
@@ -386,9 +378,6 @@ class EncoderPretrainDataConfig:
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
     per_class_max_mass: Optional[Dict[str, float]] = None
 
-    # Local additions (preserved from original config.py)
-    existing_split_dir: Optional[str] = None
-
     # Required: Path to spectral library (no default)
     spectral_library_path: Optional[str] = None
 
@@ -410,6 +399,13 @@ class EncoderPretrainDataConfig:
             raise ValueError(
                 "EncoderPretrainDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
+            )
+        allowed_methods = ("bitbirch_stratified", "bitbirch_ood")
+        if self.splitting_method not in allowed_methods:
+            raise ValueError(
+                f"{type(self).__name__}.splitting_method received "
+                f"{self.splitting_method!r}; allowed values are {allowed_methods}. "
+                "Legacy ordinary split methods require configuration migration."
             )
         if self.splitting_method == "bitbirch_ood":
             if not self.ood_class_pairs:
@@ -943,21 +939,13 @@ class FinetuneDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal[
-        "random", "mces", "mces_stratified", "multilabel_stratified",
-        "bitbirch_stratified", "bitbirch_ood",
-    ] = "random"
+    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood"] = "bitbirch_stratified"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
 
     # Number of spectra to process per in-memory batch during LMDB data preparation.
     dataprep_batch_size: int = 500_000
-
-    # MCES splitting configuration (only lower_bound_only is supported)
-    mces_initial_threshold: int = 10
-    mces_min_threshold: int = 2
-    mces_min_ratio: float = 0.7
 
     # BitBirch stratified splitting configuration (CPU-only, via bblean).
     # Jaccard-Tanimoto similarity threshold for cluster merging.
@@ -988,9 +976,6 @@ class FinetuneDataConfig:
     # When splitting_method == "bitbirch_ood", this field is REQUIRED (fail fast if None/empty).
     ood_class_pairs: Optional[List[List[str]]] = None
 
-    # Local additions (preserved from original config.py)
-    existing_split_dir: Optional[str] = None
-
     # Required: Path to spectral library (no default)
     spectral_library_path: Optional[str] = None
 
@@ -1014,6 +999,13 @@ class FinetuneDataConfig:
             raise ValueError(
                 "FinetuneDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
+            )
+        allowed_methods = ("bitbirch_stratified", "bitbirch_ood")
+        if self.splitting_method not in allowed_methods:
+            raise ValueError(
+                f"{type(self).__name__}.splitting_method received "
+                f"{self.splitting_method!r}; allowed values are {allowed_methods}. "
+                "Legacy ordinary split methods require configuration migration."
             )
         if self.splitting_method == "bitbirch_ood":
             if not self.ood_class_pairs:
@@ -1217,6 +1209,94 @@ class FinetuneTrainingConfig:
             )
 
 
+@dataclass
+class ReverseAblationConfig:
+    """Strict configuration for the ground-truth molecular reverse ablation.
+
+    Unlike finetuning, this stage has no encoder or checkpoint inputs.  The
+    class labels and features are read from the production target parquets;
+    ``classifier`` only selects the downstream tabular backend.
+    """
+
+    data_config: FinetuneDataConfig
+    classifier: ClassifierConfig
+    training_config: FinetuneTrainingConfig
+    embedding_annotation: Literal["chemberta-v3"] = "chemberta-v3"
+    feature_source: Literal["ground_truth_molecular_embedding"] = (
+        "ground_truth_molecular_embedding"
+    )
+    output_dir: str = "logs/reverse_ablation"
+
+    def __post_init__(self):
+        if self.embedding_annotation != "chemberta-v3":
+            raise ValueError(
+                "ReverseAblationConfig.embedding_annotation must be exactly 'chemberta-v3'; "
+                f"got {self.embedding_annotation!r}."
+            )
+        if self.feature_source != "ground_truth_molecular_embedding":
+            raise ValueError(
+                "ReverseAblationConfig.feature_source must be exactly "
+                "'ground_truth_molecular_embedding'; "
+                f"got {self.feature_source!r}."
+            )
+        if not isinstance(self.output_dir, str) or not self.output_dir:
+            raise ValueError(
+                "ReverseAblationConfig.output_dir must be a non-empty string; "
+                f"got {self.output_dir!r}."
+            )
+        if self.classifier.embedding_source != "encoder":
+            raise ValueError(
+                "Reverse ablation does not accept classifier.embedding_source values "
+                "that imply predicted/checkpoint features; expected 'encoder' as the "
+                f"configuration sentinel, got {self.classifier.embedding_source!r}."
+            )
+        if self.training_config.load_mode != "from_scratch":
+            raise ValueError(
+                "Reverse ablation does not load checkpoints; training_config.load_mode "
+                f"must be 'from_scratch', got {self.training_config.load_mode!r}."
+            )
+        forbidden_checkpoint_fields = {
+            "checkpoint_path": self.training_config.checkpoint_path,
+            "encoder_checkpoint": self.training_config.encoder_checkpoint,
+            "head_checkpoint": self.training_config.head_checkpoint,
+            "precomputed_embeddings_path": self.training_config.precomputed_embeddings_path,
+        }
+        configured_checkpoints = {
+            name: value for name, value in forbidden_checkpoint_fields.items() if value is not None
+        }
+        if configured_checkpoints:
+            raise ValueError(
+                "Reverse ablation does not accept encoder/head/predicted embedding checkpoints; "
+                f"configured={configured_checkpoints}."
+            )
+        required_annotations = {"all_classes", "chemberta-v3"}
+        configured_annotations = set(self.data_config.annotations_to_generate)
+        if configured_annotations != required_annotations:
+            raise ValueError(
+                "Reverse ablation data_config.annotations_to_generate must contain "
+                "exactly ['all_classes', 'chemberta-v3'] so class targets/masks and "
+                f"ground-truth embeddings are sourced from target parquets; got "
+                f"{self.data_config.annotations_to_generate!r}."
+            )
+        if self.data_config.spectral_library_path is None:
+            raise ValueError(
+                "Reverse ablation requires data_config.spectral_library_path; got None."
+            )
+        if self.data_config.lmdb_dir is None:
+            raise ValueError(
+                "Reverse ablation requires data_config.lmdb_dir; got None."
+            )
+        if self.training_config.train_annotation != "all_classes":
+            raise ValueError(
+                "Reverse ablation targets must use train_annotation='all_classes'; "
+                f"got {self.training_config.train_annotation!r}."
+            )
+        if not self.training_config.target_classes:
+            raise ValueError(
+                "Reverse ablation requires an explicit non-empty training_config.target_classes list."
+            )
+
+
 # =============================================================================
 # Tuning Config (Shared)
 # =============================================================================
@@ -1334,6 +1414,7 @@ class EnsembleCVConfig:
     k_folds: int = 5
     full: bool = False  # retrain encoder per fold
     encoder_epochs: Optional[int] = None  # limit encoder epochs in full CV
+    # LEGACY Stage C CV splitter; retained temporarily and planned for removal.
     splitting_method: str = "multilabel_stratified"
 
 
@@ -1603,6 +1684,8 @@ def load_yaml_to_dataclass(
         FinetuneTrainingConfig: "training_config",
         # Shared
         TuningConfig: "tuning_config",
+        # Reverse ablation
+        ReverseAblationConfig: "reverse_ablation_config",
         # Sub-configs
         EncoderArchitectureConfig: "architecture",
         MLPHeadConfig: "head",

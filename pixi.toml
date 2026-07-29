@@ -65,6 +65,16 @@ cmd = "python -m src.training.hyperparam_tune --stage head_pretrain --data-confi
 
 
 # =============================================================================
+# Reverse ablation: ground-truth ChemBERTa-v3 molecular embeddings
+# =============================================================================
+[tasks.reverse-ablation-mlp]
+cmd = "python -m src.training.main --stage reverse_ablation --config configs/reverse_ablation/chemberta-v3_mlp.yaml"
+[tasks.reverse-ablation-tabpfn]
+cmd = "python -m src.training.main --stage reverse_ablation --config configs/reverse_ablation/chemberta-v3_tabpfn.yaml"
+[tasks.reverse-ablation-xgboost]
+cmd = "python -m src.training.main --stage reverse_ablation --config configs/reverse_ablation/chemberta-v3_xgboost.yaml"
+
+# =============================================================================
 # Stage 3: Finetune (was stage2)
 # =============================================================================
 [tasks.finetune-from-scratch]
@@ -191,7 +201,6 @@ chemprop= ">=2.2.0"
 hrms_utils = "==0.9.0"
 mol-embed-service = {path = "../mol_embed_service"}
 parallel_rdkit= {path="../parallel_rdkit"}
-mces_splitting = "*"
 token_loader = { path = "rust/token_loader" }
 
 

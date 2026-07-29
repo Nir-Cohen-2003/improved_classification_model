@@ -73,7 +73,7 @@ def _config_strings(path: Path) -> Iterable[str]:
     def walk(item: Any) -> Iterable[str]:
         if isinstance(item, Mapping):
             for key, child in item.items():
-                if key in {"existing_split_dir", "annotation_dir", "split_dir", "spectral_library_path"} and isinstance(child, str):
+                if key in {"annotation_dir", "split_dir", "spectral_library_path"} and isinstance(child, str):
                     yield child
                 yield from walk(child)
         elif isinstance(item, list):
