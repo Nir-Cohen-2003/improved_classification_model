@@ -1,10 +1,11 @@
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 
-from src.experiments.multiple_seeds import _apply_overrides, load_experiment, run_experiment, _write_generated
+from src.experiments.multiple_seeds import _apply_overrides, load_experiment, run_experiment, _write_generated, validate_attempt
 from src.configs.definitions import FinetuneTrainingConfig, load_yaml_to_dataclass
 
 
@@ -19,6 +20,134 @@ def _config(tmp_path: Path) -> Path:
         "ensemble": {"members": ["p"], "combination": "unweighted_mean", "selection": {"scope": "global", "split": "validation", "metric": "f1"}},
     }
     path = tmp_path / "experiment.yaml"; path.write_text(yaml.safe_dump(value)); return path
+
+
+def test_reverse_ablation_dry_run_materializes_three_seed_strict_configs(tmp_path):
+    value = yaml.safe_load(Path("configs/multiple_seeds/reverse_ablation/experiment.yaml").read_text())
+    value["output_root"] = str(tmp_path / "reverse")
+    for phase in value["phases"]:
+        phase["reverse_config"] = str(Path(phase["reverse_config"]).resolve())
+    path = tmp_path / "reverse.yaml"
+    path.write_text(yaml.safe_dump(value))
+
+    run_experiment(path, dry_run=True)
+    events = [json.loads(line) for line in (tmp_path / "reverse" / "journal.jsonl").read_text().splitlines()]
+    planned = [event for event in events if event["event"] == "phase_dry_run"]
+    assert len(planned) == 9
+    assert all(event["command"][3:6] == ["--stage", "reverse_ablation", "--config"] for event in planned)
+    for event in planned:
+        generated = Path(event["generated_configs"]["reverse_config"])
+        document = yaml.safe_load(generated.read_text())["reverse_ablation_config"]
+        assert document["data_config"]["splitting_seed"] == event["seed"]
+        assert document["training_config"]["random_seed"] == event["seed"]
+        classifier = document["classifier"]
+        if classifier["classifier_type"] == "xgboost":
+            assert classifier["xgboost_params"]["random_state"] == event["seed"]
+        if classifier["classifier_type"] == "tabpfn":
+            assert classifier["ensemble_seed"] == event["seed"]
+
+
+def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path, monkeypatch):
+    reverse_config = tmp_path / "reverse.yaml"
+    reverse_config.write_text(yaml.safe_dump({
+        "reverse_ablation_config": {
+            "data_config": {"placeholder": True},
+            "classifier": {"classifier_type": "mlp"},
+            "training_config": {"random_seed": 0},
+        }
+    }))
+    experiment = {
+        "schema_version": 1,
+        "output_root": str(tmp_path / "logs"),
+        "seeds": [7],
+        "split": {"method": "bitbirch_stratified"},
+        "normalization": {"threshold": 0.5, "molecule_pooling": "mean"},
+        "phases": [{
+            "name": "reverse_mlp",
+            "stage": "reverse_ablation",
+            "reverse_config": str(reverse_config),
+            "artifact_profile": "reverse_mlp",
+        }],
+        "ensemble": {
+            "members": ["reverse_mlp"],
+            "combination": "unweighted_mean",
+            "selection": {"scope": "global", "split": "validation", "metric": "f1"},
+        },
+    }
+    experiment_path = tmp_path / "experiment.yaml"
+    experiment_path.write_text(yaml.safe_dump(experiment))
+    calls = []
+
+    def fake_reverse_process(command, *, env, check):
+        assert check is False
+        calls.append((command, env.copy()))
+        version = Path(env["CUSTOM_LOG_DIR"]) / env["CUSTOM_LOG_NAME"] / "version_0"
+        version.mkdir(parents=True)
+        (version / "experiment_attempt.json").write_text(json.dumps({
+            "attempt_id": env["EXPERIMENT_ATTEMPT_ID"],
+            "phase": env["EXPERIMENT_PHASE"],
+            "phase_digest": env["EXPERIMENT_PHASE_DIGEST"],
+        }))
+        (version / "reverse_ablation_provenance.json").write_text(json.dumps({
+            "reverse_ablation": True,
+            "feature_source": "ground_truth_molecular_embedding",
+            "classifier_type": "mlp",
+        }))
+        (version / "predictions.parquet").write_bytes(b"mock parquet")
+        (version / "mlp_classifier.pt").write_bytes(b"mock classifier")
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", fake_reverse_process)
+    with pytest.raises(subprocess.CalledProcessError):
+        run_experiment(experiment_path)
+
+    assert len(calls) == 1
+    command, env = calls[0]
+    assert command[command.index("--stage") + 1] == "reverse_ablation"
+    assert env["CUSTOM_LOG_DIR"] == str(tmp_path / "logs")
+    assert env["CUSTOM_LOG_NAME"] == "seed_7_reverse_mlp"
+    assert env["EXPERIMENT_ATTEMPT_ID"]
+    assert env["EXPERIMENT_PHASE"] == "reverse_mlp"
+    assert env["EXPERIMENT_PHASE_DIGEST"]
+    version = tmp_path / "logs" / "seed_7_reverse_mlp" / "version_0"
+    marker = json.loads((version / "experiment_attempt.json").read_text())
+    assert marker["attempt_id"] == env["EXPERIMENT_ATTEMPT_ID"]
+    assert (version / "reverse_ablation_provenance.json").is_file()
+
+    manifest = run_experiment(experiment_path, resume=True)
+    assert len(calls) == 1
+    record = manifest["attempts"]["7:reverse_mlp"]
+    assert record["status"] == "completed"
+    assert record["version_path"] == str(version)
+    events = [json.loads(line) for line in (tmp_path / "logs" / "journal.jsonl").read_text().splitlines()]
+    assert any(event["event"] == "orphan_adopted" for event in events)
+
+
+def test_reverse_ablation_rejects_dependencies(tmp_path):
+    value = yaml.safe_load((_config(tmp_path)).read_text())
+    value["phases"][0] = {
+        "name": "reverse",
+        "stage": "reverse_ablation",
+        "reverse_config": "reverse.yaml",
+        "dependencies": ["p"],
+    }
+    path = tmp_path / "reverse-dependency.yaml"
+    path.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError, match="reverse_ablation phases are dependency-free"):
+        load_experiment(path)
+
+
+def test_validate_reverse_attempt_requires_provenance_predictions_and_mlp_artifact(tmp_path):
+    version = tmp_path / "version_0"
+    version.mkdir()
+    record = {"status": "completed", "version_path": str(version), "attempt_id": "attempt", "phase_digest": "digest", "artifact_profile": "reverse_mlp"}
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    assert not validate_attempt(record)
+    (version / "reverse_ablation_provenance.json").write_text("{}")
+    (version / "predictions.parquet").write_text("placeholder")
+    assert not validate_attempt(record)
+    (version / "mlp_classifier.pt").write_text("placeholder")
+    assert validate_attempt(record)
 
 
 def test_dry_run_materializes_requested_seed_configs_and_argv(tmp_path):

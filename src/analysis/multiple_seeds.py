@@ -10,7 +10,7 @@ import yaml
 from src.training.prediction_schema import join_base_inchikey
 from src.experiments.multiple_seeds import validate_attempt
 
-_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost"}
+_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost", "reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}
 
 def _atomic_frame(path: Path, frame: pl.DataFrame) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,13 +82,48 @@ def _config_strings(path: Path) -> Iterable[str]:
     yield from walk(value)
 
 
+def _reverse_provenance_paths(root: Path, record: Mapping[str, Any]) -> list[str]:
+    """Read canonical split paths published by reverse-ablation training."""
+    version_value = record.get("version_path")
+    if not isinstance(version_value, str) or not version_value:
+        return []
+    provenance = Path(version_value) / "reverse_ablation_provenance.json"
+    candidates = (provenance,) if provenance.is_absolute() else (provenance, root / provenance)
+    source = next((path for path in candidates if path.is_file()), None)
+    if source is None:
+        return []
+    payload = json.loads(source.read_text())
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Reverse-ablation provenance must be a mapping, got {payload!r} from {source}.")
+    paths = payload.get("annotation_paths", [])
+    if paths is None:
+        paths = []
+    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+        raise ValueError(f"Reverse-ablation provenance annotation_paths must be a list of strings, got {paths!r} from {source}.")
+    # ``resolved_split_dir`` supports provenance emitted before annotation_paths
+    # was added, while new attempts publish the explicit field above.
+    resolved = payload.get("resolved_split_dir")
+    if isinstance(resolved, str):
+        paths = [*paths, resolved]
+    return paths
+
+
 def _annotation_path(root: Path, record: Mapping[str, Any], split: str) -> Path | None:
     """Find split annotations used by the existing split/comparison pipeline."""
-    values: list[str] = []
-    for item in record.get("generated_configs", {}).values():
-        if isinstance(item, Mapping) and item.get("path"):
-            values.extend(_config_strings(Path(str(item["path"]))))
-    values.extend(str(x) for x in record.get("annotation_paths", []) if isinstance(x, str))
+    # Reverse provenance identifies the exact canonical split and must take
+    # precedence over its source spectral_library_path, which may also exist
+    # but cannot map molecule-level mol_label predictions.
+    provenance_values = _reverse_provenance_paths(root, record)
+    # Once reverse training publishes its canonical split directory, do not
+    # fall through to a source spectral-library path: that path lacks the
+    # split-local mol_label mapping needed by reverse predictions.
+    if provenance_values:
+        values = provenance_values
+    else:
+        values = [str(x) for x in record.get("annotation_paths", []) if isinstance(x, str)]
+        for item in record.get("generated_configs", {}).values():
+            if isinstance(item, Mapping) and item.get("path"):
+                values.extend(_config_strings(Path(str(item["path"]))))
     split_names = ("val", "validation") if split == "validation" else (split,)
     for raw in values:
         candidate = Path(raw)
@@ -292,10 +327,32 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
             raise ValueError(f"Legacy manifest attempt failed provenance/artifact validation before normalization: {record!r}.")
         version = Path(record["version_path"])
         for split_name, source in _prediction_files(version).items():
+            raw = _read_table(source)
+            # Reverse-ablation classifiers publish one molecule-level artifact
+            # containing all splits.  Each split has its own mol_label space,
+            # so mapping the combined table through test_base would either
+            # mis-map colliding labels or leave train/validation rows null.
+            if split_name == "combined" and str(record.get("artifact_profile", "")).startswith("reverse_"):
+                split_col = _find_col(raw.columns, ("split", "dataset", "subset"))
+                if split_col is not None:
+                    split_values = raw.get_column(split_col).unique(maintain_order=True).to_list()
+                    if any(not isinstance(value, str) or not value for value in split_values):
+                        raise ValueError(
+                            f"Reverse prediction artifact has invalid split values={split_values!r}; "
+                            f"columns={raw.columns!r}."
+                        )
+                    for split_value in split_values:
+                        annotation = _annotation_path(root, record, split_value)
+                        frames.append(_canonicalize(
+                            raw.filter(pl.col(split_col) == split_value),
+                            int(record["seed"]), str(record["phase"]),
+                            annotation_path=annotation, split_hint=split_value,
+                        ))
+                    continue
             split_hint = None if split_name == "combined" else split_name
             annotation = _annotation_path(root, record, split_hint or "test")
             frames.append(_canonicalize(
-                _read_table(source), int(record["seed"]), str(record["phase"]),
+                raw, int(record["seed"]), str(record["phase"]),
                 annotation_path=annotation, split_hint=split_hint,
             ))
     if not frames: raise ValueError(f"Manifest {root/'experiment_manifest.json'} has no completed predictive artifacts.")

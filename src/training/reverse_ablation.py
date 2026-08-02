@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, cast
@@ -264,6 +265,9 @@ def prepare_reverse_ablation_targets(
     embedding_targets = {split: pl.read_parquet(embedding_dir / f"{split}.parquet") for split in _SPLITS}
     provenance: dict[str, Any] = {
         "resolved_split_dir": str(split_dir.resolve()),
+        # Reverse predictions are molecule-level (mol_label), so analysis
+        # needs the canonical split annotations to recover base_inchikey.
+        "annotation_paths": [str(split_dir.resolve())],
         "class_target_dir": str(Path(class_dir).resolve()),
         "embedding_target_dir": str(Path(embedding_dir).resolve()),
         "embedding_annotation": config.embedding_annotation,
@@ -348,7 +352,21 @@ def _run_mlp(
 
 
 def run_reverse_ablation(config: ReverseAblationConfig) -> dict[str, Any]:
-    """Prepare canonical targets, fit the selected backend, and publish results."""
+    """Prepare canonical targets, fit the selected backend, and publish results.
+
+    When invoked by the multi-seed runner, use the same CSVLogger versioned
+    directory and attempt marker contract as the normal training stages. A
+    standalone invocation retains the configured ``output_dir``.
+    """
+    output_dir = Path(config.output_dir)
+    if os.environ.get("EXPERIMENT_ATTEMPT_ID"):
+        from .trainer import _create_csv_logger, _write_experiment_attempt_marker
+        save_dir = os.environ["CUSTOM_LOG_DIR"]
+        log_name = os.environ["CUSTOM_LOG_NAME"]
+        logger = _create_csv_logger(save_dir=save_dir, log_name=log_name)
+        output_dir = Path(logger.log_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _write_experiment_attempt_marker(output_dir, config.training_config)
     class_targets, embedding_targets, provenance = prepare_reverse_ablation_targets(config)
     target_names = config.training_config.target_classes
     if target_names is None:
@@ -358,8 +376,11 @@ def run_reverse_ablation(config: ReverseAblationConfig) -> dict[str, Any]:
         target_names=target_names,
         embedding_annotation=config.embedding_annotation,
     )
-    output_dir = Path(config.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    provenance = dict(provenance)
+    provenance["reverse_ablation"] = True
+    provenance["feature_source"] = config.feature_source
+    provenance["classifier_type"] = config.classifier.classifier_type
     (output_dir / "reverse_ablation_provenance.json").write_text(json.dumps(provenance, indent=2, default=str))
     if config.classifier.classifier_type == "mlp":
         result = _run_mlp(arrays, config, output_dir)

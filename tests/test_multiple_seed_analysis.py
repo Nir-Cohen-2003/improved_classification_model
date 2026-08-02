@@ -86,6 +86,111 @@ def test_normalize_combined_non_mlp_wide_uses_in_bounds_and_pooled_mol_label(tmp
     assert result.filter((pl.col("split") == "validation") & (pl.col("base_inchikey") == "M1")).select("score").item() == 0.8
 
 
+def test_reverse_mol_label_predictions_use_split_provenance_for_canonicalization(tmp_path):
+    split_dir = tmp_path / "canonical_split"
+    split_dir.mkdir()
+    for split in ("val", "test"):
+        pl.DataFrame({"mol_label": [10, 20], "base_inchikey": ["M1", "M2"]}).write_parquet(
+            split_dir / f"{split}_base.parquet"
+        )
+
+    # This is the shape emitted by the multi-seed runner for reverse phases;
+    # unlike ordinary data configs, it has no annotation_dir or split_dir key.
+    generated_config = tmp_path / "generated_reverse.yaml"
+    generated_config.write_text(
+        "reverse_ablation_config:\n"
+        "  feature_source: ground_truth_molecular_embedding\n"
+        "  data_config:\n"
+        "    spectral_library_path: data/processed_data/iibr_260708.parquet\n"
+        "    lmdb_dir: data/lmdb_splits\n"
+    )
+    version = tmp_path / "seed_0_reverse_ablation_mlp" / "version_0"
+    version.mkdir(parents=True)
+    (version / "experiment_attempt.json").write_text(
+        json.dumps({"attempt_id": "reverse", "phase_digest": "digest"})
+    )
+    (version / "reverse_ablation_provenance.json").write_text(
+        json.dumps({
+            "reverse_ablation": True,
+            "feature_source": "ground_truth_molecular_embedding",
+            "annotation_paths": [str(split_dir)],
+            "resolved_split_dir": str(split_dir),
+        })
+    )
+    (version / "mlp_classifier.pt").write_bytes(b"classifier")
+    pl.DataFrame({
+        "split": ["validation", "test"],
+        "mol_label": [10, 20],
+        "prob_A": [0.9, 0.1],
+        "target_A": [1, 0],
+        "valid_A": [True, True],
+    }).write_parquet(version / "predictions.parquet")
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": {
+        "0:reverse_ablation_mlp": {
+            "status": "completed", "seed": 0,
+            "phase": "reverse_ablation_mlp", "artifact_profile": "reverse_mlp",
+            "attempt_id": "reverse", "phase_digest": "digest",
+            "version_path": str(version),
+            "generated_configs": {"reverse_config": {"path": str(generated_config)}},
+        }
+    }}))
+
+    normalize(tmp_path)
+    result = pl.read_parquet(tmp_path / "analysis/normalized/seed_0/predictions.parquet")
+    assert set(result.get_column("base_inchikey")) == {"M1", "M2"}
+    assert result.get_column("base_inchikey").to_list() == ["M1", "M2"]
+
+
+def test_reverse_combined_predictions_map_each_split_base_file(tmp_path):
+    split_dir = tmp_path / "canonical_split"
+    split_dir.mkdir()
+    # mol_label values intentionally overlap across split files.  A single
+    # test_base mapping would therefore map the combined artifact incorrectly.
+    for split, mol_label, base_inchikey in (
+        ("train", 101, "TRAIN"),
+        ("val", 202, "VAL"),
+        ("test", 303, "TEST"),
+    ):
+        pl.DataFrame({"mol_label": [mol_label], "base_inchikey": [base_inchikey]}).write_parquet(
+            split_dir / f"{split}_base.parquet"
+        )
+
+    version = tmp_path / "seed_0_reverse_ablation_mlp" / "version_0"
+    version.mkdir(parents=True)
+    (version / "experiment_attempt.json").write_text(
+        json.dumps({"attempt_id": "reverse", "phase_digest": "digest"})
+    )
+    (version / "reverse_ablation_provenance.json").write_text(
+        json.dumps({"annotation_paths": [str(split_dir)]})
+    )
+    (version / "mlp_classifier.pt").write_bytes(b"classifier")
+    pl.DataFrame(
+        {
+            "split": ["train", "validation", "test"],
+            "mol_label": [101, 202, 303],
+            "prob_A": [0.9, 0.8, 0.7],
+            "target_A": [1, 1, 1],
+            "valid_A": [True, True, True],
+        }
+    ).write_parquet(version / "predictions.parquet")
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": {
+        "0:reverse_ablation_mlp": {
+            "status": "completed", "seed": 0,
+            "phase": "reverse_ablation_mlp", "artifact_profile": "reverse_mlp",
+            "attempt_id": "reverse", "phase_digest": "digest",
+            "version_path": str(version),
+        }
+    }}))
+
+    normalize(tmp_path)
+    result = pl.read_parquet(tmp_path / "analysis/normalized/seed_0/predictions.parquet")
+    assert result.select(["split", "base_inchikey"]).sort("split").to_dicts() == [
+        {"split": "test", "base_inchikey": "TEST"},
+        {"split": "train", "base_inchikey": "TRAIN"},
+        {"split": "validation", "base_inchikey": "VAL"},
+    ]
+
+
 def test_independent_analysis_and_validation_selection(tmp_path):
     attempts = {}
     methods = ("mlp_from_scratch", "mlp_finetune_encoder", "tabpfn_encoder", "xgboost_encoder")

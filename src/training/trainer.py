@@ -3687,6 +3687,16 @@ def train_from_configs(
         from .reverse_ablation import run_reverse_ablation
         if reverse_config is None:
             raise ValueError("stage='reverse_ablation' requires reverse_config.")
+        reverse_training_cfg = cast(Any, reverse_config.training_config)
+        random_seed = reverse_training_cfg.random_seed
+        if random_seed is None or isinstance(random_seed, bool) or not isinstance(random_seed, int) or random_seed < 0:
+            raise ValueError(
+                "reverse_ablation training_config.random_seed must be a non-boolean integer >= 0; "
+                f"received {random_seed!r}."
+            )
+        # Seed before target preparation and backend construction, matching the
+        # normal training stages while keeping reverse ablation encoder-free.
+        ptl.seed_everything(random_seed, workers=True)
         run_reverse_ablation(reverse_config)
         return None, None, None
 

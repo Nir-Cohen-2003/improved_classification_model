@@ -19,10 +19,16 @@ reverse_ablation_config:
     classifier_type: tabpfn
     embedding_source: encoder
     output_mode: independent_binary
-    max_context_size: 20000
-    negatives_per_instance: 10000
-    predict_batch_size: 4096
+    local_checkpoint: models/tabpfn-v3-classifier-v3_default.ckpt
+    pooling_strategy: mean
+    # Ensemble parameters (specific to tabpfn / tabicl)
+    max_context_size: 500000
+    negatives_per_instance: 450000
+    predict_batch_size: 100000
     ensemble_seed: 42
+    # Independent-binary TabPFN only: restrict negative contexts to rows
+    # allowed by the formula feasibility mask.
+    use_formula_filter_for_negatives: true
   training_config:
     random_seed: 0
     epochs: 1

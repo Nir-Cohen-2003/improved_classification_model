@@ -23,7 +23,7 @@ from typing import Any, Iterable, Mapping
 import yaml
 
 _ALLOWED_ROOT = {"schema_version", "output_root", "seeds", "split", "phases", "normalization", "ensemble", "metadata"}
-_ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "dependencies", "overrides", "artifact_profile", "command"}
+_ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "reverse_config", "dependencies", "overrides", "artifact_profile", "command"}
 _ALLOWED_SPLIT = {"method"}
 _ALLOWED_NORMALIZATION = {"threshold", "molecule_pooling"}
 _ALLOWED_ENSEMBLE = {"members", "combination", "selection", "metric", "allow_singletons", "tie_breakers"}
@@ -32,8 +32,8 @@ _ALLOWED_TIE_BREAKERS = {"fewer_members", "configured_subset_order"}
 # Profiles whose prediction schemas are normalized by the independent
 # analysis pipeline. ``default`` is retained as the generic canonical schema
 # profile for custom predictive phases.
-_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost"}
-_CONFIG_NAMES = ("data_config", "model_config", "training_config")
+_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost", "reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}
+_CONFIG_NAMES = ("data_config", "model_config", "training_config", "reverse_config")
 
 
 def _fail(path: str, value: Any, expected: str) -> None:
@@ -91,12 +91,25 @@ class PhaseSpec:
     overrides: Mapping[str, Any] = field(default_factory=dict)
     artifact_profile: str = "default"
     command: tuple[str, ...] = ()
+    reverse_config: str | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any], index: int) -> "PhaseSpec":
         path = f"phases[{index}]"
         _keys(value, _ALLOWED_PHASE, path)
-        for key in ("name", "stage", "data_config", "model_config", "training_config"):
+        stage = _nonempty_str(value.get("stage"), f"{path}.stage")
+        if stage == "reverse_ablation":
+            if "reverse_config" not in value:
+                _fail(f"{path}.reverse_config", None, "required for reverse_ablation phases")
+            conflicting = [key for key in ("data_config", "model_config", "training_config") if key in value]
+            if conflicting:
+                _fail(f"{path}.{conflicting[0]}", value[conflicting[0]], "omitted; reverse_ablation phases use reverse_config only")
+            required_keys = ("name", "stage", "reverse_config")
+        else:
+            if "reverse_config" in value:
+                _fail(f"{path}.reverse_config", value["reverse_config"], "omitted except for reverse_ablation phases")
+            required_keys = ("name", "stage", "data_config", "model_config", "training_config")
+        for key in required_keys:
             if key not in value:
                 _fail(f"{path}.{key}", None, "required")
         name = _nonempty_str(value["name"], f"{path}.name")
@@ -116,11 +129,19 @@ class PhaseSpec:
         command = value.get("command", [])
         if not isinstance(command, list) or any(not isinstance(x, str) for x in command):
             _fail(f"{path}.command", command, "a list of strings")
-        return cls(name, _nonempty_str(value["stage"], f"{path}.stage"),
-                   _nonempty_str(value["data_config"], f"{path}.data_config"),
-                   _nonempty_str(value["model_config"], f"{path}.model_config"),
-                   _nonempty_str(value["training_config"], f"{path}.training_config"),
-                   tuple(deps), dict(overrides), _nonempty_str(value.get("artifact_profile", "default"), f"{path}.artifact_profile"), tuple(command))
+        if stage == "reverse_ablation" and deps:
+            _fail(f"{path}.dependencies", deps, "empty; reverse_ablation phases are dependency-free")
+        if stage == "reverse_ablation" and value.get("overrides", {}):
+            _fail(f"{path}.overrides", value["overrides"], "omitted; reverse configs are strict and seed-managed")
+        data_config = _nonempty_str(value["data_config"], f"{path}.data_config") if "data_config" in value else ""
+        model_config = _nonempty_str(value["model_config"], f"{path}.model_config") if "model_config" in value else ""
+        training_config = _nonempty_str(value["training_config"], f"{path}.training_config") if "training_config" in value else ""
+        reverse_config = _nonempty_str(value["reverse_config"], f"{path}.reverse_config") if "reverse_config" in value else None
+        artifact_profile = _nonempty_str(value.get("artifact_profile", "default"), f"{path}.artifact_profile")
+        if stage == "reverse_ablation" and artifact_profile not in {"reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}:
+            _fail(f"{path}.artifact_profile", artifact_profile, "one of ['reverse_mlp', 'reverse_tabpfn', 'reverse_xgboost'] for reverse_ablation")
+        return cls(name, stage, data_config, model_config, training_config,
+                   tuple(deps), dict(overrides), artifact_profile, tuple(command), reverse_config)
 
 
 @dataclass(frozen=True)
@@ -266,7 +287,8 @@ class _Journal:
 
 def _phase_digest(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> str:
     files = {}
-    for key in ("data_config", "model_config", "training_config"):
+    config_keys = ("reverse_config",) if phase.stage == "reverse_ablation" else ("data_config", "model_config", "training_config")
+    for key in config_keys:
         path = Path(getattr(phase, key))
         files[key] = {"path": str(path), "sha256": sha256(path) if path.is_file() else None}
     return digest({"phase": phase.name, "stage": phase.stage, "seed": seed, "split": spec.split, "files": files, "overrides": phase.overrides, "command": phase.command, "artifact_profile": phase.artifact_profile, "binding": binding})
@@ -312,6 +334,10 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
     if profile in {"pretraining", "mlp"} and not (version / "best_model.ckpt").is_file(): return False
     if profile in {"tabpfn", "xgboost"} and not any(version.glob("*predictions*")):
         return False
+    if profile in {"reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}:
+        if not (version / "reverse_ablation_provenance.json").is_file(): return False
+        if not (version / "predictions.parquet").is_file(): return False
+        if profile == "reverse_mlp" and not (version / "mlp_classifier.pt").is_file(): return False
     return True
 
 
@@ -331,6 +357,45 @@ def _topological(phases: tuple[PhaseSpec, ...]) -> list[PhaseSpec]:
 
 def _write_generated(spec: ExperimentSpec, phase: PhaseSpec, seed: int, phase_digest: str, binding: Mapping[str, Any] | None) -> dict[str, Path]:
     target = spec.output_root / "generated_configs" / f"seed_{seed}" / phase.name / phase_digest
+    if phase.stage == "reverse_ablation":
+        if binding is not None:
+            raise ValueError(f"Reverse-ablation phase {phase.name!r} cannot receive dependency binding {binding!r}.")
+        expected = {"reverse_config": target / "config.yaml"}
+        if target.exists():
+            hashes_path = target / "config_hashes.json"
+            if not expected["reverse_config"].is_file() or not hashes_path.is_file():
+                raise ValueError(f"Immutable generated reverse config snapshot is incomplete at {target}.")
+            hashes = json.loads(hashes_path.read_text())
+            expected_hashes = {key: sha256(path) for key, path in expected.items()}
+            if hashes != expected_hashes:
+                raise ValueError(f"Immutable generated reverse config snapshot was modified at {target}; expected hashes={hashes!r}, actual hashes={expected_hashes!r}.")
+            return expected
+        target.mkdir(parents=True, exist_ok=False)
+        if phase.reverse_config is None:
+            raise ValueError(f"Reverse-ablation phase {phase.name!r} is missing reverse_config after schema validation.")
+        source = Path(phase.reverse_config)
+        raw = yaml.safe_load(source.read_text())
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("reverse_ablation_config"), Mapping):
+            raise ValueError(f"Reverse config source {source} must contain a reverse_ablation_config mapping, got {raw!r}.")
+        payload = copy.deepcopy(dict(raw["reverse_ablation_config"]))
+        data_payload = payload.get("data_config")
+        training_payload = payload.get("training_config")
+        classifier_payload = payload.get("classifier")
+        if not isinstance(data_payload, Mapping) or not isinstance(training_payload, Mapping) or not isinstance(classifier_payload, Mapping):
+            raise ValueError(f"Reverse config source {source} must contain data_config, classifier, and training_config mappings; got keys={sorted(payload)!r}.")
+        payload["data_config"] = dict(data_payload); payload["data_config"]["splitting_method"] = spec.split["method"]; payload["data_config"]["splitting_seed"] = seed
+        payload["training_config"] = dict(training_payload); payload["training_config"]["random_seed"] = seed
+        classifier = dict(classifier_payload); classifier_type = classifier.get("classifier_type")
+        if classifier_type == "xgboost":
+            params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
+        elif classifier_type == "tabpfn":
+            classifier["ensemble_seed"] = seed
+        payload["classifier"] = classifier
+        payload["output_dir"] = str(spec.output_root)
+        generated = target / "config.yaml"; generated.write_text(yaml.safe_dump({"reverse_ablation_config": payload}, sort_keys=False))
+        _atomic_json(target / "binding.json", {"status": "dependency_free"})
+        _atomic_json(target / "config_hashes.json", {"reverse_config": sha256(generated)})
+        return expected
     if target.exists():
         expected = {"data_config": target / "data.yaml", "model_config": target / "model.yaml", "training_config": target / "training.yaml"}
         hashes_path = target / "config_hashes.json"
@@ -506,8 +571,18 @@ def _validate_generated_invariants(data: Mapping[str, Any], key: str, spec: Expe
 
 
 def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path], binding: Mapping[str, Any] | None) -> list[str]:
+    replacements = {"{data_config}": str(configs.get("data_config", "")), "{model_config}": str(configs.get("model_config", "")), "{training_config}": str(configs.get("training_config", "")), "{reverse_config}": str(configs.get("reverse_config", "")), "{checkpoint_path}": str(binding["checkpoint_path"]) if binding else ""}
     if phase.command:
-        return [x.replace("{data_config}", str(configs["data_config"])).replace("{model_config}", str(configs["model_config"])).replace("{training_config}", str(configs["training_config"])).replace("{checkpoint_path}", str(binding["checkpoint_path"]) if binding else "") for x in phase.command]
+        return [
+            value.replace("{data_config}", replacements["{data_config}"])
+            .replace("{model_config}", replacements["{model_config}"])
+            .replace("{training_config}", replacements["{training_config}"])
+            .replace("{reverse_config}", replacements["{reverse_config}"])
+            .replace("{checkpoint_path}", replacements["{checkpoint_path}"])
+            for value in phase.command
+        ]
+    if phase.stage == "reverse_ablation":
+        return [sys.executable, "-m", "src.training.main", "--stage", "reverse_ablation", "--config", str(configs["reverse_config"])]
     command = [sys.executable, "-m", "src.training.main", "--stage", phase.stage, "--data-config", str(configs["data_config"]), "--model-config", str(configs["model_config"]), "--training-config", str(configs["training_config"])]
     if binding:
         command += ["--checkpoint-path", str(binding["checkpoint_path"]), "--load-mode", "encoder_only"]
