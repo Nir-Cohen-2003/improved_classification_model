@@ -42,6 +42,13 @@ phases:
     training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
     dependencies: [chemberta_v3_pretrain]
     artifact_profile: xgboost
+  - name: tabpfn_encoder_ood
+    stage: finetune
+    data_config: configs/multiple_seeds/finetune/data.yaml
+    model_config: configs/multiple_seeds/finetune/model_tabpfn_ood.yaml
+    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+    dependencies: [chemberta_v3_pretrain]
+    artifact_profile: tabpfn
 ensemble:
   members: [mlp_from_scratch, mlp_finetune_encoder, tabpfn_encoder, xgboost_encoder]
   combination: unweighted_mean

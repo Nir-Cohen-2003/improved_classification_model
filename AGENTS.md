@@ -40,3 +40,7 @@ This document outlines the strict protocols for AI agents and contributors worki
 ## VII. Molecular Processing (`parallel_rdkit`)
 For moelcular processing we Have a purpose built library called "parallel_rdkit, docuemntation fo whic hcan be found in "parallel_rdkit_docs".
 * Do **NOT** write custom `ProcessPoolExecutor` wrappers around RDKit operations, as it is internally parallel and this causes a complete hang of the pipeline.
+
+## VIII. Testing Scope
+* Reporting and analysis scripts that consume persisted artifacts and publish reports do not require tests solely for report-format or output changes.
+* Tests are required for core invariants in the actual training pipeline, including data, split/provenance, model, and training contracts.

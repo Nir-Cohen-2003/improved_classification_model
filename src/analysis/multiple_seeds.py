@@ -19,7 +19,7 @@ def _atomic_frame(path: Path, frame: pl.DataFrame) -> None:
 
 def _analysis_event(root: Path, phase: str, output: Path) -> None:
     event = {"timestamp": __import__("time").time(), "event": "analysis_publication", "phase": phase, "status": "completed", "output": str(output)}
-    line = json.dumps(event, sort_keys=True); print(line, flush=True)
+    line = json.dumps(event, sort_keys=True)
     journal = root / "journal.jsonl"; journal.parent.mkdir(parents=True, exist_ok=True)
     with journal.open("a") as fh: fh.write(line + "\n"); fh.flush(); os.fsync(fh.fileno())
 
@@ -64,24 +64,6 @@ def _prediction_files(version: Path) -> dict[str, Path]:
     return {"combined": _prediction_file(version)}
 
 
-def _config_strings(path: Path) -> Iterable[str]:
-    """Yield path-like values from a data YAML without assuming one schema."""
-    try:
-        value = yaml.safe_load(path.read_text())
-    except (OSError, yaml.YAMLError):
-        return
-    def walk(item: Any) -> Iterable[str]:
-        if isinstance(item, Mapping):
-            for key, child in item.items():
-                if key in {"annotation_dir", "split_dir", "spectral_library_path"} and isinstance(child, str):
-                    yield child
-                yield from walk(child)
-        elif isinstance(item, list):
-            for child in item:
-                yield from walk(child)
-    yield from walk(value)
-
-
 def _reverse_provenance_paths(root: Path, record: Mapping[str, Any]) -> list[str]:
     """Read canonical split paths published by reverse-ablation training."""
     version_value = record.get("version_path")
@@ -108,41 +90,127 @@ def _reverse_provenance_paths(root: Path, record: Mapping[str, Any]) -> list[str
     return paths
 
 
-def _annotation_path(root: Path, record: Mapping[str, Any], split: str) -> Path | None:
-    """Find split annotations used by the existing split/comparison pipeline."""
-    # Reverse provenance identifies the exact canonical split and must take
-    # precedence over its source spectral_library_path, which may also exist
-    # but cannot map molecule-level mol_label predictions.
-    provenance_values = _reverse_provenance_paths(root, record)
-    # Once reverse training publishes its canonical split directory, do not
-    # fall through to a source spectral-library path: that path lacks the
-    # split-local mol_label mapping needed by reverse predictions.
-    if provenance_values:
-        values = provenance_values
+def _configs_used_path(record: Mapping[str, Any]) -> Path | None:
+    """Return the captured checkpoint provenance file, when one exists."""
+    version_value = record.get("version_path")
+    if not isinstance(version_value, str) or not version_value:
+        return None
+    path = Path(version_value) / "configs_used.json"
+    return path if path.is_file() else None
+
+
+def _missing_configs_used_error(record: Mapping[str, Any], split: str) -> ValueError:
+    version_value = record.get("version_path")
+    version = Path(version_value) if isinstance(version_value, str) and version_value else Path("<missing version_path>")
+    expected = version / "configs_used.json"
+    return ValueError(
+        "Cannot normalize a spectrum-ID prediction artifact without captured split provenance: "
+        f"version_path={version!s}, expected config={expected!s}, split={split!r}. "
+        "The training run must publish configs_used.json with a non-empty resolved_split_dir; "
+        "refusing to fall back to spectral_library_path because it may map IDs to the wrong molecule."
+    )
+
+
+def _provenance_annotation_path(root: Path, record: Mapping[str, Any], split: str) -> Path | None:
+    """Resolve a split mapping from the checkpoint's captured split directory.
+
+    ``configs_used.json`` is written alongside each trained artifact.  Once it
+    exists, its resolved split directory is authoritative: falling back to a
+    current/raw spectral library could map a spectrum ID to the wrong molecule
+    (especially when each seed has a distinct split assignment).
+    """
+    provenance_path = _configs_used_path(record)
+    if provenance_path is None:
+        return None
+    try:
+        payload = json.loads(provenance_path.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"Captured prediction provenance at {provenance_path} is unreadable or invalid JSON: {exc}."
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise ValueError(
+            f"Captured prediction provenance at {provenance_path} must be a JSON mapping, got {payload!r}."
+        )
+    raw_split_dir = payload.get("resolved_split_dir")
+    if not isinstance(raw_split_dir, str) or not raw_split_dir.strip():
+        raise ValueError(
+            f"Captured prediction provenance at {provenance_path} has invalid resolved_split_dir="
+            f"{raw_split_dir!r}; expected a non-empty directory path."
+        )
+    split_dir = Path(raw_split_dir).expanduser()
+    if not split_dir.is_absolute():
+        split_dir = (root / split_dir).resolve()
+    if not split_dir.is_dir():
+        raise ValueError(
+            f"Captured prediction provenance at {provenance_path} resolves resolved_split_dir="
+            f"{split_dir!s}, but that directory does not exist."
+        )
+    if split in {"val", "validation"}:
+        split_name = "val"
+    elif split in {"train", "test"}:
+        split_name = split
     else:
-        values = [str(x) for x in record.get("annotation_paths", []) if isinstance(x, str)]
-        for item in record.get("generated_configs", {}).values():
-            if isinstance(item, Mapping) and item.get("path"):
-                values.extend(_config_strings(Path(str(item["path"]))))
-    split_names = ("val", "validation") if split == "validation" else (split,)
-    for raw in values:
-        candidate = Path(raw)
-        candidates = [candidate] if candidate.suffix == ".parquet" else [candidate / f"{name}.parquet" for name in split_names] + [candidate / f"{name}_base.parquet" for name in split_names]
-        if candidate.suffix != ".parquet":
-            candidates += [candidate / "annotations" / f"{name}.parquet" for name in split_names]
-        for path in candidates:
-            if not path.is_absolute():
-                path_options = (path, root / path)
-            else:
-                path_options = (path,)
-            for resolved in path_options:
-                if resolved.is_file():
-                    return resolved
-    return None
+        raise ValueError(
+            f"Prediction artifact declares unsupported split={split!r}; expected train, val/validation, or test "
+            f"for provenance {provenance_path}."
+        )
+    annotation_path = split_dir / f"{split_name}_base.parquet"
+    if not annotation_path.is_file():
+        raise ValueError(
+            f"Captured prediction provenance at {provenance_path} points to {split_dir}, but the required "
+            f"split mapping for split={split!r} is missing: {annotation_path}."
+        )
+    return annotation_path
+
+
+def _annotation_path(root: Path, record: Mapping[str, Any], split: str) -> Path | None:
+    """Resolve the mapping captured by the training run for one prediction split.
+
+    Ordinary spectrum-ID artifacts must use ``configs_used.json``.  The raw
+    spectral library and generated config files are not valid substitutes: a
+    current library can have different molecule assignments from the split
+    used by the checkpoint.  Reverse-ablation artifacts are the one separate
+    path because they publish their canonical ``mol_label`` mapping in
+    ``reverse_ablation_provenance.json``.
+    """
+    captured = _provenance_annotation_path(root, record, split)
+    if captured is not None:
+        return captured
+
+    provenance_values = _reverse_provenance_paths(root, record)
+    if provenance_values:
+        split_names = ("val", "validation") if split == "validation" else (split,)
+        for raw in provenance_values:
+            candidate = Path(raw)
+            candidates = (
+                [candidate]
+                if candidate.suffix == ".parquet"
+                else [candidate / f"{name}.parquet" for name in split_names]
+                + [candidate / f"{name}_base.parquet" for name in split_names]
+            )
+            for path in candidates:
+                path_options = (path,) if path.is_absolute() else (path, root / path)
+                for resolved in path_options:
+                    if resolved.is_file():
+                        return resolved
+        raise ValueError(
+            "Reverse-ablation prediction provenance did not provide a usable split mapping: "
+            f"version_path={record.get('version_path')!r}, split={split!r}, paths={provenance_values!r}."
+        )
+
+    raise _missing_configs_used_error(record, split)
 
 def _find_col(columns: list[str], choices: Iterable[str]) -> str | None:
     lower = {c.lower(): c for c in columns}
     return next((lower[x.lower()] for x in choices if x.lower() in lower), None)
+
+
+def _requires_annotation_mapping(frame: pl.DataFrame) -> bool:
+    """Return whether predictions need an external ID-to-molecule mapping."""
+    identity = _find_col(frame.columns, ("base_inchikey", "mol_label", "molecule_id", "spectrum_id", "id"))
+    return identity is None or identity.lower() != "base_inchikey"
+
 
 def _canonicalize(
     frame: pl.DataFrame,
@@ -328,21 +396,25 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
         version = Path(record["version_path"])
         for split_name, source in _prediction_files(version).items():
             raw = _read_table(source)
-            # Reverse-ablation classifiers publish one molecule-level artifact
-            # containing all splits.  Each split has its own mol_label space,
-            # so mapping the combined table through test_base would either
-            # mis-map colliding labels or leave train/validation rows null.
-            if split_name == "combined" and str(record.get("artifact_profile", "")).startswith("reverse_"):
+            # Combined artifacts can contain rows from multiple splits. Each
+            # split has its own mapping (and potentially colliding spectrum or
+            # molecule IDs), so partition before canonicalization for every
+            # artifact profile, not only reverse-ablation classifiers.
+            if split_name == "combined":
                 split_col = _find_col(raw.columns, ("split", "dataset", "subset"))
                 if split_col is not None:
                     split_values = raw.get_column(split_col).unique(maintain_order=True).to_list()
                     if any(not isinstance(value, str) or not value for value in split_values):
                         raise ValueError(
-                            f"Reverse prediction artifact has invalid split values={split_values!r}; "
+                            f"Prediction artifact has invalid split values={split_values!r}; "
                             f"columns={raw.columns!r}."
                         )
                     for split_value in split_values:
-                        annotation = _annotation_path(root, record, split_value)
+                        annotation = (
+                            _annotation_path(root, record, split_value)
+                            if _requires_annotation_mapping(raw)
+                            else None
+                        )
                         frames.append(_canonicalize(
                             raw.filter(pl.col(split_col) == split_value),
                             int(record["seed"]), str(record["phase"]),
@@ -350,7 +422,11 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
                         ))
                     continue
             split_hint = None if split_name == "combined" else split_name
-            annotation = _annotation_path(root, record, split_hint or "test")
+            annotation = (
+                _annotation_path(root, record, split_hint or "test")
+                if _requires_annotation_mapping(raw)
+                else None
+            )
             frames.append(_canonicalize(
                 raw, int(record["seed"]), str(record["phase"]),
                 annotation_path=annotation, split_hint=split_hint,
@@ -398,7 +474,13 @@ def summary(root: str | Path, output: str | Path | None = None) -> Path:
     root=Path(root); source=root / "analysis" / "metrics"; out=Path(output) if output else root / "analysis" / "summary"; global_df=pl.read_parquet(source / "global_metrics.parquet"); class_df=pl.read_parquet(source / "per_class_metrics.parquet")
     def aggregate(frame: pl.DataFrame, keys: list[str]) -> pl.DataFrame:
         return frame.group_by(keys).agg([pl.col(x).mean().alias(f"{x}_mean") for x in ("precision","recall","f1")]+[pl.col(x).std(ddof=1).alias(f"{x}_std") for x in ("precision","recall","f1")]+[pl.len().alias("seed_count")])
-    _atomic_frame(out / "global_summary.parquet", aggregate(global_df,["method","split"])); _atomic_frame(out / "per_class_summary.parquet", aggregate(class_df,["method","split","class"])); _analysis_event(root, "summary", out); return out
+    global_summary = aggregate(global_df,["method","split"])
+    per_class_summary = aggregate(class_df,["method","split","class"])
+    _atomic_frame(out / "global_summary.parquet", global_summary)
+    _atomic_frame(out / "per_class_summary.parquet", per_class_summary)
+    _atomic_json(out / "global_summary.json", global_summary.to_dicts())
+    _atomic_json(out / "per_class_summary.json", per_class_summary.to_dicts())
+    _analysis_event(root, "summary", out); return out
 
 def _f1(frame: pl.DataFrame) -> float:
     return float(_rates(frame)["f1"] or 0.0)
@@ -442,24 +524,6 @@ def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[s
     return methods, bool(configured.get("allow_singletons", True)), tuple(tie_breakers), split
 
 
-def _ensemble_rows(chosen: pl.DataFrame, subset: tuple[str, ...], seed: int) -> pl.DataFrame:
-    """Align members and reject missing/conflicting labels or masks."""
-    keys = ["seed", "split", "base_inchikey", "class"]
-    grouped = chosen.group_by(keys).agg(
-        pl.col("score").mean().alias("score"), pl.col("label").n_unique().alias("label_count"),
-        pl.col("valid").n_unique().alias("valid_count"), pl.len().alias("member_count"),
-        pl.col("label").first().alias("label"), pl.col("valid").first().alias("valid"),
-    )
-    expected = len(subset)
-    bad = grouped.filter((pl.col("member_count") != expected) | (pl.col("label_count") != 1) | (pl.col("valid_count") != 1))
-    if not bad.is_empty():
-        raise ValueError(
-            f"Ensemble subset {subset!r} has missing/conflicting rows for seed={seed}; "
-            f"expected member_count={expected} and identical labels/masks, sample={bad.head(3).to_dicts()!r}."
-        )
-    return grouped.with_columns((pl.col("score") >= 0.5).alias("prediction"))
-
-
 def _configured_seeds(manifest: Mapping[str, Any], root: Path, frames: Mapping[int, pl.DataFrame]) -> tuple[int, ...]:
     """Resolve the seed contract without treating normalized files as its source of truth."""
     values = manifest.get("seeds")
@@ -479,32 +543,150 @@ def _configured_seeds(manifest: Mapping[str, Any], root: Path, frames: Mapping[i
     return seeds
 
 
+def _canonicalize_ensemble_keys(frame: pl.DataFrame) -> pl.DataFrame:
+    """Canonicalize known cross-member key aliases before ensemble alignment."""
+    return frame.with_columns(
+        pl.when(pl.col("split") == "val")
+        .then(pl.lit("validation"))
+        .otherwise(pl.col("split"))
+        .alias("split"),
+        pl.when(pl.col("class") == "benzodiazepine_1_4")
+        .then(pl.lit("benzodiazepine_1,4"))
+        .otherwise(pl.col("class"))
+        .alias("class"),
+    )
+
+
+def _available_ensemble_splits(frames: Mapping[int, pl.DataFrame], seeds: tuple[int, ...]) -> tuple[str, ...]:
+    """Derive the split contract from the canonicalized normalized inputs."""
+    names = {
+        str(split)
+        for seed in seeds
+        for split in frames[seed].get_column("split").unique().to_list()
+    }
+    if not names:
+        raise ValueError(f"Configured normalized seeds have no split rows: seeds={list(seeds)!r}.")
+    priority = {"validation": 0, "train": 1, "test": 2}
+    return tuple(sorted(names, key=lambda name: (priority.get(name, 3), name)))
+
+
+def _wide_column(prefix: str, index: int) -> str:
+    return f"{prefix}_{index}"
+
+
+def _ensemble_wide_rows(frame: pl.DataFrame, methods: tuple[str, ...]) -> pl.DataFrame:
+    """Group normalized rows once, retaining one score/contract set per member."""
+    keys = ["seed", "split", "base_inchikey", "class"]
+    aggregations: list[pl.Expr] = []
+    for index, method in enumerate(methods):
+        member = pl.col("method") == method
+        aggregations.extend(
+            [
+                pl.col("score").filter(member).mean().alias(_wide_column("score", index)),
+                pl.col("score").filter(member).len().alias(_wide_column("count", index)),
+                pl.col("label").filter(member).n_unique().alias(_wide_column("label_count", index)),
+                pl.col("label").filter(member).first().alias(_wide_column("label", index)),
+                pl.col("valid").filter(member).n_unique().alias(_wide_column("valid_count", index)),
+                pl.col("valid").filter(member).first().alias(_wide_column("valid", index)),
+            ]
+        )
+    return frame.group_by(keys).agg(aggregations)
+
+
+def _wide_subset_rows(wide: pl.DataFrame, subset: tuple[str, ...], methods: tuple[str, ...], seed: int) -> pl.DataFrame:
+    """Derive one subset from the single grouped representation and validate it."""
+    indexes = [methods.index(method) for method in subset]
+    count_columns = [_wide_column("count", index) for index in indexes]
+    label_count_columns = [_wide_column("label_count", index) for index in indexes]
+    valid_count_columns = [_wide_column("valid_count", index) for index in indexes]
+    present = pl.sum_horizontal([pl.col(column) for column in count_columns]) > 0
+    invalid = present & pl.any_horizontal(
+        [
+            pl.col(column) != 1
+            for column in count_columns + label_count_columns + valid_count_columns
+        ]
+    )
+    bad = wide.filter(invalid)
+    if not bad.is_empty():
+        raise ValueError(
+            f"Ensemble subset {subset!r} has missing/duplicate rows or invalid labels/masks for seed={seed}; "
+            f"expected one row per member and valid label/mask, sample={bad.head(3).to_dicts()!r}."
+        )
+    aligned = wide.filter(pl.all_horizontal([pl.col(column) == 1 for column in count_columns + label_count_columns + valid_count_columns]))
+    label_columns = [_wide_column("label", index) for index in indexes]
+    valid_columns = [_wide_column("valid", index) for index in indexes]
+    aligned = aligned.with_columns(
+        pl.concat_list([pl.col(column) for column in label_columns]).list.n_unique().alias("_label_count"),
+        pl.concat_list([pl.col(column) for column in valid_columns]).list.n_unique().alias("_valid_count"),
+    )
+    conflicts = aligned.filter((pl.col("_label_count") != 1) | (pl.col("_valid_count") != 1))
+    if not conflicts.is_empty():
+        raise ValueError(
+            f"Ensemble subset {subset!r} has conflicting labels or masks for seed={seed}; "
+            f"sample={conflicts.head(3).to_dicts()!r}."
+        )
+    score_columns = [_wide_column("score", index) for index in indexes]
+    return aligned.select(
+        ["seed", "split", "base_inchikey", "class"]
+        + [
+            (pl.sum_horizontal([pl.col(column) for column in score_columns]) / len(score_columns)).alias("score"),
+            pl.col(label_columns[0]).alias("label"),
+            pl.col(valid_columns[0]).alias("valid"),
+        ]
+    ).with_columns((pl.col("score") >= 0.5).alias("prediction"))
+
+
 def _validate_ensemble_validation_coverage(
-    frames: Mapping[int, pl.DataFrame], subsets: Iterable[tuple[str, ...]], seeds: tuple[int, ...]
+    wide_frames: Mapping[int, pl.DataFrame], subsets: Iterable[tuple[str, ...]],
+    seeds: tuple[int, ...], selection_split: str, methods: tuple[str, ...]
 ) -> None:
-    """Require every configured subset/member to have aligned validation rows per seed."""
+    """Require every configured subset/member to have aligned selection rows per seed."""
     diagnostics: list[dict[str, Any]] = []
     for subset in subsets:
         subset_name = "+".join(subset)
         for seed in seeds:
-            frame = frames.get(seed)
-            if frame is None:
+            wide = wide_frames.get(seed)
+            if wide is None:
                 diagnostics.append({"seed": seed, "subset": subset_name, "members": list(subset), "reason": "normalized seed is missing"})
                 continue
-            validation = frame.filter(pl.col("split").is_in(["validation", "val"]))
-            subset_validation = validation.filter(pl.col("method").is_in(list(subset)))
-            if subset_validation.is_empty():
-                diagnostics.append({"seed": seed, "subset": subset_name, "members": list(subset), "reason": "no validation rows for subset"})
+            selection = wide.filter(pl.col("split") == selection_split)
+            member_columns = {
+                member: _wide_column("count", methods.index(member))
+                for member in subset
+            }
+            if selection.is_empty():
+                diagnostics.append(
+                    {
+                        "seed": seed,
+                        "subset": subset_name,
+                        "members": list(subset),
+                        "reason": f"no {selection_split} rows for subset",
+                    }
+                )
                 continue
-            for member in subset:
-                if validation.filter(pl.col("method") == member).is_empty():
-                    diagnostics.append({"seed": seed, "subset": subset_name, "member": member, "reason": "no validation rows for member"})
-            if any(item.get("seed") == seed and item.get("subset") == subset_name for item in diagnostics):
+            missing_members = [
+                member
+                for member, count_column in member_columns.items()
+                if selection.filter(pl.col(count_column) > 0).is_empty()
+            ]
+            if missing_members:
+                diagnostics.extend(
+                    {
+                        "seed": seed,
+                        "subset": subset_name,
+                        "member": member,
+                        "reason": f"no {selection_split} rows for member",
+                    }
+                    for member in missing_members
+                )
                 continue
             try:
-                _ensemble_rows(frame.filter(pl.col("method").is_in(list(subset))), subset, seed)
+                subset_selection = _wide_subset_rows(selection, subset, methods, seed)
             except ValueError as exc:
                 diagnostics.append({"seed": seed, "subset": subset_name, "members": list(subset), "reason": str(exc)})
+                continue
+            if subset_selection.is_empty():
+                diagnostics.append({"seed": seed, "subset": subset_name, "members": list(subset), "reason": f"no {selection_split} rows for subset"})
     if diagnostics:
         labels = "; ".join(
             f"seed={item['seed']}, subset={item['subset']}, "
@@ -520,7 +702,7 @@ def _validate_ensemble_validation_coverage(
 def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     root=Path(root); norm=root / "analysis" / "normalized"; out=Path(output) if output else root / "analysis" / "ensemble"
     files=sorted(norm.glob("seed_*/predictions.parquet"))
-    frames={int(x.parent.name.split("_")[1]):pl.read_parquet(x) for x in files}
+    frames={int(x.parent.name.split("_")[1]):_canonicalize_ensemble_keys(pl.read_parquet(x)) for x in files}
     available=set().union(*(set(x.get_column("method").unique().to_list()) for x in frames.values())) if frames else set()
     if not available: raise ValueError(f"No normalized methods under {norm}.")
     manifest = json.loads((root / "experiment_manifest.json").read_text())
@@ -530,24 +712,29 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     if not subsets:
         raise ValueError(f"Ensemble configuration produced no subsets: members={methods!r}, allow_singletons={allow_singletons!r}.")
     configured_seeds = _configured_seeds(manifest, root, frames)
-    _validate_ensemble_validation_coverage(frames, subsets, configured_seeds)
-    validation=[]; validation_class=[]
+    wide_frames = {
+        seed: _ensemble_wide_rows(frames[seed], methods)
+        for seed in configured_seeds
+    }
+    _validate_ensemble_validation_coverage(
+        wide_frames, subsets, configured_seeds, selection_split, methods
+    )
+    available_splits = _available_ensemble_splits(frames, configured_seeds)
+    per_seed=[]
     for subset in subsets:
+        subset_name = "+".join(subset)
         for seed in configured_seeds:
-            frame = frames[seed]
-            chosen=frame.filter(pl.col("method").is_in(list(subset)))
-            grouped = _ensemble_rows(chosen, subset, seed)
-            for split in ("validation", "val"):
-                part=grouped.filter(pl.col("split")==split)
-                if not part.is_empty():
-                    validation.append({"subset":"+".join(subset),"seed":seed,"split":"validation",**_rates(part)})
-                    for class_name in part.get_column("class").unique().to_list():
-                        validation_class.append({"subset":"+".join(subset),"seed":seed,"split":"validation","class":class_name,**_rates(part.filter(pl.col("class")==class_name))})
-    val=pl.DataFrame(validation)
-    if val.is_empty(): raise ValueError("No validation rows available for ensemble selection.")
+            grouped = _wide_subset_rows(wide_frames[seed], subset, methods, seed)
+            for split in available_splits:
+                rows = grouped.filter(pl.col("split") == split)
+                if not rows.is_empty():
+                    per_seed.append({"subset":subset_name,"seed":seed,"split":split,**_rates(rows)})
+    per_seed_frame = pl.DataFrame(per_seed)
+    validation = per_seed_frame.filter(pl.col("split") == selection_split)
+    if validation.is_empty(): raise ValueError("No validation rows available for ensemble selection.")
     # ``itertools.combinations`` preserves the configured member order.  The
     # configured tie policy, rather than lexical discovery, decides ties.
-    scores=val.group_by("subset", maintain_order=True).agg(pl.col("f1").mean().alias("f1_mean"),pl.col("precision").mean().alias("precision_mean"),pl.col("recall").mean().alias("recall_mean"),pl.len().alias("seed_count"))
+    scores=validation.group_by("subset", maintain_order=True).agg(pl.col("f1").mean().alias("f1_mean"),pl.col("precision").mean().alias("precision_mean"),pl.col("recall").mean().alias("recall_mean"),pl.len().alias("seed_count"))
     order={"+".join(s):i for i,s in enumerate(subsets)}
     def selection_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
         key: list[Any] = [row["f1_mean"] if row["f1_mean"] is not None else -math.inf]
@@ -558,21 +745,35 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
             elif tie_breaker == "configured_subset_order":
                 key.append(-order[row["subset"]])
         return tuple(key)
-    best=max(scores.to_dicts(), key=selection_key)
-    selected=best["subset"]
-    _atomic_frame(out / "validation_per_seed.parquet", val); _atomic_frame(out / "validation_per_class_per_seed.parquet", pl.DataFrame(validation_class)); _atomic_frame(out / "validation_summary.parquet", scores)
-    _atomic_json(out / "selection.json", {"subset":selected,"criterion":"mean validation global f1","methods":list(methods),"tie_breakers":list(tie_breakers),"allow_singletons":allow_singletons,"test_evaluated":False})
-    # Test is intentionally read only after selection.json is frozen.
-    test=[]
-    subset=tuple(selected.split("+"))
-    for seed in configured_seeds:
-        frame = frames[seed]
-        chosen=frame.filter(pl.col("method").is_in(list(subset)))
-        grouped = _ensemble_rows(chosen, subset, seed)
-        part=grouped.filter(pl.col("split")=="test")
-        if not part.is_empty(): test.append({"subset":selected,"seed":seed,"split":"test",**_rates(part)})
-    if test: _atomic_frame(out / "test_selected_per_seed.parquet", pl.DataFrame(test))
-    _atomic_json(out / "selection.json", {"subset":selected,"criterion":"mean validation global f1","methods":list(methods),"tie_breakers":list(tie_breakers),"allow_singletons":allow_singletons,"test_evaluated":bool(test)})
+    max(scores.to_dicts(), key=selection_key)
+
+    # Aggregate every configured subset and every split independently.  Keep
+    # the ordering stable even though Polars group-by order is not guaranteed.
+    global_summary=[]
+    for subset in subsets:
+        subset_name = "+".join(subset)
+        for split in available_splits:
+            rows = per_seed_frame.filter(
+                (pl.col("subset") == subset_name) & (pl.col("split") == split)
+            )
+            if rows.is_empty():
+                continue
+            aggregate = rows.select(
+                [pl.col(metric).mean().alias(f"{metric}_mean") for metric in ("precision", "recall", "f1")]
+                + [pl.col(metric).std(ddof=1).alias(f"{metric}_std") for metric in ("precision", "recall", "f1")]
+                + [pl.len().alias("seed_count")]
+            ).to_dicts()[0]
+            global_summary.append({"subset":subset_name,"split":split,**aggregate})
+    _atomic_json(out / "global_summary.json", global_summary)
+    # Remove publications from the former per-seed/per-class ensemble format
+    # so rerunning this phase leaves exactly one report in its output directory.
+    for artifact in (
+        "validation_per_seed.parquet", "validation_per_seed.json",
+        "validation_per_class_per_seed.parquet", "validation_per_class_per_seed.json",
+        "validation_summary.parquet", "validation_summary.json",
+        "selection.json", "test_selected_per_seed.parquet", "test_selected_per_seed.json",
+    ):
+        (out / artifact).unlink(missing_ok=True)
     _analysis_event(root, "ensemble", out); return out
 
 def main(argv=None):

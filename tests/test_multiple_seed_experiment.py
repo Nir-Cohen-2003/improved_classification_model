@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from src.experiments.multiple_seeds import _apply_overrides, load_experiment, run_experiment, _write_generated, validate_attempt
+from src.experiments.multiple_seeds import _apply_overrides, load_experiment, main, run_experiment, _write_generated, validate_attempt
 from src.configs.definitions import FinetuneTrainingConfig, load_yaml_to_dataclass
 
 
@@ -114,13 +114,25 @@ def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path
     assert marker["attempt_id"] == env["EXPERIMENT_ATTEMPT_ID"]
     assert (version / "reverse_ablation_provenance.json").is_file()
 
-    manifest = run_experiment(experiment_path, resume=True)
+    manifest = run_experiment(experiment_path)
     assert len(calls) == 1
     record = manifest["attempts"]["7:reverse_mlp"]
     assert record["status"] == "completed"
     assert record["version_path"] == str(version)
     events = [json.loads(line) for line in (tmp_path / "logs" / "journal.jsonl").read_text().splitlines()]
     assert any(event["event"] == "orphan_adopted" for event in events)
+
+
+def test_cli_does_not_expose_or_accept_resume_flag(tmp_path, capsys):
+    with pytest.raises(SystemExit) as help_exit:
+        main(["--help"])
+    assert help_exit.value.code == 0
+    assert "--resume" not in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as parse_exit:
+        main(["--config", str(tmp_path / "experiment.yaml"), "--resume"])
+    assert parse_exit.value.code == 2
+    assert "unrecognized arguments: --resume" in capsys.readouterr().err
 
 
 def test_reverse_ablation_rejects_dependencies(tmp_path):

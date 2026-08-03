@@ -589,11 +589,9 @@ def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path]
     return command
 
 
-def run_experiment(config: str | Path, resume: bool = False, dry_run: bool = False, seeds: Iterable[int] | None = None, models: Iterable[str] | None = None) -> dict[str, Any]:
+def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[int] | None = None, models: Iterable[str] | None = None) -> dict[str, Any]:
     spec = load_experiment(config); root = spec.output_root
     manifest_path = root / "experiment_manifest.json"
-    if root.exists() and manifest_path.exists() and not (resume or dry_run):
-        raise FileExistsError(f"Output root is already initialized at {root}; pass --resume to continue.")
     root.mkdir(parents=True, exist_ok=True); journal = _Journal(root); manifest = _manifest(root)
     # Persist the exact ensemble order and tie policy beside artifacts so the
     # independent analysis phase never has to rediscover methods lexically.
@@ -703,8 +701,8 @@ def run_experiment(config: str | Path, resume: bool = False, dry_run: bool = Fal
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the complete resumable multi-seed pipeline. Each requested seed N is used as both splitting_seed and random_seed.")
-    parser.add_argument("--config", required=True); parser.add_argument("--resume", action="store_true"); parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--config", required=True); parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--seeds", nargs="*", type=int); parser.add_argument("--models", nargs="*")
-    args = parser.parse_args(argv); run_experiment(args.config, args.resume, args.dry_run, args.seeds, args.models); return 0
+    args = parser.parse_args(argv); run_experiment(args.config, args.dry_run, args.seeds, args.models); return 0
 
 if __name__ == "__main__": raise SystemExit(main())

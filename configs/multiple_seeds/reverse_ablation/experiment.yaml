@@ -1,0 +1,37 @@
+schema_version: 1
+output_root: logs/multiple_seeds/reverse_ablation
+seeds: [0, 1, 2]
+split:
+  method: bitbirch_stratified
+normalization:
+  threshold: 0.5
+  molecule_pooling: mean
+phases:
+  - name: reverse_ablation_mlp
+    stage: reverse_ablation
+    reverse_config: configs/reverse_ablation/chemberta-v3_mlp.yaml
+    dependencies: []
+    artifact_profile: reverse_mlp
+  - name: reverse_ablation_tabpfn
+    stage: reverse_ablation
+    reverse_config: configs/reverse_ablation/chemberta-v3_tabpfn.yaml
+    dependencies: []
+    artifact_profile: reverse_tabpfn
+  - name: reverse_ablation_xgboost
+    stage: reverse_ablation
+    reverse_config: configs/reverse_ablation/chemberta-v3_xgboost.yaml
+    dependencies: []
+    artifact_profile: reverse_xgboost
+ensemble:
+  members: [reverse_ablation_mlp, reverse_ablation_tabpfn, reverse_ablation_xgboost]
+  combination: unweighted_mean
+  selection:
+    scope: global
+    split: validation
+    metric: f1
+    direction: maximize
+  allow_singletons: true
+  tie_breakers: [fewer_members, configured_subset_order]
+metadata:
+  description: Ground-truth ChemBERTa-v3 molecular reverse ablation across three seeds
+  reverse_ablation: true
