@@ -1125,6 +1125,9 @@ class FinetuneTrainingConfig:
 
     # Class imbalance handling
     false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
+    # Used only for final artifact calibration; positive_threshold remains an
+    # epoch/checkpoint monitoring threshold.
+    threshold_strategy: Literal["validation_fbeta"] = "validation_fbeta"
     positive_threshold: float = 0.5
 
     # F-beta score parameter
@@ -1168,6 +1171,10 @@ class FinetuneTrainingConfig:
     precomputed_embeddings_path: Optional[str] = None
 
     def __post_init__(self):
+        if self.threshold_strategy != "validation_fbeta":
+            raise ValueError(
+                f"FinetuneTrainingConfig.threshold_strategy must be 'validation_fbeta', got {self.threshold_strategy!r}."
+            )
         valid_load_modes = (
             "from_scratch",
             "resume",

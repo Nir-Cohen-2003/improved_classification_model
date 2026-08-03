@@ -23,6 +23,7 @@ from sklearn.metrics import f1_score, fbeta_score, log_loss, precision_score, re
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from src.threshold_calibration import calibrate_threshold
 from src.configs.definitions import (
     EncoderPretrainDataConfig,
     FinetuneDataConfig,
@@ -1320,6 +1321,7 @@ def fit_independent_binary_tabpfn(
     seed: int, device: str, checkpoint_path: Optional[str], predict_batch_size: int, output_dir: Path,
     tabpfn_kwargs: Optional[dict[str, Any]] = None, ids_by_split: Optional[dict[str, np.ndarray]] = None,
     id_col_name: str = "spectrum_id", use_formula_filter_for_negatives: bool = True,
+    beta: float = 4.0,
 ) -> tuple[dict, dict, dict]:
     """Fit all independent-binary classes before publishing a complete run."""
     split_order = ("train", "val", "test")
@@ -1333,7 +1335,12 @@ def fit_independent_binary_tabpfn(
         if not manifest_path.is_file():
             raise ValueError(f"Expected manifest path to be a file or absent, got {manifest_path}.")
         manifest_path.unlink()
-    for stale_name in ("predictions.parquet", "per_class_metrics.json", "aggregate_metrics.json"):
+    for stale_name in (
+        "predictions.parquet",
+        "per_class_metrics.json",
+        "aggregate_metrics.json",
+        "threshold_calibration.json",
+    ):
         stale_path = root / stale_name
         if stale_path.exists():
             if not stale_path.is_file():
@@ -1439,6 +1446,20 @@ def fit_independent_binary_tabpfn(
             )],
         )
 
+    # Calibrate one global threshold from validation cells only, after member
+    # probabilities have been averaged for each class.
+    calibration = calibrate_threshold(
+        np.concatenate([predictions[class_name]["val"]["labels"] for class_name in target_names]),
+        np.concatenate([predictions[class_name]["val"]["probs"] for class_name in target_names]),
+        np.concatenate([predictions[class_name]["val"]["valid"] for class_name in target_names]),
+        beta=float(beta),
+    )
+    threshold = float(calibration["threshold"])
+    for class_name in target_names:
+        for split in split_order:
+            item = predictions[class_name][split]
+            item["preds"] = (item["probs"] >= threshold).astype(np.int8)
+            per_class[class_name][split] = independent_binary_metrics(item["labels"], item["probs"], item["valid"], threshold)
     rows = [
         {"split": split, "row_index": row, **({id_col_name: int(ids_by_split[split][row])} if ids_by_split is not None else {})}
         for split in split_order for row in range(len(X_by_split[split]))
@@ -1460,6 +1481,9 @@ def fit_independent_binary_tabpfn(
             vals = [m[key] for m in class_metrics if m[key] is not None]
             aggregate["macro"].setdefault(split, {})[key] = float(np.mean(vals)) if vals else None
 
+    (run_dir / "threshold_calibration.json").write_text(json.dumps({
+        **calibration, "source": "independent-binary validation probabilities", "scope": "global",
+    }, indent=2))
     predictions_tmp = run_dir / "predictions.parquet"
     df.write_parquet(predictions_tmp)
     per_class_tmp = run_dir / "per_class_metrics.json"
@@ -1487,6 +1511,7 @@ def fit_independent_binary_tabpfn(
     os.replace(predictions_tmp, root / "predictions.parquet")
     os.replace(per_class_tmp, root / "per_class_metrics.json")
     os.replace(aggregate_tmp, root / "aggregate_metrics.json")
+    os.replace(run_dir / "threshold_calibration.json", root / "threshold_calibration.json")
     _atomic_json(manifest_path, manifest)
     logger.info(
         "[TabPFN independent_binary] Complete: classes=%d, instances=%d, prediction_batches=%d",

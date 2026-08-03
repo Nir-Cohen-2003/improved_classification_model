@@ -61,6 +61,11 @@ from ..data.mol_annotation import (
     FLAT_CLASSES,
     annotation_column_name,
 )
+from ..threshold_calibration import calibrate_threshold
+from .mlp_threshold import (
+    calibrate_mlp_prediction_artifacts,
+    canonical_mlp_metrics_from_artifacts,
+)
 from ..model.classifier_backends import (
     BACKEND_REGISTRY,
     ClassifierBackend,
@@ -277,6 +282,28 @@ def _clean_mlp_artifacts_before_fit(trainer: ptl.Trainer, log_dir: Path) -> None
     if trainer.strategy.is_global_zero:
         _clean_legacy_mlp_metric_artifacts(log_dir)
     trainer.strategy.barrier("mlp_legacy_metric_artifact_cleanup")
+
+
+def _publish_calibrated_mlp_artifacts(
+    trainer: ptl.Trainer, log_dir: Path, beta: float
+) -> None:
+    """Calibrate and publish MLP artifacts once, under global-zero ownership."""
+    error: str | None = None
+    if trainer.strategy.is_global_zero:
+        try:
+            calibration = calibrate_mlp_prediction_artifacts(log_dir, beta)
+            split_metrics = canonical_mlp_metrics_from_artifacts(
+                log_dir, float(calibration["threshold"])
+            )
+            _write_canonical_mlp_metrics(log_dir, split_metrics)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+    # Broadcast failures before the barrier so a rank-zero exception cannot
+    # strand the other ranks waiting for a publication that will never occur.
+    error = trainer.strategy.broadcast(error)
+    trainer.strategy.barrier("mlp_threshold_calibration_publication")
+    if error is not None:
+        raise RuntimeError(f"Global-zero MLP threshold publication failed: {error}")
 
 
 def _cleanup_cuda_after_compile_failure() -> None:
@@ -2886,7 +2913,42 @@ def _train_non_mlp_classifier(
             tabpfn_kwargs=classifier_cfg.tabpfn_params,
             ids_by_split=ids_by_split,
             id_col_name=id_col_name,
+            beta=float(training_cfg.fbeta_beta),
         )
+        validation_labels = []
+        validation_probs = []
+        validation_masks = []
+        for class_name, class_predictions in predictions.items():
+            item = class_predictions["val"]
+            valid = np.asarray(item.get("in_bounds", item.get("valid")), dtype=bool)
+            if not valid.any():
+                continue
+            # Only successfully fitted classes with valid validation cells are
+            # calibration inputs; skipped classes must never contribute their
+            # zero-filled placeholder probabilities.
+            validation_labels.append(np.asarray(item["labels"])[valid])
+            validation_probs.append(np.asarray(item["probs"])[valid])
+            validation_masks.append(np.ones(int(valid.sum()), dtype=bool))
+        if not validation_labels:
+            raise ValueError(
+                "Independent-binary threshold calibration found no successfully fitted valid validation cells; "
+                f"classes={list(predictions)!r}."
+            )
+        calibration = calibrate_threshold(
+            np.concatenate(validation_labels), np.concatenate(validation_probs), np.concatenate(validation_masks),
+            beta=float(training_cfg.fbeta_beta),
+        )
+        threshold = float(calibration["threshold"])
+        calibration.update({"source": "independent-binary validation probabilities", "scope": "global"})
+        for class_name, class_predictions in predictions.items():
+            for item in class_predictions.values():
+                item["preds"] = (np.asarray(item["probs"]) >= threshold).astype(np.int8)
+            for split_name, metric in per_class.get(class_name, {}).items():
+                if isinstance(metric, dict):
+                    metric["threshold"] = threshold
+                    metric["beta"] = float(training_cfg.fbeta_beta)
+        with open(ckpt_dir / "threshold_calibration.json", "w") as fh:
+            json.dump(calibration, fh, indent=2)
         return {
             "per_class_metrics": per_class,
             "all_predictions": predictions,
@@ -3128,6 +3190,7 @@ def _train_non_mlp_classifier(
                 fp = int(((y_true_m == 0) & (y_pred_m == 1)).sum())
                 tn = int(((y_true_m == 0) & (y_pred_m == 0)).sum())
                 fn = int(((y_true_m == 1) & (y_pred_m == 0)).sum())
+                specificity = float(tn / (tn + fp)) if (tn + fp) else 0.0
 
                 try:
                     auroc = float(roc_auc_score(y_true_m, y_prob_m))
@@ -3139,6 +3202,7 @@ def _train_non_mlp_classifier(
                     "recall": recall,
                     "f1": f1,
                     "fbeta": fbeta_val,
+                    "specificity": specificity,
                     "auroc": auroc,
                     "tp": tp,
                     "fp": fp,
@@ -3179,9 +3243,65 @@ def _train_non_mlp_classifier(
         _log_class_metrics(class_name, class_idx, metrics)
         _save_incremental_metrics(ckpt_dir, per_class_metrics)
 
-    # ------------------------------------------------------------------
+    # Final prediction thresholds are calibrated once from pooled validation
+    # cells across classes. The same scalar is applied to every split.
+    validation_labels = []
+    validation_probs = []
+    validation_masks = []
+    for class_name, class_predictions in all_predictions.items():
+        status = per_class_metrics.get(class_name, {})
+        if status.get("insufficient_data", False) or "val" not in class_predictions:
+            continue
+        item = class_predictions["val"]
+        valid = np.asarray(item.get("in_bounds", item.get("valid")), dtype=bool)
+        if not valid.any():
+            continue
+        # Slice to valid cells before concatenating so skipped/insufficient
+        # classes and their zero placeholders cannot enter calibration.
+        validation_labels.append(np.asarray(item["labels"])[valid])
+        validation_probs.append(np.asarray(item["probs"])[valid])
+        validation_masks.append(np.ones(int(valid.sum()), dtype=bool))
+    if not validation_labels:
+        raise ValueError(
+            "Final classifier threshold calibration found no successfully fitted valid validation cells; "
+            f"per_class_status={per_class_metrics!r}."
+        )
+    calibration = calibrate_threshold(
+        np.concatenate(validation_labels), np.concatenate(validation_probs), np.concatenate(validation_masks), beta=beta
+    )
+    threshold = float(calibration["threshold"])
+    calibration.update({"source": "final classifier validation probabilities", "scope": "global"})
+    for class_name, class_predictions in all_predictions.items():
+        if per_class_metrics.get(class_name, {}).get("insufficient_data", False):
+            continue
+        for split_name, item in class_predictions.items():
+            item["preds"] = (np.asarray(item["probs"]) >= threshold).astype(np.int8)
+            metric = per_class_metrics.get(class_name, {}).get(split_name)
+            mask = np.asarray(item["in_bounds"], dtype=bool)
+            if metric is not None and mask.any():
+                yt = np.asarray(item["labels"])[mask].astype(np.int64)
+                yp = item["preds"][mask].astype(np.int64)
+                metric["precision"] = float(precision_score(yt, yp, zero_division=0))
+                metric["recall"] = float(recall_score(yt, yp, zero_division=0))
+                metric["f1"] = float(f1_score(yt, yp, zero_division=0))
+                metric["fbeta"] = float(fbeta_score(yt, yp, beta=beta, zero_division=0))
+                tp = int(((yt == 1) & (yp == 1)).sum())
+                fp = int(((yt == 0) & (yp == 1)).sum())
+                tn = int(((yt == 0) & (yp == 0)).sum())
+                fn = int(((yt == 1) & (yp == 0)).sum())
+                metric["tp"] = tp
+                metric["fp"] = fp
+                metric["tn"] = tn
+                metric["fn"] = fn
+                metric["support_positive"] = tp + fn
+                metric["support_negative"] = tn + fp
+                metric["specificity"] = float(tn / (tn + fp)) if (tn + fp) else 0.0
+                metric["threshold"] = threshold
+                metric["beta"] = beta
+    with open(ckpt_dir / "threshold_calibration.json", "w") as fh:
+        json.dump(calibration, fh, indent=2)
+
     # 3. Aggregate metrics
-    # ------------------------------------------------------------------
     aggregate: Dict[str, dict] = {}
     for split in ("train", "val", "test"):
         valid_classes = [
@@ -3204,7 +3324,7 @@ def _train_non_mlp_classifier(
         # Per-metric mean across valid classes; None when no class contributed
         # a finite value for that key (e.g. AUROC when only one class is present).
         macro: Dict[str, Optional[float]] = {}
-        for key in ("precision", "recall", "f1", "fbeta", "auroc"):
+        for key in ("precision", "recall", "f1", "fbeta", "specificity", "auroc"):
             vals = [
                 per_class_metrics[c][split][key]
                 for c in valid_classes
@@ -4593,8 +4713,9 @@ def train_from_configs(
             # All ranks have completed the three test calls above; only
             # global zero owns the canonical filesystem publication.
             trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
-            if getattr(trainer, "is_global_zero", True):
-                _write_canonical_mlp_metrics(ckpt_dir, finetune_lit.canonical_split_metrics)
+            _publish_calibrated_mlp_artifacts(
+                trainer, ckpt_dir, float(finetune_lit.training_config.fbeta_beta)
+            )
     else:
         print(
             "[train_from_configs] No best checkpoint recorded; testing with current weights."
@@ -4613,8 +4734,9 @@ def train_from_configs(
             # All ranks have completed the three test calls above; only
             # global zero owns the canonical filesystem publication.
             trainer.test(finetune_lit, datamodule=dm, weights_only=False)
-            if getattr(trainer, "is_global_zero", True):
-                _write_canonical_mlp_metrics(ckpt_dir, finetune_lit.canonical_split_metrics)
+            _publish_calibrated_mlp_artifacts(
+                trainer, ckpt_dir, float(finetune_lit.training_config.fbeta_beta)
+            )
         else:
             trainer.test(lit, datamodule=dm)
 

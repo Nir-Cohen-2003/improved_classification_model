@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from ..configs import ReverseAblationConfig
+from ..threshold_calibration import calibrate_threshold
 from ..data.mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES, annotation_column_name
 from ..data.run_dir_manager import resolve_requested_split_dir, select_or_create_run_dir
 
@@ -343,7 +344,23 @@ def _run_mlp(
             metrics = _metric(y[:, i], probs[:, i], mask[:, i], config.training_config.positive_threshold)
             split_metrics[split][name] = metrics
             predictions[name][split] = {"probs": probs[:, i], "preds": (probs[:, i] >= config.training_config.positive_threshold).astype(np.int8), "labels": y[:, i].astype(np.int8), "in_bounds": mask[:, i].astype(bool)}
+    validation_labels = np.concatenate([predictions[name]["val"]["labels"] for name in target_names])
+    validation_probs = np.concatenate([predictions[name]["val"]["probs"] for name in target_names])
+    validation_masks = np.concatenate([predictions[name]["val"]["in_bounds"] for name in target_names])
+    calibration = calibrate_threshold(
+        validation_labels, validation_probs, validation_masks,
+        beta=float(config.training_config.fbeta_beta),
+    )
+    threshold = float(calibration["threshold"])
+    calibration.update({"source": "reverse-ablation validation probabilities", "scope": "global"})
     output_dir.mkdir(parents=True, exist_ok=True)
+    for class_name, class_predictions in predictions.items():
+        for split, item in class_predictions.items():
+            item["preds"] = (item["probs"] >= threshold).astype(np.int8)
+            split_metrics[split][class_name] = _metric(
+                item["labels"], item["probs"], item["in_bounds"], threshold
+            )
+    (output_dir / "threshold_calibration.json").write_text(json.dumps(calibration, indent=2))
     backend.save(output_dir / "mlp_classifier.pt")
     from ..training.trainer import _save_non_mlp_predictions, _write_canonical_mlp_metrics
     _save_non_mlp_predictions(predictions, target_names, {s: arrays[s][3] for s in _SPLITS}, output_dir / "predictions.parquet", id_col_name="mol_label")

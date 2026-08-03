@@ -4,7 +4,9 @@ seeds: [0, 1, 2]
 split:
   method: bitbirch_stratified
 normalization:
-  threshold: 0.5
+  threshold: 0.5  # legacy schema marker; predictions use validation calibration
+  threshold_strategy: validation_fbeta
+  fbeta_beta: 4.0
   molecule_pooling: mean
 phases:
   - name: reverse_ablation_mlp

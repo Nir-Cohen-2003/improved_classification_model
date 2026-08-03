@@ -10,6 +10,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ import yaml
 _ALLOWED_ROOT = {"schema_version", "output_root", "seeds", "split", "phases", "normalization", "ensemble", "metadata"}
 _ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "reverse_config", "dependencies", "overrides", "artifact_profile", "command"}
 _ALLOWED_SPLIT = {"method"}
-_ALLOWED_NORMALIZATION = {"threshold", "molecule_pooling"}
+_ALLOWED_NORMALIZATION = {"threshold", "molecule_pooling", "threshold_strategy", "fbeta_beta"}
 _ALLOWED_ENSEMBLE = {"members", "combination", "selection", "metric", "allow_singletons", "tie_breakers"}
 _ALLOWED_SELECTION = {"scope", "split", "metric", "direction"}
 _ALLOWED_TIE_BREAKERS = {"fewer_members", "configured_subset_order"}
@@ -204,8 +205,13 @@ class ExperimentSpec:
         normalization = raw["normalization"]
         if not isinstance(normalization, Mapping): _fail("normalization", normalization, "a mapping")
         _keys(normalization, _ALLOWED_NORMALIZATION, "normalization")
-        if normalization.get("threshold", 0.5) != 0.5: _fail("normalization.threshold", normalization.get("threshold"), "0.5")
+        if normalization.get("threshold", 0.5) != 0.5: _fail("normalization.threshold", normalization.get("threshold"), "0.5; retained only as a legacy schema marker")
         if normalization.get("molecule_pooling", "mean") != "mean": _fail("normalization.molecule_pooling", normalization.get("molecule_pooling"), "'mean'")
+        strategy = normalization.get("threshold_strategy", "validation_fbeta")
+        if strategy != "validation_fbeta": _fail("normalization.threshold_strategy", strategy, "'validation_fbeta'")
+        beta = normalization.get("fbeta_beta", 4.0)
+        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(float(beta)) or beta <= 0:
+            _fail("normalization.fbeta_beta", beta, "a finite number > 0")
         ensemble = raw["ensemble"]
         if not isinstance(ensemble, Mapping): _fail("ensemble", ensemble, "a mapping")
         _keys(ensemble, _ALLOWED_ENSEMBLE, "ensemble")

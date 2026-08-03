@@ -60,5 +60,6 @@ reverse_ablation_config:
       - utipioiod_phenyl
       - utipioiod_benzyl
     train_annotation: all_classes
+    threshold_strategy: validation_fbeta
     positive_threshold: 0.5
     fbeta_beta: 1.0

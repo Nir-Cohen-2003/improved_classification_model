@@ -36,5 +36,6 @@ reverse_ablation_config:
     precision: 32-true
     target_classes: [amphetamine_common, amphetamine_MDA, aminoindane, cathinone, cathines, tryptamine, phenethylamine, piprazine_benzyl, piprazine_phenyl, phencyclidine_common, fentanyl_common, fentanyl_weird_tails, fentanyl_benzyl, cannabinoid_aminoalkylindole, "benzodiazepine_1,4", benzodiazepine_thein, utipioiod_phenyl, utipioiod_benzyl]
     train_annotation: all_classes
+    threshold_strategy: validation_fbeta
     positive_threshold: 0.5
     fbeta_beta: 1.0

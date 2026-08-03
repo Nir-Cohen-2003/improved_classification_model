@@ -796,6 +796,7 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
     manifest_path = tmp_path / "tabpfn_manifest.json"
     manifest_path.write_text(json.dumps({"completion": "complete", "target_order": ["stale"]}))
     (tmp_path / "predictions.parquet").write_bytes(b"stale")
+    (tmp_path / "threshold_calibration.json").write_text("stale threshold")
 
     with pytest.raises(RuntimeError, match="interrupted class"):
         fit_independent_binary_tabpfn(
@@ -809,6 +810,7 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
     assert not (tmp_path / "predictions.parquet").exists()
     assert not (tmp_path / "per_class_metrics.json").exists()
     assert not (tmp_path / "aggregate_metrics.json").exists()
+    assert not (tmp_path / "threshold_calibration.json").exists()
     assert not list(tmp_path.glob(".tabpfn_manifest*"))
 
 

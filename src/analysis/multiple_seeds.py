@@ -9,6 +9,9 @@ import yaml
 
 from src.training.prediction_schema import join_base_inchikey
 from src.experiments.multiple_seeds import validate_attempt
+from src.threshold_calibration import calibrate_threshold
+from src.data.mol_annotation import FLAT_CLASSES
+from src.data.split_manifest import read_and_validate
 
 _SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost", "reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}
 
@@ -28,6 +31,25 @@ def _atomic_json(path: Path, value: Any) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent); os.close(fd)
     try:
         Path(name).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n"); os.replace(name, path)
+    finally:
+        if Path(name).exists(): Path(name).unlink()
+
+
+def _atomic_text(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent); os.close(fd)
+    try:
+        Path(name).write_text(value); os.replace(name, path)
+    finally:
+        if Path(name).exists(): Path(name).unlink()
+
+
+def _atomic_plot(path: Path, figure: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".png", dir=path.parent); os.close(fd)
+    try:
+        figure.savefig(name, format="png", dpi=150, bbox_inches="tight")
+        os.replace(name, path)
     finally:
         if Path(name).exists(): Path(name).unlink()
 
@@ -64,19 +86,34 @@ def _prediction_files(version: Path) -> dict[str, Path]:
     return {"combined": _prediction_file(version)}
 
 
-def _reverse_provenance_paths(root: Path, record: Mapping[str, Any]) -> list[str]:
-    """Read canonical split paths published by reverse-ablation training."""
+def _reverse_provenance_source(root: Path, record: Mapping[str, Any]) -> Path | None:
     version_value = record.get("version_path")
     if not isinstance(version_value, str) or not version_value:
-        return []
+        return None
     provenance = Path(version_value) / "reverse_ablation_provenance.json"
     candidates = (provenance,) if provenance.is_absolute() else (provenance, root / provenance)
-    source = next((path for path in candidates if path.is_file()), None)
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def _reverse_provenance_payload(root: Path, record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    source = _reverse_provenance_source(root, record)
     if source is None:
-        return []
-    payload = json.loads(source.read_text())
+        return None
+    try:
+        payload = json.loads(source.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Reverse-ablation provenance at {source} is unreadable or invalid JSON: {exc}.") from exc
     if not isinstance(payload, Mapping):
         raise ValueError(f"Reverse-ablation provenance must be a mapping, got {payload!r} from {source}.")
+    return payload
+
+
+def _reverse_provenance_paths(root: Path, record: Mapping[str, Any]) -> list[str]:
+    """Read canonical split paths published by reverse-ablation training."""
+    source = _reverse_provenance_source(root, record)
+    payload = _reverse_provenance_payload(root, record)
+    if source is None or payload is None:
+        return []
     paths = payload.get("annotation_paths", [])
     if paths is None:
         paths = []
@@ -111,14 +148,8 @@ def _missing_configs_used_error(record: Mapping[str, Any], split: str) -> ValueE
     )
 
 
-def _provenance_annotation_path(root: Path, record: Mapping[str, Any], split: str) -> Path | None:
-    """Resolve a split mapping from the checkpoint's captured split directory.
-
-    ``configs_used.json`` is written alongside each trained artifact.  Once it
-    exists, its resolved split directory is authoritative: falling back to a
-    current/raw spectral library could map a spectrum ID to the wrong molecule
-    (especially when each seed has a distinct split assignment).
-    """
+def _captured_split_dir(root: Path, record: Mapping[str, Any]) -> Path | None:
+    """Resolve the split directory captured by one completed training artifact."""
     provenance_path = _configs_used_path(record)
     if provenance_path is None:
         return None
@@ -146,6 +177,21 @@ def _provenance_annotation_path(root: Path, record: Mapping[str, Any], split: st
             f"Captured prediction provenance at {provenance_path} resolves resolved_split_dir="
             f"{split_dir!s}, but that directory does not exist."
         )
+    return split_dir
+
+
+def _provenance_annotation_path(root: Path, record: Mapping[str, Any], split: str) -> Path | None:
+    """Resolve a split mapping from the checkpoint's captured split directory.
+
+    ``configs_used.json`` is written alongside each trained artifact.  Once it
+    exists, its resolved split directory is authoritative: falling back to a
+    current/raw spectral library could map an ID to the wrong molecule
+    (especially when each seed has a distinct split assignment).
+    """
+    split_dir = _captured_split_dir(root, record)
+    if split_dir is None:
+        return None
+    provenance_path = _configs_used_path(record)
     if split in {"val", "validation"}:
         split_name = "val"
     elif split in {"train", "test"}:
@@ -433,15 +479,218 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
             ))
     if not frames: raise ValueError(f"Manifest {root/'experiment_manifest.json'} has no completed predictive artifacts.")
     all_rows = pl.concat(frames, how="vertical_relaxed")
+    normalization = manifest.get("normalization", {})
+    if not isinstance(normalization, Mapping):
+        raise ValueError(f"Manifest normalization policy must be a mapping, got {normalization!r}.")
+    strategy = normalization.get("threshold_strategy", "validation_fbeta")
+    if strategy != "validation_fbeta":
+        raise ValueError(f"Unsupported normalization threshold strategy={strategy!r}; expected 'validation_fbeta'.")
+    beta = float(normalization.get("fbeta_beta", 4.0))
+    threshold_records: list[dict[str, Any]] = []
+    calibrated_parts: list[pl.DataFrame] = []
+    for (seed, method), group in all_rows.group_by(["seed", "method"], maintain_order=True):
+        validation = group.filter((pl.col("split").is_in(["validation", "val"])) & pl.col("valid"))
+        calibration = calibrate_threshold(
+            validation.get_column("label").to_numpy(),
+            validation.get_column("score").to_numpy(),
+            beta=beta,
+        )
+        calibration.update({"seed": int(seed), "method": str(method), "source": "normalized validation molecule/class rows"})
+        threshold_records.append(calibration)
+        calibrated_parts.append(group.with_columns((pl.col("score") >= calibration["threshold"]).alias("prediction")))
+    all_rows = pl.concat(calibrated_parts, how="vertical_relaxed")
     for seed in all_rows.get_column("seed").unique().to_list(): _atomic_frame(out / f"seed_{seed}" / "predictions.parquet", all_rows.filter(pl.col("seed") == seed))
-    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold": 0.5, "molecule_pooling": "mean"})
+    _atomic_json(out / "thresholds.json", {"strategy": strategy, "beta": beta, "scope": "per_seed_method", "records": threshold_records})
+    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold_strategy": strategy, "fbeta_beta": beta, "molecule_pooling": "mean", "thresholds": "thresholds.json"})
     _analysis_event(root, "normalize", out); return out
 
 def _rates(rows: pl.DataFrame) -> dict[str, float | None]:
     rows=rows.filter(pl.col("valid"))
     if rows.is_empty(): return {"precision": None, "recall": None, "f1": None, "n": 0}
-    y=rows["label"].to_numpy().astype(bool); p=rows["prediction"].to_numpy().astype(bool); tp=int(np.sum(y&p)); fp=int(np.sum(~y&p)); fn=int(np.sum(y&~p)); precision=tp/(tp+fp) if tp+fp else None; recall=tp/(tp+fn) if tp+fn else None; f1=(2*precision*recall/(precision+recall)) if precision is not None and recall is not None and precision+recall else None
+    y=rows["label"].to_numpy().astype(bool); p=rows["prediction"].to_numpy().astype(bool); tp=int(np.sum(y&p)); fp=int(np.sum(~y&p)); fn=int(np.sum(y&~p)); precision=tp/(tp+fp) if tp+fp else None; recall=tp/(tp+fn) if tp+fn else None
+    # A zero F1 is defined when both rates are defined as zero.  Retain null
+    # only when no valid rows exist or either rate has an undefined denominator.
+    f1=(2*precision*recall/(precision+recall)) if precision is not None and recall is not None and precision+recall else (0.0 if precision == 0.0 and recall == 0.0 else None)
     return {"precision": precision, "recall": recall, "f1": f1, "n": int(len(y))}
+
+
+def _validated_split_provenance(root: Path, record: Mapping[str, Any]) -> tuple[Path, dict[str, Any]] | None:
+    """Validate the split contract captured by a prediction artifact."""
+    split_dir = _captured_split_dir(root, record)
+    if split_dir is not None:
+        config_path = _configs_used_path(record)
+        if config_path is None:
+            raise ValueError(f"Captured split directory {split_dir} has no configs_used.json for {record!r}.")
+        try:
+            captured = json.loads(config_path.read_text())
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Captured prediction provenance at {config_path} is unreadable or invalid JSON: {exc}.") from exc
+        if not isinstance(captured, Mapping):
+            raise ValueError(f"Captured prediction provenance at {config_path} must be a JSON mapping, got {captured!r}.")
+        payload = read_and_validate(split_dir)
+        expected_fields = {
+            "split_manifest_schema": payload["schema"],
+            "split_publication_id": payload["publication_id"],
+            "split_manifest_id": payload["manifest_id"],
+            "split_assignment_digest": payload["assignment_digest"],
+        }
+        missing = sorted(field for field in expected_fields if field not in captured)
+        if missing:
+            raise ValueError(
+                f"Captured prediction provenance at {config_path} is incomplete; missing={missing!r}, "
+                f"required split identity fields={sorted(expected_fields)!r}."
+            )
+        mismatches = {
+            field: {"captured": captured[field], "validated": expected}
+            for field, expected in expected_fields.items()
+            if captured[field] != expected
+        }
+        if mismatches:
+            raise ValueError(
+                f"Captured prediction provenance at {config_path} disagrees with validated split manifest "
+                f"{split_dir / 'split_manifest.json'}: {mismatches!r}."
+            )
+        return split_dir, payload
+
+    reverse_source = _reverse_provenance_source(root, record)
+    reverse_payload = _reverse_provenance_payload(root, record)
+    reverse_paths = _reverse_provenance_paths(root, record)
+    if reverse_source is not None and reverse_payload is not None:
+        captured = reverse_payload.get("split_manifest")
+        if not isinstance(captured, Mapping):
+            raise ValueError(
+                f"Reverse-ablation provenance at {reverse_source} is missing its training-time split_manifest; "
+                "the currently valid split manifest cannot establish the training split identity."
+            )
+        identity_fields = (
+            "schema", "publication_id", "manifest_id", "molecule_key",
+            "class_order_digest", "annotation_width", "assignment_digest",
+        )
+        missing = [field for field in identity_fields if field not in captured]
+        if missing:
+            raise ValueError(
+                f"Reverse-ablation provenance at {reverse_source} has incomplete training-time split_manifest; "
+                f"missing={missing!r}, captured={captured!r}."
+            )
+        for raw in reverse_paths:
+            candidate = Path(raw)
+            candidate = candidate if candidate.is_absolute() else root / candidate
+            if candidate.is_dir() and (candidate / "split_manifest.json").is_file():
+                current = read_and_validate(candidate)
+                mismatches = {
+                    field: {"captured": captured[field], "current": current[field]}
+                    for field in identity_fields
+                    if captured[field] != current[field]
+                }
+                if mismatches:
+                    raise ValueError(
+                        f"Reverse-ablation training-time split identity at {reverse_source} disagrees with "
+                        f"the current validated split manifest {candidate / 'split_manifest.json'}: "
+                        f"mismatches={mismatches!r}."
+                    )
+                return candidate, current
+        raise ValueError(
+            f"Reverse-ablation provenance at {reverse_source} does not identify a current split manifest; "
+            f"resolved_paths={reverse_paths!r}, captured_split_manifest={captured!r}."
+        )
+    return None
+
+
+def _class_sizes_from_authoritative_splits(
+    root: Path, manifest: Mapping[str, Any]
+) -> pl.DataFrame:
+    """Count every unique positive molecule from validated split annotations.
+
+    Primary-class strata in ``subset_counts`` are intentionally not used: a
+    multi-label molecule belongs to every positive flat class, not only its
+    lowest-index primary class.
+    """
+    attempts = manifest.get("attempts")
+    if not isinstance(attempts, Mapping) or not attempts:
+        raise ValueError("Cannot publish class sizes without completed attempts carrying captured split provenance.")
+    records = _normalization_records(manifest, root)
+    if not records:
+        completed = manifest.get("attempts")
+        records = [record for record in completed.values() if isinstance(record, Mapping) and record.get("status") == "completed"] if isinstance(completed, Mapping) else []
+    sources: dict[Path, dict[str, Any]] = {}
+    for record in records:
+        provenance = _validated_split_provenance(root, record)
+        if provenance is None:
+            raise ValueError(
+                "Cannot publish class sizes: prediction attempt lacks validated captured split provenance; "
+                f"record={record!r}. Normalized prediction rows are split subsets and cannot define total class populations."
+            )
+        split_dir, payload = provenance
+        sources[split_dir] = payload
+    if not sources:
+        raise ValueError("Cannot publish class sizes: no validated captured split provenance was found.")
+
+    per_source: list[tuple[Path, pl.DataFrame]] = []
+    for split_dir, payload in sources.items():
+        molecule_key = payload["molecule_key"]
+        classes = payload["flat_classes"]
+        if classes != list(FLAT_CLASSES):
+            raise ValueError(
+                f"Validated split manifest at {split_dir / 'split_manifest.json'} has flat_classes={classes!r}, "
+                f"expected active FLAT_CLASSES={list(FLAT_CLASSES)!r}."
+            )
+        paths = [split_dir / f"{name}_base.parquet" for name in ("train", "val", "test")]
+        frames = []
+        for path in paths:
+            schema = pl.scan_parquet(path).collect_schema()
+            required = {molecule_key, "universal_all_classes"}
+            missing = sorted(required - set(schema.names()))
+            if missing:
+                raise ValueError(
+                    f"Authoritative split annotation {path} is missing required columns={missing!r}; "
+                    f"available={schema.names()!r}, molecule_key={molecule_key!r}."
+                )
+            annotation_dtype = schema["universal_all_classes"]
+            if not isinstance(annotation_dtype, pl.Array) or annotation_dtype.shape != (len(classes),):
+                raise ValueError(
+                    f"Authoritative split annotation {path} has universal_all_classes dtype={annotation_dtype!r}; "
+                    f"expected fixed Array with shape={(len(classes),)}."
+                )
+            grouped = pl.scan_parquet(path).select([molecule_key, "universal_all_classes"]).group_by(molecule_key).agg(
+                [pl.col("universal_all_classes").arr.get(index).max().alias(f"_class_{index}") for index in range(len(classes))]
+            ).collect(engine="streaming")
+            frames.append(grouped)
+        molecules = pl.concat(frames, how="vertical_relaxed")
+        if molecules[molecule_key].n_unique() != molecules.height:
+            raise ValueError(
+                f"Validated split files under {split_dir} contain duplicate molecule groups after aggregation; "
+                f"rows={molecules.height}, unique_{molecule_key}={molecules[molecule_key].n_unique()}."
+            )
+        values = molecules.select([f"_class_{index}" for index in range(len(classes))]).to_numpy()
+        numeric = np.asarray(values, dtype=float)
+        if not np.isfinite(numeric).all() or (numeric < 0).any() or (numeric > 1).any():
+            sample = molecules.head(3).to_dicts()
+            raise ValueError(
+                f"Authoritative split annotations under {split_dir} contain invalid class values; "
+                f"expected finite values in [0, 1], sample={sample!r}."
+            )
+        counts = (numeric > 0.5).sum(axis=0).astype(np.int64)
+        per_source.append((split_dir, pl.DataFrame({"class": classes, "class_size": counts})))
+
+    reference_path, reference = per_source[0]
+    for source, current in per_source[1:]:
+        if current.to_dicts() != reference.to_dicts():
+            raise ValueError(
+                "Captured split provenance produced inconsistent total class populations; "
+                f"reference={reference_path}: {reference.to_dicts()!r}, source={source}: {current.to_dicts()!r}."
+            )
+    return reference.sort("class")
+
+
+def _publish_class_sizes(
+    root: Path, manifest: Mapping[str, Any], frames: Mapping[int, pl.DataFrame], output: Path
+) -> pl.DataFrame:
+    """Publish class totals from captured split provenance, not prediction subsets."""
+    result = _class_sizes_from_authoritative_splits(root, manifest)
+    _atomic_frame(output / "class_sizes.parquet", result)
+    _atomic_json(output / "class_sizes.json", result.to_dicts())
+    return result
+
 
 def metrics(root: str | Path, output: str | Path | None = None) -> Path:
     root=Path(root); normalized=root / "analysis" / "normalized"; out=Path(output) if output else root / "analysis" / "metrics"; global_rows=[]; class_rows=[]
@@ -468,18 +717,208 @@ def metrics(root: str | Path, output: str | Path | None = None) -> Path:
                 r=_rates(subset); global_rows.append({"seed":seed,"method":method,"split":split_name,**r})
                 for name in subset.get_column("class").unique().to_list(): class_rows.append({"seed":seed,"method":method,"split":split_name,"class":name,**_rates(subset.filter(pl.col("class")==name))})
     if not global_rows: raise ValueError(f"No normalized validation/test rows found under {normalized}.")
-    _atomic_frame(out / "global_metrics.parquet", pl.DataFrame(global_rows)); _atomic_frame(out / "per_class_metrics.parquet", pl.DataFrame(class_rows)); _atomic_json(out / "metadata.json", {"threshold":0.5,"zero_denominator":None,"class_macro":"unweighted","global":"recomputed from rows"}); _analysis_event(root, "metrics", out); return out
+    _publish_class_sizes(root, manifest, frames, out)
+    global_frame = pl.DataFrame(global_rows).sort(["method", "split", "seed"])
+    class_frame = pl.DataFrame(class_rows).sort(["method", "split", "class", "seed"])
+    _atomic_frame(out / "global_metrics.parquet", global_frame)
+    _atomic_frame(out / "per_class_metrics.parquet", class_frame)
+    _atomic_json(out / "metadata.json", {"threshold_strategy":"validation_fbeta","threshold_source":"../normalized/thresholds.json","zero_denominator":{"precision_or_recall":"null when its denominator is zero","f1_when_both_rates_defined_zero":0.0,"f1_when_either_rate_undefined":None},"class_macro":"unweighted","global":"recomputed from rows"})
+    _analysis_event(root, "metrics", out); return out
+
+def _rank_values(values: np.ndarray) -> np.ndarray:
+    """Average ranks, including ties, without requiring scipy."""
+    order = np.argsort(values, kind="mergesort")
+    ranks = np.empty(len(values), dtype=float)
+    sorted_values = values[order]
+    start = 0
+    while start < len(values):
+        end = start + 1
+        while end < len(values) and sorted_values[end] == sorted_values[start]:
+            end += 1
+        ranks[order[start:end]] = (start + end - 1) / 2.0 + 1.0
+        start = end
+    return ranks
+
+
+def _correlations(size: list[float], score: list[float]) -> tuple[float | None, float | None]:
+    if len(size) < 2:
+        return None, None
+    x = np.asarray(size, dtype=float)
+    y = np.asarray(score, dtype=float)
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        return None, None
+    if np.ptp(x) == 0 or np.ptp(y) == 0:
+        return None, None
+    pearson = float(np.corrcoef(x, y)[0, 1])
+    xr, yr = _rank_values(x), _rank_values(y)
+    spearman = float(np.corrcoef(xr, yr)[0, 1])
+    return pearson, spearman
+
+
+def _class_size_analysis(
+    out: Path, class_sizes: pl.DataFrame, per_class_summary: pl.DataFrame
+) -> None:
+    """Publish class-size performance tables, correlations, report, and plot."""
+    known_sizes = {row["class"]: int(row["class_size"]) for row in class_sizes.to_dicts()}
+    aliases = []
+    aliases_by_canonical: dict[str, list[str]] = {}
+    for class_name in per_class_summary.get_column("class").unique().to_list():
+        if class_name not in known_sizes:
+            canonical = re.sub(r"_(\d+)_(\d+)$", r"_\1,\2", str(class_name))
+            if canonical in known_sizes:
+                aliases.append({"class": class_name, "class_size": known_sizes[canonical]})
+                aliases_by_canonical.setdefault(canonical, []).append(str(class_name))
+    join_sizes = class_sizes if not aliases else pl.concat([class_sizes, pl.DataFrame(aliases)], how="vertical")
+    performance = (
+        per_class_summary.join(join_sizes, on="class", how="left")
+        .select(["method", "split", "class", "class_size", "precision_mean", "precision_std", "recall_mean", "recall_std", "f1_mean", "f1_std", "seed_count"])
+        .sort(["split", "method", "class_size", "class"])
+    )
+    missing_sizes = performance.filter(pl.col("class_size").is_null())
+    if not missing_sizes.is_empty():
+        raise ValueError(
+            "Per-class F1 summary contains classes absent from class_sizes.parquet; "
+            f"sample={missing_sizes.select(["method", "split", "class"]).head(3).to_dicts()!r}."
+        )
+    _atomic_frame(out / "class_size_f1_summary.parquet", performance)
+    _atomic_json(out / "class_size_f1_summary.json", performance.to_dicts())
+
+    correlations: list[dict[str, Any]] = []
+    for (method, split), rows in performance.group_by(["method", "split"], maintain_order=True):
+        usable = rows.filter(pl.col("f1_mean").is_not_null())
+        sizes = [int(value) for value in usable.get_column("class_size").to_list()]
+        scores = [float(value) for value in usable.get_column("f1_mean").to_list()]
+        pearson, spearman = _correlations(sizes, scores)
+
+        # Log-size correlations intentionally exclude zero-sized classes: log(0)
+        # is undefined, and adding an offset would change the requested measure.
+        log_usable = usable.filter(pl.col("class_size") > 0)
+        log_sizes = [float(np.log(int(value))) for value in log_usable.get_column("class_size").to_list()]
+        log_scores = [float(value) for value in log_usable.get_column("f1_mean").to_list()]
+        log_pearson, log_spearman = _correlations(log_sizes, log_scores)
+        correlations.append({
+            "method": method,
+            "split": split,
+            "class_count": len(scores),
+            "pearson": pearson,
+            "spearman": spearman,
+            "log_class_size_class_count": len(log_scores),
+            "log_class_size_pearson": log_pearson,
+            "log_class_size_spearman": log_spearman,
+        })
+    correlation_frame = pl.DataFrame(
+        correlations,
+        schema={
+            "method": pl.String,
+            "split": pl.String,
+            "class_count": pl.Int64,
+            "pearson": pl.Float64,
+            "spearman": pl.Float64,
+            "log_class_size_class_count": pl.Int64,
+            "log_class_size_pearson": pl.Float64,
+            "log_class_size_spearman": pl.Float64,
+        },
+    ).sort(["split", "method"])
+    _atomic_frame(out / "class_size_f1_correlations.parquet", correlation_frame)
+    _atomic_json(out / "class_size_f1_correlations.json", correlation_frame.to_dicts())
+
+    plot_source = (
+        performance.filter(pl.col("f1_mean").is_not_null())
+        .group_by(["method", "split", "class_size"])
+        .agg(pl.col("f1_mean").mean().alias("mean_f1"), pl.len().alias("class_count"))
+        .sort(["split", "method", "class_size"])
+    )
+    _atomic_frame(out / "class_size_f1_plot_source.parquet", plot_source)
+    _atomic_json(out / "class_size_f1_plot_source.json", plot_source.to_dicts())
+
+    methods = sorted(str(value) for value in performance.get_column("method").unique().to_list())
+    splits = sorted(str(value) for value in performance.get_column("split").unique().to_list())
+    lines = ["# Class size versus F1", "", "Class size is the number of distinct molecules positive for each flat class in the validated, captured split annotation vectors across train, validation, and test.", ""]
+    if not splits:
+        lines.append("No per-class F1 rows were published.")
+    for split in splits:
+        lines.extend([f"## Split: {split}", "", "| Class | Size | " + " | ".join(f"{method} mean_f1 ± std_f1" for method in methods) + " |", "|---|---:|" + "---:|" * len(methods)])
+        split_rows = performance.filter(pl.col("split") == split).to_dicts()
+        by_method_class = {(row["method"], row["class"]): row for row in split_rows}
+        for canonical_name, class_size in class_sizes.iter_rows():
+            # Prediction artifacts may spell a class with underscores where the
+            # authoritative flat-class list uses a comma (for example
+            # benzodiazepine_1_4 versus benzodiazepine_1,4).  Use the alias in
+            # the report when it is the spelling carrying the metric, rather
+            # than publishing a misleading row of dashes for the canonical name.
+            candidate_names = [*aliases_by_canonical.get(canonical_name, []), canonical_name]
+            display_name = next(
+                (name for name in candidate_names if any((method, name) in by_method_class for method in methods)),
+                canonical_name,
+            )
+            cells = []
+            for method in methods:
+                row = next((by_method_class.get((method, name)) for name in candidate_names if (method, name) in by_method_class), None)
+                if row is None or row["f1_mean"] is None:
+                    cells.append("—")
+                else:
+                    std = "—" if row["f1_std"] is None else f"{float(row['f1_std']):.6g}"
+                    cells.append(f"{float(row['f1_mean']):.6g} ± {std}")
+            escaped = str(display_name).replace("|", "\\|")
+            lines.append(f"| {escaped} | {int(class_size)} | " + " | ".join(cells) + " |")
+        lines.append("")
+    lines.extend([
+        "## Correlations",
+        "",
+        "Raw size includes zero-sized classes. Log-size correlations use natural log(class size) and exclude zero-sized classes and null F1 values.",
+        "",
+        "| Split | Model | Raw classes used | Raw Pearson | Raw Spearman | Log-size classes used | Log-size Pearson | Log-size Spearman |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ])
+    for row in correlation_frame.to_dicts():
+        pearson = "undefined" if row["pearson"] is None else f"{float(row['pearson']):.6g}"
+        spearman = "undefined" if row["spearman"] is None else f"{float(row['spearman']):.6g}"
+        log_pearson = "undefined" if row["log_class_size_pearson"] is None else f"{float(row['log_class_size_pearson']):.6g}"
+        log_spearman = "undefined" if row["log_class_size_spearman"] is None else f"{float(row['log_class_size_spearman']):.6g}"
+        lines.append(
+            f"| {row['split']} | {row['method']} | {row['class_count']} | {pearson} | {spearman} | "
+            f"{row['log_class_size_class_count']} | {log_pearson} | {log_spearman} |"
+        )
+    _atomic_text(out / "class_size_f1_report.md", "\n".join(lines) + "\n")
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    figure, axes = plt.subplots(max(1, len(splits)), 1, figsize=(9, 4 * max(1, len(splits))), squeeze=False)
+    axes_flat = axes[:, 0]
+    for index, split in enumerate(splits):
+        axis = axes_flat[index]
+        split_source = plot_source.filter(pl.col("split") == split)
+        for method in methods:
+            rows = split_source.filter(pl.col("method") == method)
+            if not rows.is_empty():
+                axis.plot(rows.get_column("class_size").to_list(), rows.get_column("mean_f1").to_list(), marker="o", label=method)
+        axis.set_title(split); axis.set_xlabel("Class size (positive molecules)"); axis.set_ylabel("Mean F1"); axis.grid(True, alpha=0.3)
+        if axis.lines: axis.legend()
+    if not splits:
+        axes_flat[0].set_title("No per-class F1 rows")
+        axes_flat[0].set_xlabel("Class size (positive molecules)"); axes_flat[0].set_ylabel("Mean F1")
+    figure.tight_layout()
+    _atomic_plot(out / "class_size_f1.png", figure)
+    plt.close(figure)
+
 
 def summary(root: str | Path, output: str | Path | None = None) -> Path:
     root=Path(root); source=root / "analysis" / "metrics"; out=Path(output) if output else root / "analysis" / "summary"; global_df=pl.read_parquet(source / "global_metrics.parquet"); class_df=pl.read_parquet(source / "per_class_metrics.parquet")
     def aggregate(frame: pl.DataFrame, keys: list[str]) -> pl.DataFrame:
         return frame.group_by(keys).agg([pl.col(x).mean().alias(f"{x}_mean") for x in ("precision","recall","f1")]+[pl.col(x).std(ddof=1).alias(f"{x}_std") for x in ("precision","recall","f1")]+[pl.len().alias("seed_count")])
-    global_summary = aggregate(global_df,["method","split"])
-    per_class_summary = aggregate(class_df,["method","split","class"])
+    global_summary = aggregate(global_df,["method","split"]).sort(["split", "method"])
+    per_class_summary = aggregate(class_df,["method","split","class"]).sort(["split", "method", "class"])
     _atomic_frame(out / "global_summary.parquet", global_summary)
     _atomic_frame(out / "per_class_summary.parquet", per_class_summary)
     _atomic_json(out / "global_summary.json", global_summary.to_dicts())
     _atomic_json(out / "per_class_summary.json", per_class_summary.to_dicts())
+    class_size_path = source / "class_sizes.parquet"
+    if not class_size_path.is_file():
+        raise FileNotFoundError(
+            f"Summary requires the metrics class-size artifact at {class_size_path}; run the metrics phase first."
+        )
+    _class_size_analysis(out, pl.read_parquet(class_size_path).sort("class"), per_class_summary)
     _analysis_event(root, "summary", out); return out
 
 def _f1(frame: pl.DataFrame) -> float:
@@ -721,13 +1160,24 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     )
     available_splits = _available_ensemble_splits(frames, configured_seeds)
     per_seed=[]
+    threshold_records: list[dict[str, Any]] = []
     for subset in subsets:
         subset_name = "+".join(subset)
         for seed in configured_seeds:
             grouped = _wide_subset_rows(wide_frames[seed], subset, methods, seed)
+            validation_rows = grouped.filter((pl.col("split") == selection_split) & pl.col("valid"))
+            calibration = calibrate_threshold(
+                validation_rows.get_column("label").to_numpy(),
+                validation_rows.get_column("score").to_numpy(),
+                beta=float(manifest.get("normalization", {}).get("fbeta_beta", 4.0)),
+            )
+            calibration.update({"seed": int(seed), "subset": subset_name, "source": "averaged member scores on validation molecule/class rows"})
+            threshold_records.append(calibration)
+            threshold = calibration["threshold"]
             for split in available_splits:
                 rows = grouped.filter(pl.col("split") == split)
                 if not rows.is_empty():
+                    rows = rows.with_columns((pl.col("score") >= threshold).alias("prediction"))
                     per_seed.append({"subset":subset_name,"seed":seed,"split":split,**_rates(rows)})
     per_seed_frame = pl.DataFrame(per_seed)
     validation = per_seed_frame.filter(pl.col("split") == selection_split)
@@ -745,7 +1195,29 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
             elif tie_breaker == "configured_subset_order":
                 key.append(-order[row["subset"]])
         return tuple(key)
-    max(scores.to_dicts(), key=selection_key)
+    selected = max(scores.to_dicts(), key=selection_key)
+    selected_name = str(selected["subset"])
+    selected_thresholds = [record for record in threshold_records if record["subset"] == selected_name]
+    # Remove publications from the former per-seed/per-class ensemble format
+    # before writing this run's reports.  In particular, cleanup must precede
+    # selection.json: that file is now a required publication containing the
+    # selected subset's per-seed threshold references.
+    for artifact in (
+        "validation_per_seed.parquet", "validation_per_seed.json",
+        "validation_per_class_per_seed.parquet", "validation_per_class_per_seed.json",
+        "validation_summary.parquet", "validation_summary.json",
+        "selection.json", "thresholds.json",
+        "test_selected_per_seed.parquet", "test_selected_per_seed.json",
+    ):
+        (out / artifact).unlink(missing_ok=True)
+    _atomic_json(out / "thresholds.json", {
+        "strategy": "validation_fbeta", "beta": float(manifest.get("normalization", {}).get("fbeta_beta", 4.0)),
+        "scope": "per_seed_subset", "records": threshold_records,
+    })
+    _atomic_json(out / "selection.json", {
+        "split": selection_split, "metric": "f1", "selected_subset": selected_name,
+        "selection_summary": selected, "thresholds": selected_thresholds,
+    })
 
     # Aggregate every configured subset and every split independently.  Keep
     # the ordering stable even though Polars group-by order is not guaranteed.
@@ -765,15 +1237,6 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
             ).to_dicts()[0]
             global_summary.append({"subset":subset_name,"split":split,**aggregate})
     _atomic_json(out / "global_summary.json", global_summary)
-    # Remove publications from the former per-seed/per-class ensemble format
-    # so rerunning this phase leaves exactly one report in its output directory.
-    for artifact in (
-        "validation_per_seed.parquet", "validation_per_seed.json",
-        "validation_per_class_per_seed.parquet", "validation_per_class_per_seed.json",
-        "validation_summary.parquet", "validation_summary.json",
-        "selection.json", "test_selected_per_seed.parquet", "test_selected_per_seed.json",
-    ):
-        (out / artifact).unlink(missing_ok=True)
     _analysis_event(root, "ensemble", out); return out
 
 def main(argv=None):

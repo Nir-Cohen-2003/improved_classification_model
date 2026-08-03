@@ -1,0 +1,26 @@
+# Similarity-binned comparison of normal classifiers against reverse ablations.
+# Paths are resolved relative to this file (or may be absolute).
+normal_root: logs/multiple_seeds
+reverse_root: logs/multiple_seeds/reverse_ablation
+bins: 4
+splits: [validation, test]
+output: analysis/predicted_embedding_bins
+models:
+  tabpfn:
+    normal_phase: tabpfn_encoder
+    reverse_phase: reverse_ablation_tabpfn
+    analysis_embedding_source: head
+    analysis_embedding_column: head_output
+  xgboost:
+    normal_phase: xgboost_encoder
+    reverse_phase: reverse_ablation_xgboost
+    analysis_embedding_source: head
+    analysis_embedding_column: head_output
+  mlp:
+    normal_phase: mlp_finetune_encoder
+    reverse_phase: reverse_ablation_mlp
+    # The MLP classifier may consume encoder vectors, but all models are
+    # stratified by the predicted molecular head for a comparable analysis.
+    # These fields describe the analysis vector, not classifier input.
+    analysis_embedding_source: head
+    analysis_embedding_column: head_output

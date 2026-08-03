@@ -57,6 +57,7 @@ training_config:
 
   # Class imbalance handling
   false_negative_penalty_factor: 1.5
+  threshold_strategy: validation_fbeta
   positive_threshold: 0.5
 
   # F-beta score parameter
