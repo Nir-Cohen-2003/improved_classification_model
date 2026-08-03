@@ -450,7 +450,7 @@ def test_ensemble_settings_falls_back_to_manual_root_experiment_yaml(tmp_path):
 def test_independent_analysis_and_validation_selection(tmp_path, capsys):
     attempts = {}
     split_dir, published = _authoritative_split(tmp_path)
-    methods = ("mlp_from_scratch", "mlp_finetune_encoder", "tabpfn_encoder", "xgboost_encoder")
+    methods = ("mlp_from_scratch", "mlp_finetune_encoder", "mlp_on_head", "tabpfn_encoder", "xgboost_encoder")
     for seed in (0, 1, 2):
         for method in methods:
             version = tmp_path / f"seed_{seed}_{method}" / "version_0"; version.mkdir(parents=True)
@@ -462,7 +462,7 @@ def test_independent_analysis_and_validation_selection(tmp_path, capsys):
                 for i in range(4): rows.append({"split": split, "base_inchikey": f"M{i}", "class": FLAT_CLASSES[0], "score": 0.9 if i % 2 == 0 else 0.1, "label": i % 2, "valid": True})
             pl.DataFrame(rows).write_parquet(version / "predictions.parquet")
             attempts[f"{seed}:{method}"] = {"status": "completed", "seed": seed, "phase": method, "artifact_profile": "xgboost", "attempt_id": attempt, "phase_digest": digest, "version_path": str(version)}
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": attempts, "ensemble": {"members": ["xgboost_encoder", "tabpfn_encoder", "mlp_finetune_encoder", "mlp_from_scratch"], "combination": "unweighted_mean", "allow_singletons": True, "tie_breakers": ["fewer_members", "configured_subset_order"], "selection": {"scope": "global", "split": "validation", "metric": "f1"}}}))
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": attempts, "ensemble": {"members": ["xgboost_encoder", "tabpfn_encoder", "mlp_finetune_encoder", "mlp_on_head", "mlp_from_scratch"], "combination": "unweighted_mean", "allow_singletons": True, "tie_breakers": ["fewer_members", "configured_subset_order"], "selection": {"scope": "global", "split": "validation", "metric": "f1"}}}))
     normalize(tmp_path); metrics(tmp_path); summary(tmp_path)
     ensemble_dir = tmp_path / "analysis" / "ensemble"
     ensemble_dir.mkdir(parents=True, exist_ok=True)
@@ -475,7 +475,7 @@ def test_independent_analysis_and_validation_selection(tmp_path, capsys):
     selection = json.loads((ensemble_dir / "selection.json").read_text())
     assert selection["selected_subset"]
     assert len(selection["thresholds"]) == 3
-    assert len(global_summary) == 30  # 15 configured subsets across validation and test
+    assert len(global_summary) == 62  # 31 configured subsets across validation and test
     assert {row["split"] for row in global_summary} == {"validation", "test"}
     assert all("class" not in row for row in global_summary)
     assert all(row["seed_count"] == 3 for row in global_summary)

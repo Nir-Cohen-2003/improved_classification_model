@@ -30,6 +30,16 @@ phases:
     training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
     dependencies: [chemberta_v3_pretrain]
     artifact_profile: mlp
+  - name: mlp_on_head
+    stage: finetune
+    data_config: configs/multiple_seeds/finetune/data.yaml
+    model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+    dependencies: [chemberta_v3_pretrain]
+    artifact_profile: mlp
+    overrides:
+      training_config:
+        freeze_encoder: true
   - name: tabpfn_encoder
     stage: finetune
     data_config: configs/multiple_seeds/finetune/data.yaml
@@ -52,7 +62,7 @@ phases:
     dependencies: [chemberta_v3_pretrain]
     artifact_profile: tabpfn
 ensemble:
-  members: [mlp_from_scratch, mlp_finetune_encoder, tabpfn_encoder, xgboost_encoder]
+  members: [mlp_from_scratch, mlp_finetune_encoder, mlp_on_head, tabpfn_encoder, xgboost_encoder]
   combination: unweighted_mean
   selection:
     scope: global

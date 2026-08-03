@@ -1,5 +1,6 @@
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,42 @@ def test_validate_reverse_attempt_requires_provenance_predictions_and_mlp_artifa
     assert not validate_attempt(record)
     (version / "mlp_classifier.pt").write_text("placeholder")
     assert validate_attempt(record)
+
+
+def test_canonical_mlp_on_head_config_binds_seed_checkpoint_and_freezes_encoder(tmp_path):
+    spec = replace(
+        load_experiment("configs/multiple_seeds/experiment.yaml"),
+        output_root=tmp_path / "logs",
+    )
+    phase = next(phase for phase in spec.phases if phase.name == "mlp_on_head")
+    assert phase.dependencies == ("chemberta_v3_pretrain",)
+    assert phase.artifact_profile == "mlp"
+    assert phase.overrides == {"training_config": {"freeze_encoder": True}}
+    model = yaml.safe_load(Path(phase.model_config).read_text())["model_config"]
+    assert model["classifier"] == {
+        "classifier_type": "mlp",
+        "embedding_source": "head",
+        "mlp_head": {
+            "hidden_layers_sizes": [512, 64],
+            "use_layer_norm": True,
+            "dropout": 0.1,
+        },
+    }
+
+    checkpoint = tmp_path / "best_model.ckpt"
+    binding = {
+        "attempt_id": "pretrain-attempt",
+        "checkpoint_path": str(checkpoint),
+        "checkpoint_sha256": "checkpoint-digest",
+    }
+    generated = _write_generated(spec, phase, 2, "mlp-on-head-digest", binding)
+    generated_model = yaml.safe_load(generated["model_config"].read_text())["model_config"]
+    generated_training = yaml.safe_load(generated["training_config"].read_text())["training_config"]
+    assert generated_model["classifier"]["embedding_source"] == "head"
+    assert generated_training["random_seed"] == 2
+    assert generated_training["checkpoint_path"] == str(checkpoint)
+    assert generated_training["load_mode"] == "encoder_only"
+    assert generated_training["freeze_encoder"] is True
 
 
 def test_dry_run_materializes_requested_seed_configs_and_argv(tmp_path):
