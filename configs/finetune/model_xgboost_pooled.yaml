@@ -1,5 +1,5 @@
 # Stage 3: Finetuning - XGBoost Classifier (molecule-pooled)
-# This is the explicit molecule-level pooling variant of model_xgboost.yaml.
+# Explicit alias of the molecule-pooled model_xgboost.yaml default.
 
 model_config:
   classifier:

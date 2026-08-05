@@ -13,6 +13,97 @@ import polars as pl
 logger = logging.getLogger(__name__)
 
 
+def reduce_molecule_prediction_rows(
+    frame: pl.DataFrame,
+    *,
+    molecule_column: str,
+    source_is_molecule_level: bool,
+    threshold: float,
+) -> pl.DataFrame:
+    """Reduce normalized prediction rows to one row per molecule/class.
+
+    ``frame`` must contain one row per source prediction with the columns
+    ``split``, ``molecule_column``, ``class``, ``score``, ``label`` and
+    ``valid``.  Spectrum-level scores are averaged before thresholding;
+    already molecule-level rows are checked for uniqueness so they cannot be
+    accidentally pooled a second time.
+    """
+    required = {"split", molecule_column, "class", "score", "label", "valid"}
+    missing = sorted(required.difference(frame.columns))
+    if missing:
+        raise ValueError(
+            f"Prediction reducer requires columns={sorted(required)!r}; "
+            f"missing={missing!r}, available={frame.columns!r}."
+        )
+    if frame.is_empty():
+        raise ValueError("Prediction reducer cannot reduce an empty prediction frame.")
+    null_keys = frame.filter(pl.col(molecule_column).is_null())
+    if not null_keys.is_empty():
+        raise ValueError(
+            f"Prediction reducer found null molecule IDs in column={molecule_column!r}; "
+            f"count={null_keys.height}, sample={null_keys.head(3).to_dicts()!r}."
+        )
+    null_metadata = frame.filter(pl.col("label").is_null() | pl.col("valid").is_null())
+    if not null_metadata.is_empty():
+        raise ValueError(
+            "Prediction reducer found null labels or valid masks; "
+            f"count={null_metadata.height}, sample={null_metadata.head(5).to_dicts()!r}."
+        )
+
+    grouped = frame.group_by(["split", molecule_column, "class"], maintain_order=True)
+    consistency = grouped.agg(
+        pl.len().alias("row_count"),
+        pl.col("label").n_unique().alias("label_count"),
+        pl.col("valid").n_unique().alias("valid_count"),
+    )
+    inconsistent = consistency.filter(
+        (pl.col("label_count") != 1) | (pl.col("valid_count") != 1)
+    )
+    if not inconsistent.is_empty():
+        offending_rows = frame.join(
+            inconsistent.select(["split", molecule_column, "class"]),
+            on=["split", molecule_column, "class"],
+            how="inner",
+        ).head(10).to_dicts()
+        raise ValueError(
+            "Prediction reducer found divergent labels or valid masks; "
+            f"sample_groups={inconsistent.head(5).to_dicts()!r}, "
+            f"sample_rows={offending_rows!r}."
+        )
+    if source_is_molecule_level:
+        duplicates = consistency.filter(pl.col("row_count") != 1)
+        if not duplicates.is_empty():
+            offending_rows = frame.join(
+                duplicates.select(["split", molecule_column, "class"]),
+                on=["split", molecule_column, "class"],
+                how="inner",
+            ).head(10).to_dicts()
+            raise ValueError(
+                "Prediction reducer received duplicate already-molecule-level rows; "
+                f"these rows must not be re-pooled: sample_groups={duplicates.head(5).to_dicts()!r}, "
+                f"sample_rows={offending_rows!r}."
+            )
+
+    if source_is_molecule_level:
+        reduced = frame.select(
+            ["split", molecule_column, "class", "score", "label", "valid"]
+        )
+    else:
+        reduced = grouped.agg(
+            pl.col("score").mean().alias("score"),
+            pl.col("label").first().alias("label"),
+            pl.col("valid").first().alias("valid"),
+        )
+    return reduced.select(
+        ["split", molecule_column, "class", "score", "label", "valid"]
+    ).with_columns(
+        pl.col("score").cast(pl.Float64),
+        pl.col("label").cast(pl.Int64),
+        pl.col("valid").cast(pl.Boolean),
+        (pl.col("score") >= float(threshold)).cast(pl.Boolean).alias("prediction"),
+    )
+
+
 def join_base_inchikey(
     long_predictions: pl.DataFrame,
     annotation_parquet_path: Union[str, Path],

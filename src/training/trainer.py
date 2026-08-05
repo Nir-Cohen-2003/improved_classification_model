@@ -65,6 +65,7 @@ from ..threshold_calibration import calibrate_threshold
 from .mlp_threshold import (
     calibrate_mlp_prediction_artifacts,
     canonical_mlp_metrics_from_artifacts,
+    pool_mlp_prediction_artifacts,
 )
 from ..model.classifier_backends import (
     BACKEND_REGISTRY,
@@ -285,12 +286,27 @@ def _clean_mlp_artifacts_before_fit(trainer: ptl.Trainer, log_dir: Path) -> None
 
 
 def _publish_calibrated_mlp_artifacts(
-    trainer: ptl.Trainer, log_dir: Path, beta: float
+    trainer: ptl.Trainer,
+    log_dir: Path,
+    beta: float,
+    *,
+    annotation_dir: Path | None = None,
+    outputs_are_spectrum_level: bool = True,
+    prediction_threshold: float = 0.5,
 ) -> None:
-    """Calibrate and publish MLP artifacts once, under global-zero ownership."""
+    """Pool (when needed), calibrate and publish MLP artifacts on global zero."""
     error: str | None = None
     if trainer.strategy.is_global_zero:
         try:
+            if outputs_are_spectrum_level:
+                if annotation_dir is None:
+                    raise ValueError(
+                        "Spectrum-level MLP publication requires annotation_dir for "
+                        "spectrum_id-to-mol_label pooling."
+                    )
+                pool_mlp_prediction_artifacts(
+                    log_dir, annotation_dir, threshold=prediction_threshold
+                )
             calibration = calibrate_mlp_prediction_artifacts(log_dir, beta)
             split_metrics = canonical_mlp_metrics_from_artifacts(
                 log_dir, float(calibration["threshold"])
@@ -1447,16 +1463,9 @@ class GNNLitModule(ptl.LightningModule):
             if possible_parts and possible_parts[0] is not None
             else torch.ones_like(all_y, dtype=torch.bool)
         )
-        if self.is_multilabel:
-            if self.target_names is None:
-                raise RuntimeError("MLP canonical reporting requires target_names for multilabel outputs.")
-            self.canonical_split_metrics[self.prediction_prefix] = _canonical_mlp_split_metrics(
-                all_logits,
-                all_y,
-                all_possible,
-                self.target_names,
-                float(self.training_config.positive_threshold),
-            )
+        # Persisted canonical metrics are computed after publication pooling and
+        # threshold calibration in _publish_calibrated_mlp_artifacts.  Do not
+        # retain spectrum-level metrics here as canonical state.
 
         # Determine if pooling was used — check for "mol_labels" key
         strat = self.model.config.classifier.pooling_strategy
@@ -4714,7 +4723,12 @@ def train_from_configs(
             # global zero owns the canonical filesystem publication.
             trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
             _publish_calibrated_mlp_artifacts(
-                trainer, ckpt_dir, float(finetune_lit.training_config.fbeta_beta)
+                trainer,
+                ckpt_dir,
+                float(finetune_lit.training_config.fbeta_beta),
+                annotation_dir=dm.lmdb_dir,
+                outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                prediction_threshold=float(finetune_lit.training_config.positive_threshold),
             )
     else:
         print(
@@ -4735,7 +4749,12 @@ def train_from_configs(
             # global zero owns the canonical filesystem publication.
             trainer.test(finetune_lit, datamodule=dm, weights_only=False)
             _publish_calibrated_mlp_artifacts(
-                trainer, ckpt_dir, float(finetune_lit.training_config.fbeta_beta)
+                trainer,
+                ckpt_dir,
+                float(finetune_lit.training_config.fbeta_beta),
+                annotation_dir=dm.lmdb_dir,
+                outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                prediction_threshold=float(finetune_lit.training_config.positive_threshold),
             )
         else:
             trainer.test(lit, datamodule=dm)

@@ -25,6 +25,7 @@ multiple-seeds-metrics = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_s
 multiple-seeds-summary = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase summary" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase ensemble" }
 predicted-embedding-bins = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_bins.py --config configs/multiple_seeds/predicted_embedding_bins.yaml" }
+predicted-embedding-bins-plot = { cmd = "PYTHONPATH=. python scripts/plot_predicted_embedding_bins_task.py --analysis-dir logs/multiple_seeds/analysis/predicted_embedding_bins --analysis-config configs/multiple_seeds/predicted_embedding_bins.yaml" }
 
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}

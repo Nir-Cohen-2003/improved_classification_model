@@ -17,10 +17,7 @@ models:
     analysis_embedding_source: head
     analysis_embedding_column: head_output
   mlp:
-    normal_phase: mlp_finetune_encoder
+    normal_phase: mlp_on_head
     reverse_phase: reverse_ablation_mlp
-    # The MLP classifier may consume encoder vectors, but all models are
-    # stratified by the predicted molecular head for a comparable analysis.
-    # These fields describe the analysis vector, not classifier input.
     analysis_embedding_source: head
     analysis_embedding_column: head_output

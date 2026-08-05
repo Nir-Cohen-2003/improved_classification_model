@@ -7,7 +7,10 @@ import numpy as np
 import polars as pl
 import yaml
 
-from src.training.prediction_schema import join_base_inchikey
+from src.training.prediction_schema import (
+    join_base_inchikey,
+    reduce_molecule_prediction_rows,
+)
 from src.experiments.multiple_seeds import validate_attempt
 from src.threshold_calibration import calibrate_threshold
 from src.data.mol_annotation import FLAT_CLASSES
@@ -346,27 +349,14 @@ def _canonicalize(
         missing = frame.filter(pl.col("base_inchikey").is_null()).height if "base_inchikey" in frame.columns else len(frame)
         raise ValueError(f"Could not map {missing} prediction rows to base_inchikey for seed={seed}, method={method}; annotation={annotation_path!s}.")
 
-    # Pool only spectrum-level outputs. Validate labels/masks before pooling;
-    # otherwise a malformed split could silently change the metric denominator.
-    consistency = frame.group_by(["split", "base_inchikey", "class"]).agg(
-        pl.col("label").n_unique().alias("label_count"), pl.col("valid").n_unique().alias("valid_count"), pl.len().alias("row_count")
+    reduced = reduce_molecule_prediction_rows(
+        frame,
+        molecule_column="base_inchikey",
+        source_is_molecule_level=source_is_molecule,
+        threshold=0.5,
     )
-    inconsistent = consistency.filter((pl.col("label_count") != 1) | (pl.col("valid_count") != 1))
-    if not inconsistent.is_empty():
-        raise ValueError(f"Prediction artifact has disagreeing labels or masks within molecules; sample={inconsistent.head(3).to_dicts()!r}.")
-    if source_is_molecule:
-        duplicates = consistency.filter(pl.col("row_count") != 1)
-        if not duplicates.is_empty():
-            raise ValueError(f"Molecule-level prediction artifact contains duplicate molecule/class rows and must not be re-pooled; sample={duplicates.head(3).to_dicts()!r}.")
-    else:
-        frame = frame.group_by(["split", "base_inchikey", "class"], maintain_order=True).agg(
-            pl.col("score").mean().alias("score"), pl.col("label").first().alias("label"),
-            pl.col("valid").first().alias("valid"),
-        )
-    return frame.select(["split", "base_inchikey", "class", "score", "label", "valid"]).with_columns(
-        pl.lit(seed).alias("seed"), pl.lit(method).alias("method"),
-        pl.col("score").cast(pl.Float64), pl.col("label").cast(pl.Int64), pl.col("valid").cast(pl.Boolean),
-        (pl.col("score") >= 0.5).alias("prediction"),
+    return reduced.with_columns(
+        pl.lit(seed).alias("seed"), pl.lit(method).alias("method")
     ).select(["seed", "method", "split", "base_inchikey", "class", "score", "label", "valid", "prediction"])
 
 def _normalization_records(manifest: Mapping[str, Any], root: Path) -> list[Mapping[str, Any]]:
@@ -978,7 +968,7 @@ def _configured_seeds(manifest: Mapping[str, Any], root: Path, frames: Mapping[i
         values = list(frames)
     seeds = tuple(sorted({int(seed) for seed in values if seed is not None}))
     if not seeds:
-        raise ValueError(f"No configured seeds found for ensemble analysis under {root!s}; normalized seeds={sorted(frames)!r}.")
+        raise ValueError(f"No configured seeds found for multi-seed analysis under {root!s}; normalized seeds={sorted(frames)!r}.")
     return seeds
 
 

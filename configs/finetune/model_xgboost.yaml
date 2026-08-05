@@ -15,8 +15,10 @@ model_config:
     # IMPORTANT: when pooling is enabled, metrics are computed per-molecule,
     # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
     # metrics from prior runs.
-    # Explicit per-spectrum mode; use model_xgboost_pooled.yaml for molecule pooling.
-    pooling_strategy: null
+    # Pool embeddings, labels, and masks per molecule before classifier fit/predict,
+    # matching the TabPFN molecule-level contract. Use model_xgboost_unpooled.yaml
+    # only when reproducing legacy per-spectrum XGBoost runs.
+    pooling_strategy: mean
     xgboost_params:
       tree_method: hist
       device: cuda

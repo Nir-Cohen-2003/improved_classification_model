@@ -7,6 +7,142 @@ import numpy as np
 import polars as pl
 
 from src.threshold_calibration import calibrate_threshold
+from src.training.prediction_schema import reduce_molecule_prediction_rows
+
+
+def pool_mlp_prediction_frame(
+    frame: pl.DataFrame,
+    *,
+    annotation_path: str | Path,
+    split: str,
+    threshold: float = 0.5,
+) -> pl.DataFrame:
+    """Pool a spectrum-keyed wide MLP artifact into molecule-keyed rows.
+
+    MLP execution remains spectrum-level; this reducer is only for the
+    persisted publication artifact and averages probabilities before applying
+    ``threshold``.  The split annotation is the authoritative spectrum to
+    ``mol_label`` mapping.
+    """
+    if "spectrum_id" not in frame.columns:
+        raise ValueError(
+            f"Cannot pool MLP split={split!r}: expected spectrum-keyed artifact with "
+            f"'spectrum_id', columns={frame.columns!r}."
+        )
+    if frame["spectrum_id"].null_count():
+        raise ValueError(
+            f"Cannot pool MLP split={split!r}: null spectrum_id values, "
+            f"count={frame['spectrum_id'].null_count()}."
+        )
+    probability_columns = sorted(c for c in frame.columns if c.startswith("prob_"))
+    if not probability_columns:
+        raise ValueError(
+            f"Cannot pool MLP split={split!r}: no prob_* columns, columns={frame.columns!r}."
+        )
+
+    annotation_path = Path(annotation_path)
+    if not annotation_path.is_file():
+        raise FileNotFoundError(
+            f"Cannot pool MLP split={split!r}: annotation mapping does not exist at {annotation_path}."
+        )
+    annotation = pl.read_parquet(annotation_path)
+    required_mapping = {"spectrum_id", "mol_label"}
+    missing_mapping = sorted(required_mapping.difference(annotation.columns))
+    if missing_mapping:
+        raise ValueError(
+            f"Cannot pool MLP split={split!r}: annotation {annotation_path} is missing "
+            f"columns={missing_mapping!r}, available={annotation.columns!r}."
+        )
+    if annotation.select(pl.col("spectrum_id").is_null().sum()).item() or annotation.select(pl.col("mol_label").is_null().sum()).item():
+        raise ValueError(
+            f"Cannot pool MLP split={split!r}: annotation contains null spectrum/mol IDs; "
+            f"sample={annotation.filter(pl.col('spectrum_id').is_null() | pl.col('mol_label').is_null()).head(5).to_dicts()!r}."
+        )
+    ambiguous = annotation.group_by("spectrum_id").agg(
+        pl.col("mol_label").n_unique().alias("mol_count")
+    ).filter(pl.col("mol_count") != 1)
+    if not ambiguous.is_empty():
+        raise ValueError(
+            f"Cannot pool MLP split={split!r}: spectrum_id has ambiguous molecule mapping; "
+            f"sample={ambiguous.head(5).to_dicts()!r}."
+        )
+    mapping = annotation.select("spectrum_id", "mol_label").unique(subset=["spectrum_id"])
+    joined = frame.join(mapping, on="spectrum_id", how="left")
+    if joined["mol_label"].null_count():
+        missing_rows = joined.filter(pl.col("mol_label").is_null()).select("spectrum_id").head(10).to_dicts()
+        raise ValueError(
+            f"Cannot pool MLP split={split!r}: {joined['mol_label'].null_count()} prediction rows "
+            f"lack a spectrum-to-molecule mapping; sample={missing_rows!r}."
+        )
+
+    long_parts = []
+    for probability_column in probability_columns:
+        suffix = probability_column.removeprefix("prob_")
+        target_column = f"target_{suffix}"
+        valid_column = f"valid_{suffix}"
+        missing = [c for c in (target_column, valid_column) if c not in frame.columns]
+        if missing:
+            raise ValueError(
+                f"Cannot pool MLP split={split!r}, class={suffix!r}: missing columns={missing!r}, "
+                f"columns={frame.columns!r}."
+            )
+        long_parts.append(joined.select(
+            pl.lit(split).alias("split"),
+            pl.col("mol_label"),
+            pl.lit(suffix).alias("class"),
+            pl.col(probability_column).alias("score"),
+            pl.col(target_column).alias("label"),
+            pl.col(valid_column).alias("valid"),
+        ))
+    reduced = reduce_molecule_prediction_rows(
+        pl.concat(long_parts, how="vertical"),
+        molecule_column="mol_label",
+        source_is_molecule_level=False,
+        threshold=threshold,
+    )
+
+    # Build the legacy wide schema in deterministic class order.
+    output = reduced.select("mol_label").unique(maintain_order=True)
+    for probability_column in probability_columns:
+        suffix = probability_column.removeprefix("prob_")
+        class_rows = reduced.filter(pl.col("class") == suffix).select(
+            "mol_label",
+            pl.col("label").alias(f"target_{suffix}"),
+            pl.col("prediction").alias(f"pred_{suffix}"),
+            pl.col("score").alias(probability_column),
+            pl.col("valid").alias(f"valid_{suffix}"),
+        )
+        output = output.join(class_rows, on="mol_label", how="left")
+    return output
+
+
+def pool_mlp_prediction_artifacts(
+    log_dir: str | Path,
+    annotation_dir: str | Path,
+    *,
+    threshold: float = 0.5,
+) -> None:
+    """Rewrite train/val/test MLP artifacts as molecule-level wide frames."""
+    root = Path(log_dir)
+    annotation_root = Path(annotation_dir)
+    pooled_by_split: dict[str, tuple[Path, pl.DataFrame]] = {}
+    for split in ("train", "val", "test"):
+        path = root / f"{split}_predictions.parquet"
+        if not path.is_file():
+            raise ValueError(f"Cannot pool MLP artifacts: missing split artifact at {path}.")
+        pooled_by_split[split] = (
+            path,
+            pool_mlp_prediction_frame(
+                pl.read_parquet(path),
+                annotation_path=annotation_root / f"{split}.parquet",
+                split=split,
+                threshold=threshold,
+            ),
+        )
+    # Validate every split before mutating any persisted artifact.
+    for path, pooled in pooled_by_split.values():
+        pooled.write_parquet(path)
+
 
 
 def canonical_mlp_metrics_from_artifacts(log_dir: str | Path, threshold: float) -> dict[str, dict[str, dict]]:
