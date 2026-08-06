@@ -475,7 +475,29 @@ def test_independent_analysis_and_validation_selection(tmp_path, capsys):
     selection = json.loads((ensemble_dir / "selection.json").read_text())
     assert selection["selected_subset"]
     assert len(selection["thresholds"]) == 3
+    assert selection["metric"] == "f1"
+    assert selection["threshold_calibration"]["strategy"] == "validation_fbeta"
+    assert selection["threshold_calibration"]["beta"] == pytest.approx(4.0)
+    assert selection["threshold_calibration"]["selection_metric"] == selection["metric"]
+    assert "beta" not in selection["metric"]
     assert len(global_summary) == 62  # 31 configured subsets across validation and test
+    expected_subsets = [row["subset"] for row in global_summary if row["split"] == "validation"]
+    assert [option["subset"] for option in selection["options"]] == expected_subsets
+    assert sum(option["selected"] for option in selection["options"]) == 1
+    assert next(option for option in selection["options"] if option["selected"])["subset"] == selection["selected_subset"]
+    for option in selection["options"]:
+        for performance_key, split in (("selection", "validation"), ("test", "test")):
+            summary_row = next(
+                row for row in global_summary
+                if row["subset"] == option["subset"] and row["split"] == split
+            )
+            assert option[performance_key]["split"] == split
+            assert option[performance_key]["metric"] == "f1"
+            for metric_key in (
+                "precision_mean", "precision_std", "recall_mean", "recall_std",
+                "f1_mean", "f1_std", "seed_count",
+            ):
+                assert option[performance_key][metric_key] == summary_row[metric_key]
     assert {row["split"] for row in global_summary} == {"validation", "test"}
     assert all("class" not in row for row in global_summary)
     assert all(row["seed_count"] == 3 for row in global_summary)
@@ -553,6 +575,75 @@ def _write_minimal_ensemble_fixture(tmp_path, rows, members, seeds=(0,)):
             "selection": {"split": "validation", "metric": "f1"},
         },
     }))
+
+
+def test_ensemble_selection_uses_validation_even_when_test_winner_differs(tmp_path):
+    rows = []
+    scores = {
+        "validation": {
+            "first": (0.9, 0.1),
+            "second": (0.1, 1.0),
+        },
+        "test": {
+            "first": (0.2, 0.1),
+            "second": (0.9, 0.1),
+        },
+    }
+    for split, member_scores in scores.items():
+        for method, values in member_scores.items():
+            rows.extend(
+                {
+                    "seed": 0,
+                    "method": method,
+                    "split": split,
+                    "base_inchikey": molecule,
+                    "class": "A",
+                    "score": score,
+                    "label": label,
+                    "valid": True,
+                    "prediction": score >= 0.5,
+                }
+                for molecule, score, label in zip(("positive", "negative"), values, (1, 0))
+            )
+    _write_minimal_ensemble_fixture(tmp_path, rows, ("first", "second"))
+
+    ensemble(tmp_path)
+    payload = json.loads((tmp_path / "analysis" / "ensemble" / "selection.json").read_text())
+    options = {option["subset"]: option for option in payload["options"]}
+
+    assert payload["selected_subset"] == "first"
+    assert options["first"]["selection"]["f1_mean"] > options["second"]["selection"]["f1_mean"]
+    assert options["first"]["test"]["f1_mean"] is None
+    assert options["second"]["test"]["f1_mean"] == pytest.approx(2 / 3)
+    assert options["first"]["test"]["split"] == "test"
+
+
+def test_ensemble_reports_null_test_for_validation_only_inputs(tmp_path):
+    rows = [
+        {
+            "seed": 0,
+            "method": method,
+            "split": "validation",
+            "base_inchikey": molecule,
+            "class": "A",
+            "score": score,
+            "label": label,
+            "valid": True,
+            "prediction": score >= 0.5,
+        }
+        for method, scores in (("first", (0.9, 0.1)), ("second", (0.1, 0.9)))
+        for molecule, score, label in zip(("positive", "negative"), scores, (1, 0))
+    ]
+    _write_minimal_ensemble_fixture(tmp_path, rows, ("first", "second"))
+
+    ensemble(tmp_path)
+    ensemble_dir = tmp_path / "analysis" / "ensemble"
+    payload = json.loads((ensemble_dir / "selection.json").read_text())
+    global_summary = json.loads((ensemble_dir / "global_summary.json").read_text())
+
+    assert {row["split"] for row in global_summary} == {"validation"}
+    assert payload["options"]
+    assert all(option["test"] is None for option in payload["options"])
 
 
 def test_ensemble_fits_isolated_threshold_per_seed_and_ignores_test_labels(tmp_path):

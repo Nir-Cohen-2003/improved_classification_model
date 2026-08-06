@@ -1,0 +1,13 @@
+# Stage 3: Finetuning - legacy per-spectrum XGBoost compatibility config.
+model_config:
+  classifier:
+    classifier_type: xgboost
+    embedding_source: head
+    pooling_strategy: null
+    xgboost_params:
+      tree_method: hist
+      device: cuda
+      eval_metric: logloss
+      max_depth: 5
+      learning_rate: 0.05
+      n_estimators: 100

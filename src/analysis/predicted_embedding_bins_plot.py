@@ -1,10 +1,11 @@
 """Fast plotting of persisted predicted-embedding bin metrics.
 
 This module is deliberately plotting-only: it reads ``metrics_by_bin.parquet``
-and, when available, ``molecule_bins.parquet`` for a machine-readable cosine
-summary. It never imports or invokes the analysis producer, inference,
-normalization, or embedding/bins code. One title-free figure is written per
-split; reverse-ablation values are shown as a filled Oracle-gap band.
+and ``molecule_bins.parquet`` for the existing bin plots, and the producer's
+validated ``prediction_rows.parquet`` for cumulative scores. It never imports
+or invokes the analysis producer, inference, normalization, or embedding/bins
+code. One title-free figure is written per split; reverse-ablation values are
+shown as a filled Oracle-gap band.
 """
 from __future__ import annotations
 
@@ -28,6 +29,29 @@ _METRICS = ("f1", "precision", "recall")
 _MODEL_NAMES = {"tabpfn": "TabPFN", "xgboost": "XGBoost", "mlp": "MLP"}
 _MODEL_COLORS = ("#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf")
 _COSINE_COLUMNS = {"model", "seed", "split", "bin", "cosine_similarity"}
+_PREDICTION_COLUMNS = {"model", "seed", "split", "comparison", "base_inchikey", "class", "label", "valid", "prediction"}
+
+
+def _rates(rows: pl.DataFrame) -> dict[str, float | None]:
+    """Calculate persisted prediction-row rates with producer-compatible semantics."""
+    rows = rows.filter(pl.col("valid"))
+    if rows.is_empty():
+        return {"precision": None, "recall": None, "f1": None, "n": 0}
+    labels = rows["label"].to_numpy().astype(bool)
+    predictions = rows["prediction"].to_numpy().astype(bool)
+    true_positives = int(np.sum(labels & predictions))
+    false_positives = int(np.sum(~labels & predictions))
+    false_negatives = int(np.sum(labels & ~predictions))
+    precision = true_positives / (true_positives + false_positives) if true_positives + false_positives else None
+    recall = true_positives / (true_positives + false_negatives) if true_positives + false_negatives else None
+    # F1 is zero when both defined rates are zero, and undefined when either
+    # rate has an undefined denominator.
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if precision is not None and recall is not None and precision + recall
+        else 0.0 if precision == 0.0 and recall == 0.0 else None
+    )
+    return {"precision": precision, "recall": recall, "f1": f1, "n": int(len(labels))}
 
 
 def _normalize_comparisons(comparisons: Iterable[str]) -> list[str]:
@@ -197,6 +221,192 @@ def aggregate_metrics(frame: pl.DataFrame, metric: str = "f1", *, aggregate_seed
     ]).sort(["model", "split", "comparison", "seed", "bin"])
 
 
+def read_prediction_rows(
+    path: str | Path,
+    *,
+    models: Iterable[str] | None = None,
+    splits: Iterable[str] | None = None,
+    seeds: Iterable[int] | None = None,
+    comparisons: Iterable[str] = _COMPARISONS,
+) -> pl.DataFrame:
+    """Read the producer's provenance-backed molecule/class prediction rows."""
+    source = Path(path).expanduser()
+    if not source.is_file():
+        raise FileNotFoundError(f"Prediction-rows artifact does not exist: {source}.")
+    if source.suffix != ".parquet":
+        raise ValueError(f"Prediction-rows input must be a parquet file, got {source}.")
+    frame = pl.read_parquet(source)
+    missing = sorted(_PREDICTION_COLUMNS - set(frame.columns))
+    if missing:
+        raise ValueError(f"Prediction-rows artifact {source} is missing columns={missing!r}; columns={frame.columns!r}.")
+    if frame.is_empty():
+        raise ValueError(f"Prediction-rows artifact {source} is empty; cannot calculate cumulative scores.")
+    for column in ("model", "split", "comparison", "base_inchikey", "class"):
+        values = frame.get_column(column)
+        if values.dtype != pl.String or values.null_count():
+            raise ValueError(f"Prediction-rows artifact {source} column={column!r} must be non-null string; dtype={values.dtype!r}, null_count={values.null_count()}.")
+    for column in ("seed",):
+        values = frame.get_column(column)
+        if not values.dtype.is_integer() or values.null_count():
+            raise ValueError(f"Prediction-rows artifact {source} column={column!r} must be non-null integer; dtype={values.dtype!r}, null_count={values.null_count()}.")
+    label_values = frame.get_column("label")
+    if not label_values.dtype.is_integer() or label_values.null_count():
+        raise ValueError(
+            f"Prediction-rows artifact {source} column='label' must be non-null integer; "
+            f"dtype={label_values.dtype!r}, null_count={label_values.null_count()}, "
+            f"values={label_values.head(10).to_list()!r}."
+        )
+    invalid_labels = frame.filter(~pl.col("label").is_in([0, 1]))
+    if not invalid_labels.is_empty():
+        raise ValueError(
+            f"Prediction-rows artifact {source} column='label' must contain binary 0/1 values; "
+            f"invalid_values={invalid_labels.get_column('label').unique().to_list()!r}, "
+            f"sample_rows={invalid_labels.head(10).to_dicts()!r}."
+        )
+    for column in ("valid", "prediction"):
+        values = frame.get_column(column)
+        if values.dtype != pl.Boolean or values.null_count():
+            raise ValueError(
+                f"Prediction-rows artifact {source} column={column!r} must be non-null boolean; "
+                f"dtype={values.dtype!r}, null_count={values.null_count()}, "
+                f"values={values.head(10).to_list()!r}."
+            )
+    invalid = sorted(set(frame.get_column("comparison").unique().to_list()) - set(_COMPARISONS), key=str)
+    if invalid:
+        raise ValueError(f"Prediction-rows artifact {source} has unsupported comparison values={invalid!r}; expected={list(_COMPARISONS)!r}.")
+    keys = ["model", "seed", "split", "comparison", "base_inchikey", "class"]
+    duplicate = frame.group_by(keys).len().filter(pl.col("len") != 1)
+    if not duplicate.is_empty():
+        raise ValueError(f"Prediction-rows artifact {source} has duplicate molecule/class rows; examples={duplicate.head(3).to_dicts()!r}.")
+    pair_columns = ["model", "seed", "split", "base_inchikey", "class", "label", "valid"]
+    normal = frame.filter(pl.col("comparison") == "normal").select(pair_columns).sort(["model", "seed", "split", "base_inchikey", "class"])
+    reverse = frame.filter(pl.col("comparison") == "reverse").select(pair_columns).sort(["model", "seed", "split", "base_inchikey", "class"])
+    if normal.to_dicts() != reverse.to_dicts():
+        raise ValueError(f"Prediction-rows artifact {source} has unpaired normal/reverse molecule/class labels or valid masks.")
+    selected_comparisons = _normalize_comparisons(comparisons)
+    if not selected_comparisons:
+        raise ValueError("At least one comparison must be selected; expected normal, reverse, or both.")
+    invalid_requested = sorted(set(selected_comparisons) - set(_COMPARISONS), key=str)
+    if invalid_requested:
+        raise ValueError(f"Requested comparison values={invalid_requested!r} are unsupported; expected={list(_COMPARISONS)!r}.")
+    for column, values in (("model", models), ("split", splits), ("seed", seeds)):
+        if values is not None:
+            _validate_filter_values(frame, column, values)
+    selected = frame.filter(pl.col("comparison").is_in(selected_comparisons))
+    if models is not None:
+        selected = selected.filter(pl.col("model").is_in(list(models)))
+    if splits is not None:
+        selected = selected.filter(pl.col("split").is_in(list(splits)))
+    if seeds is not None:
+        selected = selected.filter(pl.col("seed").is_in(list(seeds)))
+    if selected.is_empty():
+        raise ValueError(f"Selected prediction-row filters produced no rows from {source}: models={models!r}, splits={splits!r}, seeds={seeds!r}, comparisons={selected_comparisons!r}.")
+    return selected
+
+
+def _validate_cumulative_bounds(lower_bound: float, upper_bound: float, threshold_count: int) -> None:
+    if not isinstance(lower_bound, (int, float)) or not np.isfinite(lower_bound) or not -1 <= lower_bound <= 1:
+        raise ValueError(f"cumulative_lower_bound must be finite in [-1, 1], got {lower_bound!r}.")
+    if not isinstance(upper_bound, (int, float)) or not np.isfinite(upper_bound) or not -1 <= upper_bound <= 1:
+        raise ValueError(f"cumulative_upper_bound must be finite in [-1, 1], got {upper_bound!r}.")
+    if lower_bound >= upper_bound:
+        raise ValueError(f"cumulative_lower_bound must be less than cumulative_upper_bound, got lower={lower_bound!r}, upper={upper_bound!r}.")
+    if not isinstance(threshold_count, int) or threshold_count < 2:
+        raise ValueError(f"cumulative_threshold_count must be at least 2, got {threshold_count!r}.")
+
+
+def cumulative_scores(
+    prediction_rows: pl.DataFrame,
+    molecule_bins: pl.DataFrame,
+    *,
+    lower_bound: float,
+    upper_bound: float,
+    threshold_count: int,
+    metric: str = "f1",
+) -> pl.DataFrame:
+    """Score each seed/comparison at inclusive cosine thresholds.
+
+    Rows are joined to molecule-level cosine values before filtering; no
+    persisted bin-level metrics are used for this calculation.
+    """
+    if metric not in _METRICS:
+        raise ValueError(f"Unsupported metric={metric!r}; expected one of {list(_METRICS)!r}.")
+    _validate_cumulative_bounds(lower_bound, upper_bound, threshold_count)
+    missing = sorted(_PREDICTION_COLUMNS - set(prediction_rows.columns))
+    if missing:
+        raise ValueError(f"Cannot calculate cumulative scores; prediction rows missing columns={missing!r}.")
+    missing = sorted(_COSINE_COLUMNS - set(molecule_bins.columns))
+    if missing:
+        raise ValueError(f"Cannot calculate cumulative scores; molecule bins missing columns={missing!r}.")
+    cosine_keys = ["model", "seed", "split", "base_inchikey"]
+    duplicate_cosine = molecule_bins.group_by(cosine_keys).len().filter(pl.col("len") != 1)
+    if not duplicate_cosine.is_empty():
+        raise ValueError(f"Molecule-bin artifact has duplicate molecule cosine rows; examples={duplicate_cosine.head(3).to_dicts()!r}.")
+    prediction_groups = prediction_rows.select(cosine_keys).unique()
+    cosine_groups = molecule_bins.select(cosine_keys).unique()
+    if prediction_groups.join(cosine_groups, on=cosine_keys, how="anti").height or cosine_groups.join(prediction_groups, on=cosine_keys, how="anti").height:
+        raise ValueError("Prediction rows and molecule bins do not contain exactly matching model/seed/split/molecule keys.")
+    joined = prediction_rows.join(molecule_bins.select(cosine_keys + ["cosine_similarity"]), on=cosine_keys, how="left", validate="m:1")
+    if joined["cosine_similarity"].null_count():
+        raise ValueError("Prediction rows contain molecules without a validated cosine-similarity value.")
+    thresholds = np.linspace(lower_bound, upper_bound, threshold_count).tolist()
+    results: list[dict[str, object]] = []
+    for keys, group in joined.group_by(["model", "seed", "split", "comparison"], maintain_order=True):
+        model, seed, split, comparison = keys
+        for threshold in thresholds:
+            selected = group.filter(pl.col("cosine_similarity") >= threshold)
+            rates = _rates(selected)
+            results.append({"model": model, "seed": seed, "split": split, "comparison": comparison, "threshold": float(threshold), "n_molecules": selected["base_inchikey"].n_unique(), "n_rows": selected.height, **rates})
+    return pl.DataFrame(results).sort(["model", "seed", "split", "comparison", "threshold"])
+
+
+def aggregate_cumulative_scores(frame: pl.DataFrame, metric: str = "f1", *, aggregate_seeds: bool = True) -> pl.DataFrame:
+    if metric not in _METRICS:
+        raise ValueError(f"Unsupported metric={metric!r}; expected one of {list(_METRICS)!r}.")
+    if metric not in frame.columns:
+        raise ValueError(f"Cumulative scores are missing metric={metric!r}; columns={frame.columns!r}.")
+    selected = frame.filter(pl.col(metric).is_not_null())
+    if selected.is_empty():
+        raise ValueError(f"No non-null values remain for cumulative metric={metric!r}.")
+    if not aggregate_seeds:
+        return selected.select(["model", "seed", "split", "comparison", "threshold", pl.col(metric).alias("metric_mean")]).with_columns([pl.lit(None, dtype=pl.Float64).alias("metric_std"), pl.lit(1, dtype=pl.UInt32).alias("seed_count")]).sort(["model", "split", "comparison", "seed", "threshold"])
+    return selected.group_by(["model", "split", "comparison", "threshold"]).agg([pl.col(metric).mean().alias("metric_mean"), pl.col(metric).std(ddof=1).alias("metric_std"), pl.len().alias("seed_count")]).sort(["model", "split", "comparison", "threshold"])
+
+
+def _validate_cumulative_baselines(
+    frame: pl.DataFrame,
+    metric: str,
+    *,
+    aggregate_seeds: bool,
+) -> None:
+    """Require a normal baseline wherever reverse values would be plotted."""
+    if metric not in _METRICS:
+        raise ValueError(f"Unsupported metric={metric!r}; expected one of {list(_METRICS)!r}.")
+    if metric not in frame.columns:
+        raise ValueError(f"Cumulative scores are missing metric={metric!r}; columns={frame.columns!r}.")
+    group_columns = ["model", "split"] if aggregate_seeds else ["model", "seed", "split"]
+    issues: list[str] = []
+    for key_values, group in frame.group_by(group_columns, maintain_order=True):
+        key_values = key_values if isinstance(key_values, tuple) else (key_values,)
+        normal = group.filter((pl.col("comparison") == "normal") & pl.col(metric).is_not_null())
+        reverse = group.filter((pl.col("comparison") == "reverse") & pl.col(metric).is_not_null())
+        if normal.is_empty() and not reverse.is_empty():
+            identifiers = ", ".join(
+                f"{column}={value!r}" for column, value in zip(group_columns, key_values)
+            )
+            thresholds = sorted(reverse.get_column("threshold").unique().to_list())
+            issues.append(
+                f"{identifiers}, metric={metric!r}, thresholds={thresholds!r}, "
+                f"normal_non_null_count=0, reverse_non_null_count={reverse.height}"
+            )
+    if issues:
+        raise ValueError(
+            "Cumulative Oracle-gap plotting requires a defined normal baseline; "
+            "the selected normal metric is undefined at every threshold while "
+            f"reverse values exist: {'; '.join(issues)}."
+        )
+
+
 def _display_model(model: str) -> str:
     """Return the manuscript-facing capitalization for a model name."""
     return _MODEL_NAMES.get(model.casefold(), model.replace("_", " ").title())
@@ -283,6 +493,67 @@ def summarize_cosine_quality(frame: pl.DataFrame) -> pl.DataFrame:
         .sort(["model", "split", "bin"])
     )
     return summary
+
+
+def _canonical_output_path(path: Path) -> Path:
+    """Return the path identity used when checking a planned output set."""
+    return path.expanduser().resolve(strict=False)
+
+
+def _validate_planned_output_paths(paths: Iterable[Path], *, force: bool) -> None:
+    """Reject ambiguous plans and, unless forced, every existing destination."""
+    planned = list(paths)
+    by_canonical: dict[Path, list[Path]] = {}
+    for path in planned:
+        by_canonical.setdefault(_canonical_output_path(path), []).append(path)
+    duplicate_groups = [
+        (canonical, aliases) for canonical, aliases in by_canonical.items() if len(aliases) > 1
+    ]
+    if duplicate_groups:
+        details = [
+            {"canonical": str(canonical), "planned": [str(path) for path in aliases]}
+            for canonical, aliases in duplicate_groups
+        ]
+        raise ValueError(
+            "Planned output paths are not unique; refusing to start because multiple outputs "
+            f"would target the same file: duplicates={details!r}."
+        )
+    existing = [path for path in planned if path.exists() or path.is_symlink()]
+    if existing and not force:
+        raise FileExistsError(
+            "Refusing to overwrite existing planned outputs without --force; "
+            f"outputs={[str(path) for path in existing]!r}."
+        )
+
+
+def _plan_cumulative_destinations(
+    parent: Path,
+    output_stem: str,
+    splits: Iterable[str],
+    output_format: str,
+    normal_destinations: Iterable[Path],
+) -> list[Path]:
+    """Keep legacy cumulative names unless they collide with normal figures.
+
+    A split can itself be named ``cumulative_<other split>``.  In that case the
+    colliding cumulative figure is placed in a deterministic namespace rather
+    than allowing the later write to replace the normal figure.
+    """
+    selected_splits = list(splits)
+    cumulative = [
+        parent / f"{output_stem}_cumulative_{split}.{output_format}" for split in selected_splits
+    ]
+    normal_paths = {_canonical_output_path(path) for path in normal_destinations}
+    collisions = {
+        index for index, path in enumerate(cumulative)
+        if _canonical_output_path(path) in normal_paths
+    }
+    if collisions:
+        cumulative_dir = parent / "cumulative"
+        for index in collisions:
+            split = selected_splits[index]
+            cumulative[index] = cumulative_dir / f"{output_stem}_{split}.{output_format}"
+    return cumulative
 
 
 def _atomic_csv(path: Path, frame: pl.DataFrame, *, force: bool) -> None:
@@ -470,6 +741,74 @@ def plot_metrics(
     return destination
 
 
+def plot_cumulative_scores(
+    frame: pl.DataFrame,
+    output: str | Path,
+    *,
+    metric: str = "f1",
+    split: str | None = None,
+    aggregate_seeds: bool = True,
+    output_format: str = "png",
+    dpi: int = 150,
+    force: bool = False,
+) -> Path:
+    """Render cumulative normal scores and the paired reverse Oracle gap."""
+    _validate_plot_comparisons(frame)
+    _validate_cumulative_baselines(frame, metric, aggregate_seeds=aggregate_seeds)
+    display = aggregate_cumulative_scores(frame, metric, aggregate_seeds=aggregate_seeds)
+    available_splits = display.get_column("split").unique().sort().to_list()
+    if split is None:
+        if len(available_splits) != 1:
+            raise ValueError(f"plot_cumulative_scores requires exactly one split, got splits={available_splits!r}; pass split explicitly.")
+        split = str(available_splits[0])
+    if split not in available_splits:
+        raise ValueError(f"Requested split={split!r} is absent from cumulative rows; available={available_splits!r}.")
+    if output_format not in {"png", "pdf", "svg"}:
+        raise ValueError(f"Unsupported output format={output_format!r}; expected png, pdf, or svg.")
+    display = display.filter(pl.col("split") == split)
+    models = display.get_column("model").unique().sort().to_list()
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    figure, axis = plt.subplots(figsize=(10, 5.5))
+    model_colors = {model: _MODEL_COLORS[index % len(_MODEL_COLORS)] for index, model in enumerate(models)}
+    gap_label_used = False
+    for model in models:
+        subset = display.filter(pl.col("model") == model)
+        series_keys = ["comparison"] if aggregate_seeds else ["comparison", "seed"]
+        for key_values, series in subset.group_by(series_keys, maintain_order=True):
+            key_values = key_values if isinstance(key_values, tuple) else (key_values,)
+            if str(key_values[0]) != "normal":
+                continue
+            seed = series.get_column("seed").first() if not aggregate_seeds else None
+            label = _display_model(model) if aggregate_seeds else f"{_display_model(model)} (seed={seed})"
+            series = series.sort("threshold")
+            x = series["threshold"].to_list(); y = series["metric_mean"].to_list()
+            errors = series["metric_std"].to_list()
+            yerr = None if all(value is None for value in errors) else [0.0 if value is None else float(value) for value in errors]
+            color = model_colors[model]
+            axis.errorbar(x, y, yerr=yerr, marker="o", linewidth=1.8, capsize=3, label=label, color=color, alpha=0.9 if aggregate_seeds else 0.65)
+            oracle = subset.filter(pl.col("comparison") == "reverse")
+            if not aggregate_seeds:
+                oracle = oracle.filter(pl.col("seed") == seed)
+            oracle_by_threshold = {float(row["threshold"]): row["metric_mean"] for row in oracle.to_dicts() if row["metric_mean"] is not None}
+            paired = [(threshold, predicted, oracle_by_threshold[float(threshold)]) for threshold, predicted in zip(x, y) if float(threshold) in oracle_by_threshold and predicted is not None]
+            if paired:
+                paired_x, predicted_y, oracle_y = zip(*paired)
+                axis.fill_between(paired_x, predicted_y, oracle_y, color=color, alpha=0.15, label="Oracle gap (filled)" if not gap_label_used else "_nolegend_")
+                gap_label_used = True
+    axis.set_xlabel("Minimum cosine similarity (inclusive ≥ threshold)")
+    axis.set_ylabel(metric.upper(), rotation=90)
+    axis.set_ylim(0.0, 1.0)
+    axis.grid(True, alpha=0.3)
+    axis.legend()
+    figure.tight_layout()
+    destination = Path(output).expanduser()
+    _atomic_figure(destination, figure, format=output_format, dpi=dpi, force=force)
+    plt.close(figure)
+    return destination
+
+
 _GROUP_COLUMNS = ("model", "seed", "split")
 
 
@@ -570,7 +909,15 @@ def _mean_sd(values: list[float]) -> str:
     return f"{mean:.3f} ± {sd:.3f}" if np.isfinite(sd) else f"{mean:.3f} (one seed)"
 
 
-def dependence_report(metrics: pl.DataFrame, cosine: pl.DataFrame, *, num_bins: int) -> str:
+def dependence_report(
+    metrics: pl.DataFrame,
+    cosine: pl.DataFrame,
+    *,
+    num_bins: int,
+    cumulative_lower_bound: float | None = None,
+    cumulative_upper_bound: float | None = None,
+    cumulative_threshold_count: int | None = None,
+) -> str:
     """Write manuscript-ready quality-dependence statistics from bin-level artifacts."""
     f1 = metrics.filter(pl.col("f1").is_not_null()).select(
         ["model", "seed", "split", "comparison", "bin", pl.col("f1").alias("f1")]
@@ -587,8 +934,14 @@ def dependence_report(metrics: pl.DataFrame, cosine: pl.DataFrame, *, num_bins: 
         "For each model/split/comparison, Spearman rho is computed across bin-level F1 and mean cosine quality separately for each seed, then summarized as mean ± sample SD across seeds.",
         "Oracle-minus-normal is F1(reverse ablation, reported as Oracle) minus F1(normal), computed per seed and bin; low and high refer to the lowest- and highest-cosine bins.",
         "A positive rho or a larger low-to-high F1 change indicates greater dependence on embedding quality. A larger Oracle-minus-normal value indicates greater benefit from replacing the predicted embedding with the oracle/reference embedding.",
-        "",
     ]
+    if cumulative_lower_bound is not None or cumulative_upper_bound is not None or cumulative_threshold_count is not None:
+        _validate_cumulative_bounds(cumulative_lower_bound, cumulative_upper_bound, cumulative_threshold_count)
+        lines.extend([
+            f"Cumulative scores use every molecule/class row whose molecule-level cosine_similarity is inclusive cosine_similarity >= threshold, with thresholds linearly spaced from {cumulative_lower_bound:g} through {cumulative_upper_bound:g} ({cumulative_threshold_count} thresholds).",
+            "Cumulative metrics are calculated per seed directly after joining validated prediction_rows.parquet to molecule_bins.parquet; seed means and sample SDs are display-only aggregation.",
+        ])
+    lines.append("")
     for (model, split), group in joined.group_by(["model", "split"], maintain_order=True):
         display_model = _display_model(str(model))
         lines.append(f"{display_model} — {split}")
@@ -641,6 +994,10 @@ def run(
     output_format: str | None = None,
     force: bool = False,
     num_bins: int = 4,
+    cumulative_lower_bound: float | None = None,
+    cumulative_upper_bound: float | None = None,
+    cumulative_threshold_count: int | None = None,
+    prediction_rows_file: str | Path | None = None,
 ) -> Path | list[Path]:
     """Render one figure per split and optionally write a cosine-quality CSV.
 
@@ -654,6 +1011,11 @@ def run(
     """
     if not isinstance(num_bins, int) or num_bins < 1:
         raise ValueError(f"num_bins must be a positive integer, got {num_bins!r}.")
+    cumulative_requested = any(value is not None for value in (cumulative_lower_bound, cumulative_upper_bound, cumulative_threshold_count))
+    if cumulative_requested:
+        if any(value is None for value in (cumulative_lower_bound, cumulative_upper_bound, cumulative_threshold_count)):
+            raise ValueError("cumulative_lower_bound, cumulative_upper_bound, and cumulative_threshold_count must be supplied together.")
+        _validate_cumulative_bounds(cumulative_lower_bound, cumulative_upper_bound, cumulative_threshold_count)
     directory = Path(analysis_dir).expanduser()
     models = list(models) if models is not None else None
     splits = list(splits) if splits is not None else None
@@ -688,6 +1050,18 @@ def run(
         cosine_source = directory / cosine_source
     summary_destination = base.parent / f"{output_stem}_cosine_quality.csv"
     report_destination = base.parent / f"{output_stem}_dependence_report.txt"
+    cumulative_destinations = (
+        _plan_cumulative_destinations(
+            base.parent,
+            output_stem,
+            selected_splits,
+            selected_format,
+            destinations,
+        )
+        if cumulative_requested
+        else []
+    )
+    cumulative_summary_destination = base.parent / f"{output_stem}_cumulative_scores.csv"
     if not cosine_source.exists() and molecule_bins_file is None:
         raise FileNotFoundError(
             f"Required molecule-bin cosine artifact does not exist: {cosine_source}; "
@@ -717,18 +1091,36 @@ def run(
     _validate_matching_groups(frame, cosine_frame)
     _validate_num_bins(frame, cosine_frame, num_bins)
     cosine_summary = summarize_cosine_quality(cosine_frame)
+    cumulative_frame: pl.DataFrame | None = None
+    if cumulative_requested:
+        prediction_source = Path(prediction_rows_file).expanduser() if prediction_rows_file is not None else directory / "prediction_rows.parquet"
+        if prediction_rows_file is not None and not prediction_source.is_absolute():
+            prediction_source = directory / prediction_source
+        prediction_frame = read_prediction_rows(prediction_source, models=models, splits=selected_splits, seeds=seeds, comparisons=_COMPARISONS)
+        cumulative_frame = cumulative_scores(
+            prediction_frame,
+            cosine_frame,
+            lower_bound=cumulative_lower_bound,
+            upper_bound=cumulative_upper_bound,
+            threshold_count=cumulative_threshold_count,
+            metric=metric,
+        )
+        _validate_cumulative_baselines(
+            cumulative_frame, metric, aggregate_seeds=aggregate_seeds,
+        )
 
-    # Preflight every destination so a multi-file run cannot partially overwrite
-    # outputs before discovering a later collision.
-    report = dependence_report(frame, cosine_frame, num_bins=num_bins)
-    if not force:
-        existing = [path for path in destinations if path.exists()]
-        if cosine_summary is not None and summary_destination.exists():
-            existing.append(summary_destination)
-        if report_destination.exists():
-            existing.append(report_destination)
-        if existing:
-            raise FileExistsError(f"Refusing to overwrite existing outputs={existing!r}; pass --force.")
+    # Preflight every destination so a multi-file run cannot partially write or
+    # overwrite an earlier figure after discovering a later collision.
+    report = dependence_report(
+        frame, cosine_frame, num_bins=num_bins,
+        cumulative_lower_bound=cumulative_lower_bound if cumulative_requested else None,
+        cumulative_upper_bound=cumulative_upper_bound if cumulative_requested else None,
+        cumulative_threshold_count=cumulative_threshold_count if cumulative_requested else None,
+    )
+    planned_destinations = destinations + [summary_destination, report_destination]
+    if cumulative_requested:
+        planned_destinations += cumulative_destinations + [cumulative_summary_destination]
+    _validate_planned_output_paths(planned_destinations, force=force)
     outputs = [
         plot_metrics(
             frame, destination, split=split, metric=metric,
@@ -737,6 +1129,17 @@ def run(
         )
         for split, destination in zip(selected_splits, destinations)
     ]
+    if cumulative_frame is not None:
+        cumulative_outputs = [
+            plot_cumulative_scores(
+                cumulative_frame, destination, split=split, metric=metric,
+                aggregate_seeds=aggregate_seeds, output_format=selected_format,
+                dpi=dpi, force=force,
+            )
+            for split, destination in zip(selected_splits, cumulative_destinations)
+        ]
+        _atomic_csv(cumulative_summary_destination, cumulative_frame, force=force)
+        del cumulative_outputs
     if cosine_summary is not None:
         _atomic_csv(summary_destination, cosine_summary, force=force)
     _atomic_text(report_destination, report, force=force)

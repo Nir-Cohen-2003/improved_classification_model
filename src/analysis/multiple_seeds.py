@@ -1149,6 +1149,7 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
         wide_frames, subsets, configured_seeds, selection_split, methods
     )
     available_splits = _available_ensemble_splits(frames, configured_seeds)
+    threshold_beta = float(manifest.get("normalization", {}).get("fbeta_beta", 4.0))
     per_seed=[]
     threshold_records: list[dict[str, Any]] = []
     for subset in subsets:
@@ -1159,7 +1160,7 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
             calibration = calibrate_threshold(
                 validation_rows.get_column("label").to_numpy(),
                 validation_rows.get_column("score").to_numpy(),
-                beta=float(manifest.get("normalization", {}).get("fbeta_beta", 4.0)),
+                beta=threshold_beta,
             )
             calibration.update({"seed": int(seed), "subset": subset_name, "source": "averaged member scores on validation molecule/class rows"})
             threshold_records.append(calibration)
@@ -1185,6 +1186,7 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
             elif tie_breaker == "configured_subset_order":
                 key.append(-order[row["subset"]])
         return tuple(key)
+    selection_metric = "f1"
     selected = max(scores.to_dicts(), key=selection_key)
     selected_name = str(selected["subset"])
     selected_thresholds = [record for record in threshold_records if record["subset"] == selected_name]
@@ -1201,12 +1203,8 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     ):
         (out / artifact).unlink(missing_ok=True)
     _atomic_json(out / "thresholds.json", {
-        "strategy": "validation_fbeta", "beta": float(manifest.get("normalization", {}).get("fbeta_beta", 4.0)),
+        "strategy": "validation_fbeta", "beta": threshold_beta,
         "scope": "per_seed_subset", "records": threshold_records,
-    })
-    _atomic_json(out / "selection.json", {
-        "split": selection_split, "metric": "f1", "selected_subset": selected_name,
-        "selection_summary": selected, "thresholds": selected_thresholds,
     })
 
     # Aggregate every configured subset and every split independently.  Keep
@@ -1227,6 +1225,50 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
             ).to_dicts()[0]
             global_summary.append({"subset":subset_name,"split":split,**aggregate})
     _atomic_json(out / "global_summary.json", global_summary)
+
+    summary_by_subset_split = {
+        (row["subset"], row["split"]): row for row in global_summary
+    }
+    options = []
+    for subset in subsets:
+        subset_name = "+".join(subset)
+        selection_row = summary_by_subset_split[(subset_name, selection_split)]
+        test_row = summary_by_subset_split.get((subset_name, "test"))
+        options.append({
+            "subset": subset_name,
+            "selected": subset_name == selected_name,
+            "selection": {
+                "split": selection_split,
+                "metric": selection_metric,
+                **{
+                    key: value for key, value in selection_row.items()
+                    if key not in {"subset", "split"}
+                },
+            },
+            # Validation-only collections are valid ensemble inputs.  Keep the
+            # option published and make the unavailable test report explicit;
+            # when test rows exist this retains the existing object unchanged.
+            "test": None if test_row is None else {
+                "split": "test",
+                "metric": selection_metric,
+                **{
+                    key: value for key, value in test_row.items()
+                    if key not in {"subset", "split"}
+                },
+            },
+        })
+    _atomic_json(out / "selection.json", {
+        "split": selection_split, "metric": selection_metric, "selected_subset": selected_name,
+        "selection_summary": selected, "thresholds": selected_thresholds,
+        "threshold_calibration": {
+            "strategy": "validation_fbeta",
+            "beta": threshold_beta,
+            "split": selection_split,
+            "selection_metric": selection_metric,
+            "semantics": "thresholds are calibrated with validation F-beta; subset selection uses validation mean F1",
+        },
+        "options": options,
+    })
     _analysis_event(root, "ensemble", out); return out
 
 def main(argv=None):

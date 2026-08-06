@@ -360,11 +360,40 @@ def _prediction_rows(
             f"in {role} {path}. The normalized artifact may be stale or the phase may be absent. "
             f"Run `{command}` after the phase artifacts exist (including mlp_on_head when analyzing that model)."
         )
-    return result
+    label = result.get_column("label")
+    if label.dtype != pl.Boolean and not label.dtype.is_integer():
+        raise ValueError(
+            f"Normalized predictions {path} has unsupported label dtype for method={record['phase']!r}, "
+            f"seed={seed}, split={split!r}: dtype={label.dtype!r}, expected Boolean or integer 0/1, "
+            f"values={label.head(10).to_list()!r}."
+        )
+    if label.null_count():
+        raise ValueError(
+            f"Normalized predictions {path} has null labels for method={record['phase']!r}, seed={seed}, "
+            f"split={split!r}: null_count={label.null_count()}, values={label.head(10).to_list()!r}."
+        )
+    canonical_label = label.cast(pl.Int64)
+    invalid = result.filter(~pl.col("label").cast(pl.Int64).is_in([0, 1]))
+    if not invalid.is_empty():
+        raise ValueError(
+            f"Normalized predictions {path} has non-binary labels for method={record['phase']!r}, seed={seed}, "
+            f"split={split!r}: invalid_values={invalid.get_column('label').unique().to_list()!r}, "
+            f"sample_rows={invalid.head(10).to_dicts()!r}."
+        )
+    # Normalization's validated contract usually already emits Int64 labels,
+    # but published analysis rows must not inherit a Boolean upstream dtype.
+    return result.with_columns(canonical_label.alias("label"))
 
 
 def _validate_prediction_pair(normal: pl.DataFrame, reverse: pl.DataFrame, *, model: str, seed: int, split: str) -> None:
     keys = ["base_inchikey", "class"]
+    for side, frame in (("normal", normal), ("reverse", reverse)):
+        duplicate = frame.group_by(keys).len().filter(pl.col("len") != 1)
+        if not duplicate.is_empty():
+            raise ValueError(f"{side.title()} predictions have duplicate molecule/class rows for model={model!r}, seed={seed}, split={split!r}; examples={duplicate.head(3).to_dicts()!r}.")
+        required = keys + ["label", "valid", "prediction"]
+        if any(frame.get_column(column).null_count() for column in required):
+            raise ValueError(f"{side.title()} predictions contain null paired fields for model={model!r}, seed={seed}, split={split!r}; columns={required!r}.")
     left = normal.select(keys + ["label", "valid"]).sort(keys)
     right = reverse.select(keys + ["label", "valid"]).sort(keys)
     if left.to_dicts() != right.to_dicts():
@@ -499,7 +528,7 @@ def run(config_path: str | Path, *, bins_override: int | None = None, force: boo
     if not isinstance(configured_force, bool):
         raise ValueError(f"force must be boolean when present, got {configured_force!r}.")
     force = force or configured_force
-    all_cosines: list[pl.DataFrame] = []; metric_rows: list[dict[str, Any]] = []; class_metric_rows: list[dict[str, Any]] = []; used: list[dict[str, Any]] = []
+    all_cosines: list[pl.DataFrame] = []; metric_rows: list[dict[str, Any]] = []; class_metric_rows: list[dict[str, Any]] = []; prediction_row_frames: list[pl.DataFrame] = []; used: list[dict[str, Any]] = []
     # Molecule-level cosine values are sufficient to assign a new number of
     # equal-count bins. Reuse them when configured inputs match, while F1 is
     # always recomputed from persisted per-row predictions below.
@@ -618,6 +647,14 @@ def run(config_path: str | Path, *, bins_override: int | None = None, force: boo
                 if normal_join["bin"].null_count() or reverse_join["bin"].null_count():
                     raise ValueError(f"Missing cosine bin join for model={model_name!r}, seed={seed}, split={canonical_split!r}.")
                 for side, joined in (("normal", normal_join), ("reverse", reverse_join)):
+                    prediction_row_frames.append(
+                        joined.select(["base_inchikey", "class", "label", "valid", "prediction"]).with_columns([
+                            pl.lit(str(model_name)).alias("model"),
+                            pl.lit(seed).alias("seed"),
+                            pl.lit(canonical_split).alias("split"),
+                            pl.lit(side).alias("comparison"),
+                        ]).select(["model", "seed", "split", "comparison", "base_inchikey", "class", "label", "valid", "prediction"])
+                    )
                     for row in metrics_by_bin(joined, predictions="prediction", bins=bins).to_dicts():
                         metric_rows.append({"model": str(model_name), "seed": seed, "split": canonical_split, "comparison": side, **row})
                     for (bin_number, class_name), group in joined.group_by(["bin", "class"], maintain_order=True):
@@ -628,7 +665,12 @@ def run(config_path: str | Path, *, bins_override: int | None = None, force: boo
     cosine_frame = pl.concat(all_cosines, how="vertical_relaxed").sort(["model", "seed", "split", "bin", "base_inchikey"])
     metric_frame = pl.DataFrame(metric_rows).sort(["model", "seed", "split", "bin", "comparison"])
     class_metric_frame = pl.DataFrame(class_metric_rows).sort(["model", "seed", "split", "bin", "comparison", "class"])
-    artifacts = [output / "molecule_bins.parquet", output / "metrics_by_bin.csv", output / "metrics_by_bin.parquet", output / "per_class_metrics_by_bin.csv", output / "per_class_metrics_by_bin.parquet", output / "metadata.json"]
+    prediction_rows_frame = (
+        pl.concat(prediction_row_frames, how="vertical_relaxed")
+        .with_columns(pl.col("label").cast(pl.Int64))
+        .sort(["model", "seed", "split", "comparison", "base_inchikey", "class"])
+    )
+    artifacts = [output / "molecule_bins.parquet", output / "metrics_by_bin.csv", output / "metrics_by_bin.parquet", output / "per_class_metrics_by_bin.csv", output / "per_class_metrics_by_bin.parquet", output / "prediction_rows.parquet", output / "metadata.json"]
     if not force:
         existing = [str(path) for path in artifacts if path.exists()]
         if existing:
@@ -638,7 +680,8 @@ def run(config_path: str | Path, *, bins_override: int | None = None, force: boo
     _atomic_frame(output / "metrics_by_bin.parquet", metric_frame, force=force)
     _atomic_csv(output / "per_class_metrics_by_bin.csv", class_metric_frame, force=force)
     _atomic_frame(output / "per_class_metrics_by_bin.parquet", class_metric_frame, force=force)
-    _atomic_json(output / "metadata.json", {"bins": bins, "binning": "equal-count; sorted by (cosine_similarity, base_inchikey)", "splits": splits, "inputs": used}, force=force)
+    _atomic_frame(output / "prediction_rows.parquet", prediction_rows_frame, force=force)
+    _atomic_json(output / "metadata.json", {"bins": bins, "binning": "equal-count; sorted by (cosine_similarity, base_inchikey)", "prediction_rows": {"file": "prediction_rows.parquet", "columns": prediction_rows_frame.columns, "paired_by": ["model", "seed", "split", "base_inchikey", "class"], "comparisons": ["normal", "reverse"]}, "splits": splits, "inputs": used}, force=force)
     return output
 
 

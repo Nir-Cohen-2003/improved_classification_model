@@ -19,6 +19,7 @@ from scripts.plot_predicted_embedding_bins import main as plot_main
 _REQUIRED_ARTIFACTS = (
     "molecule_bins.parquet",
     "metrics_by_bin.parquet",
+    "prediction_rows.parquet",
     "metadata.json",
 )
 
@@ -67,6 +68,9 @@ def main(argv: list[str] | None = None) -> int:
         default="logs/multiple_seeds/analysis/predicted_embedding_bins",
     )
     parser.add_argument("--num-bins", type=int, default=4)
+    parser.add_argument("--cumulative-lower-bound", type=float, default=-1.0)
+    parser.add_argument("--cumulative-upper-bound", type=float, default=1.0)
+    parser.add_argument("--cumulative-threshold-count", type=int, default=101)
     args, plot_args = parser.parse_known_args(argv)
     if args.num_bins < 1:
         parser.error(f"--num-bins must be positive, got {args.num_bins}.")
@@ -99,6 +103,12 @@ def main(argv: list[str] | None = None) -> int:
             str(analysis_dir),
             "--num-bins",
             str(args.num_bins),
+            "--cumulative-lower-bound",
+            str(args.cumulative_lower_bound),
+            "--cumulative-upper-bound",
+            str(args.cumulative_upper_bound),
+            "--cumulative-threshold-count",
+            str(args.cumulative_threshold_count),
             *plot_args,
         ]
     )
