@@ -7,6 +7,16 @@ training_config:
   epochs: 50
   lr: 0.0005
   optimizer: muon
+  # Explicitly attested by the regular mlp_on_head contract; no optimizer
+  # default may determine this critical regularization setting.
+  weight_decay: 0.0
+  # Explicitly attested by the regular mlp_on_head contract; do not rely on
+  # Muon implementation defaults.
+  momentum: 0.9
+  muon_nesterov: true
+  muon_ns_steps: 5
+  muon_adamw_betas: [0.9, 0.999]
+  muon_adamw_eps: 1.0e-8
   batch_size: 256
   precision: bf16-mixed
 
@@ -54,6 +64,8 @@ training_config:
     - utipioiod_phenyl
     - utipioiod_benzyl
   train_annotation: all_classes
+  embedding_loss: none
+  embedding_loss_fraction: 0.0
 
   # Class imbalance handling
   false_negative_penalty_factor: 1
@@ -71,7 +83,7 @@ training_config:
 
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
-  load_mode: encoder_and_head
+  load_mode: encoder_and_representation_head
   checkpoint_path: logs/gnn_pretrain/version_33/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null

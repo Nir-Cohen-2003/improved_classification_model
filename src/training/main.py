@@ -176,7 +176,7 @@ Examples:
     p.add_argument("--checkpoint-path", type=Path, default=None, 
                    help="Optional checkpoint path for resume/transfer")
     p.add_argument("--load-mode", type=str, default=None, 
-                   help="Load mode: from_scratch/resume/encoder_only/strict/encoder_and_head/finetuned_encoder/finetuned_full")
+                   help="Load mode: from_scratch/resume/encoder_only/strict/encoder_and_representation_head/finetuned_encoder/finetuned_full")
     p.add_argument("--encoder-checkpoint-dir", type=str, default=None,
                    help="Path to encoder checkpoint directory (for finetune)")
     p.add_argument("--head-checkpoint-dir", type=str, default=None,

@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 
 from src.common_tabpfn import fit_independent_binary_tabpfn
+from src.data.mol_annotation import annotation_column_name
 from src.configs.definitions import (
     EncoderPretrainDataConfig,
     FinetuneDataConfig,
@@ -746,7 +747,11 @@ def test_cached_embedding_branch_pools_repeated_molecule_labels(tmp_path: Path) 
 
     model = types.SimpleNamespace(
         config=types.SimpleNamespace(
-            classifier=types.SimpleNamespace(embedding_source="encoder", pooling_strategy="mean")
+            classifier=types.SimpleNamespace(
+                embedding_source="encoder",
+                pooling_strategy="mean",
+                ablation_ground_truth_embedding_fraction=None,
+            )
         ),
         classifier_input_dim=2,
     )
@@ -758,15 +763,47 @@ def test_cached_embedding_branch_pools_repeated_molecule_labels(tmp_path: Path) 
         target_classes=None,
     )
 
-    results = _extract_embeddings_for_classifier(model, datamodule, training_cfg, "cpu")
-    train_X, train_y, train_possible, train_ids, train_molecule_ids = results["train"]
-    assert np.allclose(train_X, [[2.0, 4.0], [9.0, 1.0]])
-    assert np.array_equal(train_y, [[1.0], [0.0]])
-    assert np.array_equal(train_possible, [[1.0], [1.0]])
-    assert np.array_equal(train_ids, [10, 20])
-    assert np.array_equal(train_molecule_ids, [10, 20])
-    assert np.array_equal(results["val"][3], [30])
-    assert np.array_equal(results["test"][3], [40])
+    with pytest.raises(ValueError, match="canonical checkpoint source"):
+        _extract_embeddings_for_classifier(model, datamodule, training_cfg, "cpu")
+
+
+def test_fidelity_cache_stays_raw_across_sequential_fractions(tmp_path: Path) -> None:
+    from src.training.trainer import _extract_embeddings_for_classifier
+
+    embeddings_dir = tmp_path / "precomputed_embeddings"
+    lmdb_dir = tmp_path / "lmdb"
+    embeddings_dir.mkdir()
+    lmdb_dir.mkdir()
+    target_col = annotation_column_name("chemberta-v3")
+    for split in ("train", "val", "test"):
+        spectrum_ids = [1, 2]
+        raw = [np.full(384, 2.0, dtype=np.float32), np.full(384, 4.0, dtype=np.float32)]
+        pl.DataFrame({"spectrum_id": spectrum_ids, "head_output": raw}).write_parquet(
+            embeddings_dir / f"{split}_embeddings.parquet"
+        )
+        pl.DataFrame({
+            "spectrum_id": spectrum_ids,
+            "mol_annotation_all_classes": [[1.0], [1.0]],
+            target_col: [np.full(384, 8.0, dtype=np.float32).tolist()] * 2,
+            "possible_targets": [[1.0], [1.0]],
+            "mol_label": [10, 10],
+        }).write_parquet(lmdb_dir / f"{split}.parquet")
+
+    model = types.SimpleNamespace(
+        config=types.SimpleNamespace(classifier=types.SimpleNamespace(
+            embedding_source="head", pooling_strategy="mean",
+            ablation_ground_truth_embedding_fraction=0.25,
+        )),
+        classifier_input_dim=384,
+    )
+    datamodule = types.SimpleNamespace(lmdb_dir=lmdb_dir)
+    training_cfg = types.SimpleNamespace(
+        precomputed_embeddings_path=embeddings_dir, checkpoint_path=None,
+        train_annotation="all_classes", target_classes=None,
+    )
+
+    with pytest.raises(ValueError, match="canonical checkpoint source"):
+        _extract_embeddings_for_classifier(model, datamodule, training_cfg, "cpu")
 
 
 def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

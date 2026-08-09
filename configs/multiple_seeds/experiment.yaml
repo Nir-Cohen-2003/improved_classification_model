@@ -1,68 +1,227 @@
 schema_version: 1
 output_root: logs/multiple_seeds
-seeds: [0, 1, 2]
+seeds:
+- 0
+- 1
+- 2
 split:
   method: bitbirch_stratified
 normalization:
-  threshold: 0.5  # legacy schema marker; predictions use validation calibration
+  threshold: 0.5
   threshold_strategy: validation_fbeta
   fbeta_beta: 1.0
   molecule_pooling: mean
 phases:
-  - name: chemberta_v3_pretrain
-    stage: pretrain
-    data_config: configs/multiple_seeds/pretrain_encoder/data.yaml
-    model_config: configs/multiple_seeds/pretrain_encoder/model.yaml
-    training_config: configs/multiple_seeds/pretrain_encoder/training.yaml
-    dependencies: []
-    artifact_profile: pretraining
-  - name: mlp_from_scratch
-    stage: finetune
-    data_config: configs/multiple_seeds/finetune/data.yaml
-    model_config: configs/multiple_seeds/finetune/model_mlp_from_scratch.yaml
-    training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
-    dependencies: []
-    artifact_profile: mlp
-  - name: mlp_finetune_encoder
-    stage: finetune
-    data_config: configs/multiple_seeds/finetune/data.yaml
-    model_config: configs/multiple_seeds/finetune/model_mlp_finetune.yaml
-    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-    dependencies: [chemberta_v3_pretrain]
-    artifact_profile: mlp
-  - name: mlp_on_head
-    stage: finetune
-    data_config: configs/multiple_seeds/finetune/data.yaml
-    model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
-    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-    dependencies: [chemberta_v3_pretrain]
-    artifact_profile: mlp
-    overrides:
-      training_config:
-        freeze_encoder: true
-  - name: tabpfn_encoder
-    stage: finetune
-    data_config: configs/multiple_seeds/finetune/data.yaml
-    model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-    dependencies: [chemberta_v3_pretrain]
-    artifact_profile: tabpfn
-  - name: xgboost_encoder
-    stage: finetune
-    data_config: configs/multiple_seeds/finetune/data.yaml
-    model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
-    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-    dependencies: [chemberta_v3_pretrain]
-    artifact_profile: xgboost
-  - name: tabpfn_encoder_ood
-    stage: finetune
-    data_config: configs/multiple_seeds/finetune/data.yaml
-    model_config: configs/multiple_seeds/finetune/model_tabpfn_ood.yaml
-    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-    dependencies: [chemberta_v3_pretrain]
-    artifact_profile: tabpfn
+- name: chemberta_v3_pretrain
+  stage: pretrain
+  data_config: configs/multiple_seeds/pretrain_encoder/data.yaml
+  model_config: configs/multiple_seeds/pretrain_encoder/model.yaml
+  training_config: configs/multiple_seeds/pretrain_encoder/training.yaml
+  dependencies: []
+  artifact_profile: pretraining
+- name: mlp_from_scratch
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_from_scratch.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
+  dependencies: []
+  artifact_profile: mlp
+- name: mlp_finetune_encoder
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_finetune.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: mlp
+- name: tabpfn_encoder_ood
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn_ood.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: tabpfn
+- name: fidelity_mlp_fraction_000
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      freeze_encoder: true
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.0
+- name: fidelity_mlp_fraction_025
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      freeze_encoder: true
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.25
+- name: fidelity_mlp_fraction_050
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      freeze_encoder: true
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.5
+- name: fidelity_mlp_fraction_075
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      freeze_encoder: true
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.75
+- name: fidelity_mlp_fraction_100
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      freeze_encoder: true
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 1.0
+- name: fidelity_tabpfn_fraction_000
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.0
+- name: fidelity_tabpfn_fraction_025
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.25
+- name: fidelity_tabpfn_fraction_050
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.5
+- name: fidelity_tabpfn_fraction_075
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.75
+- name: fidelity_tabpfn_fraction_100
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 1.0
+- name: fidelity_xgboost_fraction_000
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.0
+- name: fidelity_xgboost_fraction_025
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.25
+- name: fidelity_xgboost_fraction_050
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.5
+- name: fidelity_xgboost_fraction_075
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.75
+- name: fidelity_xgboost_fraction_100
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 1.0
 ensemble:
-  members: [mlp_from_scratch, mlp_finetune_encoder, mlp_on_head, tabpfn_encoder, xgboost_encoder]
+  members:
+  - mlp_from_scratch
+  - mlp_finetune_encoder
+  - tabpfn_encoder_ood
   combination: unweighted_mean
   selection:
     scope: global
@@ -70,6 +229,62 @@ ensemble:
     metric: f1
     direction: maximize
   allow_singletons: true
-  tie_breakers: [fewer_members, configured_subset_order]
+  tie_breakers:
+  - fewer_members
+  - configured_subset_order
 metadata:
   description: Baseline three-seed bitbirch stratified comparison
+  ensemble_authority: non_authoritative
+  embedding_fidelity:
+    representation: head_output
+    target: chemberta-v3
+    target_dimension: 384
+    pooling: mean
+    mix_order: molecule_mean_before_mix
+    fraction_orientation: predicted_at_0_ground_truth_at_1
+    phases:
+    - phase: fidelity_mlp_fraction_000
+      classifier: mlp
+      fraction: 0.0
+    - phase: fidelity_mlp_fraction_025
+      classifier: mlp
+      fraction: 0.25
+    - phase: fidelity_mlp_fraction_050
+      classifier: mlp
+      fraction: 0.5
+    - phase: fidelity_mlp_fraction_075
+      classifier: mlp
+      fraction: 0.75
+    - phase: fidelity_mlp_fraction_100
+      classifier: mlp
+      fraction: 1.0
+    - phase: fidelity_tabpfn_fraction_000
+      classifier: tabpfn
+      fraction: 0.0
+    - phase: fidelity_tabpfn_fraction_025
+      classifier: tabpfn
+      fraction: 0.25
+    - phase: fidelity_tabpfn_fraction_050
+      classifier: tabpfn
+      fraction: 0.5
+    - phase: fidelity_tabpfn_fraction_075
+      classifier: tabpfn
+      fraction: 0.75
+    - phase: fidelity_tabpfn_fraction_100
+      classifier: tabpfn
+      fraction: 1.0
+    - phase: fidelity_xgboost_fraction_000
+      classifier: xgboost
+      fraction: 0.0
+    - phase: fidelity_xgboost_fraction_025
+      classifier: xgboost
+      fraction: 0.25
+    - phase: fidelity_xgboost_fraction_050
+      classifier: xgboost
+      fraction: 0.5
+    - phase: fidelity_xgboost_fraction_075
+      classifier: xgboost
+      fraction: 0.75
+    - phase: fidelity_xgboost_fraction_100
+      classifier: xgboost
+      fraction: 1.0

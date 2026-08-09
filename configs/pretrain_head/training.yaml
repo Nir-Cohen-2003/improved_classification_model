@@ -28,7 +28,7 @@ training_config:
   # Loss configuration (same as Stage 3)
   false_negative_penalty_factor: 1.0  # Can be float or per-class dict
   positive_threshold: 0.5
-  fbeta_beta: 4.0
+  fbeta_beta: 1.0
   
   # Focal loss
   use_focal_loss: false

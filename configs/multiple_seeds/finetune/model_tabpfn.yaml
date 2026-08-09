@@ -20,6 +20,7 @@ model_config:
     # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
     # metrics from prior runs.
     pooling_strategy: mean
+    ablation_ground_truth_embedding_fraction: 0.0
     # Ensemble parameters (specific to tabpfn / tabicl)
     max_context_size: 500000
     negatives_per_instance: 450000

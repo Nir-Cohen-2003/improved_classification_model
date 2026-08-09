@@ -25,7 +25,7 @@ training_config:
 
   false_negative_penalty_factor: 1.5
   positive_threshold: 0.5
-  fbeta_beta: 4.0
+  fbeta_beta: 1.0
 
   use_formula_to_mask_loss: true
 

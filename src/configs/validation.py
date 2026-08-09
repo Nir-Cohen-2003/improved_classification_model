@@ -1,8 +1,9 @@
 """Cross-config validation for collision energy and other coupled flags."""
 
-import json
 from pathlib import Path
 from typing import Any, Mapping
+
+from ..model.checkpoint_metadata import CheckpointSource
 
 from .definitions import FinetuneDataConfig
 from ..data.run_dir_manager import is_complete_base_split
@@ -13,7 +14,7 @@ FINETUNE_ENCODER_LOADING_MODES = frozenset(
     {
         "resume",
         "encoder_only",
-        "encoder_and_head",
+        "encoder_and_representation_head",
         "strict",
         "finetuned_encoder",
         "finetuned_full",
@@ -23,7 +24,7 @@ FINETUNE_ENCODER_LOADING_MODES = frozenset(
 
 def validate_finetune_data_config_against_checkpoint(
     data_config: FinetuneDataConfig,
-    checkpoint_path: str,
+    checkpoint_path: CheckpointSource,
     requested_split_dir: Path | str | None = None,
 ) -> None:
     """Require configured Stage 3 data provenance to match a checkpoint exactly.
@@ -33,28 +34,15 @@ def validate_finetune_data_config_against_checkpoint(
     before any checkpoint/model or datamodule side effects. The active
     ``FinetuneDataConfig`` is the sole source of requested data settings.
     """
-    checkpoint = Path(checkpoint_path)
-    config_path = (
-        checkpoint if checkpoint.is_dir() else checkpoint.parent
-    ) / "configs_used.json"
-    if not config_path.is_file():
-        raise ValueError(
-            "Cannot validate Stage 3 checkpoint data compatibility: the saved "
-            f"data configuration is missing. checkpoint_path={str(checkpoint)!r}, "
-            f"expected_config_path={str(config_path)!r}. The encoder checkpoint "
-            "must be accompanied by configs_used.json so its spectral library "
-            "source file, splitting_method, and splitting_seed can be verified."
+    if not isinstance(checkpoint_path, CheckpointSource):
+        raise TypeError(
+            "validate_finetune_data_config_against_checkpoint requires the canonical "
+            f"CheckpointSource object; received {type(checkpoint_path).__name__}={checkpoint_path!r}."
         )
-
-    try:
-        with config_path.open("r") as file:
-            payload: Any = json.load(file)
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            "Cannot validate Stage 3 checkpoint data compatibility: the saved "
-            f"configuration is not valid JSON. checkpoint_path={str(checkpoint)!r}, "
-            f"config_path={str(config_path)!r}, error={exc}"
-        ) from exc
+    source = checkpoint_path
+    checkpoint = source.checkpoint_path
+    config_path = source.metadata_path
+    payload: Any = source.metadata_payload
 
     if not isinstance(payload, Mapping) or "data_config" not in payload:
         raise ValueError(

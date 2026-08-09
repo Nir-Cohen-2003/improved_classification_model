@@ -347,12 +347,19 @@ def _run_mlp(
     validation_labels = np.concatenate([predictions[name]["val"]["labels"] for name in target_names])
     validation_probs = np.concatenate([predictions[name]["val"]["probs"] for name in target_names])
     validation_masks = np.concatenate([predictions[name]["val"]["in_bounds"] for name in target_names])
+    validation_class_ids = np.concatenate([
+        np.full(len(predictions[name]["val"]["labels"]), name, dtype=object)
+        for name in target_names
+    ])
+    beta = float(config.training_config.fbeta_beta)
+    if beta != 1.0:
+        raise ValueError(f"Reverse-ablation requires the project F1 objective (beta=1.0), got fbeta_beta={beta!r}.")
     calibration = calibrate_threshold(
         validation_labels, validation_probs, validation_masks,
-        beta=float(config.training_config.fbeta_beta),
+        beta=1.0, class_ids=validation_class_ids,
     )
     threshold = float(calibration["threshold"])
-    calibration.update({"source": "reverse-ablation validation probabilities", "scope": "global"})
+    calibration.update({"policy_id": "validation_macro_f1_v1", "source": "reverse-ablation validation probabilities", "scope": "global"})
     output_dir.mkdir(parents=True, exist_ok=True)
     for class_name, class_predictions in predictions.items():
         for split, item in class_predictions.items():

@@ -18,14 +18,18 @@ check = {   cmd = "pyrefly check"}
 # Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).
 test-e2e = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m e2e -v -s --log-cli-level=INFO" }
 test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v -s --log-cli-level=INFO" }
-multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml" }
+multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml --phases chemberta_v3_pretrain mlp_from_scratch mlp_finetune_encoder tabpfn_encoder_ood" }
 multiple-seeds-reverse-ablation = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/reverse_ablation/experiment.yaml" }
 multiple-seeds-normalize = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase normalize" }
 multiple-seeds-metrics = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase metrics" }
 multiple-seeds-summary = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase summary" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase ensemble" }
+multiple-seeds-fidelity = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml --phases fidelity_mlp_fraction_000 fidelity_mlp_fraction_025 fidelity_mlp_fraction_050 fidelity_mlp_fraction_075 fidelity_mlp_fraction_100 fidelity_tabpfn_fraction_000 fidelity_tabpfn_fraction_025 fidelity_tabpfn_fraction_050 fidelity_tabpfn_fraction_075 fidelity_tabpfn_fraction_100 fidelity_xgboost_fraction_000 fidelity_xgboost_fraction_025 fidelity_xgboost_fraction_050 fidelity_xgboost_fraction_075 fidelity_xgboost_fraction_100" }
+embedding-fidelity-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_fidelity.py --manifest logs/multiple_seeds/experiment_manifest.json" }
+embedding-fidelity-plot = { cmd = "PYTHONPATH=. python scripts/plot_embedding_fidelity.py --metrics logs/multiple_seeds/analysis/embedding_fidelity/embedding_fraction_metrics.parquet --output logs/multiple_seeds/analysis/embedding_fidelity/embedding_fraction_metrics.png" }
 predicted-embedding-bins = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_bins.py --config configs/multiple_seeds/predicted_embedding_bins.yaml" }
 predicted-embedding-bins-plot = { cmd = "PYTHONPATH=. python scripts/plot_predicted_embedding_bins_task.py --analysis-dir logs/multiple_seeds/analysis/predicted_embedding_bins --analysis-config configs/multiple_seeds/predicted_embedding_bins.yaml --cumulative-lower-bound -1 --cumulative-upper-bound 1 --cumulative-threshold-count 101" }
+# Legacy fidelity plotting remains read-only for persisted ladder artifacts; no task invokes its fitting scheduler.
 
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
@@ -93,7 +97,7 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_multitarget.yaml --training-config configs/finetune/training_multitarget.yaml --load-mode from_scratch"
 
 [tasks.finetune-from-both]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --load-mode encoder_and_head"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --load-mode encoder_and_representation_head"
 
 
 [tasks.finetune-resume]
@@ -134,11 +138,11 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 
 [tasks.finetune-tabicl]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabicl.yaml --training-config configs/finetune/training_from_representation_head.yaml --load-mode encoder_and_representation_head"
 
 
 [tasks.finetune-tabfm]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabfm.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_tabfm.yaml --training-config configs/finetune/training_from_representation_head.yaml --load-mode encoder_and_representation_head"
 
 
 
@@ -146,7 +150,7 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 # Stage 3c: Finetune MLP on Pretraining Head Output (predicted fingerprints/embeddings)
 # =============================================================================
 [tasks.finetune-mlp-on-head]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_on_head.yaml --training-config configs/finetune/training_from_encoder.yaml --load-mode encoder_and_head"
+cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_on_head.yaml --training-config configs/finetune/training_from_representation_head.yaml --load-mode encoder_and_representation_head"
 
 
 # Replaces previous 'infer' line with an argument-driven task for reuse and clarity.

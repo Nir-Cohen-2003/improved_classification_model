@@ -475,7 +475,11 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
     strategy = normalization.get("threshold_strategy", "validation_fbeta")
     if strategy != "validation_fbeta":
         raise ValueError(f"Unsupported normalization threshold strategy={strategy!r}; expected 'validation_fbeta'.")
-    beta = float(normalization.get("fbeta_beta", 4.0))
+    if "fbeta_beta" not in normalization:
+        raise ValueError("Normalization policy is missing required normalization.fbeta_beta; expected exactly 1.0 (validation_macro_f1_v1).")
+    beta = float(normalization["fbeta_beta"])
+    if beta != 1.0:
+        raise ValueError(f"Unsupported normalization.fbeta_beta={beta!r}; expected exactly 1.0 (validation_macro_f1_v1).")
     threshold_records: list[dict[str, Any]] = []
     calibrated_parts: list[pl.DataFrame] = []
     for (seed, method), group in all_rows.group_by(["seed", "method"], maintain_order=True):
@@ -483,15 +487,17 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
         calibration = calibrate_threshold(
             validation.get_column("label").to_numpy(),
             validation.get_column("score").to_numpy(),
+            validation.get_column("valid").to_numpy(),
             beta=beta,
+            class_ids=validation.get_column("class").to_numpy(),
         )
         calibration.update({"seed": int(seed), "method": str(method), "source": "normalized validation molecule/class rows"})
         threshold_records.append(calibration)
         calibrated_parts.append(group.with_columns((pl.col("score") >= calibration["threshold"]).alias("prediction")))
     all_rows = pl.concat(calibrated_parts, how="vertical_relaxed")
     for seed in all_rows.get_column("seed").unique().to_list(): _atomic_frame(out / f"seed_{seed}" / "predictions.parquet", all_rows.filter(pl.col("seed") == seed))
-    _atomic_json(out / "thresholds.json", {"strategy": strategy, "beta": beta, "scope": "per_seed_method", "records": threshold_records})
-    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold_strategy": strategy, "fbeta_beta": beta, "molecule_pooling": "mean", "thresholds": "thresholds.json"})
+    _atomic_json(out / "thresholds.json", {"strategy": strategy, "beta": beta, "policy_id": "validation_macro_f1_v1", "scope": "per_seed_method", "records": threshold_records})
+    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold_strategy": strategy, "fbeta_beta": beta, "policy_id": "validation_macro_f1_v1", "molecule_pooling": "mean", "thresholds": "thresholds.json"})
     _analysis_event(root, "normalize", out); return out
 
 def _rates(rows: pl.DataFrame) -> dict[str, float | None]:
@@ -893,6 +899,92 @@ def _class_size_analysis(
     plt.close(figure)
 
 
+def _pairwise_f1_report(global_metrics: pl.DataFrame) -> str:
+    """Summarize paired global-F1 differences and wins for each method pair."""
+    key_counts = (
+        global_metrics.group_by(["seed", "method", "split"])
+        .len()
+        .filter(pl.col("len") > 1)
+    )
+    if not key_counts.is_empty():
+        raise ValueError(
+            "Pairwise F1 analysis requires one global metric row per seed/method/split; "
+            f"duplicate keys={key_counts.to_dicts()!r}."
+        )
+
+    methods = sorted(global_metrics.get_column("method").unique().to_list())
+    pairs: list[pl.DataFrame] = []
+    for method_a, method_b in itertools.combinations(methods, 2):
+        left = global_metrics.filter(pl.col("method") == method_a).select(
+            ["seed", "split", pl.col("f1").alias("f1_a")]
+        )
+        right = global_metrics.filter(pl.col("method") == method_b).select(
+            ["seed", "split", pl.col("f1").alias("f1_b")]
+        )
+        matched = (
+            left.join(right, on=["seed", "split"], how="inner")
+            .filter(pl.col("f1_a").is_not_null() & pl.col("f1_b").is_not_null())
+            .with_columns((pl.col("f1_a") - pl.col("f1_b")).alias("delta_f1"))
+            .select(["split", pl.lit(method_a).alias("method_a"), pl.lit(method_b).alias("method_b"), "delta_f1"])
+        )
+        if not matched.is_empty():
+            pairs.append(matched)
+
+    columns = [
+        "split", "method_a", "method_b", "mean_delta_f1", "sd_delta_f1",
+        "method_a_wins", "method_b_wins", "ties", "seed_count",
+    ]
+    if pairs:
+        differences = pl.concat(pairs).group_by(["split", "method_a", "method_b"]).agg(
+            pl.col("delta_f1").mean().alias("mean_delta_f1"),
+            pl.col("delta_f1").std(ddof=1).alias("sd_delta_f1"),
+            (pl.col("delta_f1") > 0).sum().alias("method_a_wins"),
+            (pl.col("delta_f1") < 0).sum().alias("method_b_wins"),
+            (pl.col("delta_f1") == 0).sum().alias("ties"),
+            pl.len().alias("seed_count"),
+        ).select(columns).sort(["split", "method_a", "method_b"])
+    else:
+        differences = pl.DataFrame({
+            "split": pl.Series([], dtype=global_metrics.schema["split"]),
+            "method_a": pl.Series([], dtype=global_metrics.schema["method"]),
+            "method_b": pl.Series([], dtype=global_metrics.schema["method"]),
+            "mean_delta_f1": pl.Series([], dtype=pl.Float64),
+            "sd_delta_f1": pl.Series([], dtype=pl.Float64),
+            "method_a_wins": pl.Series([], dtype=pl.UInt32),
+            "method_b_wins": pl.Series([], dtype=pl.UInt32),
+            "ties": pl.Series([], dtype=pl.UInt32),
+            "seed_count": pl.Series([], dtype=pl.UInt32),
+        })
+
+    def ascii_value(value: object) -> str:
+        return str(value).encode("ascii", "backslashreplace").decode("ascii")
+
+    rows = []
+    for row in differences.to_dicts():
+        sd = "NA" if row["sd_delta_f1"] is None else f"{float(row['sd_delta_f1']):.6g}"
+        rows.append([
+            ascii_value(row["split"]),
+            ascii_value(row["method_a"]),
+            ascii_value(row["method_b"]),
+            f"{float(row['mean_delta_f1']):.6g}",
+            sd,
+            str(row["method_a_wins"]),
+            str(row["method_b_wins"]),
+            str(row["ties"]),
+            str(row["seed_count"]),
+        ])
+    headers = columns
+    widths = [max([len(header), *(len(row[index]) for row in rows)]) for index, header in enumerate(headers)]
+    lines = [
+        "Pairwise global F1 differences (delta = F1(method_a) - F1(method_b), matched within the same seed)",
+        "",
+        " | ".join(header.ljust(widths[index]) for index, header in enumerate(headers)),
+        "-+-".join("-" * width for width in widths),
+    ]
+    lines.extend(" | ".join(value.ljust(widths[index]) for index, value in enumerate(row)) for row in rows)
+    return "\n".join(lines) + "\n"
+
+
 def summary(root: str | Path, output: str | Path | None = None) -> Path:
     root=Path(root); source=root / "analysis" / "metrics"; out=Path(output) if output else root / "analysis" / "summary"; global_df=pl.read_parquet(source / "global_metrics.parquet"); class_df=pl.read_parquet(source / "per_class_metrics.parquet")
     def aggregate(frame: pl.DataFrame, keys: list[str]) -> pl.DataFrame:
@@ -903,6 +995,7 @@ def summary(root: str | Path, output: str | Path | None = None) -> Path:
     _atomic_frame(out / "per_class_summary.parquet", per_class_summary)
     _atomic_json(out / "global_summary.json", global_summary.to_dicts())
     _atomic_json(out / "per_class_summary.json", per_class_summary.to_dicts())
+    _atomic_text(out / "pairwise_f1_differences.txt", _pairwise_f1_report(global_df))
     class_size_path = source / "class_sizes.parquet"
     if not class_size_path.is_file():
         raise FileNotFoundError(
@@ -1149,7 +1242,12 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
         wide_frames, subsets, configured_seeds, selection_split, methods
     )
     available_splits = _available_ensemble_splits(frames, configured_seeds)
-    threshold_beta = float(manifest.get("normalization", {}).get("fbeta_beta", 4.0))
+    normalization = manifest.get("normalization")
+    if not isinstance(normalization, Mapping) or "fbeta_beta" not in normalization:
+        raise ValueError("Ensemble manifest is missing required normalization.fbeta_beta; expected exactly 1.0 (validation_macro_f1_v1).")
+    threshold_beta = float(normalization["fbeta_beta"])
+    if threshold_beta != 1.0:
+        raise ValueError(f"Ensemble cannot consume fbeta_beta={threshold_beta!r}; expected exactly 1.0 (validation_macro_f1_v1).")
     per_seed=[]
     threshold_records: list[dict[str, Any]] = []
     for subset in subsets:
@@ -1160,7 +1258,9 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
             calibration = calibrate_threshold(
                 validation_rows.get_column("label").to_numpy(),
                 validation_rows.get_column("score").to_numpy(),
+                validation_rows.get_column("valid").to_numpy(),
                 beta=threshold_beta,
+                class_ids=validation_rows.get_column("class").to_numpy(),
             )
             calibration.update({"seed": int(seed), "subset": subset_name, "source": "averaged member scores on validation molecule/class rows"})
             threshold_records.append(calibration)
@@ -1203,7 +1303,7 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     ):
         (out / artifact).unlink(missing_ok=True)
     _atomic_json(out / "thresholds.json", {
-        "strategy": "validation_fbeta", "beta": threshold_beta,
+        "strategy": "validation_macro_f1", "beta": threshold_beta,
         "scope": "per_seed_subset", "records": threshold_records,
     })
 
@@ -1261,11 +1361,11 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
         "split": selection_split, "metric": selection_metric, "selected_subset": selected_name,
         "selection_summary": selected, "thresholds": selected_thresholds,
         "threshold_calibration": {
-            "strategy": "validation_fbeta",
+            "strategy": "validation_macro_f1",
             "beta": threshold_beta,
             "split": selection_split,
             "selection_metric": selection_metric,
-            "semantics": "thresholds are calibrated with validation F-beta; subset selection uses validation mean F1",
+            "semantics": "thresholds maximize unweighted fixed-class validation macro-F1; subset selection uses validation mean F1",
         },
         "options": options,
     })

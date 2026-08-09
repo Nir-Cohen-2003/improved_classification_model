@@ -8,7 +8,9 @@ import torch
 from src.configs.definitions import EncoderArchitectureConfig, FinetuneModelConfig
 from src.model.checkpoint_metadata import (
     build_effective_finetune_model_config,
+    materialize_checkpoint,
     resolve_checkpoint_metadata,
+    resolve_checkpoint_source,
 )
 from src.model.mlp_heads import create_mlp_head
 
@@ -18,6 +20,29 @@ def _write_checkpoint(tmp_path: Path, payload: dict) -> Path:
     torch.save({"state_dict": {"model.encoder.weight": torch.ones(1)}}, checkpoint)
     (tmp_path / "configs_used.json").write_text(json.dumps(payload))
     return checkpoint
+
+
+def test_source_resolution_is_metadata_only_and_materialization_is_single_load(tmp_path, monkeypatch):
+    checkpoint = _write_checkpoint(
+        tmp_path,
+        {
+            "model_config": {
+                "architecture": {"hidden_dim": 32, "depth": 2, "heads": 4},
+                "mask_logic": "none", "use_collision_energy": False,
+            },
+            "training_config": {"train_annotation": "class"},
+        },
+    )
+    calls = []
+    real_load = torch.load
+    monkeypatch.setattr(torch, "load", lambda *args, **kwargs: calls.append(args[0]) or real_load(*args, **kwargs))
+    source = resolve_checkpoint_source(checkpoint)
+    assert calls == []
+    materialized = materialize_checkpoint(source)
+    assert calls == [source.checkpoint_path]
+    assert materialized.state_dict["encoder.weight"].shape == (1,)
+    with pytest.raises(ValueError, match="expected_sha256=.*actual_sha256"):
+        resolve_checkpoint_source(checkpoint, expected_checkpoint_sha256="bad")
 
 
 def test_legacy_stage1_metadata_normalizes_bool_and_attests_fingerprint(tmp_path):

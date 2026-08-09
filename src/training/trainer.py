@@ -22,7 +22,7 @@ import csv
 import json
 from dataclasses import fields as dataclass_fields, is_dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union, cast
 
 import lightning as ptl
 from tqdm import tqdm
@@ -107,8 +107,12 @@ def _stage3_artifact_metadata(
         resolved_model = resolved_checkpoint.resolved_model
         source = {
             "path": str(resolved_checkpoint.checkpoint_path),
+            "checkpoint": str(resolved_checkpoint.checkpoint_path),
             "metadata_path": str(resolved_checkpoint.metadata_path),
+            "metadata": str(resolved_checkpoint.metadata_path),
             "stage": resolved_checkpoint.stage,
+            "checkpoint_sha256": getattr(resolved_checkpoint, "checkpoint_sha256", None),
+            "metadata_sha256": getattr(resolved_checkpoint, "metadata_sha256", None),
         }
     else:
         resolved_model = {
@@ -123,6 +127,18 @@ def _stage3_artifact_metadata(
         "load_mode": training_cfg.load_mode,
         "checkpoint": source,
         "resolved_model": resolved_model,
+        "embedding_fidelity": (
+            {
+                "fraction": model_cfg.classifier.ablation_ground_truth_embedding_fraction,
+                "representation": "head_output",
+                "target": "chemberta-v3",
+                "target_dimension": 384,
+                "pooling": "mean",
+                "mix_order": "molecule_mean_before_mix",
+            }
+            if model_cfg.classifier.ablation_ground_truth_embedding_fraction is not None
+            else None
+        ),
     }
 
 
@@ -1715,6 +1731,10 @@ class GNNLitModule(ptl.LightningModule):
                 lr=cfg.lr,
                 weight_decay=cfg.weight_decay,
                 momentum=cfg.momentum,
+                nesterov=cfg.muon_nesterov,
+                ns_steps=cfg.muon_ns_steps,
+                adamw_betas=(float(cfg.muon_adamw_betas[0]), float(cfg.muon_adamw_betas[1])),
+                adamw_eps=cfg.muon_adamw_eps,
             )
         else:
             raise ValueError(
@@ -2017,25 +2037,24 @@ def _normalize_checkpoint_state_dict_keys(
     return normalize_state_dict(state_dict)
 
 
-def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
+def load_weights(model: nn.Module, checkpoint_path: str | Any, mode: str):
     """
     Load weights into the model based on the mode.
     """
-    print(f"[load_weights] Loading weights from {checkpoint_path} with mode='{mode}'")
-
-    # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    state_dict = checkpoint.get("state_dict")
-    if state_dict is None:
-        raise ValueError(
-            "Checkpoint does not contain 'state_dict'; cannot load weights. "
-            f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
-        )
-
-    # Use the same normalization as metadata resolution so every consumer sees
-    # identical source keys.
-    from ..model.checkpoint_metadata import normalize_state_dict
-    new_state_dict = normalize_state_dict(state_dict)
+    from ..model.checkpoint_metadata import MaterializedCheckpoint, normalize_state_dict
+    source_label = str(checkpoint_path.checkpoint_path if isinstance(checkpoint_path, MaterializedCheckpoint) else checkpoint_path)
+    print(f"[load_weights] Loading weights from {source_label} with mode='{mode}'")
+    if isinstance(checkpoint_path, MaterializedCheckpoint):
+        new_state_dict = checkpoint_path.state_dict
+    else:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        state_dict = checkpoint.get("state_dict")
+        if state_dict is None:
+            raise ValueError(
+                "Checkpoint does not contain 'state_dict'; cannot load weights. "
+                f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
+            )
+        new_state_dict = normalize_state_dict(state_dict)
 
     if mode == "strict":
         model.load_state_dict(new_state_dict, strict=True)
@@ -2115,66 +2134,21 @@ def load_weights(model: nn.Module, checkpoint_path: str, mode: str):
             f"Unexpected keys: {len(unexpected)}"
         )
 
-    elif mode == "encoder_and_head":
-        # Load encoder + pretrained representation head (legacy fingerprint_head)
-        # from a Stage 1 checkpoint.
-        # The classifier is left randomly initialised for Stage 2 finetuning.
-        encoder_dict = {
-            k: v for k, v in new_state_dict.items() if k.startswith("encoder.")
-        }
-        if not encoder_dict:
-            raise ValueError(
-                "No 'encoder.' keys found in checkpoint for encoder_and_head load; "
-                f"checkpoint_path={checkpoint_path}"
+    elif mode == "encoder_and_representation_head":
+        from ..model.representation_checkpoint import load_encoder_and_representation_head
+        if not isinstance(checkpoint_path, MaterializedCheckpoint):
+            raise TypeError(
+                "encoder_and_representation_head requires a caller-provided MaterializedCheckpoint; "
+                f"received {type(checkpoint_path).__name__} from {source_label!r}."
             )
-
-        load_dict = dict(encoder_dict)
-
-        # Multi-target checkpoints are not a valid source for this explicit
-        # single-target representation-head load mode.
-        target_heads_keys = [k for k in new_state_dict.keys() if k.startswith("target_heads.")]
-        if target_heads_keys:
-            raise ValueError(
-                "encoder_and_head requires a single-target representation head; "
-                f"found target_heads keys={target_heads_keys[:5]!r}, checkpoint_path={checkpoint_path!r}."
-            )
-
-        head_dict = {
-            k: v for k, v in new_state_dict.items() if k.startswith("fingerprint_head.")
-        }
-        if not head_dict:
-            raise ValueError(
-                "encoder_and_head requires fingerprint_head tensors, but none were found; "
-                f"checkpoint_path={checkpoint_path!r}, source_keys={sorted(new_state_dict)[:20]!r}."
-            )
-        if model.pretraining_head is None:
-            raise ValueError(
-                "encoder_and_head requires the target model to construct a pretraining_head; "
-                f"checkpoint_path={checkpoint_path!r}, target_embedding_source="
-                f"{getattr(getattr(model, 'config', None), 'classifier', None)!r}."
-            )
-        load_dict.update({
-            k.replace("fingerprint_head.", "pretraining_head.", 1): v
-            for k, v in head_dict.items()
-        })
-
-        missing, unexpected = model.load_state_dict(load_dict, strict=False)
-        missing_head = [key for key in missing if key.startswith("pretraining_head.")]
-        if missing_head:
-            raise ValueError(
-                "encoder_and_head did not load all pretrained head tensors: "
-                f"missing_head_keys={missing_head!r}, checkpoint_path={checkpoint_path!r}."
-            )
-        print(
-            f"[load_weights] Encoder (+ head) load complete. Missing keys: {len(missing)}, "
-            f"Unexpected keys: {len(unexpected)}"
-        )
-
+        load_encoder_and_representation_head(model, checkpoint_path)
+        print("[load_weights] Coupled encoder and representation-head load complete.")
+        return
     else:
         raise ValueError(
             f"Unsupported checkpoint load mode={mode!r}. Supported modes are: "
             "from_scratch, resume, encoder_only, strict, finetuned_encoder, "
-            "finetuned_full, encoder_and_head. checkpoint_path="
+            "finetuned_full, encoder_and_representation_head. checkpoint_path="
             f"{checkpoint_path!r}."
         )
 
@@ -2266,179 +2240,12 @@ def _load_pretraining_head_from_checkpoint(
     mask_logic: str,
     device: str = "cpu",
 ) -> nn.Module:
-    """Load a pretrained representation head (legacy ``fingerprint_head``).
+    """Compatibility wrapper around the canonical representation loader."""
+    from ..model.checkpoint_metadata import materialize_checkpoint, resolve_checkpoint_source
+    from ..model.representation_checkpoint import build_representation_head
 
-    The checkpoint can be either a Stage 1 ``SpectralTokenRegressor`` or a
-    self-contained Stage 3 ``SimpleTokenClassifier`` artifact.  Stage 3 head
-    reuse is allowed only when its metadata attests a single-target fingerprint
-    or known embedding provenance and its ``pretraining_head`` tensors are present.
-
-    Args:
-        checkpoint_path: Path to a ``best_model.ckpt`` or ``head_checkpoint.pt``.
-        norm_vec: Normalisation vector for formula elements.
-        max_dbe: Maximum DBE value.
-        mask_logic: Attention mask logic name.
-        device: Device to load the head onto.
-
-    Returns:
-        The reconstructed pretrained representation-head module.
-    """
-    from ..configs.definitions import (
-        EncoderArchitectureConfig,
-        MLPHeadConfig,
-        PretrainEncoderConfig,
-    )
-    from ..model.checkpoint_metadata import resolve_checkpoint_metadata
-
-    resolved = resolve_checkpoint_metadata(checkpoint_path)
-    provenance = resolved.head_provenance
-    if provenance is None:
-        raise ValueError(
-            "Head-derived embeddings require explicitly attested single-target "
-            f"fingerprint or known embedding provenance; checkpoint={checkpoint_path!r}, "
-            f"metadata_path={str(resolved.metadata_path)!r}, stage={resolved.stage!r}."
-        )
-    if not any(
-        k.startswith("fingerprint_head.") or k.startswith("pretraining_head.")
-        for k in resolved.state_dict
-    ):
-        raise ValueError(
-            "Attested representation head is absent from checkpoint state_dict: "
-            f"checkpoint={checkpoint_path!r}, available_key_prefixes="
-            f"{sorted({k.split('.', 1)[0] for k in resolved.state_dict})!r}."
-        )
-
-    # Use the resolver's normalized state dictionary so Lightning and
-    # torch.compile wrappers have identical handling across all consumers.
-    state_dict = resolved.state_dict
-
-    # Stage 1 artifacts use ``fingerprint_head``; self-contained Stage 3
-    # artifacts store the same attested module under ``pretraining_head``.
-    # Provenance was checked above, so the latter is safe to reuse only when it
-    # is explicitly present and single-target.
-    has_fingerprint_head = any(k.startswith("fingerprint_head.") for k in state_dict.keys())
-    has_pretraining_head = any(k.startswith("pretraining_head.") for k in state_dict.keys())
-    has_target_heads = any(k.startswith("target_heads.") for k in state_dict.keys())
-    if has_target_heads or (has_fingerprint_head and has_pretraining_head) or not (
-        has_fingerprint_head or has_pretraining_head
-    ):
-        raise ValueError(
-            "Head-derived embeddings require exactly one attested representation head "
-            "and no target_heads; checkpoint="
-            f"{checkpoint_path!r}, has_target_heads={has_target_heads}, "
-            f"has_fingerprint_head={has_fingerprint_head}, "
-            f"has_pretraining_head={has_pretraining_head}."
-        )
-
-    # Reconstruct the pretrained representation head.  Its architecture is
-    # defined by the PretrainEncoderConfig that produced the checkpoint.
-    # Try to load the config from the same directory.
-    ckpt_dir = Path(checkpoint_path).parent
-    enc_cfg = PretrainEncoderConfig(
-        architecture=resolved.architecture,
-        mask_logic=resolved.mask_logic,
-        use_collision_energy=resolved.use_collision_energy,
-        fingerprint_dim=int(provenance["output_dim"]),
-        fingerprint_head=MLPHeadConfig(**dict(provenance["head_config"])),
-    )
-    for cfg_name in ("configs_used.json", "config.json", "encoder_config.yaml"):
-        if enc_cfg is not None:
-            break
-        cfg_path = ckpt_dir / cfg_name
-        if cfg_path.exists():
-            try:
-                if cfg_path.suffix == ".json":
-                    with open(cfg_path, "r") as fh:
-                        payload = json.load(fh)
-                    model_kwargs = payload.get("model_config", payload)
-                else:
-                    from ..configs.definitions import load_yaml_to_dataclass
-
-                    enc_cfg = load_yaml_to_dataclass(cfg_path, PretrainEncoderConfig)
-                    break
-
-                if "architecture" in model_kwargs and isinstance(
-                    model_kwargs["architecture"], dict
-                ):
-                    model_kwargs["architecture"] = EncoderArchitectureConfig(
-                        **{
-                            k: v
-                            for k, v in model_kwargs["architecture"].items()
-                            if k in {f.name for f in dataclass_fields(EncoderArchitectureConfig)}
-                        }
-                    )
-                if "fingerprint_head" in model_kwargs and isinstance(
-                    model_kwargs["fingerprint_head"], dict
-                ):
-                    model_kwargs["fingerprint_head"] = MLPHeadConfig(
-                        **{
-                            k: v
-                            for k, v in model_kwargs["fingerprint_head"].items()
-                            if k in {f.name for f in dataclass_fields(MLPHeadConfig)}
-                        }
-                    )
-                enc_cfg = PretrainEncoderConfig(
-                    **{
-                        k: v
-                        for k, v in model_kwargs.items()
-                        if k in {f.name for f in dataclass_fields(PretrainEncoderConfig)}
-                    }
-                )
-                break
-            except Exception as exc:
-                logger.warning(
-                    f"[_load_pretraining_head] Failed to parse {cfg_path}: {exc}. Trying next."
-                )
-                continue
-
-    if enc_cfg is None:
-        raise FileNotFoundError(
-            f"Could not load PretrainEncoderConfig from {ckpt_dir} to reconstruct "
-            f"the pretraining head. Expected one of: configs_used.json, config.json, encoder_config.yaml"
-        )
-
-    # Build a temporary SpectralTokenRegressor to extract the head.  Its
-    # encoder is only a construction scaffold; the returned head is loaded
-    # from the attested source tensors below.
-    regressor = SpectralTokenRegressor(
-        config=enc_cfg,
-        norm_vec_formula_elements=norm_vec,
-        max_dbe_val=max_dbe,
-        mask_logic=resolved.mask_logic,
-        target_dim=enc_cfg.fingerprint_dim,
-        projection_dim=enc_cfg.projection_dim,
-        use_projection_head=False,
-    )
-
-    source_prefix = "fingerprint_head." if has_fingerprint_head else "pretraining_head."
-    head_dict = {
-        k.replace(source_prefix, "", 1): v
-        for k, v in state_dict.items()
-        if k.startswith(source_prefix)
-    }
-    try:
-        regressor.fingerprint_head.load_state_dict(head_dict, strict=True)
-    except RuntimeError as exc:
-        raise ValueError(
-            "Attested representation-head state does not match its saved head config: "
-            f"checkpoint_path={checkpoint_path!r}, expected_head_keys="
-            f"{sorted(regressor.fingerprint_head.state_dict())!r}, "
-            f"source_head_keys={sorted(head_dict)!r}, error={exc}"
-        ) from exc
-
-    regressor.fingerprint_head.to(device)
-    regressor.fingerprint_head.eval()
-    for param in regressor.fingerprint_head.parameters():
-        param.requires_grad = False
-
-    # Tag the module with attested provenance so SimpleTokenClassifier can
-    # enforce source-specific dimensions without guessing from state keys.
-    regressor.fingerprint_head.output_dim = enc_cfg.fingerprint_dim
-    regressor.fingerprint_head.target_kind = provenance["target_kind"]
-    regressor.fingerprint_head.single_target = provenance["single_target"]
-    if "target_name" in provenance:
-        regressor.fingerprint_head.target_name = provenance["target_name"]
-    return regressor.fingerprint_head
+    materialized = materialize_checkpoint(resolve_checkpoint_source(checkpoint_path))
+    return build_representation_head(materialized, norm_vec, max_dbe, device=device)
 
 
 def _log_class_metrics(class_name: str, class_idx: int, metrics: Dict[str, dict]) -> None:
@@ -2520,11 +2327,72 @@ def _pool_classifier_embedding_results(
     return results
 
 
+def _pool_fidelity_targets(target: np.ndarray, molecule_ids: np.ndarray) -> np.ndarray:
+    """Pool one raw ground-truth embedding per molecule, preserving target identity."""
+    target = np.asarray(target)
+    molecule_ids = np.asarray(molecule_ids)
+    if target.ndim != 2 or target.shape[0] != len(molecule_ids):
+        raise ValueError(
+            f"Embedding-fidelity target alignment failed: target_shape={target.shape!r}, "
+            f"molecule_ids_shape={molecule_ids.shape!r}."
+        )
+    rows = []
+    for molecule_id in np.unique(molecule_ids):
+        group = target[molecule_ids == molecule_id]
+        if not np.array_equal(group, np.broadcast_to(group[0], group.shape)):
+            raise ValueError(
+                f"Conflicting ChemBERTa targets for molecule_id={molecule_id!r}: "
+                f"shape={group.shape!r}, values={group.tolist()!r}."
+            )
+        rows.append(group[0])
+    return np.stack(rows).astype(np.float32, copy=False)
+
+
+def _apply_embedding_fidelity_fraction(
+    results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]],
+    raw_targets: Dict[str, Tuple[np.ndarray, np.ndarray]],
+    fraction: float,
+    pooling_strategy: Optional[str],
+) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+    """Pool raw predictions, then mix them with pooled targets.
+
+    ``results`` must contain raw predicted embeddings. Keeping this epilogue
+    after cache writes ensures a fraction run can never persist its mixed
+    representation for a later fraction.
+    """
+    from src.training.embedding_ablation import mix_embeddings_numpy
+
+    pooled = _pool_classifier_embedding_results(results, pooling_strategy)
+    if pooling_strategy != "mean":
+        raise ValueError(
+            "Embedding-fidelity mixing requires mean molecule pooling; "
+            f"got pooling_strategy={pooling_strategy!r}."
+        )
+    for split, (X, y, pt, ids, mol_labels) in pooled.items():
+        if mol_labels is None or split not in raw_targets:
+            raise ValueError(
+                f"Embedding-fidelity mixing requires raw molecule targets for split={split!r}; "
+                f"mol_labels={mol_labels!r}, target_splits={sorted(raw_targets)!r}."
+            )
+        target_rows, target_molecules = raw_targets[split]
+        target = _pool_fidelity_targets(target_rows, target_molecules)
+        if target.shape != X.shape:
+            raise ValueError(
+                f"Embedding-fidelity pooled target shape mismatch for split={split}: "
+                f"predicted_shape={X.shape!r}, target_shape={target.shape!r}."
+            )
+        mixed = mix_embeddings_numpy(X, target, fraction)
+        pooled[split] = (mixed, y, pt, ids, mol_labels)
+    return pooled
+
+
 def _extract_embeddings_for_classifier(
     model: SimpleTokenClassifier,
     datamodule: SpectralLightningDataModule,
     training_cfg: FinetuneTrainingConfig,
     device: str,
+    materialized_checkpoint: Any = None,
+    split_identity: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Extract embeddings and labels from all splits for non-MLP classifiers.
 
@@ -2541,6 +2409,13 @@ def _extract_embeddings_for_classifier(
     # ------------------------------------------------------------------
     embedding_source = model.config.classifier.embedding_source
     pooling_strategy = model.config.classifier.pooling_strategy
+    ablation_fraction = model.config.classifier.ablation_ground_truth_embedding_fraction
+    if ablation_fraction is not None and (embedding_source != "head" or pooling_strategy != "mean"):
+        raise ValueError(
+            "Embedding-fidelity extraction requires embedding_source='head' and pooling_strategy='mean'; "
+            f"got embedding_source={embedding_source!r}, pooling_strategy={pooling_strategy!r}."
+        )
+    ablation_target_col = annotation_column_name("chemberta-v3") if ablation_fraction is not None else None
 
     # Determine where to look for precomputed embeddings.
     # The primary location is always <encoder_checkpoint_dir>/precomputed_embeddings.
@@ -2562,6 +2437,42 @@ def _extract_embeddings_for_classifier(
             for split in ("train", "val", "test")
         ]
         all_found = all(f.exists() for f in required_files)
+        manifest_path = embeddings_dir / "manifest.json"
+        if all_found and (training_cfg.checkpoint_path is None or materialized_checkpoint is None):
+            raise ValueError(
+                "Precomputed embedding Parquets require a canonical checkpoint source and source-bound manifest; "
+                f"checkpoint_path={training_cfg.checkpoint_path!r}, materialized_checkpoint={materialized_checkpoint is not None}."
+            )
+        manifest_valid = False
+        if all_found:
+            if training_cfg.checkpoint_path is None or materialized_checkpoint is None:
+                # A parquet without a canonical checkpoint identity is never a
+                # reusable cache, even when all split files happen to exist.
+                manifest_valid = False
+            elif not manifest_path.is_file():
+                manifest_valid = False
+            else:
+                cache_source = materialized_checkpoint.source
+                try:
+                    manifest = json.loads(manifest_path.read_text())
+                    expected_manifest = {
+                        "schema_version": 1,
+                        "checkpoint_path": str(cache_source.checkpoint_path),
+                        "checkpoint_sha256": cache_source.checkpoint_sha256,
+                        "metadata_path": str(cache_source.metadata_path),
+                        "metadata_sha256": cache_source.metadata_sha256,
+                        "embedding_source": embedding_source,
+                        "output_dim": int(model.embedding_dim_for_source(embedding_source)),
+                        "split_dir": str(Path(datamodule.split_dir).expanduser().resolve()),
+                        "split_manifest_schema": (split_identity or {}).get("split_manifest_schema"),
+                        "split_publication_id": (split_identity or {}).get("split_publication_id"),
+                        "split_manifest_id": (split_identity or {}).get("split_manifest_id"),
+                        "split_assignment_digest": (split_identity or {}).get("split_assignment_digest"),
+                    }
+                    manifest_valid = all(manifest.get(key) == value for key, value in expected_manifest.items())
+                except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                    manifest_valid = False
+            all_found = all_found and manifest_valid
 
         if embeddings_dir.exists():
             if all_found:
@@ -2574,7 +2485,7 @@ def _extract_embeddings_for_classifier(
                 found = [f.name for f in required_files if f.exists()]
                 print(
                     f"[_extract_embeddings] Precomputed embeddings dir exists at {embeddings_dir} "
-                    f"(inferred from {dir_source}) but some files are MISSING. "
+                    f"(inferred from {dir_source}) but cache files or manifest are invalid. "
                     f"Found: {found or 'none'}. Missing: {missing}. Will compute and save."
                 )
         else:
@@ -2585,6 +2496,7 @@ def _extract_embeddings_for_classifier(
 
         if all_found:
             results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
+            raw_targets: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
             ann_col = annotation_column_name(training_cfg.train_annotation)
             cache_miss = False
 
@@ -2594,6 +2506,8 @@ def _extract_embeddings_for_classifier(
 
                 # Select only needed columns from annotations
                 needed_cols = ["spectrum_id", ann_col]
+                if ablation_target_col is not None:
+                    needed_cols.append(ablation_target_col)
                 if "possible_targets" in annotations_df.columns:
                     needed_cols.append("possible_targets")
                 if pooling_strategy is not None:
@@ -2673,6 +2587,21 @@ def _extract_embeddings_for_classifier(
                 else:
                     y = np.array(y_raw, dtype=np.float32)
 
+                if ablation_target_col is not None:
+                    if ablation_target_col not in joined.columns:
+                        raise ValueError(
+                            f"Embedding-fidelity target column {ablation_target_col!r} is missing for split={split}; "
+                            f"available_columns={joined.columns!r}."
+                        )
+                    target_raw = joined[ablation_target_col].to_list()
+                    target = np.vstack(target_raw).astype(np.float32)
+                    if "mol_label" not in joined.columns:
+                        raise ValueError(
+                            f"Embedding-fidelity target validation requires mol_label for split={split}; "
+                            f"available_columns={joined.columns!r}."
+                        )
+                    raw_targets[split] = (target, joined["mol_label"].to_numpy().astype(np.int64))
+
                 # Extract possible_targets
                 if "possible_targets" in joined.columns:
                     pt_raw = joined["possible_targets"].to_list()
@@ -2716,7 +2645,12 @@ def _extract_embeddings_for_classifier(
                 )
 
             if not cache_miss:
-                return _pool_classifier_embedding_results(results, pooling_strategy)
+                return _apply_embedding_fidelity_fraction(
+                    results,
+                    raw_targets,
+                    ablation_fraction,
+                    pooling_strategy,
+                ) if ablation_fraction is not None else _pool_classifier_embedding_results(results, pooling_strategy)
 
     # ------------------------------------------------------------------
     # Compute embeddings from scratch via the frozen encoder + dataloader.
@@ -2734,6 +2668,7 @@ def _extract_embeddings_for_classifier(
         param.requires_grad = False
 
     results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
+    raw_targets: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
 
     for split_name, split_dataset in [
         ("train", datamodule.train_dataset),
@@ -2755,12 +2690,20 @@ def _extract_embeddings_for_classifier(
         )
 
         all_X, all_y, all_pt, all_ids = [], [], [], []
+        all_targets: List[np.ndarray] = []
         all_mol_labels: List[np.ndarray] = []
         with torch.no_grad():
             for batch in loader:
                 batch = batch.to(device)
                 emb = model.get_embedding(batch)
                 all_X.append(emb.cpu().numpy())
+                if ablation_fraction is not None:
+                    if batch.multi_y is None or "chemberta-v3" not in batch.multi_y:
+                        raise ValueError(
+                            "Embedding-fidelity live extraction requires batch.multi_y['chemberta-v3']; "
+                            f"available_targets={sorted(batch.multi_y or {})!r}."
+                        )
+                    all_targets.append(batch.multi_y["chemberta-v3"].cpu().numpy())
 
                 y = batch.y.cpu().numpy()
                 if y.ndim == 2 and y.shape[1] == 1:
@@ -2779,6 +2722,11 @@ def _extract_embeddings_for_classifier(
                     all_mol_labels.append(batch.mol_label.cpu().numpy())  # type: ignore[union-attr]
 
         X = np.concatenate(all_X).astype(np.float32)
+        if ablation_fraction is not None:
+            target = np.concatenate(all_targets).astype(np.float32)
+            if not all_mol_labels:
+                raise ValueError("Embedding-fidelity live extraction collected no molecule labels for target validation.")
+            raw_targets[split_name] = (target, np.concatenate(all_mol_labels).astype(np.int64))
         y = np.concatenate(all_y).astype(np.float32)
         pt = (
             np.concatenate(all_pt).astype(np.float32)
@@ -2808,7 +2756,15 @@ def _extract_embeddings_for_classifier(
         save_dir = Path(training_cfg.checkpoint_path).parent / "precomputed_embeddings"
 
     if save_dir is not None:
-        save_dir.mkdir(parents=True, exist_ok=True)
+        if training_cfg.checkpoint_path is None or materialized_checkpoint is None:
+            raise ValueError(
+                "Embedding cache publication requires a canonical checkpoint source and source-bound manifest; "
+                f"checkpoint_path={training_cfg.checkpoint_path!r}, materialized_checkpoint={materialized_checkpoint is not None}."
+            )
+        staging_dir = save_dir.with_name(save_dir.name + ".tmp")
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
         if embedding_source == "encoder":
             emb_col = "encoder_embedding"
         elif embedding_source == "last_hidden_layer":
@@ -2818,16 +2774,42 @@ def _extract_embeddings_for_classifier(
         else:
             emb_col = f"embedding_{embedding_source}"
         for split_name, (X_s, _y_s, _pt_s, ids_s, _mol_labels_s) in results.items():
-            out_path = save_dir / f"{split_name}_embeddings.parquet"
+            out_path = staging_dir / f"{split_name}_embeddings.parquet"
             df = pl.DataFrame({
                 "spectrum_id": ids_s.astype(np.int64),
                 emb_col: X_s.tolist(),
             })
             df.write_parquet(out_path)
             logger.info(
-                f"[_extract_embeddings] Saved {split_name} embeddings ({emb_col}) to {out_path} "
+                f"[_extract_embeddings] Staged {split_name} embeddings ({emb_col}) at {out_path} "
                 f"(shape: {X_s.shape})"
             )
+        if training_cfg.checkpoint_path is not None:
+            cache_source = materialized_checkpoint.source
+            manifest = {
+                "schema_version": 1,
+                "checkpoint_path": str(cache_source.checkpoint_path),
+                "checkpoint_sha256": cache_source.checkpoint_sha256,
+                "metadata_path": str(cache_source.metadata_path),
+                "metadata_sha256": cache_source.metadata_sha256,
+                "embedding_source": embedding_source,
+                "output_dim": int(model.embedding_dim_for_source(embedding_source)),
+                "split_dir": str(Path(datamodule.split_dir).expanduser().resolve()),
+                "split_manifest_schema": (split_identity or {}).get("split_manifest_schema"),
+                "split_publication_id": (split_identity or {}).get("split_publication_id"),
+                "split_manifest_id": (split_identity or {}).get("split_manifest_id"),
+                "split_assignment_digest": (split_identity or {}).get("split_assignment_digest"),
+            }
+            (staging_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if save_dir.exists():
+            backup_dir = save_dir.with_name(save_dir.name + ".old")
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            save_dir.replace(backup_dir)
+            staging_dir.replace(save_dir)
+            shutil.rmtree(backup_dir)
+        else:
+            staging_dir.replace(save_dir)
     else:
         logger.info(
             "[_extract_embeddings] No checkpoint_path configured; embeddings not saved to disk."
@@ -2843,6 +2825,8 @@ def _extract_embeddings_for_classifier(
         "VRAM freed for downstream classifier fitting."
     )
 
+    if ablation_fraction is not None:
+        return _apply_embedding_fidelity_fraction(results, raw_targets, ablation_fraction, pooling_strategy)
     return _pool_classifier_embedding_results(results, pooling_strategy)
 
 
@@ -2855,6 +2839,8 @@ def _train_non_mlp_classifier(
     device: str = "cuda",
     embedding_results: Optional[Dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Any]]] = None,
     force_molecule_ids: bool = False,
+    materialized_checkpoint: Any = None,
+    split_identity: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Train non-MLP classifier backends on frozen encoder embeddings.
 
@@ -2888,7 +2874,12 @@ def _train_non_mlp_classifier(
         embedding_results
         if embedding_results is not None
         else _extract_embeddings_for_classifier(
-            model, datamodule, training_cfg=training_cfg, device=device
+            model,
+            datamodule,
+            training_cfg=training_cfg,
+            device=device,
+            materialized_checkpoint=materialized_checkpoint,
+            split_identity=split_identity,
         )
     )
     X_train, y_train, pt_train, ids_train, mol_labels_train = embeddings["train"]
@@ -2927,6 +2918,7 @@ def _train_non_mlp_classifier(
         validation_labels = []
         validation_probs = []
         validation_masks = []
+        validation_class_ids = []
         for class_name, class_predictions in predictions.items():
             item = class_predictions["val"]
             valid = np.asarray(item.get("in_bounds", item.get("valid")), dtype=bool)
@@ -2935,9 +2927,11 @@ def _train_non_mlp_classifier(
             # Only successfully fitted classes with valid validation cells are
             # calibration inputs; skipped classes must never contribute their
             # zero-filled placeholder probabilities.
+            valid_count = int(valid.sum())
             validation_labels.append(np.asarray(item["labels"])[valid])
             validation_probs.append(np.asarray(item["probs"])[valid])
-            validation_masks.append(np.ones(int(valid.sum()), dtype=bool))
+            validation_masks.append(np.ones(valid_count, dtype=bool))
+            validation_class_ids.append(np.full(valid_count, class_name, dtype=object))
         if not validation_labels:
             raise ValueError(
                 "Independent-binary threshold calibration found no successfully fitted valid validation cells; "
@@ -2945,7 +2939,7 @@ def _train_non_mlp_classifier(
             )
         calibration = calibrate_threshold(
             np.concatenate(validation_labels), np.concatenate(validation_probs), np.concatenate(validation_masks),
-            beta=float(training_cfg.fbeta_beta),
+            beta=float(training_cfg.fbeta_beta), class_ids=np.concatenate(validation_class_ids),
         )
         threshold = float(calibration["threshold"])
         calibration.update({"source": "independent-binary validation probabilities", "scope": "global"})
@@ -3257,6 +3251,7 @@ def _train_non_mlp_classifier(
     validation_labels = []
     validation_probs = []
     validation_masks = []
+    validation_class_ids = []
     for class_name, class_predictions in all_predictions.items():
         status = per_class_metrics.get(class_name, {})
         if status.get("insufficient_data", False) or "val" not in class_predictions:
@@ -3267,16 +3262,19 @@ def _train_non_mlp_classifier(
             continue
         # Slice to valid cells before concatenating so skipped/insufficient
         # classes and their zero placeholders cannot enter calibration.
+        valid_count = int(valid.sum())
         validation_labels.append(np.asarray(item["labels"])[valid])
         validation_probs.append(np.asarray(item["probs"])[valid])
-        validation_masks.append(np.ones(int(valid.sum()), dtype=bool))
+        validation_masks.append(np.ones(valid_count, dtype=bool))
+        validation_class_ids.append(np.full(valid_count, class_name, dtype=object))
     if not validation_labels:
         raise ValueError(
             "Final classifier threshold calibration found no successfully fitted valid validation cells; "
             f"per_class_status={per_class_metrics!r}."
         )
     calibration = calibrate_threshold(
-        np.concatenate(validation_labels), np.concatenate(validation_probs), np.concatenate(validation_masks), beta=beta
+        np.concatenate(validation_labels), np.concatenate(validation_probs), np.concatenate(validation_masks),
+        beta=beta, class_ids=np.concatenate(validation_class_ids),
     )
     threshold = float(calibration["threshold"])
     calibration.update({"source": "final classifier validation probabilities", "scope": "global"})
@@ -3634,7 +3632,6 @@ def _train_head_pretrain(
     )
 
     # Create logger
-    import os
 
     save_dir = os.environ.get("CUSTOM_LOG_DIR", "logs")
     logger = _create_csv_logger(save_dir=save_dir, log_name="head_pretrain")
@@ -3874,6 +3871,7 @@ def train_from_configs(
 
     requested_finetune_model_cfg = None
     resolved_checkpoint = None
+    materialized_checkpoint = None
     requested_split_dir = None
 
     # Validate stage and narrow config types before accessing stage-specific fields.
@@ -3945,9 +3943,10 @@ def train_from_configs(
         )
         print(f"[train_from_configs] Resolved split directory: {requested_split_dir}")
         requested_finetune_model_cfg = cast(FinetuneModelConfig, copy.deepcopy(model_cfg))
+        embedding_source = model_cfg.classifier.embedding_source
         checkpoint_required = (
             training_cfg.load_mode != "from_scratch"
-            or model_cfg.classifier.embedding_source in ("head", "last_hidden_layer")
+            or embedding_source in ("head", "last_hidden_layer")
         )
         # Resolve checkpoint-owned fields before checking data compatibility,
         # data preparation, or model construction. This makes metadata errors
@@ -3959,21 +3958,79 @@ def train_from_configs(
                     f"load_mode={training_cfg.load_mode!r}, "
                     f"embedding_source={model_cfg.classifier.embedding_source!r}."
                 )
-            # Validate exact split provenance before checkpoint metadata/model
-            # loading, datamodule construction, or any split generation.
-            validate_finetune_data_config_against_checkpoint(
-                data_config=data_cfg,
-                checkpoint_path=training_cfg.checkpoint_path,
-                requested_split_dir=requested_split_dir,
-            )
+            # Resolve the canonical metadata-only source, validate provenance, and
+            # only then materialize tensors.  This ordering prevents invalid split
+            # requests from constructing a datamodule/model or touching torch.load.
             from ..model.checkpoint_metadata import (
                 build_effective_finetune_model_config,
-                resolve_checkpoint_metadata,
+                materialize_checkpoint,
+                resolve_checkpoint_source,
             )
-            resolved_checkpoint = resolve_checkpoint_metadata(
+            bound_path = os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT")
+            bound_sha = os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256")
+            if (bound_path is None) != (bound_sha is None):
+                raise ValueError(
+                    "Upstream checkpoint binding requires both EXPERIMENT_UPSTREAM_CHECKPOINT and "
+                    f"EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256; path={bound_path!r}, sha256={bound_sha!r}."
+                )
+            configured_sha = training_cfg.checkpoint_sha256
+            if configured_sha is not None and bound_sha is not None and configured_sha != bound_sha:
+                raise ValueError(
+                    "Configured checkpoint_sha256 does not match experiment binding: "
+                    f"configured={configured_sha!r}, bound={bound_sha!r}."
+                )
+            expected_sha = configured_sha or bound_sha
+            if bound_path is not None:
+                configured_path = Path(training_cfg.checkpoint_path).expanduser().resolve()
+                if configured_path != Path(bound_path).expanduser().resolve():
+                    raise ValueError(
+                        "Configured checkpoint_path does not match the experiment upstream binding: "
+                        f"configured={configured_path!r}, bound={Path(bound_path).expanduser().resolve()!r}."
+                    )
+                expected_sha = bound_sha
+            resolved_checkpoint = resolve_checkpoint_source(
                 training_cfg.checkpoint_path,
                 requested_model_config=model_cfg,
+                expected_checkpoint_sha256=expected_sha,
             )
+            validate_finetune_data_config_against_checkpoint(
+                data_config=data_cfg,
+                checkpoint_path=resolved_checkpoint,
+                requested_split_dir=requested_split_dir,
+            )
+            if training_cfg.load_mode == "encoder_and_representation_head" and resolved_checkpoint.stage != "pretrain":
+                raise ValueError(
+                    "Fresh coupled representation transfer requires a Stage-1 source; "
+                    f"checkpoint={resolved_checkpoint.checkpoint_path!r}, source_stage={resolved_checkpoint.stage!r}."
+                )
+            if training_cfg.load_mode in {"strict", "finetuned_full", "resume"} and resolved_checkpoint.stage != "finetune":
+                raise ValueError(
+                    "Self-contained Stage-3 restore requires a finetune artifact source; "
+                    f"checkpoint={resolved_checkpoint.checkpoint_path!r}, source_stage={resolved_checkpoint.stage!r}."
+                )
+            if embedding_source in ("head", "last_hidden_layer") and training_cfg.load_mode not in {"encoder_and_representation_head", "strict", "finetuned_full", "resume"}:
+                raise ValueError(
+                    "Head-derived embeddings require coupled transfer or self-contained Stage-3 restore; "
+                    f"received mode={training_cfg.load_mode!r}, embedding_source={embedding_source!r}."
+                )
+            if embedding_source == "encoder" and training_cfg.load_mode == "encoder_and_representation_head":
+                raise ValueError(
+                    "load_mode='encoder_and_representation_head' requires embedding_source='head' or 'last_hidden_layer'; "
+                    f"received embedding_source={embedding_source!r}."
+                )
+            if training_cfg.load_mode == "encoder_and_representation_head":
+                alternate_sources = {
+                    name: value for name, value in {
+                        "encoder_checkpoint": training_cfg.encoder_checkpoint,
+                        "head_checkpoint": training_cfg.head_checkpoint,
+                    }.items() if value is not None
+                }
+                if alternate_sources:
+                    raise ValueError(
+                        "Coupled representation transfer accepts checkpoint_path as its only tensor source; "
+                        f"alternate sources={alternate_sources!r}."
+                    )
+            materialized_checkpoint = materialize_checkpoint(resolved_checkpoint)
             model_cfg = build_effective_finetune_model_config(
                 model_cfg,
                 resolved_checkpoint,
@@ -3996,6 +4053,24 @@ def train_from_configs(
                 f"from {checkpoint_source!r}, data value={data_cfg.formula_length!r}. "
                 f"data_config path={getattr(data_cfg, '_source_path', '<in-memory>')!r}."
             )
+        ablation_fraction = model_cfg.classifier.ablation_ground_truth_embedding_fraction
+        if ablation_fraction is not None:
+            if training_cfg.train_annotation != "all_classes":
+                raise ValueError(
+                    "Embedding-fidelity ablation requires train_annotation='all_classes'; "
+                    f"got {training_cfg.train_annotation!r}."
+                )
+            if training_cfg.embedding_loss_fraction != 0.0 or training_cfg.embedding_loss != "none":
+                raise ValueError(
+                    "Embedding-fidelity ablation is an auxiliary input path and cannot enable joint loss; "
+                    f"got embedding_loss_fraction={training_cfg.embedding_loss_fraction!r}, "
+                    f"embedding_loss={training_cfg.embedding_loss!r}."
+                )
+            if model_cfg.embedding_head is not None:
+                raise ValueError(
+                    "Embedding-fidelity ablation must not construct model_config.embedding_head; "
+                    f"got embedding_head={model_cfg.embedding_head!r}."
+                )
         if training_cfg.embedding_loss_fraction > 0:
             if model_cfg.classifier.classifier_type != "mlp":
                 raise ValueError(
@@ -4070,6 +4145,19 @@ def train_from_configs(
             f"[train_from_configs] Using molecule-exclusive batches for Barlow Twins pretraining"
         )
 
+    multi_target: list[str] | None
+    if stage == "finetune":
+        finetune_model_for_targets = cast(FinetuneModelConfig, model_cfg)
+        finetune_training_for_targets = cast(FinetuneTrainingConfig, training_cfg)
+        if finetune_model_for_targets.classifier.ablation_ground_truth_embedding_fraction is not None:
+            multi_target = [finetune_training_for_targets.train_annotation, "chemberta-v3"]
+        elif finetune_training_for_targets.embedding_loss_fraction > 0:
+            multi_target = [finetune_training_for_targets.train_annotation, finetune_training_for_targets.embedding_target]
+        else:
+            multi_target = getattr(finetune_training_for_targets, "multi_target", None)
+    else:
+        multi_target = getattr(training_cfg, "multi_target", None)
+
     dm = SpectralLightningDataModule(
         spectral_library_path=spectral_library,
         pubchem_path=pubchem,
@@ -4082,11 +4170,7 @@ def train_from_configs(
         barlow_exclusive_batches=use_exclusive_batches,
         train_annotation=training_cfg.train_annotation,
         target_classes=training_cfg.target_classes,
-        multi_target=(
-            [training_cfg.train_annotation, training_cfg.embedding_target]
-            if stage == "finetune" and training_cfg.embedding_loss_fraction > 0
-            else (training_cfg.multi_target if hasattr(training_cfg, "multi_target") else None)
-        ),
+        multi_target=multi_target,
         pooling_strategy=pooling_strategy,
     )
     assert requested_split_dir is not None
@@ -4309,24 +4393,30 @@ def train_from_configs(
         # ------------------------------------------------------------------
         # Optionally load pretraining head for "head" or "last_hidden_layer" embedding source
         # ------------------------------------------------------------------
+        if model_cfg.classifier.ablation_ground_truth_embedding_fraction is not None:
+            provenance = resolved_checkpoint.head_provenance if resolved_checkpoint is not None else None
+            from src.training.embedding_ablation import validate_fidelity_head_provenance
+            try:
+                validate_fidelity_head_provenance(provenance)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid embedding-fidelity head provenance for checkpoint={training_cfg.checkpoint_path!r}: {exc}"
+                ) from exc
         pretraining_head: Optional[nn.Module] = None
         if model_cfg.classifier.embedding_source in ("head", "last_hidden_layer"):
-            if not training_cfg.checkpoint_path:
+            if training_cfg.load_mode not in {"encoder_and_representation_head", "strict", "finetuned_full", "resume"}:
                 raise ValueError(
-                    f"classifier.embedding_source='{model_cfg.classifier.embedding_source}' requires a "
-                    f"checkpoint_path to load the pretraining head, "
-                    f"but checkpoint_path is None. Please provide a Stage 1 pretrain checkpoint."
+                    "Head-derived embeddings require coupled transfer or self-contained Stage-3 restore; "
+                    f"received load_mode={training_cfg.load_mode!r}, embedding_source={model_cfg.classifier.embedding_source!r}."
                 )
-            pretraining_head = _load_pretraining_head_from_checkpoint(
-                checkpoint_path=training_cfg.checkpoint_path,
-                norm_vec=norm_vec,
-                max_dbe=max_dbe,
-                mask_logic=model_cfg.mask_logic,
+            if materialized_checkpoint is None:
+                raise ValueError("Coupled representation transfer requires a resolved materialized checkpoint source.")
+            from ..model.representation_checkpoint import build_representation_head
+            pretraining_head = build_representation_head(
+                materialized_checkpoint,
+                norm_vec,
+                max_dbe,
                 device="cuda" if torch.cuda.is_available() else "cpu",
-            )
-            print(
-                f"[train_from_configs] Loaded pretraining head from {training_cfg.checkpoint_path} "
-                f"for embedding_source='{model_cfg.classifier.embedding_source}'."
             )
 
         model = SimpleTokenClassifier(
@@ -4349,23 +4439,19 @@ def train_from_configs(
                     f"load_mode='{training_cfg.load_mode}' requires checkpoint_path but none was provided. "
                     f"checkpoint_path={training_cfg.checkpoint_path}"
                 )
-            # Stage 2 supports all non-resume load modes:
-            # - encoder_only: Load encoder from Stage 1 pretrain checkpoint
-            # - encoder_and_head: Load encoder + pretraining head from Stage 1 checkpoint
-            # - strict: Load full model strictly from compatible checkpoint
-            # - finetuned_encoder: Load encoder from another Stage 2 finetuned model
-            # - finetuned_full: Load full model from another Stage 2 finetuned model
+            # Stage 3 supports explicit encoder-only, coupled representation,
+            # self-contained strict/full, and finetuned encoder transfers.
             valid_stage2_modes = [
                 "encoder_only",
-                "encoder_and_head",
+                "encoder_and_representation_head",
                 "strict",
                 "finetuned_encoder",
                 "finetuned_full",
             ]
             if training_cfg.load_mode in valid_stage2_modes:
-                load_weights(
-                    model, training_cfg.checkpoint_path, training_cfg.load_mode
-                )
+                if materialized_checkpoint is None:
+                    raise ValueError("Checkpoint load requested without a materialized canonical source.")
+                load_weights(model, materialized_checkpoint, training_cfg.load_mode)
             else:
                 raise ValueError(
                     f"load_mode='{training_cfg.load_mode}' is not supported for Stage 2 (finetune). "
@@ -4390,7 +4476,6 @@ def train_from_configs(
                     param.requires_grad = False
 
             # Derive checkpoint directory early (same logic as below)
-            import os
 
             save_dir = os.environ.get("CUSTOM_LOG_DIR", "logs")
             log_name = os.environ.get("CUSTOM_LOG_NAME", f"gnn_{stage}")
@@ -4432,6 +4517,8 @@ def train_from_configs(
                 target_names=class_names,
                 ckpt_dir=ckpt_dir,
                 device=device,
+                materialized_checkpoint=materialized_checkpoint,
+                split_identity=_split_checkpoint_provenance(dm, data_cfg),
             )
 
             print(
@@ -4456,6 +4543,7 @@ def train_from_configs(
         if training_cfg.freeze_encoder:
             allowed_modes = [
                 "encoder_only",
+                "encoder_and_representation_head",
                 "strict",
                 "finetuned_encoder",
                 "finetuned_full",
@@ -4507,7 +4595,6 @@ def train_from_configs(
         )
 
     # --- Create logger first to lock in version so we can derive checkpoint dir early ---
-    import os
     save_dir = os.environ.get("CUSTOM_LOG_DIR", "logs")
     log_name = os.environ.get("CUSTOM_LOG_NAME", f"gnn_{stage}")
     logger = _create_csv_logger(save_dir=save_dir, log_name=log_name)
@@ -4594,9 +4681,11 @@ def train_from_configs(
     ckpt_path = None
     max_epochs = training_cfg.epochs
     if training_cfg.load_mode == "resume" and training_cfg.checkpoint_path:
-        # Load only model weights, not training state (optimizer, epoch counter, etc.)
-        # This ensures we start completely fresh based on current config
-        load_weights(lit.model, training_cfg.checkpoint_path, mode="finetuned_full")
+        # Resume is a self-contained Stage-3 restore. The canonical source was
+        # already materialized during preflight; never reopen its raw path.
+        if materialized_checkpoint is None:
+            raise ValueError("Resume requested without the preflight materialized checkpoint.")
+        load_weights(lit.model, materialized_checkpoint, mode="finetuned_full")
         print(
             f"[train_from_configs] Loaded weights from {training_cfg.checkpoint_path}"
         )
@@ -4697,7 +4786,31 @@ def train_from_configs(
                     output_dir=embeddings_dir,
                     device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
                 )
-            print(f"[train_from_configs] Saved precomputed embeddings to {embeddings_dir}")
+            from ..model.checkpoint_metadata import resolve_checkpoint_source
+            cache_source = resolve_checkpoint_source(best_path)
+            example = pl.read_parquet(embeddings_dir / "train_embeddings.parquet")
+            embedding_column = "encoder_embedding"
+            output_dim = len(example[embedding_column][0]) if len(example) else None
+            if output_dim is None:
+                raise ValueError(
+                    "Stage-1 embedding publication produced no train embeddings; "
+                    f"path={embeddings_dir / 'train_embeddings.parquet'!r}."
+                )
+            cache_manifest = {
+                "schema_version": 1,
+                "checkpoint_path": str(cache_source.checkpoint_path),
+                "checkpoint_sha256": cache_source.checkpoint_sha256,
+                "metadata_path": str(cache_source.metadata_path),
+                "metadata_sha256": cache_source.metadata_sha256,
+                "embedding_source": "encoder",
+                "output_dim": int(output_dim),
+                "split_dir": str(Path(dm.split_dir).resolve()),
+                **_split_checkpoint_provenance(dm, data_cfg),
+            }
+            manifest_tmp = embeddings_dir / "manifest.json.tmp"
+            manifest_tmp.write_text(json.dumps(cache_manifest, indent=2) + "\n")
+            manifest_tmp.replace(embeddings_dir / "manifest.json")
+            print(f"[train_from_configs] Saved precomputed embeddings and manifest to {embeddings_dir}")
         else:
             finetune_lit = cast(GNNLitModule, lit)
             print(

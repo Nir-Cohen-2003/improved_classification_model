@@ -20,7 +20,7 @@ model_config:
     # IMPORTANT: when pooling is enabled, metrics are computed per-molecule,
     # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
     # metrics from prior runs.
-    # pooling_strategy: mean
+    pooling_strategy: mean
     mlp_head:
       hidden_layers_sizes: [512, 64]
       use_layer_norm: true

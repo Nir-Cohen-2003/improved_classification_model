@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Type, TypeVar, U
 
 import yaml
 from parallel_rdkit.fingerprint import FingerprintParams
+from src.data.mol_annotation import EMBEDDING_DIMS
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +248,11 @@ class ClassifierConfig:
     # runs on numpy arrays after embedding extraction. Metrics are per-molecule.
     pooling_strategy: Optional[Literal["mean", "median", "density", "robust", "cluster"]] = None
 
+    # Optional embedding-fidelity ablation.  None is the ordinary classifier
+    # path; enabled fidelity phases mix the predicted head output with the
+    # seed/split-bound ChemBERTa-v3 target after molecule-level mean pooling.
+    ablation_ground_truth_embedding_fraction: Optional[float] = None
+
     # ------------------------------------------------------------------
     # Ensemble parameters (used by tabpfn / tabicl / tabfm backends)
     # ------------------------------------------------------------------
@@ -265,6 +271,34 @@ class ClassifierConfig:
     # rows allowed by the per-class formula feasibility mask. Prediction
     # validity always uses that mask regardless of this setting.
     use_formula_filter_for_negatives: bool = True
+
+    def __post_init__(self):
+        fraction = self.ablation_ground_truth_embedding_fraction
+        if fraction is None:
+            return
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)):
+            raise ValueError(
+                "classifier.ablation_ground_truth_embedding_fraction must be a finite number in [0, 1]; "
+                f"received {fraction!r}."
+            )
+        import math
+        if not math.isfinite(float(fraction)) or not 0.0 <= float(fraction) <= 1.0:
+            raise ValueError(
+                "classifier.ablation_ground_truth_embedding_fraction must be finite and in [0, 1]; "
+                f"received {fraction!r}."
+            )
+        if self.embedding_source != "head" or self.pooling_strategy != "mean":
+            raise ValueError(
+                "Embedding-fidelity ablation requires classifier.embedding_source='head' and "
+                f"pooling_strategy='mean'; got embedding_source={self.embedding_source!r}, "
+                f"pooling_strategy={self.pooling_strategy!r}."
+            )
+        expected_dim = EMBEDDING_DIMS.get("chemberta-v3")
+        if expected_dim != 384:
+            raise ValueError(
+                "Embedding-fidelity target registry must attest ChemBERTa-v3 as 384-D; "
+                f"registry dimension={expected_dim!r}."
+            )
 
 
 # =============================================================================
@@ -833,7 +867,8 @@ class PretrainHeadTrainingConfig:
     # NEW: Loss configuration (from Stage 3)
     false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
     positive_threshold: float = 0.5
-    fbeta_beta: float = 4.0
+    # The project objective is macro-F1; beta other than one is unsupported.
+    fbeta_beta: float = 1.0
 
     # NEW: Focal loss (from Stage 3)
     use_focal_loss: bool = False
@@ -856,6 +891,8 @@ class PretrainHeadTrainingConfig:
     load_mode: Literal["from_scratch", "resume", "strict"] = "from_scratch"
 
     def __post_init__(self):
+        if float(self.fbeta_beta) != 1.0:
+            raise ValueError(f"Pretrain-head training is F1-only (fbeta_beta=1.0), got {self.fbeta_beta!r}.")
         # Sync alias fields to legacy fields
         if self.epochs != self.head_pretrain_epochs:
             self.head_pretrain_epochs = self.epochs
@@ -1099,6 +1136,13 @@ class FinetuneTrainingConfig:
     lr: float = 1e-3
     optimizer: str = "adam"
     momentum: float = 0.9
+    # Explicit Muon settings used by regular embedding-head training. Legacy
+    # direct construction retains compatible defaults, while experiment YAMLs
+    # attest these values and the trainer consumes them explicitly.
+    muon_nesterov: bool = True
+    muon_ns_steps: int = 5
+    muon_adamw_betas: List[float] = field(default_factory=lambda: [0.9, 0.999])
+    muon_adamw_eps: float = 1.0e-8
     weight_decay: float = 0.0
     scheduler: Optional[str] = None
     batch_size: int = 256
@@ -1130,8 +1174,8 @@ class FinetuneTrainingConfig:
     threshold_strategy: Literal["validation_fbeta"] = "validation_fbeta"
     positive_threshold: float = 0.5
 
-    # F-beta score parameter
-    fbeta_beta: float = 4.0
+    # F-beta score parameter; the project objective is macro-F1.
+    fbeta_beta: float = 1.0
 
     # Local additions (preserved from original config.py)
     use_formula_to_mask_loss: bool = True
@@ -1155,9 +1199,11 @@ class FinetuneTrainingConfig:
         "strict",
         "finetuned_encoder",
         "finetuned_full",
-        "encoder_and_head",
+        "encoder_and_representation_head",
     ] = "from_scratch"
     checkpoint_path: Optional[str] = None
+    # Digest binding for experiment-runner checkpoint provenance.
+    checkpoint_sha256: Optional[str] = None
     encoder_checkpoint: Optional[str] = None
     head_checkpoint: Optional[str] = None
 
@@ -1171,6 +1217,8 @@ class FinetuneTrainingConfig:
     precomputed_embeddings_path: Optional[str] = None
 
     def __post_init__(self):
+        if float(self.fbeta_beta) != 1.0:
+            raise ValueError(f"Finetune training is F1-only (fbeta_beta=1.0), got {self.fbeta_beta!r}.")
         if self.threshold_strategy != "validation_fbeta":
             raise ValueError(
                 f"FinetuneTrainingConfig.threshold_strategy must be 'validation_fbeta', got {self.threshold_strategy!r}."
@@ -1182,7 +1230,7 @@ class FinetuneTrainingConfig:
             "strict",
             "finetuned_encoder",
             "finetuned_full",
-            "encoder_and_head",
+            "encoder_and_representation_head",
         )
         if self.load_mode not in valid_load_modes:
             raise ValueError(

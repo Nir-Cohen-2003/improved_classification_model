@@ -108,6 +108,7 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
         input_dim: int,
         num_classes: int,
         head_config: MLPHeadConfig,
+        device: str | torch.device | None = None,
     ):
         nn.Module.__init__(self)
         self.input_dim = input_dim
@@ -118,6 +119,11 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
             num_classes=num_classes,
             head_config=head_config,
         )
+        if device is not None:
+            requested = torch.device(device)
+            if requested.type == "cuda" and not torch.cuda.is_available():
+                raise RuntimeError(f"MLP requested unavailable device={str(requested)!r}; torch.cuda.is_available()={torch.cuda.is_available()!r}.")
+            self.to(requested)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Torch forward pass (returns logits)."""

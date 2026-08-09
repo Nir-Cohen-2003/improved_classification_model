@@ -62,7 +62,7 @@ training_config:
   positive_threshold: 0.5
 
   # F-beta score parameter
-  fbeta_beta: 3.0
+  fbeta_beta: 1.0
 
   # Use formula to mask loss
   use_formula_to_mask_loss: true
@@ -72,7 +72,7 @@ training_config:
 
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
-  load_mode: encoder_and_head
+  load_mode: encoder_only
   checkpoint_path: logs/gnn_pretrain/version_33/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null

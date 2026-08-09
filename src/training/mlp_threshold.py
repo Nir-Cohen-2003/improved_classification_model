@@ -200,6 +200,7 @@ def calibrate_mlp_prediction_artifacts(log_dir: str | Path, beta: float) -> dict
     labels = []
     probabilities = []
     masks = []
+    class_ids = []
     for probability_column in probability_columns:
         suffix = probability_column.removeprefix("prob_")
         label_column = f"target_{suffix}"
@@ -210,7 +211,11 @@ def calibrate_mlp_prediction_artifacts(log_dir: str | Path, beta: float) -> dict
         labels.append(val[label_column].to_numpy())
         probabilities.append(val[probability_column].to_numpy())
         masks.append(val[valid_column].to_numpy().astype(bool))
-    calibration = calibrate_threshold(np.concatenate(labels), np.concatenate(probabilities), np.concatenate(masks), beta=beta)
+        class_ids.append(np.full(val.height, suffix, dtype=object))
+    calibration = calibrate_threshold(
+        np.concatenate(labels), np.concatenate(probabilities), np.concatenate(masks),
+        beta=beta, class_ids=np.concatenate(class_ids),
+    )
     calibration.update({"source": "val_predictions.parquet", "scope": "global"})
     missing_splits = [split for split in ("train", "val", "test") if not (root / f"{split}_predictions.parquet").is_file()]
     if missing_splits:

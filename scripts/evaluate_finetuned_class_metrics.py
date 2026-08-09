@@ -6,7 +6,7 @@ The config YAML must contain::
     target_classes:
       - amphetamine_common
       - benzodiazepine_1,4
-    fbeta_beta: 3.0        # or: [1.0, 3.0, 4.0]
+    fbeta_beta: 1.0        # project objective (validation_macro_f1_v1)
 
 By default the script reads ``{split}_predictions.parquet`` from the finetuned
 run directory and uses existing ``pred_{class}`` columns. If
@@ -72,6 +72,8 @@ def _parse_betas(config: dict[str, Any], config_path: Path) -> list[float]:
         betas.append(beta)
     if not betas:
         raise ValueError(f"fbeta_beta in {config_path} must be a float or non-empty list of floats, got {raw!r}.")
+    if betas != [1.0]:
+        raise ValueError(f"Only fbeta_beta=1.0 (validation_macro_f1_v1) is supported; got {betas!r} in {config_path}.")
     return betas
 
 

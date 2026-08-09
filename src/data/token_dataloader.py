@@ -161,7 +161,15 @@ class AnnotatedLMDBTokenDataset(Dataset):
                 lookup: Dict[int, np.ndarray] = {}
                 for row in annotation_df.iter_rows(named=True):
                     sid = int(row["spectrum_id"])
-                    lookup[sid] = _to_float_array(row[col])
+                    value = _to_float_array(row[col])
+                    previous = lookup.get(sid)
+                    if previous is not None and not np.array_equal(previous, value):
+                        raise ValueError(
+                            f"Conflicting duplicate annotation for target={target!r}, spectrum_id={sid}: "
+                            f"previous_shape={previous.shape}, previous_value={previous.tolist()}, "
+                            f"new_shape={value.shape}, new_value={value.tolist()}."
+                        )
+                    lookup[sid] = value
                 self._lookups[target] = lookup
 
             # Preserve the primary class target in batch.y for finetuning while

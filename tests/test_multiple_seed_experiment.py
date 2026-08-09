@@ -16,11 +16,25 @@ def _config(tmp_path: Path) -> Path:
         "output_root": str(tmp_path / "logs"),
         "seeds": [0, 1, 2],
         "split": {"method": "bitbirch_stratified"},
-        "normalization": {"threshold": 0.5, "molecule_pooling": "mean"},
+        "normalization": {"threshold": 0.5, "molecule_pooling": "mean", "fbeta_beta": 1.0},
         "phases": [{"name": "p", "stage": "pretrain", "data_config": "d.yaml", "model_config": "m.yaml", "training_config": "t.yaml"}],
         "ensemble": {"members": ["p"], "combination": "unweighted_mean", "selection": {"scope": "global", "split": "validation", "metric": "f1"}},
     }
     path = tmp_path / "experiment.yaml"; path.write_text(yaml.safe_dump(value)); return path
+
+
+def test_phases_selection_is_nonforcing_and_validates_unknown_before_writes(tmp_path):
+    path = _config(tmp_path)
+    raw = yaml.safe_load(path.read_text())
+    raw["phases"][0].update({"stage": "finetune", "data_config": str(tmp_path / "d.yaml"), "model_config": str(tmp_path / "m.yaml"), "training_config": str(tmp_path / "t.yaml")})
+    for name in ("d.yaml", "m.yaml", "t.yaml"):
+        (tmp_path / name).write_text("{}")
+    path.write_text(yaml.safe_dump(raw))
+    manifest = run_experiment(path, dry_run=True, seeds=[0], phases=["p"])
+    assert (tmp_path / "logs" / "generated_configs" / "seed_0" / "p").is_dir()
+    with pytest.raises(ValueError, match="Unknown requested phase"):
+        run_experiment(path, dry_run=True, phases=["missing"])
+    assert not (tmp_path / "logs" / "missing").exists()
 
 
 def test_reverse_ablation_dry_run_materializes_three_seed_strict_configs(tmp_path):
@@ -62,7 +76,7 @@ def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path
         "output_root": str(tmp_path / "logs"),
         "seeds": [7],
         "split": {"method": "bitbirch_stratified"},
-        "normalization": {"threshold": 0.5, "molecule_pooling": "mean"},
+        "normalization": {"threshold": 0.5, "molecule_pooling": "mean", "fbeta_beta": 1.0},
         "phases": [{
             "name": "reverse_mlp",
             "stage": "reverse_ablation",
@@ -163,19 +177,51 @@ def test_validate_reverse_attempt_requires_provenance_predictions_and_mlp_artifa
     assert validate_attempt(record)
 
 
-def test_canonical_mlp_on_head_config_binds_seed_checkpoint_and_freezes_encoder(tmp_path):
-    spec = replace(
-        load_experiment("configs/multiple_seeds/experiment.yaml"),
-        output_root=tmp_path / "logs",
-    )
-    phase = next(phase for phase in spec.phases if phase.name == "mlp_on_head")
+def test_fidelity_phases_share_main_manifest_and_pretraining_dependency():
+    spec = load_experiment("configs/multiple_seeds/experiment.yaml")
+    assert spec.output_root == Path("logs/multiple_seeds")
+    fidelity_names = {entry["phase"] for entry in spec.metadata["embedding_fidelity"]["phases"]}
+    assert len(fidelity_names) == 15
+    assert all(name.startswith("fidelity_") for name in fidelity_names)
+    assert {phase.name for phase in spec.phases} >= fidelity_names | {"chemberta_v3_pretrain"}
+    assert all(phase.dependencies == ("chemberta_v3_pretrain",) for phase in spec.phases if phase.name in fidelity_names)
+    assert {phase.name for phase in spec.phases if phase.name.startswith("fidelity_")} == fidelity_names
+    assert spec.ensemble["members"] == ["mlp_from_scratch", "mlp_finetune_encoder", "tabpfn_encoder_ood"]
+
+
+def test_embedding_fidelity_metadata_requires_complete_condition_matrix(tmp_path):
+    value = yaml.safe_load(Path("configs/multiple_seeds/experiment.yaml").read_text())
+    value["output_root"] = str(tmp_path / "logs")
+    value["metadata"]["embedding_fidelity"]["phases"] = value["metadata"]["embedding_fidelity"]["phases"][:-1]
+    path = tmp_path / "malformed-fidelity.yaml"
+    path.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError, match="exactly 15 conditions"):
+        load_experiment(path)
+
+
+def test_embedding_fidelity_metadata_rejects_model_fraction_mismatch(tmp_path):
+    value = yaml.safe_load(Path("configs/multiple_seeds/experiment.yaml").read_text())
+    value["output_root"] = str(tmp_path / "logs")
+    entries = value["metadata"]["embedding_fidelity"]["phases"]
+    entries[0]["fraction"], entries[1]["fraction"] = entries[1]["fraction"], entries[0]["fraction"]
+    path = tmp_path / "mismatched-fidelity.yaml"
+    path.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError, match="model config fraction"):
+        load_experiment(path)
+
+
+def test_canonical_fidelity_mlp_config_binds_seed_checkpoint_and_freezes_encoder(tmp_path):
+    spec = replace(load_experiment("configs/multiple_seeds/experiment.yaml"), output_root=tmp_path / "logs")
+    phase = next(phase for phase in spec.phases if phase.name == "fidelity_mlp_fraction_000")
     assert phase.dependencies == ("chemberta_v3_pretrain",)
     assert phase.artifact_profile == "mlp"
-    assert phase.overrides == {"training_config": {"freeze_encoder": True}}
+    assert phase.overrides == {"training_config": {"freeze_encoder": True}, "model_config": {"classifier.ablation_ground_truth_embedding_fraction": 0.0}}
     model = yaml.safe_load(Path(phase.model_config).read_text())["model_config"]
     assert model["classifier"] == {
         "classifier_type": "mlp",
         "embedding_source": "head",
+        "pooling_strategy": "mean",
+        "ablation_ground_truth_embedding_fraction": 0.0,
         "mlp_head": {
             "hidden_layers_sizes": [512, 64],
             "use_layer_norm": True,
@@ -195,7 +241,8 @@ def test_canonical_mlp_on_head_config_binds_seed_checkpoint_and_freezes_encoder(
     assert generated_model["classifier"]["embedding_source"] == "head"
     assert generated_training["random_seed"] == 2
     assert generated_training["checkpoint_path"] == str(checkpoint)
-    assert generated_training["load_mode"] == "encoder_only"
+    assert generated_training["load_mode"] == "encoder_and_representation_head"
+    assert generated_training["checkpoint_sha256"] == "checkpoint-digest"
     assert generated_training["freeze_encoder"] is True
 
 

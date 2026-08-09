@@ -9,6 +9,7 @@ from src.analysis.multiple_seeds import (
     _analysis_event,
     _class_size_analysis,
     _ensemble_settings,
+    _pairwise_f1_report,
     _rates,
     _validated_split_provenance,
     ensemble,
@@ -136,7 +137,7 @@ def test_normalize_real_mlp_wide_and_spectrum_mapping_without_repooling(tmp_path
     tree_version = tmp_path / "seed_0_tabpfn_encoder" / "version_0"; tree_version.mkdir(parents=True)
     (tree_version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "tab", "phase_digest": "t"}))
     pl.DataFrame({"split": ["validation", "test"], "base_inchikey": ["M1", "M1"], "class": ["A", "A"], "score": [0.9, 0.1], "label": [1, 1], "valid": [True, True]}).write_parquet(tree_version / "predictions.parquet")
-    manifest = {"attempts": {
+    manifest = {"normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:mlp_from_scratch": {"status": "completed", "seed": 0, "phase": "mlp_from_scratch", "artifact_profile": "mlp", "attempt_id": "mlp", "phase_digest": "d", "version_path": str(mlp_version), "generated_configs": {"data_config": {"path": str(data_config)} }},
         "0:tabpfn_encoder": {"status": "completed", "seed": 0, "phase": "tabpfn_encoder", "artifact_profile": "tabpfn", "attempt_id": "tab", "phase_digest": "t", "version_path": str(tree_version)},
     }}
@@ -163,7 +164,7 @@ def test_normalize_rejects_spectrum_mapping_without_captured_configs(tmp_path):
     pl.DataFrame({"spectrum_id": [1], "prob_A": [0.9], "target_A": [1]}).write_parquet(
         version / "test_predictions.parquet"
     )
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": {
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:mlp": {
             "status": "completed", "seed": 0, "phase": "mlp", "artifact_profile": "mlp",
             "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version),
@@ -209,7 +210,7 @@ def test_normalize_uses_each_seed_captured_split_over_misleading_raw_library(tmp
             "version_path": str(version),
             "generated_configs": {"data_config": {"path": str(raw_config)}},
         }
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": attempts}))
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"normalization": {"fbeta_beta": 1.0}, "attempts": attempts}))
 
     with pytest.raises(ValueError, match="valid validation cell"):
         normalize(tmp_path)
@@ -233,7 +234,7 @@ def test_normalize_combined_artifact_uses_split_local_spectrum_mappings(tmp_path
         "class": ["A", "A", "A"], "score": [0.9, 0.8, 0.7],
         "label": [1, 1, 1], "valid": [True, True, True],
     }).write_parquet(version / "predictions.parquet")
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": {
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:xgboost": {
             "status": "completed", "seed": 0, "phase": "xgboost", "artifact_profile": "xgboost",
             "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version),
@@ -259,7 +260,7 @@ def test_normalize_rejects_invalid_captured_split_provenance(tmp_path):
     pl.DataFrame({
         "spectrum_id": [1], "class": ["A"], "score": [0.9], "label": [1], "valid": [True],
     }).write_parquet(version / "predictions.parquet")
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": {
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:xgboost": {
             "status": "completed", "seed": 0, "phase": "xgboost", "artifact_profile": "xgboost",
             "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version),
@@ -299,6 +300,7 @@ def test_normalize_combined_non_mlp_wide_uses_in_bounds_and_pooled_mol_label(tmp
         }
     ).write_parquet(version / "predictions.parquet")
     manifest = {
+        "normalization": {"fbeta_beta": 1.0},
         "attempts": {
             "0:tabpfn_encoder": {
                 "status": "completed",
@@ -362,7 +364,7 @@ def test_reverse_mol_label_predictions_use_split_provenance_for_canonicalization
         "target_A": [1, 0],
         "valid_A": [True, True],
     }).write_parquet(version / "predictions.parquet")
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": {
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:reverse_ablation_mlp": {
             "status": "completed", "seed": 0,
             "phase": "reverse_ablation_mlp", "artifact_profile": "reverse_mlp",
@@ -410,7 +412,7 @@ def test_reverse_combined_predictions_map_each_split_base_file(tmp_path):
             "valid_A": [True, True, True],
         }
     ).write_parquet(version / "predictions.parquet")
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": {
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:reverse_ablation_mlp": {
             "status": "completed", "seed": 0,
             "phase": "reverse_ablation_mlp", "artifact_profile": "reverse_mlp",
@@ -431,6 +433,8 @@ def test_reverse_combined_predictions_map_each_split_base_file(tmp_path):
 def test_ensemble_settings_falls_back_to_manual_root_experiment_yaml(tmp_path):
     (tmp_path / "experiment.yaml").write_text(
         "seeds: [0]\n"
+        "normalization:\n"
+        "  fbeta_beta: 1.0\n"
         "ensemble:\n"
         "  members: [model]\n"
         "  allow_singletons: true\n"
@@ -462,7 +466,7 @@ def test_independent_analysis_and_validation_selection(tmp_path, capsys):
                 for i in range(4): rows.append({"split": split, "base_inchikey": f"M{i}", "class": FLAT_CLASSES[0], "score": 0.9 if i % 2 == 0 else 0.1, "label": i % 2, "valid": True})
             pl.DataFrame(rows).write_parquet(version / "predictions.parquet")
             attempts[f"{seed}:{method}"] = {"status": "completed", "seed": seed, "phase": method, "artifact_profile": "xgboost", "attempt_id": attempt, "phase_digest": digest, "version_path": str(version)}
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": attempts, "ensemble": {"members": ["xgboost_encoder", "tabpfn_encoder", "mlp_finetune_encoder", "mlp_on_head", "mlp_from_scratch"], "combination": "unweighted_mean", "allow_singletons": True, "tie_breakers": ["fewer_members", "configured_subset_order"], "selection": {"scope": "global", "split": "validation", "metric": "f1"}}}))
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": attempts, "normalization": {"threshold_strategy": "validation_fbeta", "fbeta_beta": 1.0, "molecule_pooling": "mean"}, "ensemble": {"members": ["xgboost_encoder", "tabpfn_encoder", "mlp_finetune_encoder", "mlp_on_head", "mlp_from_scratch"], "combination": "unweighted_mean", "allow_singletons": True, "tie_breakers": ["fewer_members", "configured_subset_order"], "selection": {"scope": "global", "split": "validation", "metric": "f1"}}}))
     normalize(tmp_path); metrics(tmp_path); summary(tmp_path)
     ensemble_dir = tmp_path / "analysis" / "ensemble"
     ensemble_dir.mkdir(parents=True, exist_ok=True)
@@ -476,8 +480,8 @@ def test_independent_analysis_and_validation_selection(tmp_path, capsys):
     assert selection["selected_subset"]
     assert len(selection["thresholds"]) == 3
     assert selection["metric"] == "f1"
-    assert selection["threshold_calibration"]["strategy"] == "validation_fbeta"
-    assert selection["threshold_calibration"]["beta"] == pytest.approx(4.0)
+    assert selection["threshold_calibration"]["strategy"] == "validation_macro_f1"
+    assert selection["threshold_calibration"]["beta"] == pytest.approx(1.0)
     assert selection["threshold_calibration"]["selection_metric"] == selection["metric"]
     assert "beta" not in selection["metric"]
     assert len(global_summary) == 62  # 31 configured subsets across validation and test
@@ -540,6 +544,7 @@ def test_custom_configured_predictive_phase_is_normalized_and_ensembled(tmp_path
             "phase_digest": digest, "version_path": str(version),
         }
     (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "normalization": {"fbeta_beta": 1.0},
         "attempts": attempts,
         "ensemble": {
             "members": members, "allow_singletons": True,
@@ -569,6 +574,7 @@ def _write_minimal_ensemble_fixture(tmp_path, rows, members, seeds=(0,)):
         frame.write_parquet(directory / "predictions.parquet")
     (tmp_path / "experiment_manifest.json").write_text(json.dumps({
         "seeds": list(seeds),
+        "normalization": {"fbeta_beta": 1.0},
         "ensemble": {
             "members": list(members), "allow_singletons": True,
             "tie_breakers": ["configured_subset_order"],
@@ -694,7 +700,7 @@ def test_metrics_emit_existing_global_f1(tmp_path):
     version = tmp_path / "seed_0_model" / "version_0"
     version.mkdir(parents=True)
     _capture_provenance(version, split_dir, published)
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0], "attempts": {
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0], "normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:model": {"status": "completed", "seed": 0, "phase": "model", "artifact_profile": "xgboost",
                      "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version)}
     }}))
@@ -734,7 +740,7 @@ def test_metrics_uses_validated_split_annotations_for_multilabel_population(tmp_
              "class": class_name, "score": 0.9, "label": 1, "valid": True, "prediction": True}
             for molecule, class_name in molecules
         ]).write_parquet(seed_dir / "predictions.parquet")
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": attempts, "seeds": [0, 1]}))
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"attempts": attempts, "seeds": [0, 1], "normalization": {"fbeta_beta": 1.0}}))
 
     metrics(tmp_path)
 
@@ -754,7 +760,7 @@ def test_metrics_rejects_tampered_captured_split_manifest(tmp_path):
     tampered = json.loads((split_dir / "split_manifest.json").read_text())
     tampered["manifest_id"] = "tampered"
     (split_dir / "split_manifest.json").write_text(json.dumps(tampered))
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0], "attempts": {
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0], "normalization": {"fbeta_beta": 1.0}, "attempts": {
         "0:model": {"status": "completed", "seed": 0, "phase": "model", "artifact_profile": "xgboost", "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version)}
     }}))
 
@@ -787,7 +793,7 @@ def test_metrics_and_summary_publish_class_size_f1_analysis(tmp_path):
         normalized_seed = normalized / f"seed_{seed}"
         normalized_seed.mkdir(parents=True)
         pl.DataFrame([row for row in rows if row["seed"] == seed]).write_parquet(normalized_seed / "predictions.parquet")
-    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0, 1], "attempts": attempts}))
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0, 1], "normalization": {"fbeta_beta": 1.0}, "attempts": attempts}))
 
     metrics(tmp_path)
     summary(tmp_path)
@@ -921,6 +927,69 @@ def test_summary_writes_json_records_matching_parquet(tmp_path):
     assert singleton["f1_std"] is None
 
 
+def test_summary_pairwise_f1_differences_match_seeds_and_render_singleton_sd(tmp_path):
+    metrics_dir = tmp_path / "analysis" / "metrics"
+    metrics_dir.mkdir(parents=True)
+    pl.DataFrame([
+        {"seed": 0, "method": "model_a", "split": "validation", "precision": 0.8, "recall": 0.8, "f1": 0.8},
+        {"seed": 1, "method": "model_a", "split": "validation", "precision": 0.6, "recall": 0.6, "f1": 0.6},
+        {"seed": 0, "method": "model_b", "split": "validation", "precision": 0.5, "recall": 0.5, "f1": 0.5},
+        {"seed": 1, "method": "model_b", "split": "validation", "precision": 0.2, "recall": 0.2, "f1": 0.2},
+        {"seed": 0, "method": "model_a", "split": "test", "precision": 0.7, "recall": 0.7, "f1": 0.7},
+        {"seed": 1, "method": "model_a", "split": "test", "precision": None, "recall": None, "f1": None},
+        {"seed": 0, "method": "model_b", "split": "test", "precision": 0.1, "recall": 0.1, "f1": 0.1},
+        {"seed": 1, "method": "model_b", "split": "test", "precision": 0.3, "recall": 0.3, "f1": 0.3},
+    ]).write_parquet(metrics_dir / "global_metrics.parquet")
+    pl.DataFrame([
+        {"seed": 0, "method": "model_a", "split": "validation", "class": "A", "precision": 0.8, "recall": 0.8, "f1": 0.8},
+    ]).write_parquet(metrics_dir / "per_class_metrics.parquet")
+    pl.DataFrame({"class": ["A"], "class_size": [1]}).write_parquet(metrics_dir / "class_sizes.parquet")
+
+    output = tmp_path / "summary"
+    summary(tmp_path, output)
+
+    report = (output / "pairwise_f1_differences.txt").read_text()
+    assert report.isascii()
+    assert "delta = F1(method_a) - F1(method_b)" in report
+    assert "method_a_wins" in report
+    assert "method_b_wins" in report
+    assert "ties" in report
+    validation = next(line for line in report.splitlines() if line.startswith("validation |"))
+    assert "0.35" in validation
+    assert "0.0707107" in validation
+    assert validation.rstrip().endswith("2")
+    test = next(line for line in report.splitlines() if line.startswith("test       |"))
+    assert "0.6" in test
+    assert "NA" in test
+    assert test.rstrip().endswith("1")
+
+
+def test_pairwise_f1_report_counts_oriented_wins_losses_and_ties():
+    metrics = pl.DataFrame([
+        {"seed": 0, "method": "model_a", "split": "validation", "f1": 0.8},
+        {"seed": 0, "method": "model_b", "split": "validation", "f1": 0.5},
+        {"seed": 1, "method": "model_a", "split": "validation", "f1": 0.4},
+        {"seed": 1, "method": "model_b", "split": "validation", "f1": 0.6},
+        {"seed": 2, "method": "model_a", "split": "validation", "f1": 0.7},
+        {"seed": 2, "method": "model_b", "split": "validation", "f1": 0.7},
+        # Null F1 values do not participate in the matched paired counts.
+        {"seed": 3, "method": "model_a", "split": "validation", "f1": None},
+        {"seed": 3, "method": "model_b", "split": "validation", "f1": 0.9},
+    ])
+
+    report = _pairwise_f1_report(metrics)
+    assert report.isascii()
+    lines = report.splitlines()
+    header = next(line for line in lines if line.startswith("split"))
+    values = next(line for line in lines if line.startswith("validation"))
+    row = dict(zip(header.split(" | "), values.split(" | ")))
+
+    assert row["method_a_wins"].strip() == "1"
+    assert row["method_b_wins"].strip() == "1"
+    assert row["ties"].strip() == "1"
+    assert row["seed_count"].strip() == "3"
+
+
 def test_global_f1_selection_uses_all_validation_rows(tmp_path):
     members = ["strong_first_class", "balanced"]
     rows = []
@@ -985,6 +1054,7 @@ def test_global_f1_selection_uses_all_validation_rows(tmp_path):
         json.dumps(
             {
                 "seeds": [0],
+                "normalization": {"fbeta_beta": 1.0},
                 "attempts": {
                     "0:strong_first_class": {"status": "completed", "seed": 0, "phase": "strong_first_class", "artifact_profile": "xgboost", "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version)},
                     "0:balanced": {"status": "completed", "seed": 0, "phase": "balanced", "artifact_profile": "xgboost", "attempt_id": "attempt-balanced", "phase_digest": "digest-balanced", "version_path": str(balanced_version)},
@@ -1046,6 +1116,7 @@ def test_ensemble_rejects_member_missing_from_one_configured_seed(tmp_path):
         json.dumps(
             {
                 "seeds": [0, 1, 2],
+                "normalization": {"fbeta_beta": 1.0},
                 "ensemble": {
                     "members": members,
                     "allow_singletons": True,

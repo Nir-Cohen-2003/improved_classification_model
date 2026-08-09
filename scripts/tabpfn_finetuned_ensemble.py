@@ -560,7 +560,7 @@ def main():
     # ------------------------------------------------------------------
     logger.info("Running threshold grid search on validation set...")
     thresholds = np.arange(0.1, 1.0, 0.1)
-    betas = [1, 2, 3, 4]
+    betas = [1]
 
     threshold_search_results: dict[str, dict] = {}
     optimal_thresholds: dict[str, dict[int, float]] = {}

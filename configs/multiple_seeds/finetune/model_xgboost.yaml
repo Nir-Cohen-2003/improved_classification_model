@@ -19,6 +19,7 @@ model_config:
     # matching the TabPFN molecule-level contract. Use model_xgboost_unpooled.yaml
     # only when reproducing legacy per-spectrum XGBoost runs.
     pooling_strategy: mean
+    ablation_ground_truth_embedding_fraction: 0.0
     xgboost_params:
       tree_method: hist
       device: cuda

@@ -71,14 +71,12 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(_canonical(value), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+from src.experiments.execution_state import sha256 as _state_sha256
+
+
 def sha256(path: Path) -> str:
-    if not path.is_file():
-        raise FileNotFoundError(f"Checkpoint path must be a file, got {path!s}.")
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for block in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+    # Compatibility alias retained for existing multi-seed manifests.
+    return _state_sha256(path)
 
 
 @dataclass(frozen=True)
@@ -145,6 +143,99 @@ class PhaseSpec:
                    tuple(deps), dict(overrides), artifact_profile, tuple(command), reverse_config)
 
 
+_FIDELITY_CLASSIFIERS = ("mlp", "tabpfn", "xgboost")
+_FIDELITY_FRACTIONS = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+
+def _effective_model_payload(phase: Any) -> Mapping[str, Any]:
+    source = Path(phase.model_config)
+    raw = yaml.safe_load(source.read_text())
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Fidelity phase {phase.name!r} model config must be a mapping: path={source}, value={raw!r}.")
+    wrapper = "model_config" if "model_config" in raw else None
+    payload = copy.deepcopy(dict(raw[wrapper] if wrapper else raw))
+    overrides = phase.overrides.get("model_config", {})
+    if not isinstance(overrides, Mapping):
+        raise ValueError(f"Fidelity phase {phase.name!r} model_config overrides must be a mapping: overrides={overrides!r}.")
+
+    def assign(mapping: dict[str, Any], values: Mapping[str, Any], path: str) -> None:
+        for key, value in values.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"Fidelity phase {phase.name!r} has invalid model override key={key!r} at {path}.")
+            segments = key.split(".")
+            current = mapping
+            for segment in segments[:-1]:
+                if segment not in current or not isinstance(current[segment], Mapping):
+                    raise ValueError(f"Fidelity phase {phase.name!r} model override path={path}.{key!r} does not exist in config payload={payload!r}.")
+                current = current[segment]
+            leaf = segments[-1]
+            if leaf not in current:
+                raise ValueError(f"Fidelity phase {phase.name!r} model override path={path}.{key!r} does not exist in config payload={payload!r}.")
+            if isinstance(value, Mapping):
+                if not isinstance(current[leaf], Mapping):
+                    raise ValueError(f"Fidelity phase {phase.name!r} model override path={path}.{key!r} requires a mapping, observed={current[leaf]!r}.")
+                nested = copy.deepcopy(dict(current[leaf]))
+                assign(nested, value, f"{path}.{key}")
+                current[leaf] = nested
+            else:
+                current[leaf] = copy.deepcopy(value)
+
+    assign(payload, overrides, f"phase {phase.name}.overrides.model_config")
+    return payload
+
+
+def _validate_embedding_fidelity_metadata(phases: tuple[Any, ...], metadata: Mapping[str, Any]) -> None:
+    fidelity = metadata.get("embedding_fidelity")
+    if fidelity is None:
+        return
+    if not isinstance(fidelity, Mapping):
+        _fail("metadata.embedding_fidelity", fidelity, "a mapping")
+    entries = fidelity.get("phases")
+    if not isinstance(entries, list) or len(entries) != 15:
+        _fail("metadata.embedding_fidelity.phases", entries, "exactly 15 conditions (3 classifiers x 5 fractions)")
+    by_name = {phase.name: phase for phase in phases}
+    seen_names: set[str] = set()
+    observed: set[tuple[str, float]] = set()
+    for index, entry in enumerate(entries):
+        path = f"metadata.embedding_fidelity.phases[{index}]"
+        if not isinstance(entry, Mapping):
+            _fail(path, entry, "a mapping with phase, classifier, and fraction")
+        if set(entry) != {"phase", "classifier", "fraction"}:
+            _fail(path, entry, "exactly phase, classifier, and fraction keys")
+        name = entry["phase"]
+        classifier = entry["classifier"]
+        fraction = entry["fraction"]
+        if not isinstance(name, str) or not name or name in seen_names:
+            _fail(f"{path}.phase", name, "a unique configured phase name")
+        if classifier not in _FIDELITY_CLASSIFIERS:
+            _fail(f"{path}.classifier", classifier, f"one of {_FIDELITY_CLASSIFIERS!r}")
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not math.isfinite(float(fraction)) or float(fraction) not in _FIDELITY_FRACTIONS:
+            _fail(f"{path}.fraction", fraction, f"one of {_FIDELITY_FRACTIONS!r}")
+        if name not in by_name:
+            _fail(f"{path}.phase", name, f"a configured phase; configured={sorted(by_name)!r}")
+        pair = (str(classifier), float(fraction))
+        if pair in observed:
+            _fail(path, entry, f"a unique classifier/fraction condition; duplicate={pair!r}")
+        observed.add(pair)
+        seen_names.add(name)
+        phase = by_name[name]
+        if phase.artifact_profile != classifier:
+            _fail(f"{path}.classifier", classifier, f"phase {name!r} artifact_profile={phase.artifact_profile!r}")
+        payload = _effective_model_payload(phase)
+        classifier_payload = payload.get("classifier")
+        if not isinstance(classifier_payload, Mapping):
+            _fail(f"{path}.phase", name, f"model config with classifier mapping; payload={payload!r}")
+        actual_type = classifier_payload.get("classifier_type")
+        if actual_type != classifier:
+            _fail(f"{path}.classifier", classifier, f"model config classifier_type={actual_type!r} for phase {name!r}")
+        actual_fraction = classifier_payload.get("ablation_ground_truth_embedding_fraction")
+        if isinstance(actual_fraction, bool) or not isinstance(actual_fraction, (int, float)) or float(actual_fraction) != float(fraction):
+            _fail(f"{path}.fraction", fraction, f"phase {name!r} model config fraction={actual_fraction!r}")
+    expected = {(classifier, fraction) for classifier in _FIDELITY_CLASSIFIERS for fraction in _FIDELITY_FRACTIONS}
+    if observed != expected:
+        _fail("metadata.embedding_fidelity.phases", entries, f"exact condition matrix={sorted(expected)!r}; observed={sorted(observed)!r}")
+
+
 @dataclass(frozen=True)
 class ExperimentSpec:
     schema_version: int
@@ -159,7 +250,7 @@ class ExperimentSpec:
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any], source: Path | None = None) -> "ExperimentSpec":
         _keys(raw, _ALLOWED_ROOT, "root")
-        for key in ("schema_version", "output_root", "seeds", "split", "phases", "normalization", "ensemble"):
+        for key in ("schema_version", "output_root", "seeds", "split", "phases", "ensemble"):
             if key not in raw:
                 _fail(key, None, "required")
         version = _nonbool_int(raw["schema_version"], "schema_version", 1)
@@ -202,16 +293,21 @@ class ExperimentSpec:
                 if parent.stage != "pretrain":
                     _fail(phase_path, list(p.dependencies), "a pretrain phase; dependencies must be single-level encoder pretraining")
         _assert_acyclic(phases)
-        normalization = raw["normalization"]
-        if not isinstance(normalization, Mapping): _fail("normalization", normalization, "a mapping")
+        normalization = raw.get("normalization", {})
+        if not isinstance(normalization, Mapping): _fail("normalization", normalization, "a mapping when present")
         _keys(normalization, _ALLOWED_NORMALIZATION, "normalization")
-        if normalization.get("threshold", 0.5) != 0.5: _fail("normalization.threshold", normalization.get("threshold"), "0.5; retained only as a legacy schema marker")
-        if normalization.get("molecule_pooling", "mean") != "mean": _fail("normalization.molecule_pooling", normalization.get("molecule_pooling"), "'mean'")
-        strategy = normalization.get("threshold_strategy", "validation_fbeta")
-        if strategy != "validation_fbeta": _fail("normalization.threshold_strategy", strategy, "'validation_fbeta'")
-        beta = normalization.get("fbeta_beta", 4.0)
-        if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(float(beta)) or beta <= 0:
-            _fail("normalization.fbeta_beta", beta, "a finite number > 0")
+        # Normalization is optional in historical manifests.  A present
+        # explicit policy is still enforced, while the active generated
+        # training config remains the source of truth for new runs.
+        if normalization:
+            if normalization.get("threshold", 0.5) != 0.5: _fail("normalization.threshold", normalization.get("threshold"), "0.5; retained only as a legacy schema marker")
+            if normalization.get("molecule_pooling", "mean") != "mean": _fail("normalization.molecule_pooling", normalization.get("molecule_pooling"), "'mean'")
+            strategy = normalization.get("threshold_strategy", "validation_fbeta")
+            if strategy != "validation_fbeta": _fail("normalization.threshold_strategy", strategy, "'validation_fbeta'")
+            if "fbeta_beta" in normalization:
+                beta = normalization["fbeta_beta"]
+                if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(float(beta)) or float(beta) != 1.0:
+                    _fail("normalization.fbeta_beta", beta, "exactly 1.0 (validation_macro_f1_v1)")
         ensemble = raw["ensemble"]
         if not isinstance(ensemble, Mapping): _fail("ensemble", ensemble, "a mapping")
         _keys(ensemble, _ALLOWED_ENSEMBLE, "ensemble")
@@ -250,7 +346,9 @@ class ExperimentSpec:
         # Relative roots follow the process working directory, matching the
         # existing training CLI contract.
         output = Path(str(raw["output_root"]))
-        return cls(version, output, seed_tuple, dict(split), phases, dict(normalization), dict(ensemble), dict(raw.get("metadata", {})))
+        metadata = dict(raw.get("metadata", {}))
+        _validate_embedding_fidelity_metadata(phases, metadata)
+        return cls(version, output, seed_tuple, dict(split), phases, dict(normalization), dict(ensemble), metadata)
 
 
 def _assert_acyclic(phases: Iterable[PhaseSpec]) -> None:
@@ -272,11 +370,12 @@ def load_experiment(path: str | Path) -> ExperimentSpec:
     return ExperimentSpec.from_mapping(raw, path)
 
 
+from src.experiments.execution_state import atomic_json as _state_atomic_json
+
+
 def _atomic_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-    os.replace(tmp, path)
+    # Compatibility alias retained for existing multi-seed manifests.
+    _state_atomic_json(path, value)
 
 
 class _Journal:
@@ -456,6 +555,19 @@ def _write_generated(spec: ExperimentSpec, phase: PhaseSpec, seed: int, phase_di
             payload["random_seed"] = seed
             if binding:
                 payload["checkpoint_path"] = binding["checkpoint_path"]
+                payload["checkpoint_sha256"] = binding["checkpoint_sha256"]
+            classifier_payload = None
+            model_document = yaml.safe_load(Path(phase.model_config).read_text()) if phase.model_config else None
+            if isinstance(model_document, Mapping):
+                model_payload = model_document.get("model_config", model_document)
+                if isinstance(model_payload, Mapping):
+                    candidate = model_payload.get("classifier")
+                    if isinstance(candidate, Mapping):
+                        classifier_payload = candidate
+            embedding_source = classifier_payload.get("embedding_source", "encoder") if classifier_payload else "encoder"
+            if embedding_source in ("head", "last_hidden_layer"):
+                payload["load_mode"] = "encoder_and_representation_head"
+            elif binding or phase.dependencies:
                 payload["load_mode"] = "encoder_only"
             data = {wrapper: payload} if wrapper else payload
         if phase.overrides:
@@ -566,6 +678,41 @@ def _apply_overrides(
 
 def _validate_generated_invariants(data: Mapping[str, Any], key: str, spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> None:
     payload = data[key] if key in data and isinstance(data[key], Mapping) else data
+    fidelity_conditions = {
+        str(item["phase"]): item
+        for item in (spec.metadata.get("embedding_fidelity", {}).get("phases", []) if isinstance(spec.metadata.get("embedding_fidelity"), Mapping) else [])
+        if isinstance(item, Mapping) and "phase" in item
+    }
+    fidelity_names = set(fidelity_conditions)
+    if phase.name in fidelity_names and key == "data_config":
+        annotations = payload.get("annotations_to_generate", [])
+        if not isinstance(annotations, list) or "all_classes" not in annotations or "chemberta-v3" not in annotations:
+            raise ValueError(
+                f"Fidelity phase {phase.name!r} requires data annotations ['all_classes', 'chemberta-v3']; "
+                f"got annotations_to_generate={annotations!r}."
+            )
+    if phase.name in fidelity_names and key == "model_config":
+        condition = fidelity_conditions[phase.name]
+        classifier = payload.get("classifier", {})
+        fraction = classifier.get("ablation_ground_truth_embedding_fraction") if isinstance(classifier, Mapping) else None
+        expected_fraction = condition["fraction"]
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or float(fraction) != float(expected_fraction):
+            raise ValueError(
+                f"Fidelity phase {phase.name!r} model fraction mismatch: expected metadata fraction={expected_fraction!r}, "
+                f"got classifier.ablation_ground_truth_embedding_fraction={fraction!r}; model payload={payload!r}."
+            )
+        if classifier.get("classifier_type") != condition["classifier"]:
+            raise ValueError(
+                f"Fidelity phase {phase.name!r} classifier mismatch: expected metadata classifier={condition['classifier']!r}, "
+                f"got classifier_type={classifier.get('classifier_type')!r}; classifier={classifier!r}."
+            )
+        if classifier.get("embedding_source") != "head" or classifier.get("pooling_strategy") != "mean":
+            raise ValueError(f"Fidelity phase {phase.name!r} requires head/mean classifier input; classifier={classifier!r}.")
+    if phase.name in fidelity_names and key == "training_config" and phase.artifact_profile == "mlp":
+        if payload.get("load_mode") != "encoder_and_representation_head" or payload.get("freeze_encoder") is not True:
+            raise ValueError(f"Fidelity MLP phase {phase.name!r} requires load_mode='encoder_and_representation_head' and freeze_encoder=true; training_config={payload!r}.")
+        if payload.get("embedding_loss_fraction", 0.0) != 0.0 or payload.get("embedding_loss", "none") != "none":
+            raise ValueError(f"Fidelity MLP phase {phase.name!r} cannot enable joint embedding loss; training_config={payload!r}.")
     if key == "data_config" and payload.get("splitting_method") != spec.split["method"]:
         raise ValueError(f"Phase {phase.name!r} override changed managed data_config.splitting_method to {payload.get('splitting_method')!r}; expected {spec.split['method']!r}.")
     if key == "data_config" and payload.get("splitting_seed") != seed:
@@ -591,17 +738,28 @@ def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path]
         return [sys.executable, "-m", "src.training.main", "--stage", "reverse_ablation", "--config", str(configs["reverse_config"])]
     command = [sys.executable, "-m", "src.training.main", "--stage", phase.stage, "--data-config", str(configs["data_config"]), "--model-config", str(configs["model_config"]), "--training-config", str(configs["training_config"])]
     if binding:
-        command += ["--checkpoint-path", str(binding["checkpoint_path"]), "--load-mode", "encoder_only"]
+        model_document = yaml.safe_load(Path(configs["model_config"]).read_text())
+        model_payload = model_document.get("model_config", model_document) if isinstance(model_document, Mapping) else {}
+        classifier = model_payload.get("classifier", {}) if isinstance(model_payload, Mapping) else {}
+        source = classifier.get("embedding_source", "encoder") if isinstance(classifier, Mapping) else "encoder"
+        mode = "encoder_and_representation_head" if source in ("head", "last_hidden_layer") else "encoder_only"
+        command += ["--checkpoint-path", str(binding["checkpoint_path"]), "--load-mode", mode]
     return command
 
 
-def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[int] | None = None, models: Iterable[str] | None = None) -> dict[str, Any]:
+def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[int] | None = None, models: Iterable[str] | None = None, phases: Iterable[str] | None = None) -> dict[str, Any]:
     spec = load_experiment(config); root = spec.output_root
+    requested_names = tuple(phases) if phases is not None else (tuple(models) if models is not None else ())
+    configured_names = {p.name for p in spec.phases}
+    unknown_requested = sorted(set(requested_names) - configured_names)
+    if unknown_requested:
+        raise ValueError(f"Unknown requested phase(s) {unknown_requested!r}; configured={sorted(configured_names)!r}.")
     manifest_path = root / "experiment_manifest.json"
     root.mkdir(parents=True, exist_ok=True); journal = _Journal(root); manifest = _manifest(root)
     # Persist the exact ensemble order and tie policy beside artifacts so the
     # independent analysis phase never has to rediscover methods lexically.
     manifest["ensemble"] = copy.deepcopy(dict(spec.ensemble))
+    manifest["metadata"] = copy.deepcopy(dict(spec.metadata))
     manifest["phase_order"] = [phase.name for phase in spec.phases]
     selected_seeds = tuple(seeds) if seeds is not None else spec.seeds
     if not selected_seeds or any(isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 for seed in selected_seeds):
@@ -610,11 +768,16 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
         raise ValueError(f"Requested experiment seeds must be unique; received {selected_seeds!r}.")
     journal.event(event="experiment_start", status="started", seeds=list(selected_seeds), split_method=spec.split["method"], seed_semantics="each requested seed is used as both splitting_seed and random_seed")
     model_list = tuple(models) if models is not None else None
-    selected_names = set(model_list) if model_list is not None else {p.name for p in spec.phases}
+    phase_list = tuple(phases) if phases is not None else None
+    if phase_list is None and model_list is None:
+        selected_names = {p.name for p in spec.phases}
+    else:
+        selected_names = set(phase_list or ()) | set(model_list or ())
     force_requested = set(model_list or ())
     phase_by_name = {p.name: p for p in spec.phases}
     for name in list(selected_names):
-        if name not in phase_by_name: raise ValueError(f"Unknown requested model/phase {name!r}; configured={[p.name for p in spec.phases]!r}.")
+        if name not in phase_by_name:
+            raise ValueError(f"Unknown requested phase {name!r}; configured={[p.name for p in spec.phases]!r}.")
         selected_names.update(phase_by_name[name].dependencies)
     for phase in _topological(spec.phases):
         if phase.name not in selected_names: continue
@@ -708,7 +871,7 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the complete resumable multi-seed pipeline. Each requested seed N is used as both splitting_seed and random_seed.")
     parser.add_argument("--config", required=True); parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--seeds", nargs="*", type=int); parser.add_argument("--models", nargs="*")
-    args = parser.parse_args(argv); run_experiment(args.config, args.dry_run, args.seeds, args.models); return 0
+    parser.add_argument("--seeds", nargs="*", type=int); parser.add_argument("--models", nargs="*"); parser.add_argument("--phases", nargs="*", help="Select phases and dependency closure without forcing completed attempts.")
+    args = parser.parse_args(argv); run_experiment(args.config, args.dry_run, args.seeds, args.models, args.phases); return 0
 
 if __name__ == "__main__": raise SystemExit(main())

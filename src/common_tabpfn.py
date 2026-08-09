@@ -45,10 +45,13 @@ from src.data.token_dataloader import (
 from src.model.simple_token_classifier import SimpleTokenClassifier
 from src.model.checkpoint_metadata import (
     build_effective_finetune_model_config,
-    resolve_checkpoint_metadata,
+    materialize_checkpoint,
+    resolve_checkpoint_source,
+    thaw_checkpoint_value,
 )
+from src.model.representation_checkpoint import build_representation_head
 from src.model.stage1_model import SpectralTokenRegressor
-from src.training.trainer import load_weights, _load_pretraining_head_from_checkpoint
+from src.training.trainer import load_weights
 
 logger = logging.getLogger(__name__)
 
@@ -129,15 +132,18 @@ class _LoadModelOnce:
         self.original_load_model()
 
 
-def load_configs_from_checkpoint(checkpoint_dir: Path) -> dict:
+def load_configs_from_checkpoint(checkpoint_dir: Path, metadata_payload: Optional[dict] = None) -> dict:
     configs_path = checkpoint_dir / "configs_used.json"
     if not configs_path.exists():
         raise FileNotFoundError(
             f"configs_used.json not found in {checkpoint_dir}. "
             f"Expected files: configs_used.json, featurizer_meta.json, bounds_meta.json"
         )
-    with open(configs_path, "r") as fh:
-        payload = json.load(fh)
+    if metadata_payload is None:
+        with open(configs_path, "r") as fh:
+            payload = json.load(fh)
+    else:
+        payload = metadata_payload
 
     featurizer_meta_path = checkpoint_dir / "featurizer_meta.json"
     if not featurizer_meta_path.exists():
@@ -202,7 +208,11 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             f"Training must produce this file."
         )
 
-    configs = load_configs_from_checkpoint(checkpoint_dir)
+    resolved_source = resolve_checkpoint_source(ckpt_path)
+    configs = load_configs_from_checkpoint(
+        checkpoint_dir,
+        metadata_payload=thaw_checkpoint_value(resolved_source.metadata_payload),
+    )
     data_kwargs = configs["data_config"]
     model_kwargs = configs["model_config"]
     training_kwargs = configs.get("training_config", {})
@@ -210,8 +220,9 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
     # Resolve checkpoint-owned metadata before touching mask semantics.  The
     # configs_used payload for cleaned Stage 3 artifacts intentionally omits
     # duplicated encoder fields, including mask_logic.
-    resolved_checkpoint = resolve_checkpoint_metadata(ckpt_path)
-    mask_logic = resolved_checkpoint.mask_logic
+    materialized_checkpoint = materialize_checkpoint(resolved_source)
+    resolved_checkpoint = resolved_source
+    mask_logic = resolved_source.mask_logic
     norm_vec = configs["norm_vec"]
     max_dbe = configs["max_dbe"]
     if norm_vec is None or max_dbe is None:
@@ -274,11 +285,10 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
         num_classes = len(target_names) if target_names is not None else 0
         pretraining_head = None
         if embedding_source in ("head", "last_hidden_layer"):
-            pretraining_head = _load_pretraining_head_from_checkpoint(
-                checkpoint_path=str(ckpt_path),
-                norm_vec=max_formula_vec,
-                max_dbe=max_dbe_val,
-                mask_logic=mask_logic_str,
+            pretraining_head = build_representation_head(
+                materialized_checkpoint,
+                max_formula_vec,
+                max_dbe_val,
                 device=device,
             )
         model = SimpleTokenClassifier(
@@ -289,7 +299,7 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             mask_logic=mask_logic_str,
             pretraining_head=pretraining_head,
         )
-        load_weights(model, str(ckpt_path), mode="finetuned_full")
+        load_weights(model, materialized_checkpoint, mode="finetuned_full")
         model_type = "finetuned"
 
         extract_fn, embed_dim = _get_finetuned_embedding_extractor(
@@ -325,7 +335,7 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
 
         if embedding_source in ("head", "last_hidden_layer"):
             has_target_heads = any(
-                key.startswith("target_heads.") for key in resolved_checkpoint.state_dict
+                key.startswith("target_heads.") for key in materialized_checkpoint.state_dict
             )
             if resolved_checkpoint.head_provenance is None or has_target_heads:
                 raise ValueError(
@@ -372,7 +382,7 @@ def load_model(checkpoint_dir: Path, device: str, embedding_source: str):
             target_dim=target_dim,
             mask_logic=mask_logic_str,
         )
-        load_weights(model, str(ckpt_path), mode="strict")
+        load_weights(model, materialized_checkpoint, mode="strict")
         model_type = "pretrain"
 
         if embedding_source == "encoder":
@@ -873,7 +883,6 @@ def _compute_split_metrics(
     precision = float(precision_score(y_true, y_pred, zero_division=0))
     recall = float(recall_score(y_true, y_pred, zero_division=0))
     f1 = float(f1_score(y_true, y_pred, zero_division=0))
-    f4 = float(fbeta_score(y_true, y_pred, beta=4, zero_division=0))
     specificity = _specificity_score(y_true, y_pred)
 
     try:
@@ -885,7 +894,6 @@ def _compute_split_metrics(
         "precision": precision,
         "recall": recall,
         "f1": f1,
-        "f4": f4,
         "auroc": auroc,
         "specificity": specificity,
         "tp": tp,
@@ -1083,7 +1091,7 @@ def compute_aggregate_metrics(
 
         # Macro average
         macro: Dict[str, float | None] = {}
-        for key in ("precision", "recall", "f1", "f4", "auroc"):
+        for key in ("precision", "recall", "f1", "auroc"):
             vals = [
                 per_class_metrics[c][split][key]
                 for c in valid_classes
@@ -1321,8 +1329,10 @@ def fit_independent_binary_tabpfn(
     seed: int, device: str, checkpoint_path: Optional[str], predict_batch_size: int, output_dir: Path,
     tabpfn_kwargs: Optional[dict[str, Any]] = None, ids_by_split: Optional[dict[str, np.ndarray]] = None,
     id_col_name: str = "spectrum_id", use_formula_filter_for_negatives: bool = True,
-    beta: float = 4.0,
+    beta: float = 1.0,
 ) -> tuple[dict, dict, dict]:
+    if float(beta) != 1.0:
+        raise ValueError(f"fit_independent_binary_tabpfn requires beta=1.0 (validation_macro_f1_v1), got {beta!r}.")
     """Fit all independent-binary classes before publishing a complete run."""
     split_order = ("train", "val", "test")
     root = Path(output_dir).resolve().parent
@@ -1448,11 +1458,16 @@ def fit_independent_binary_tabpfn(
 
     # Calibrate one global threshold from validation cells only, after member
     # probabilities have been averaged for each class.
+    validation_labels = np.concatenate([predictions[class_name]["val"]["labels"] for class_name in target_names])
+    validation_probs = np.concatenate([predictions[class_name]["val"]["probs"] for class_name in target_names])
+    validation_masks = np.concatenate([predictions[class_name]["val"]["valid"] for class_name in target_names])
+    validation_class_ids = np.concatenate([
+        np.full(len(predictions[class_name]["val"]["labels"]), class_name, dtype=object)
+        for class_name in target_names
+    ])
     calibration = calibrate_threshold(
-        np.concatenate([predictions[class_name]["val"]["labels"] for class_name in target_names]),
-        np.concatenate([predictions[class_name]["val"]["probs"] for class_name in target_names]),
-        np.concatenate([predictions[class_name]["val"]["valid"] for class_name in target_names]),
-        beta=float(beta),
+        validation_labels, validation_probs, validation_masks,
+        beta=float(beta), class_ids=validation_class_ids,
     )
     threshold = float(calibration["threshold"])
     for class_name in target_names:
@@ -2445,7 +2460,7 @@ def fit_tab_classifiers(
     split_dir = _resolve_split_dir(lmdb_tokens_dir, data_config_dict)
 
     ckpt_configs = load_configs_from_checkpoint(checkpoint_path)
-    resolved_artifact = resolve_checkpoint_metadata(checkpoint_path)
+    resolved_artifact = resolve_checkpoint_source(checkpoint_path)
     training_kwargs = ckpt_configs.get("training_config", {})
     train_annotation = training_kwargs.get("train_annotation")
 

@@ -85,9 +85,6 @@ def calc_metrics(y_true, y_prob, threshold):
         'recall': recall,
         'precision': precision,
         'f1': f_beta(recall, precision, 1),
-        'f2': f_beta(recall, precision, 2),
-        'f3': f_beta(recall, precision, 3),
-        'f4': f_beta(recall, precision, 4)
     }
 
 def calculate_all_metrics(df_ensemble, thresholds, single_val_preds, single_test_preds):
@@ -125,24 +122,11 @@ def calculate_all_metrics(df_ensemble, thresholds, single_val_preds, single_test
                 best_f1_idx = max(range(len(single_val_metrics)), key=lambda i: single_val_metrics[i][t]['f1'])
                 best_f1 = single_test_metrics[best_f1_idx][t]['f1']
                 
-                best_f2_idx = max(range(len(single_val_metrics)), key=lambda i: single_val_metrics[i][t]['f2'])
-                best_f2 = single_test_metrics[best_f2_idx][t]['f2']
-                
-                best_f3_idx = max(range(len(single_val_metrics)), key=lambda i: single_val_metrics[i][t]['f3'])
-                best_f3 = single_test_metrics[best_f3_idx][t]['f3']
-                
-                best_f4_idx = max(range(len(single_val_metrics)), key=lambda i: single_val_metrics[i][t]['f4'])
-                best_f4 = single_test_metrics[best_f4_idx][t]['f4']
+
             else:
                 best_f1 = 0.0
-                best_f2 = 0.0
-                best_f3 = 0.0
-                best_f4 = 0.0
             
             metrics['f1_over_best_single'] = metrics['f1'] - best_f1
-            metrics['f2_over_best_single'] = metrics['f2'] - best_f2
-            metrics['f3_over_best_single'] = metrics['f3'] - best_f3
-            metrics['f4_over_best_single'] = metrics['f4'] - best_f4
 
             results.append(metrics)
 

@@ -11,6 +11,7 @@ import tempfile
 from typing import Dict, Any, Optional
 from ..configs import TuningConfig
 from ..data.split_manifest import read_and_validate as validate_split_manifest
+from ..model.checkpoint_metadata import CheckpointSource
 
 
 class TuningStudyLogger:
@@ -145,6 +146,30 @@ class TuningStudyLogger:
             json.dump(results, f, indent=2)
     
     @staticmethod
+    def _artifact_metadata(
+        model_cfg: Any,
+        training_cfg: Any,
+        source: CheckpointSource,
+    ) -> Dict[str, Any]:
+        """Build self-contained Stage-3 metadata for a tuning artifact."""
+        return {
+            "schema_version": 1,
+            "stage": "finetune",
+            "load_mode": training_cfg.load_mode,
+            "checkpoint": {
+                "path": str(source.checkpoint_path),
+                "checkpoint": str(source.checkpoint_path),
+                "metadata_path": str(source.metadata_path),
+                "metadata": str(source.metadata_path),
+                "stage": source.stage,
+                "checkpoint_sha256": source.checkpoint_sha256,
+                "metadata_sha256": source.metadata_sha256,
+            },
+            "resolved_model": source.resolved_model,
+            "embedding_fidelity": None,
+        }
+
+    @staticmethod
     def _configs_used_payload(
         data_cfg: Any,
         model_cfg: Any,
@@ -177,6 +202,26 @@ class TuningStudyLogger:
                 "split_assignment_digest": manifest["assignment_digest"],
             })
         return payload
+
+    def save_trial_artifact_metadata(
+        self,
+        trial_number: int,
+        model_cfg: Any,
+        training_cfg: Any,
+        source: CheckpointSource,
+    ) -> None:
+        """Finalize trial provenance after its self-contained checkpoint exists."""
+        trial_dir = self.get_log_dir() / f"trial_{trial_number}"
+        path = trial_dir / "configs_used.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"Trial provenance file is missing: {path}.")
+        payload = json.loads(path.read_text())
+        payload["model_config"] = asdict(model_cfg)
+        payload["training_config"] = asdict(training_cfg)
+        payload["artifact_metadata"] = self._artifact_metadata(model_cfg, training_cfg, source)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        tmp.replace(path)
 
     @staticmethod
     def _save_configs_used(checkpoint_dir: Path, payload: Dict[str, Any]) -> None:

@@ -18,6 +18,7 @@ from ..configs import FinetuneModelConfig, MLPHeadConfig
 from ..data.mol_annotation import EMBEDDING_DIMS
 from .mlp_heads import create_mlp_head
 from .spectral_token_encoder import SpectralTokenEncoder
+from ..training.embedding_ablation import pool_and_mix_torch
 
 
 class SimpleTokenClassifier(nn.Module):
@@ -71,6 +72,18 @@ class SimpleTokenClassifier(nn.Module):
         # Optional pretraining head (e.g. fingerprint predictor from Stage 1)
         self.pretraining_head = pretraining_head
         self._validate_injected_embedding_provenance()
+        if config.classifier.ablation_ground_truth_embedding_fraction is not None:
+            provenance = {
+                "target_kind": getattr(pretraining_head, "target_kind", None),
+                "target_name": getattr(pretraining_head, "target_name", None),
+                "single_target": getattr(pretraining_head, "single_target", None),
+                "output_dim": getattr(pretraining_head, "output_dim", None),
+            }
+            from ..training.embedding_ablation import validate_fidelity_head_provenance
+            try:
+                validate_fidelity_head_provenance(provenance)
+            except ValueError as exc:
+                raise ValueError(f"Invalid injected embedding-fidelity head provenance: {exc}") from exc
 
         # Determine classifier input dimension.  Validate the configured source
         # here, while also keeping the same contract available to explicit
@@ -78,6 +91,13 @@ class SimpleTokenClassifier(nn.Module):
         self._classifier_input_dim = self.embedding_dim_for_source(
             self.config.classifier.embedding_source
         )
+        fraction = self.config.classifier.ablation_ground_truth_embedding_fraction
+        if fraction is not None and self._classifier_input_dim != 384:
+            raise ValueError(
+                "Embedding-fidelity requires a runtime 384-D pretraining head output; "
+                f"resolved embedding_source={self.config.classifier.embedding_source!r}, "
+                f"head_dimension={self._classifier_input_dim!r}."
+            )
 
         # Classifier backend
         if classifier_backend is not None:
@@ -144,7 +164,25 @@ class SimpleTokenClassifier(nn.Module):
 
         if self.classifier is not None:
             strat = self.config.classifier.pooling_strategy
-            if strat is not None:
+            fraction = self.config.classifier.ablation_ground_truth_embedding_fraction
+            if fraction is not None:
+                if strat != "mean":
+                    raise ValueError(
+                        "Embedding-fidelity MLP requires pooling_strategy='mean'; "
+                        f"got {strat!r}."
+                    )
+                if batch.mol_label is None:
+                    raise ValueError(
+                        "Embedding-fidelity MLP requires batch.mol_label for molecule pooling; "
+                        f"batch_size={len(batch)}, fraction={fraction!r}."
+                    )
+                if batch.multi_y is None or "chemberta-v3" not in batch.multi_y:
+                    raise ValueError(
+                        "Embedding-fidelity MLP requires batch.multi_y['chemberta-v3']; "
+                        f"available_targets={sorted(batch.multi_y or {})!r}, batch_size={len(batch)}."
+                    )
+                x = pool_and_mix_torch(x, batch.multi_y["chemberta-v3"], batch.mol_label, fraction)
+            elif strat is not None:
                 assert batch.mol_label is not None, (
                     "pooling_strategy is set but batch.mol_label is None. "
                     "Ensure require_mol_label=True and MoleculeGroupingBatchSampler "

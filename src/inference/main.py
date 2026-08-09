@@ -26,8 +26,11 @@ from ..data.token_dataloader import TokenBatch, pack_samples
 from ..model.simple_token_classifier import SimpleTokenClassifier
 from ..model.checkpoint_metadata import (
     build_effective_finetune_model_config,
-    resolve_checkpoint_metadata,
+    materialize_checkpoint,
+    resolve_checkpoint_source,
+    thaw_checkpoint_value,
 )
+from ..model.representation_checkpoint import build_representation_head
 from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
 
 
@@ -52,10 +55,18 @@ def _filter_kwargs(cls, kwargs):
     return {k: v for k, v in kwargs.items() if k in valid_keys}
 
 
-def _load_configs(ckpt_dir: Path):
+def _load_configs(ckpt_dir: Path, ckpt_path: Optional[Path] = None):
     cfg_path = ckpt_dir / "configs_used.json"
-    with open(cfg_path, "r") as fh:
-        payload = json.load(fh)
+    selected_checkpoint = _find_checkpoint_file(ckpt_dir) if ckpt_path is None else Path(ckpt_path)
+    if selected_checkpoint.parent.resolve() != ckpt_dir.resolve():
+        raise ValueError(
+            "Inference checkpoint must belong to its artifact directory: "
+            f"checkpoint={selected_checkpoint!r}, artifact_dir={ckpt_dir!r}."
+        )
+    resolved = resolve_checkpoint_source(selected_checkpoint)
+    # The canonical source payload is authoritative; do not reopen a sibling
+    # configs_used.json and risk selecting a different metadata record.
+    payload = thaw_checkpoint_value(resolved.metadata_payload)
 
     data_kwargs = payload.get("data_config", {})
     if isinstance(data_kwargs.get("fingerprint_params"), dict):
@@ -100,13 +111,6 @@ def _load_configs(ckpt_dir: Path):
 
     model_cfg = FinetuneModelConfig(**_filter_kwargs(FinetuneModelConfig, model_kwargs))
 
-    checkpoint_candidates = sorted(ckpt_dir.glob("*.ckpt"))
-    if not checkpoint_candidates:
-        raise FileNotFoundError(
-            f"No checkpoint file found in artifact directory {str(ckpt_dir)!r}; "
-            "cannot resolve checkpoint-owned encoder metadata."
-        )
-    resolved = resolve_checkpoint_metadata(checkpoint_candidates[0], model_cfg)
     model_cfg = build_effective_finetune_model_config(model_cfg, resolved)
 
     # Cross-config validation for collision energy flags
@@ -145,7 +149,7 @@ def _load_configs(ckpt_dir: Path):
         target_names = ["amphetamine"]
         num_classes = 2
 
-    return data_cfg, model_cfg, training_cfg, target_names, num_classes
+    return data_cfg, model_cfg, training_cfg, target_names, num_classes, resolved
 
 
 def _load_bounds(ckpt_dir: Path) -> dict:
@@ -162,14 +166,14 @@ def _validate_ensemble_configs(checkpoint_dirs: List[Path]):
         return
 
     first_dir = checkpoint_dirs[0]
-    data_cfg0, model_cfg0, _, target_names0, num_classes0 = _load_configs(first_dir)
+    data_cfg0, model_cfg0, _, target_names0, num_classes0, _ = _load_configs(first_dir)
     bounds0 = _load_bounds(first_dir)
     
     with open(first_dir / "featurizer_meta.json", "r") as fh:
         meta0 = json.load(fh)
 
     for ckpt_dir in checkpoint_dirs[1:]:
-        data_cfg, model_cfg, _, target_names, num_classes = _load_configs(ckpt_dir)
+        data_cfg, model_cfg, _, target_names, num_classes, _ = _load_configs(ckpt_dir)
         bounds = _load_bounds(ckpt_dir)
         with open(ckpt_dir / "featurizer_meta.json", "r") as fh:
             meta = json.load(fh)
@@ -324,6 +328,7 @@ def _build_model(
     checkpoint_dir: Path,
     ckpt_path: Path,
     model_cfg: FinetuneModelConfig,
+    resolved_source,
     num_classes: int,
     data_cfg: Optional[FinetuneDataConfig] = None,
     training_cfg: Optional[FinetuneTrainingConfig] = None,
@@ -370,18 +375,31 @@ def _build_model(
             "embedding target dimension before inference model construction."
         )
 
+    source = resolved_source
+    selected_checkpoint = Path(ckpt_path).expanduser().resolve()
+    if source.checkpoint_path != selected_checkpoint:
+        raise ValueError(
+            "Inference configuration and model loading selected different checkpoints: "
+            f"declared={selected_checkpoint!r}, resolved_source={source.checkpoint_path!r}."
+        )
+    materialized = materialize_checkpoint(source)
+    pretraining_head = None
+    if model_cfg.classifier.embedding_source in ("head", "last_hidden_layer"):
+        pretraining_head = build_representation_head(
+            materialized, max_formula_vec, max_dbe_val, device="cpu"
+        )
     model = SimpleTokenClassifier(
         model_cfg,
         norm_vec_formula_elements=max_formula_vec,
         max_dbe_val=max_dbe_val,
         num_classes=num_classes,
         mask_logic=model_cfg.mask_logic,
+        pretraining_head=pretraining_head,
         embedding_target_dim=embedding_target_dim,
     )
 
     print(f"[inference] Loading trained weights from {ckpt_path.name}")
-    model_state = _load_model_state_from_checkpoint(ckpt_path)
-    model.load_state_dict(model_state, strict=True)
+    model.load_state_dict(materialized.state_dict, strict=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.eval()
@@ -528,7 +546,8 @@ def run_inference(
     print(f"[inference] Running global optimal model ensemble across {len(checkpoint_dirs)} models.")
     
     first_dir = checkpoint_dirs[0]
-    data_cfg, model_cfg, _, target_names, num_classes = _load_configs(first_dir)
+    first_ckpt_path = _find_checkpoint_file(first_dir)
+    data_cfg, model_cfg, first_training_cfg, target_names, num_classes, first_source = _load_configs(first_dir, first_ckpt_path)
     bounds = _load_bounds(first_dir)
 
     active_targets = target_names
@@ -542,12 +561,16 @@ def run_inference(
 
     for ckpt_dir in checkpoint_dirs:
         print(f"\n--- Inferring global model from: {ckpt_dir} ---")
-        checkpoint_data_cfg, model_cfg, training_cfg, _, _ = _load_configs(ckpt_dir)
-        ckpt_path = _find_checkpoint_file(ckpt_dir)
+        ckpt_path = first_ckpt_path if ckpt_dir == first_dir else _find_checkpoint_file(ckpt_dir)
+        if ckpt_dir == first_dir:
+            checkpoint_data_cfg, training_cfg, resolved_source = data_cfg, first_training_cfg, first_source
+        else:
+            checkpoint_data_cfg, model_cfg, training_cfg, _, num_classes, resolved_source = _load_configs(ckpt_dir, ckpt_path)
         model, device = _build_model(
             ckpt_dir,
             ckpt_path,
             model_cfg,
+            resolved_source,
             num_classes,
             data_cfg=checkpoint_data_cfg,
             training_cfg=training_cfg,

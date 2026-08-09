@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, Literal, Union, cast
 
@@ -35,10 +36,15 @@ from ..model.stage1_model import SpectralTokenRegressor
 from .stage1_module import Stage1LitModule
 from .trainer import (
     GNNLitModule,
-    _load_pretraining_head_from_checkpoint,
     compute_class_weight_from_meta,
     load_weights,
 )
+from ..model.checkpoint_metadata import (
+    CheckpointSource,
+    materialize_checkpoint,
+    resolve_checkpoint_source,
+)
+from ..model.representation_checkpoint import build_representation_head
 from .tuning_logger import TuningStudyLogger
 
 # Union type for configs that may be either pretrain or finetune variants
@@ -55,7 +61,7 @@ FinetuneLoadMode = Literal[
     "strict",
     "finetuned_encoder",
     "finetuned_full",
-    "encoder_and_head",
+    "encoder_and_representation_head",
 ]
 
 
@@ -74,13 +80,65 @@ def _copy_tuned_model_config(
     return model_cfg
 
 
+def _validate_checkpoint_source_stage_for_tuning(
+    source: CheckpointSource,
+    load_mode: str | None,
+) -> None:
+    """Reject incompatible checkpoint stages before loading checkpoint tensors."""
+    if load_mode == "encoder_and_representation_head" and source.stage != "pretrain":
+        raise ValueError(
+            "Fresh coupled tuning requires a Stage-1 source; "
+            f"checkpoint={source.checkpoint_path!r}, source_stage={source.stage!r}."
+        )
+    if load_mode in {"strict", "finetuned_full", "resume"} and source.stage != "finetune":
+        raise ValueError(
+            "Self-contained Stage-3 tuning restore requires a finetune artifact source; "
+            f"checkpoint={source.checkpoint_path!r}, source_stage={source.stage!r}."
+        )
+
+
+def _validate_checkpoint_source_model_config(
+    source: CheckpointSource,
+    model_cfg: FinetuneModelConfig,
+) -> None:
+    """Apply encoder-owned model checks without resolving the source again."""
+    mismatches = []
+    if (
+        model_cfg.encoder_architecture is not None
+        and model_cfg.encoder_architecture != source.architecture
+    ):
+        mismatches.append(
+            "encoder_architecture: "
+            f"config={model_cfg.encoder_architecture!r}, checkpoint={source.architecture!r}"
+        )
+    if model_cfg.mask_logic is not None and model_cfg.mask_logic != source.mask_logic:
+        mismatches.append(
+            f"mask_logic: config={model_cfg.mask_logic!r}, checkpoint={source.mask_logic!r}"
+        )
+    if (
+        model_cfg.use_collision_energy is not None
+        and model_cfg.use_collision_energy != source.use_collision_energy
+    ):
+        mismatches.append(
+            "use_collision_energy: "
+            f"config={model_cfg.use_collision_energy!r}, checkpoint={source.use_collision_energy!r}"
+        )
+    if mismatches:
+        raise ValueError(
+            "Finetune encoder-owned fields do not match the canonical checkpoint source; "
+            f"checkpoint_path={source.checkpoint_path!r};\n"
+            + "\n".join(f"  - {item}" for item in mismatches)
+        )
+
+
 def _validate_finetune_checkpoint_before_tuning(
     data_cfg: FinetuneDataConfig,
     checkpoint_path: Path | None,
     load_mode: str | None,
     model_cfg: FinetuneModelConfig | None = None,
     requested_split_dir: Path | str | None = None,
-) -> None:
+    expected_checkpoint_sha256: str | None = None,
+) -> CheckpointSource | None:
     """Validate checkpoint provenance before tuning allocates any data objects.
 
     ``head`` and ``last_hidden_layer`` consume a pretrained Stage 1 head even
@@ -91,6 +149,16 @@ def _validate_finetune_checkpoint_before_tuning(
         model_cfg.classifier.embedding_source if model_cfg is not None else "encoder"
     )
     uses_pretrained_head = embedding_source in ("head", "last_hidden_layer")
+    if uses_pretrained_head and load_mode not in {"encoder_and_representation_head", "strict", "finetuned_full", "resume"}:
+        raise ValueError(
+            "Head-derived tuning requires coupled transfer or self-contained Stage-3 restore; "
+            f"received load_mode={load_mode!r}, embedding_source={embedding_source!r}."
+        )
+    if embedding_source == "encoder" and load_mode == "encoder_and_representation_head":
+        raise ValueError(
+            "load_mode='encoder_and_representation_head' requires a head-derived embedding source; "
+            f"received embedding_source={embedding_source!r}."
+        )
     consumes_checkpoint = (
         load_mode in FINETUNE_ENCODER_LOADING_MODES or uses_pretrained_head
     )
@@ -121,13 +189,44 @@ def _validate_finetune_checkpoint_before_tuning(
         )
 
     if consumes_checkpoint:
+        if checkpoint_path is None:
+            raise ValueError(
+                "Checkpoint-backed tuning reached provenance validation without a checkpoint; "
+                f"load_mode={load_mode!r}, embedding_source={embedding_source!r}."
+            )
         # This runs before logger creation, datamodule construction, and Optuna
         # study creation so no trial can use unverified pretrained weights.
+        bound_path = os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT")
+        bound_sha = os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256")
+        if (bound_path is None) != (bound_sha is None):
+            raise ValueError(
+                "Tuning upstream binding requires both checkpoint path and SHA-256 environment values; "
+                f"path={bound_path!r}, sha256={bound_sha!r}."
+            )
+        if bound_path is not None and Path(bound_path).expanduser().resolve() != Path(checkpoint_path).expanduser().resolve():
+            raise ValueError(
+                "Tuning checkpoint_path does not match EXPERIMENT_UPSTREAM_CHECKPOINT: "
+                f"configured={Path(checkpoint_path).expanduser().resolve()!r}, bound={Path(bound_path).expanduser().resolve()!r}."
+            )
+        if expected_checkpoint_sha256 is not None and bound_sha is not None and expected_checkpoint_sha256 != bound_sha:
+            raise ValueError(
+                "Tuning checkpoint SHA-256 does not match its environment binding: "
+                f"configured={expected_checkpoint_sha256!r}, bound={bound_sha!r}."
+            )
+        source = resolve_checkpoint_source(
+            str(checkpoint_path),
+            requested_model_config=model_cfg,
+            expected_checkpoint_sha256=expected_checkpoint_sha256 or bound_sha,
+        )
+        _validate_checkpoint_source_stage_for_tuning(source, load_mode)
         validate_finetune_data_config_against_checkpoint(
             data_config=data_cfg,
-            checkpoint_path=str(checkpoint_path),
+            checkpoint_path=source,
             requested_split_dir=requested_split_dir,
         )
+        return source
+
+    return None
 
 
 def parse_args():
@@ -165,6 +264,7 @@ def build_objective(
     study_logger: TuningStudyLogger,
     checkpoint_path: Path | None = None,
     load_mode: str | None = None,
+    canonical_checkpoint_source: CheckpointSource | None = None,
 ):
 
     embedding_source = base_model_cfg.classifier.embedding_source
@@ -211,11 +311,24 @@ def build_objective(
         # tuning uses a temporary resolved snapshot only for validation; the
         # generated model config remains architecture-free.
         encoder_arch = base_model_cfg.encoder_architecture
+        resolved_source = canonical_checkpoint_source
         if encoder_arch is None:
-            from ..model.checkpoint_metadata import resolve_checkpoint_metadata
             if checkpoint_path is None:
                 raise ValueError("Checkpoint-backed tuning requires checkpoint_path.")
-            encoder_arch = resolve_checkpoint_metadata(checkpoint_path).architecture
+            # Resolve metadata once and retain this SHA-bound source through model
+            # construction. Tensor materialization happens only after all checks.
+            if resolved_source is None:
+                resolved_source = resolve_checkpoint_source(
+                    checkpoint_path,
+                    expected_checkpoint_sha256=(
+                        base_training_cfg.checkpoint_sha256
+                        or os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256")
+                    ),
+                )
+                _validate_checkpoint_source_stage_for_tuning(
+                    resolved_source, load_mode
+                )
+            encoder_arch = resolved_source.architecture
 
         # Helper: only sample categorical if explicit choices are provided
         def _tune_cat(trial, name, choices, base_value):
@@ -298,7 +411,7 @@ def build_objective(
             "strict",
             "finetuned_encoder",
             "finetuned_full",
-            "encoder_and_head",
+            "encoder_and_representation_head",
         )
         if load_mode is not None and load_mode not in allowed_load_modes:
             raise ValueError(
@@ -324,6 +437,7 @@ def build_objective(
             batch_size=batch_size,
             fbeta_beta=fbeta_beta,
             checkpoint_path=str(checkpoint_path) if checkpoint_path else None,
+            checkpoint_sha256=base_training_cfg.checkpoint_sha256,
             load_mode=validated_load_mode,
             target_classes=base_training_cfg.target_classes,
             freeze_encoder=freeze_encoder,
@@ -340,13 +454,32 @@ def build_objective(
 
         # Build model + class weights. Checkpoint-backed architecture is
         # resolved from the source metadata; scratch architecture is explicit.
+        materialized_checkpoint = None
+        resolved = None
         if loading_from_checkpoint:
-            from ..model.checkpoint_metadata import (
-                build_effective_finetune_model_config,
-                resolve_checkpoint_metadata,
+            from ..model.checkpoint_metadata import build_effective_finetune_model_config
+            if resolved_source is None:
+                if checkpoint_path is None:
+                    raise ValueError(
+                        "Checkpoint-backed tuning requires checkpoint_path."
+                    )
+                resolved_source = resolve_checkpoint_source(
+                    checkpoint_path,
+                    model_cfg,
+                    expected_checkpoint_sha256=(
+                        training_cfg.checkpoint_sha256
+                        or os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256")
+                    ),
+                )
+            # All stage/mode and encoder-owned model checks must be decided
+            # against the same canonical source before its tensors are loaded.
+            _validate_checkpoint_source_stage_for_tuning(
+                resolved_source, load_mode
             )
-            resolved = resolve_checkpoint_metadata(checkpoint_path, model_cfg)
+            _validate_checkpoint_source_model_config(resolved_source, model_cfg)
+            resolved = resolved_source
             model_cfg = build_effective_finetune_model_config(model_cfg, resolved)
+            materialized_checkpoint = materialize_checkpoint(resolved)
         if model_cfg.encoder_architecture.formula_length != data_cfg.formula_length:
             raise ValueError(
                 "Formula length mismatch in tuning: "
@@ -399,11 +532,12 @@ def build_objective(
                     f"classifier.embedding_source='{embedding_source}' requires "
                     "checkpoint_path during tuning, but checkpoint_path=None."
                 )
-            pretraining_head = _load_pretraining_head_from_checkpoint(
-                checkpoint_path=str(checkpoint_path),
-                norm_vec=norm_vec,
-                max_dbe=max_dbe,
-                mask_logic=model_cfg.mask_logic,
+            if materialized_checkpoint is None:
+                raise ValueError("Tuning head transfer requires one materialized checkpoint source.")
+            pretraining_head = build_representation_head(
+                materialized_checkpoint,
+                norm_vec,
+                max_dbe,
                 device="cuda" if torch.cuda.is_available() else "cpu",
             )
 
@@ -422,7 +556,10 @@ def build_objective(
             and load_mode is not None
             and load_mode != "from_scratch"
         ):
-            load_weights(model, str(checkpoint_path), load_mode)
+            if materialized_checkpoint is None:
+                raise ValueError("Tuning checkpoint transfer requires one materialized checkpoint source.")
+            effective_mode = "finetuned_full" if load_mode == "resume" else load_mode
+            load_weights(model, materialized_checkpoint, effective_mode)
 
         # Freeze encoder if requested
         if freeze_encoder:
@@ -479,6 +616,13 @@ def build_objective(
             callbacks=[trial_ckpt_cb],
         )
         trainer.fit(lit, datamodule=dm)
+        if resolved is not None:
+            study_logger.save_trial_artifact_metadata(
+                trial_number=trial.number,
+                model_cfg=model_cfg,
+                training_cfg=training_cfg,
+                source=resolved,
+            )
         # Ensure validation was run and get ALL validation metrics
         val_results = trainer.validate(lit, datamodule=dm, verbose=False)
         val_metrics_raw = (
@@ -895,24 +1039,19 @@ def run_test_evaluation(
     from copy import deepcopy
     from ..model.checkpoint_metadata import (
         build_effective_finetune_model_config,
-        resolve_checkpoint_metadata,
+        resolve_checkpoint_source,
     )
 
-    # The trial checkpoint is the weights to evaluate, while the configured
-    # source checkpoint owns encoder/mask/collision semantics.  Prefer that
-    # source when available; self-contained Stage 3 artifacts are the fallback.
-    source_checkpoint = (
-        Path(base_training_cfg.checkpoint_path)
-        if base_training_cfg.checkpoint_path
-        else checkpoint_path
-    )
+    # The winning Stage-3 artifact is the sole runtime tensor and architecture
+    # source. Any upstream checkpoint recorded in the base config is lineage.
+    source_checkpoint = checkpoint_path
     checkpoint_backed = source_checkpoint is not None and (
         base_model_cfg.encoder_architecture is None
         or base_training_cfg.load_mode != "from_scratch"
         or base_model_cfg.classifier.embedding_source in ("head", "last_hidden_layer")
     )
     if checkpoint_backed:
-        resolved_checkpoint = resolve_checkpoint_metadata(source_checkpoint)
+        resolved_checkpoint = resolve_checkpoint_source(source_checkpoint)
         effective_base_model_cfg = build_effective_finetune_model_config(
             base_model_cfg, resolved_checkpoint
         )
@@ -1005,19 +1144,14 @@ def run_test_evaluation(
 
     norm_vec = dm.featurizer_meta["norm_vec_formula_elements"]
     max_dbe = dm.featurizer_meta["max_dbe_val"]
+    evaluation_source = resolve_checkpoint_source(checkpoint_path, model_cfg)
+    evaluation_materialized = materialize_checkpoint(evaluation_source)
     pretraining_head = None
     if model_cfg.classifier.embedding_source in ("head", "last_hidden_layer"):
-        if source_checkpoint is None:
-            raise ValueError(
-                "Test evaluation with head-derived embeddings requires a source "
-                "checkpoint for attested pretraining-head reconstruction; "
-                f"source_checkpoint={source_checkpoint!r}."
-            )
-        pretraining_head = _load_pretraining_head_from_checkpoint(
-            checkpoint_path=str(source_checkpoint),
-            norm_vec=norm_vec,
-            max_dbe=max_dbe,
-            mask_logic=model_cfg.mask_logic,
+        pretraining_head = build_representation_head(
+            evaluation_materialized,
+            norm_vec,
+            max_dbe,
             device="cuda" if torch.cuda.is_available() else "cpu",
         )
 
@@ -1031,33 +1165,7 @@ def run_test_evaluation(
     )
 
     # Load checkpoint
-    checkpoint = torch.load(
-        str(checkpoint_path), map_location="cpu", weights_only=False
-    )
-    if not isinstance(checkpoint, dict):
-        raise TypeError(
-            f"Expected checkpoint to be a dict, got {type(checkpoint).__name__}. "
-            f"checkpoint_path={checkpoint_path}"
-        )
-    state_dict = checkpoint.get("state_dict")
-    if state_dict is None:
-        raise ValueError(
-            f"Checkpoint does not contain 'state_dict'. "
-            f"checkpoint_path={checkpoint_path}, keys={list(checkpoint.keys())}"
-        )
-
-    # Remove 'model.' prefix if present and only keep model keys
-    new_state_dict = {}
-    is_lightning = any(k.startswith("model.") for k in state_dict.keys())
-    for k, v in state_dict.items():
-        if is_lightning:
-            if k.startswith("model."):
-                new_state_dict[k.replace("model.", "", 1)] = v
-        else:
-            new_state_dict[k] = v
-
-
-    model.load_state_dict(new_state_dict, strict=True)
+    model.load_state_dict(evaluation_materialized.state_dict, strict=True)
     print(f"[Tuning] Loaded best model checkpoint from {checkpoint_path}")
 
     # Create lightning module
@@ -1196,6 +1304,7 @@ def main():
 
     effective_checkpoint_path: Path | None = args.checkpoint_path
     effective_load_mode: str | None = args.load_mode
+    canonical_checkpoint_source: CheckpointSource | None = None
     if args.stage == "finetune":
         finetune_data_cfg = cast(FinetuneDataConfig, data_cfg)
         finetune_training_cfg = cast(FinetuneTrainingConfig, training_cfg)
@@ -1205,12 +1314,13 @@ def main():
             effective_load_mode = finetune_training_cfg.load_mode
         # This must remain before study creation and datamodule preparation:
         # ValueError here must abort tuning, not become a failed Optuna trial.
-        _validate_finetune_checkpoint_before_tuning(
+        canonical_checkpoint_source = _validate_finetune_checkpoint_before_tuning(
             data_cfg=finetune_data_cfg,
             checkpoint_path=effective_checkpoint_path,
             load_mode=effective_load_mode,
             model_cfg=cast(FinetuneModelConfig, model_cfg),
             requested_split_dir=requested_split_dir,
+            expected_checkpoint_sha256=finetune_training_cfg.checkpoint_sha256,
         )
 
     # Create study logger for versioning and structured output
@@ -1319,6 +1429,7 @@ def main():
             study_logger,
             effective_checkpoint_path,
             effective_load_mode,
+            canonical_checkpoint_source,
         )
         metric_name = f"fbeta_{finetune_training_cfg.fbeta_beta:.1f}"
 

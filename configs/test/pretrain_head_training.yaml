@@ -15,7 +15,7 @@ training_config:
 
   false_negative_penalty_factor: 1.0
   positive_threshold: 0.5
-  fbeta_beta: 4.0
+  fbeta_beta: 1.0
 
   use_focal_loss: false
   start_focal_loss: 25

@@ -85,7 +85,6 @@ def _(Path, json, pl):
                 "test_auroc": test_metrics.get("auroc"),
                 "test_fpr": None if test_metrics.get("specificity") is None else 1.0 - test_metrics["specificity"],
                 "test_f1": test_metrics.get("f1"),
-                "test_fbeta_4": None,
             }
             results.append(row)
 
@@ -124,7 +123,6 @@ def _(Path, json, pl):
                     "recall": test_metrics.get("recall"),
                     "fpr": None if specificity is None else 1.0 - specificity,
                     "f1": test_metrics.get("f1"),
-                    "fbeta_4": None,
                 })
 
         if not results:
@@ -143,30 +141,22 @@ def _(EXPLORATION_DIR, parse_per_class_results, parse_run_results, pl):
     # Parse results
     results_df = parse_run_results(EXPLORATION_DIR)
     per_class_df = parse_per_class_results(EXPLORATION_DIR)
-    results_df = results_df.rename({"test_f1":"f1"}).with_columns(
-        f2=(pl.col("test_recall")*pl.col("test_precision")*5)/(pl.col("test_recall")+4*pl.col("test_precision")),
-        f3=(pl.col("test_recall")*pl.col("test_precision")*10)/(pl.col("test_recall")+9*pl.col("test_precision")),
-        f4=(pl.col("test_recall")*pl.col("test_precision")*17)/(pl.col("test_recall")+16*pl.col("test_precision")),
-    ).select(["run_name", "best_epoch", "test_precision", "test_recall", "f1", "f2", "f3","f4","gamma_pos"])
-    per_class_df = per_class_df.with_columns(
-        f2=(pl.col("recall")*pl.col("precision")*5)/(pl.col("recall")+4*pl.col("precision")),
-        f3=(pl.col("recall")*pl.col("precision")*10)/(pl.col("recall")+9*pl.col("precision")),
-        f4=(pl.col("recall")*pl.col("precision")*17)/(pl.col("recall")+16*pl.col("precision")),
-    ).select(["run_name", "class_name", "precision", "recall", "f1", "f2", "f3", "f4"])
+    results_df = results_df.rename({"test_f1":"f1"}).select(["run_name", "best_epoch", "test_precision", "test_recall", "f1", "gamma_pos"])
+    per_class_df = per_class_df.select(["run_name", "class_name", "precision", "recall", "f1"])
     return per_class_df, results_df
 
 
 @app.cell
 def _(results_df):
-    # Sort by test_fbeta_4 (descending) to see best performing configs
-    results_df.sort("f4", descending=True)
+    # Sort by the project F1 objective.
+    results_df.sort("f1", descending=True)
     return
 
 
 @app.cell
 def _(per_class_df):
-    # Sort per-class results by fbeta_4 (descending) to see best per-class performers
-    per_class_df.sort(["class_name","f4"],descending=[False,True]).select(["run_name", "class_name", "precision", "recall", "f1","f2","f3", "f4"])
+    # Sort per-class results by the project F1 objective.
+    per_class_df.sort(["class_name","f1"],descending=[False,True]).select(["run_name", "class_name", "precision", "recall", "f1"])
     return
 
 
@@ -197,9 +187,8 @@ def _(mo):
     gamma_neg and negative have similar effects, maybe simply keep the negative penalty at and just vary gamma_pos. still, it did show a beneficial effect to increase the negative penalty from 1 to 2 with gamma_pos=6, but we need to consider gamma_pos=8 etc.
     alpha>0 seems detrimental; we can keep it at 0.
     based on 2026_04_20:
-    using gamma_neg of 10 and 15 was worse for f4 than 6, so 4-6 is a good range, probably, maybe 8 as maximum.
-    Increasing the false negative penalty improved f4 without hurting f1 too much, and thus is probably better as a knob than the gamma_neg.
-    gamma_pox of 2 did little compared to 0- it hurt f1 a bit, improved f4 a bit, leave it at 0.
+    The project objective is F1; gamma_neg values are discussed only against F1.
+    Increasing the false negative penalty is a tunable optimization parameter, but model selection remains validation F1.
     conclusions:
     - gamma_pos: 0
     - gamma_neg: 4-6

@@ -8,7 +8,6 @@ import numpy as np
 import polars as pl
 from sklearn.metrics import (
     f1_score,
-    fbeta_score,
     precision_score,
     recall_score,
     roc_auc_score,
@@ -26,10 +25,9 @@ ANN_DIR = SPLIT_DIR / "all_classes_941e2a20"
 CLASS_NAME = "amphetamine"
 CLASS_IDX = 0  # amphetamine is index 0 in FLAT_CLASSES
 THRESHOLD = 0.5
-BETA = 4.0
 
 
-def _compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float, beta: float):
+def _compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float):
     if len(y_true) == 0:
         return None
 
@@ -43,7 +41,6 @@ def _compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float, b
     precision = float(precision_score(y_true, y_pred, zero_division=0))
     recall = float(recall_score(y_true, y_pred, zero_division=0))
     f1 = float(f1_score(y_true, y_pred, zero_division=0))
-    fbeta_val = float(fbeta_score(y_true, y_pred, beta=beta, zero_division=0))
 
     try:
         auroc = float(roc_auc_score(y_true, y_prob))
@@ -54,13 +51,12 @@ def _compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float, b
         "precision": precision,
         "recall": recall,
         "f1": f1,
-        "fbeta": fbeta_val,
         "auroc": auroc,
         "n_pos": n_pos,
         "n_neg": n_neg,
         "n_in_bounds": len(y_true),
         "threshold": threshold,
-        "beta": beta,
+        "objective": "macro_f1",
     }
 
 
@@ -126,16 +122,15 @@ def main():
             print(f"[{split}] No in-bounds samples. Skipping metrics.")
             continue
 
-        m = _compute_metrics(y_true, y_prob, THRESHOLD, BETA)
+        m = _compute_metrics(y_true, y_prob, THRESHOLD)
         if m is None:
             print(f"[{split}] Could not compute metrics.")
             continue
 
-        print(f"[{split}] Metrics (threshold={THRESHOLD}, beta={BETA}):")
+        print(f"[{split}] Metrics (threshold={THRESHOLD}, objective=F1):")
         print(f"  Precision:  {m['precision']:.4f}")
         print(f"  Recall:     {m['recall']:.4f}")
         print(f"  F1:         {m['f1']:.4f}")
-        print(f"  F-beta:     {m['fbeta']:.4f}")
         print(f"  AUROC:      {m['auroc']:.4f}" if m['auroc'] is not None else "  AUROC:      N/A (single class)")
         print(f"  N_pos:      {m['n_pos']}")
         print(f"  N_neg:      {m['n_neg']}")

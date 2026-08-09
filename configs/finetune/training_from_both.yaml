@@ -24,7 +24,7 @@ training_config:
   positive_threshold: 0.5
 
   # F-beta score parameter
-  fbeta_beta: 3.0
+  fbeta_beta: 1.0
 
   # Use formula to mask loss
   use_formula_to_mask_loss: true
@@ -34,8 +34,8 @@ training_config:
   start_focal_loss: 25
   focal_gamma: 2.0
 
-  # Checkpoint loading (encoder_and_head = load both, can fine-tune both)
-  load_mode: encoder_and_head
+  # Checkpoint loading (encoder_and_representation_head = load both, can fine-tune both)
+  load_mode: encoder_and_representation_head
   checkpoint_path: logs/gnn_finetune/version_0/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null

@@ -7,8 +7,10 @@ shared by training and inference so legacy metadata is interpreted identically.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass
+from types import MappingProxyType
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -31,6 +33,36 @@ _HEAD_FIELDS = {f.name for f in fields(MLPHeadConfig)}
 _ENERGY_VALUES = {"always", "never", "when_available"}
 _ARTIFACT_SCHEMA_VERSION = 1
 _ARTIFACT_STAGES = {"pretrain", "finetune"}
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def thaw_checkpoint_value(value: Any) -> Any:
+    """Recursively copy a frozen checkpoint payload into mutable containers.
+
+    ``CheckpointSource`` freezes mappings at every nesting level with
+    ``mappingproxy``.  A shallow ``dict(source.metadata_payload)`` therefore
+    leaves nested mappingproxies behind and fails when config consumers deepcopy
+    the payload.  Keep the conversion here so every caller gets the same safe
+    mutable snapshot.
+    """
+    if isinstance(value, Mapping):
+        return {copy.deepcopy(key): thaw_checkpoint_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [thaw_checkpoint_value(item) for item in value]
+    return copy.deepcopy(value)
+
+
+# Private compatibility alias for callers inside this module.
+_thaw = thaw_checkpoint_value
 
 
 def normalize_use_collision_energy(value: Any) -> str:
@@ -119,6 +151,50 @@ def normalize_state_dict(state_dict: Mapping[str, torch.Tensor]) -> dict[str, to
     return result
 
 
+@dataclass(frozen=True)
+class CheckpointSource:
+    """Canonical metadata-only checkpoint identity resolved before tensor I/O."""
+
+    checkpoint_path: Path
+    metadata_path: Path
+    metadata_payload: Mapping[str, Any]
+    stage: str
+    architecture: EncoderArchitectureConfig
+    mask_logic: str
+    use_collision_energy: str
+    head_provenance: Optional[Mapping[str, Any]]
+    checkpoint_sha256: str
+    metadata_sha256: str
+    expected_checkpoint_sha256: Optional[str] = None
+
+    @property
+    def resolved_model(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "encoder_architecture": asdict(self.architecture),
+            "mask_logic": self.mask_logic,
+            "use_collision_energy": self.use_collision_energy,
+        }
+        if self.head_provenance is not None:
+            result["pretrained_head"] = _thaw(self.head_provenance)
+        return result
+
+
+@dataclass(frozen=True)
+class MaterializedCheckpoint:
+    """A checkpoint state loaded exactly once from a canonical source."""
+
+    source: CheckpointSource
+    state_dict: dict[str, torch.Tensor]
+
+    @property
+    def checkpoint_path(self) -> Path:
+        return self.source.checkpoint_path
+
+    @property
+    def metadata_path(self) -> Path:
+        return self.source.metadata_path
+
+
 class CheckpointMetadata:
     """Fully resolved metadata needed to construct a checkpoint-backed encoder."""
 
@@ -133,6 +209,8 @@ class CheckpointMetadata:
         use_collision_energy: str,
         state_dict: dict[str, torch.Tensor],
         head_provenance: Optional[dict[str, Any]] = None,
+        checkpoint_sha256: Optional[str] = None,
+        metadata_sha256: Optional[str] = None,
     ) -> None:
         self.checkpoint_path = checkpoint_path
         self.metadata_path = metadata_path
@@ -142,6 +220,8 @@ class CheckpointMetadata:
         self.use_collision_energy = use_collision_energy
         self.state_dict = state_dict
         self.head_provenance = head_provenance
+        self.checkpoint_sha256 = checkpoint_sha256
+        self.metadata_sha256 = metadata_sha256
 
     @property
     def resolved_model(self) -> dict[str, Any]:
@@ -288,26 +368,45 @@ def _resolve_values(payload: Mapping[str, Any], metadata_path: Path) -> tuple[st
     return stage, resolved, head
 
 
-def resolve_checkpoint_metadata(
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def resolve_checkpoint_source(
     checkpoint_path: str | Path,
     requested_model_config: Optional[FinetuneModelConfig] = None,
-) -> CheckpointMetadata:
-    path = _checkpoint_file(checkpoint_path)
+    *,
+    expected_checkpoint_sha256: Optional[str] = None,
+) -> CheckpointSource:
+    """Resolve canonical metadata and identity without loading checkpoint tensors."""
+    path = _checkpoint_file(checkpoint_path).expanduser().resolve()
     payload, metadata_path = _load_metadata(path)
+    metadata_path = metadata_path.expanduser().resolve()
+    checkpoint_sha256 = _sha256(path)
+    metadata_sha256 = _sha256(metadata_path)
+    if expected_checkpoint_sha256 is not None and checkpoint_sha256 != expected_checkpoint_sha256:
+        raise ValueError(
+            "Checkpoint SHA-256 does not match the expected source identity before materialization: "
+            f"checkpoint_path={path!r}, expected_sha256={expected_checkpoint_sha256!r}, "
+            f"actual_sha256={checkpoint_sha256!r}."
+        )
     stage, resolved, head = _resolve_values(payload, metadata_path)
     required = ("encoder_architecture", "mask_logic", "use_collision_energy")
     missing = [field for field in required if field not in resolved or resolved[field] is None]
     if missing:
         raise ValueError(
             "Checkpoint metadata is incomplete; all encoder-owned fields are required. "
-            f"missing={missing!r}, checkpoint_path={str(path)!r}, metadata_path={str(metadata_path)!r}."
+            f"missing={missing!r}, checkpoint_path={path!r}, metadata_path={metadata_path!r}."
         )
     architecture = normalize_architecture(resolved["encoder_architecture"])
     mask_logic = resolved["mask_logic"]
     if mask_logic not in ("formula_dominance", "none"):
-        raise ValueError(f"Invalid checkpoint mask_logic={mask_logic!r} at {str(metadata_path)!r}.")
+        raise ValueError(f"Invalid checkpoint mask_logic={mask_logic!r} at {metadata_path!r}.")
     energy = normalize_use_collision_energy(resolved["use_collision_energy"])
-
     if requested_model_config is not None:
         mismatches = []
         for field_name, checkpoint_value, requested_value in (
@@ -321,84 +420,82 @@ def resolve_checkpoint_metadata(
                 requested_value = normalize_architecture(requested_value)
             elif field_name == "use_collision_energy":
                 requested_value = normalize_use_collision_energy(requested_value)
-            if (asdict(requested_value) if is_dataclass(requested_value) else requested_value) != (asdict(checkpoint_value) if is_dataclass(checkpoint_value) else checkpoint_value):
-                mismatches.append(
-                    f"{field_name}: config={requested_value!r}, checkpoint={checkpoint_value!r}"
-                )
+            lhs = asdict(requested_value) if is_dataclass(requested_value) else requested_value
+            rhs = asdict(checkpoint_value) if is_dataclass(checkpoint_value) else checkpoint_value
+            if lhs != rhs:
+                mismatches.append(f"{field_name}: config={requested_value!r}, checkpoint={checkpoint_value!r}")
         if mismatches:
             raise ValueError(
-                "Legacy finetune encoder-owned fields do not match checkpoint metadata. "
-                f"checkpoint_path={str(path)!r}, checkpoint_metadata_path={str(metadata_path)!r}, "
-                f"config_path={getattr(requested_model_config, '_source_path', '<in-memory>')!r};\n"
-                + "\n".join(f"  - {item}" for item in mismatches)
+                "Finetune encoder-owned fields do not match checkpoint metadata. "
+                f"checkpoint_path={path!r}, checkpoint_metadata_path={metadata_path!r};\n" +
+                "\n".join(f"  - {item}" for item in mismatches)
             )
-
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    if not isinstance(checkpoint, Mapping) or "state_dict" not in checkpoint:
-        raise ValueError(
-            f"Checkpoint {str(path)!r} must contain state_dict; "
-            f"keys={list(checkpoint) if isinstance(checkpoint, Mapping) else type(checkpoint).__name__}."
-        )
-    state = normalize_state_dict(checkpoint["state_dict"])
     if head is not None:
         if not isinstance(head, Mapping):
-            raise ValueError(
-                f"Checkpoint head provenance at {str(metadata_path)!r} must be a mapping; "
-                f"got {type(head).__name__}."
-            )
+            raise ValueError(f"Checkpoint head provenance at {metadata_path!r} must be a mapping; got {type(head).__name__}.")
         required_head = ("target_kind", "single_target", "head_config", "output_dim")
         missing_head = [field for field in required_head if field not in head]
         if missing_head:
-            raise ValueError(
-                f"Checkpoint head provenance at {str(metadata_path)!r} is incomplete; "
-                f"missing={missing_head!r}, value={dict(head)!r}."
-            )
+            raise ValueError(f"Checkpoint head provenance at {metadata_path!r} is incomplete; missing={missing_head!r}, value={dict(head)!r}.")
         target_kind = head["target_kind"]
         if target_kind not in _REPRESENTATION_TARGET_KINDS or head["single_target"] is not True:
-            raise ValueError(
-                "Head-derived embeddings require attested single-target fingerprint "
-                "or known embedding provenance; got "
-                f"target_kind={target_kind!r}, single_target={head['single_target']!r}, "
-                f"metadata_path={str(metadata_path)!r}."
-            )
+            raise ValueError(f"Head-derived embeddings require attested single-target provenance; target_kind={target_kind!r}, single_target={head['single_target']!r}, metadata_path={metadata_path!r}.")
         output_dim = head["output_dim"]
         if isinstance(output_dim, bool) or not isinstance(output_dim, int) or output_dim <= 0:
-            raise ValueError(
-                "Checkpoint representation-head output_dim must be a positive integer; "
-                f"got {output_dim!r}, metadata_path={str(metadata_path)!r}."
-            )
+            raise ValueError(f"Checkpoint representation-head output_dim must be positive; got {output_dim!r}, metadata_path={metadata_path!r}.")
         head = dict(head)
         if target_kind == "EMBEDDING":
             target_name = head.get("target_name")
             expected_dim = EMBEDDING_DIMS.get(target_name)
-            if expected_dim is None:
-                raise ValueError(
-                    "Embedding representation-head provenance must name a known "
-                    f"embedding target; got target_name={target_name!r}, "
-                    f"metadata_path={str(metadata_path)!r}."
-                )
-            if output_dim != expected_dim:
-                raise ValueError(
-                    "Embedding representation-head output_dim does not match its "
-                    f"attested target: target_name={target_name!r}, expected_dim={expected_dim}, "
-                    f"got output_dim={output_dim!r}, metadata_path={str(metadata_path)!r}."
-                )
+            if expected_dim is None or output_dim != expected_dim:
+                raise ValueError(f"Embedding representation-head output_dim does not match its attested target: target_name={target_name!r}, expected_dim={expected_dim!r}, output_dim={output_dim!r}, metadata_path={metadata_path!r}.")
         head["head_config"] = asdict(normalize_head_config(head["head_config"]))
+    frozen_payload = _freeze(dict(payload))
+    frozen_head = _freeze(head) if head is not None else None
+    return CheckpointSource(path, metadata_path, frozen_payload, stage, architecture, str(mask_logic), energy, frozen_head, checkpoint_sha256, metadata_sha256, expected_checkpoint_sha256)
+
+
+def materialize_checkpoint(source: CheckpointSource) -> MaterializedCheckpoint:
+    """Verify the canonical source is unchanged, then load and normalize once."""
+    current_checkpoint_sha256 = _sha256(source.checkpoint_path)
+    current_metadata_sha256 = _sha256(source.metadata_path)
+    if current_checkpoint_sha256 != source.checkpoint_sha256 or current_metadata_sha256 != source.metadata_sha256:
+        raise ValueError(
+            "Checkpoint source changed after metadata-only resolution; refusing materialization: "
+            f"checkpoint_path={source.checkpoint_path!r}, metadata_path={source.metadata_path!r}, "
+            f"expected_checkpoint_sha256={source.checkpoint_sha256!r}, actual_checkpoint_sha256={current_checkpoint_sha256!r}, "
+            f"expected_metadata_sha256={source.metadata_sha256!r}, actual_metadata_sha256={current_metadata_sha256!r}."
+        )
+    checkpoint = torch.load(source.checkpoint_path, map_location="cpu", weights_only=False)
+    if not isinstance(checkpoint, Mapping) or "state_dict" not in checkpoint:
+        raise ValueError(f"Checkpoint {source.checkpoint_path!r} must contain state_dict; keys={list(checkpoint) if isinstance(checkpoint, Mapping) else type(checkpoint).__name__}.")
+    return MaterializedCheckpoint(source, normalize_state_dict(checkpoint["state_dict"]))
+
+
+def resolve_checkpoint_metadata(
+    checkpoint_path: str | Path,
+    requested_model_config: Optional[FinetuneModelConfig] = None,
+) -> CheckpointMetadata:
+    """Backward-compatible combined resolver; new code should use two phases."""
+    materialized = materialize_checkpoint(resolve_checkpoint_source(checkpoint_path, requested_model_config))
+    source = materialized.source
     return CheckpointMetadata(
-        checkpoint_path=path,
-        metadata_path=metadata_path,
-        stage=stage,
-        architecture=architecture,
-        mask_logic=str(mask_logic),
-        use_collision_energy=energy,
-        state_dict=state,
-        head_provenance=head,
+        checkpoint_path=source.checkpoint_path,
+        metadata_path=source.metadata_path,
+        stage=source.stage,
+        architecture=source.architecture,
+        mask_logic=source.mask_logic,
+        use_collision_energy=source.use_collision_energy,
+        state_dict=materialized.state_dict,
+        head_provenance=_thaw(source.head_provenance) if source.head_provenance is not None else None,
+        checkpoint_sha256=source.checkpoint_sha256,
+        metadata_sha256=source.metadata_sha256,
     )
 
 
 def build_effective_finetune_model_config(
     requested: FinetuneModelConfig,
-    resolved: CheckpointMetadata,
+    resolved: CheckpointMetadata | CheckpointSource | None,
     *,
     from_scratch: bool = False,
 ) -> FinetuneModelConfig:

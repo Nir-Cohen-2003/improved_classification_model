@@ -404,7 +404,7 @@ def save_combined_results(
     output_dir: Path,
 ):
     """Save combined CSV and text summary across all cases."""
-    metrics_keys = ["precision", "recall", "f1", "f4", "auroc", "specificity"]
+    metrics_keys = ["precision", "recall", "f1", "auroc", "specificity"]
 
     # Build per-class CSV
     rows = []

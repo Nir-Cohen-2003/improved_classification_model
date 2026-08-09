@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
+import torch
 
 from src.configs.definitions import (
     ClassifierConfig,
@@ -12,7 +13,16 @@ from src.configs.definitions import (
     FinetuneModelConfig,
     FinetuneTrainingConfig,
 )
-from src.configs.validation import validate_finetune_data_config_against_checkpoint
+from src.configs.validation import validate_finetune_data_config_against_checkpoint as _validate_finetune_data_config_against_checkpoint
+from src.model.checkpoint_metadata import resolve_checkpoint_source
+
+
+def validate_finetune_data_config_against_checkpoint(data_config, checkpoint_path, requested_split_dir=None):
+    """Test adapter resolves the canonical source before invoking the validator."""
+    source = resolve_checkpoint_source(checkpoint_path)
+    return _validate_finetune_data_config_against_checkpoint(
+        data_config, source, requested_split_dir
+    )
 from src.data import dataset_splitting
 from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import assignment_digest, class_order_digest, publish, read_and_validate, SCHEMA as SPLIT_SCHEMA
@@ -67,7 +77,7 @@ def write_checkpoint_config(tmp_path, data_config):
     split_dir = tmp_path / "encoder_split"
     manifest = _write_canonical_split(split_dir)
     (tmp_path / "configs_used.json").write_text(
-        json.dumps({"resolved_split_dir": str(split_dir), "split_manifest_schema": manifest["schema"], "split_publication_id": manifest["publication_id"], "split_manifest_id": manifest["manifest_id"], "split_assignment_digest": manifest["assignment_digest"], "data_config": data_config})
+        json.dumps({"resolved_split_dir": str(split_dir), "split_manifest_schema": manifest["schema"], "split_publication_id": manifest["publication_id"], "split_manifest_id": manifest["manifest_id"], "split_assignment_digest": manifest["assignment_digest"], "model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": "none", "use_collision_energy": "always"}, "training_config": {"train_annotation": "class"}, "data_config": data_config})
     )
     return str(checkpoint_path)
 
@@ -89,6 +99,22 @@ def test_matching_checkpoint_data_config_passes(tmp_path, active_data_config):
 
     validate_finetune_data_config_against_checkpoint(
         active_data_config, checkpoint_path, tmp_path / "encoder_split"
+    )
+
+
+def test_provenance_validation_consumes_source_without_tensor_load(tmp_path, active_data_config, monkeypatch):
+    checkpoint_path = write_checkpoint_config(
+        tmp_path,
+        {
+            "spectral_library_path": "library.parquet",
+            "splitting_method": "bitbirch_stratified",
+            "splitting_seed": 17,
+        },
+    )
+    source = resolve_checkpoint_source(checkpoint_path)
+    monkeypatch.setattr(torch, "load", lambda *args, **kwargs: pytest.fail("provenance validation loaded tensors"))
+    _validate_finetune_data_config_against_checkpoint(
+        active_data_config, source, tmp_path / "encoder_split"
     )
 
 
@@ -152,6 +178,8 @@ def test_bitbirch_same_path_republication_rejects_checkpoint_provenance(tmp_path
         "split_publication_id": original["publication_id"],
         "split_manifest_id": original["manifest_id"],
         "split_assignment_digest": original["assignment_digest"],
+        "model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": "none", "use_collision_energy": "always"},
+        "training_config": {"train_annotation": "class"},
         "data_config": data_payload,
     }))
     config = FinetuneDataConfig(
@@ -242,7 +270,11 @@ def test_tuning_trial_checkpoint_writes_strict_provenance_and_is_reusable(
     study_logger = TuningStudyLogger(
         study_name="provenance", base_dir=str(tmp_path / "tuning")
     )
-    model_config = FinetuneModelConfig(mask_logic="none")
+    model_config = FinetuneModelConfig(
+        encoder_architecture=EncoderArchitectureConfig(hidden_dim=16, depth=2, heads=4),
+        mask_logic="none",
+        use_collision_energy="always",
+    )
     training_config = FinetuneTrainingConfig()
     study_logger.save_trial_config(
         trial_number=3,
@@ -477,7 +509,7 @@ def test_pretraining_head_checkpoint_is_validated_even_from_scratch(
             data_cfg=active_data_config,
             model_cfg=model_cfg,
             training_cfg=FinetuneTrainingConfig(
-                load_mode="from_scratch", checkpoint_path=checkpoint_path
+                load_mode="encoder_and_representation_head", checkpoint_path=checkpoint_path
             ),
             spectral_library=None,
             lmdb_dir="unused",
@@ -508,7 +540,7 @@ def test_missing_checkpoint_data_config_fails_without_fallback(
 ):
     checkpoint_path = tmp_path / "best_model.ckpt"
     checkpoint_path.touch()
-    (tmp_path / "configs_used.json").write_text(json.dumps({"model_config": {}}))
+    (tmp_path / "configs_used.json").write_text(json.dumps({"model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": "none", "use_collision_energy": "always"}}))
 
     with pytest.raises(ValueError, match="no 'data_config'") as exc_info:
         validate_finetune_data_config_against_checkpoint(
@@ -523,7 +555,7 @@ def test_missing_checkpoint_data_config_fails_without_fallback(
     [
         "resume",
         "encoder_only",
-        "encoder_and_head",
+        "encoder_and_representation_head",
         "strict",
         "finetuned_encoder",
         "finetuned_full",
@@ -567,7 +599,7 @@ def test_encoder_loading_modes_validate_before_datamodule_or_load_weights(
 
 
 @pytest.mark.parametrize("embedding_source", ["head", "last_hidden_layer"])
-def test_tuning_pretraining_head_path_validates_provenance_from_scratch(
+def test_tuning_pretraining_head_path_validates_provenance_before_materialization(
     tmp_path, active_data_config, embedding_source
 ):
     checkpoint_path = write_checkpoint_config(
@@ -591,7 +623,7 @@ def test_tuning_pretraining_head_path_validates_provenance_from_scratch(
         _validate_finetune_checkpoint_before_tuning(
             data_cfg=active_data_config,
             checkpoint_path=Path(checkpoint_path),
-            load_mode="from_scratch",
+            load_mode="encoder_and_representation_head",
             model_cfg=model_cfg,
             requested_split_dir=tmp_path / "encoder_split",
         )
@@ -632,6 +664,7 @@ def test_historical_checkpoint_without_resolved_split_provenance_is_rejected(
     (tmp_path / "configs_used.json").write_text(
         json.dumps(
             {
+                "model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": "none", "use_collision_energy": "always"},
                 "data_config": {
                     "spectral_library_path": "library.parquet",
                     "splitting_method": "bitbirch_stratified",
@@ -656,7 +689,7 @@ def test_recorded_split_must_be_complete(tmp_path, active_data_config):
     recorded.mkdir()
     (recorded / "train_base.parquet").write_bytes(b"not parquet")
     (tmp_path / "configs_used.json").write_text(
-        json.dumps({"resolved_split_dir": str(recorded), "data_config": {}})
+        json.dumps({"resolved_split_dir": str(recorded), "model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": "none", "use_collision_energy": "always"}, "data_config": {}})
     )
     requested = tmp_path / "requested"
     with pytest.raises(ValueError, match="not a complete base split"):
@@ -703,6 +736,6 @@ def test_tuning_pretraining_head_path_without_checkpoint_fails_before_setup(
         _validate_finetune_checkpoint_before_tuning(
             data_cfg=active_data_config,
             checkpoint_path=None,
-            load_mode="from_scratch",
+            load_mode="encoder_and_representation_head",
             model_cfg=model_cfg,
         )

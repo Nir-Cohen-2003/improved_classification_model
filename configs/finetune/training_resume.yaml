@@ -78,7 +78,7 @@ training_config:
   positive_threshold: 0.5
 
   # F-beta score parameter
-  fbeta_beta: 4.0
+  fbeta_beta: 1.0
 
   # Use formula to mask loss
   use_formula_to_mask_loss: true

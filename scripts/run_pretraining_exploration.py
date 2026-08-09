@@ -347,7 +347,6 @@ def extract_global(metrics: dict, prefix: str) -> dict:
         f"{prefix}_auroc": m.get("auroc"),
         f"{prefix}_fpr": None if specificity is None else 1.0 - specificity,
         f"{prefix}_f1": m.get("f1"),
-        f"{prefix}_fbeta_4.0": None,
     }
 
 
@@ -361,7 +360,6 @@ def extract_class(metrics: dict, prefix: str, class_name: str) -> dict:
         f"{prefix}_precision": class_metrics.get("precision"),
         f"{prefix}_recall": class_metrics.get("recall"),
         f"{prefix}_fpr": None if specificity is None else 1.0 - specificity,
-        f"{prefix}_fbeta_4.0": None,
     }
 
 
