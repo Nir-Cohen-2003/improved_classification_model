@@ -6,6 +6,7 @@ there is one endpoint and dtype policy.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from numbers import Real
 from typing import Any
 
@@ -22,7 +23,7 @@ EXPECTED_HEAD_PROVENANCE = {
 
 
 def validate_fidelity_head_provenance(provenance: Any) -> None:
-    if not isinstance(provenance, dict):
+    if not isinstance(provenance, Mapping):
         raise ValueError(
             "Embedding-fidelity requires checkpoint head provenance mapping with "
             f"{EXPECTED_HEAD_PROVENANCE!r}; provenance={provenance!r}."
