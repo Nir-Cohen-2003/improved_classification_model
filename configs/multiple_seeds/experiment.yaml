@@ -34,14 +34,17 @@ phases:
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: mlp
-- name: tabpfn_encoder_ood
+- name: mlp_finetune_encoder_no_formula_loss_mask
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn_ood.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_finetune.yaml
   training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
   dependencies:
-  - chemberta_v3_pretrain
-  artifact_profile: tabpfn
+    - chemberta_v3_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      use_formula_to_mask_loss: false
 - name: fidelity_mlp_fraction_000
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
@@ -221,7 +224,6 @@ ensemble:
   members:
   - mlp_from_scratch
   - mlp_finetune_encoder
-  - tabpfn_encoder_ood
   combination: unweighted_mean
   selection:
     scope: global

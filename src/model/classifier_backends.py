@@ -19,6 +19,10 @@ outside the standard PyTorch Lightning training loop.
 import json
 import logging
 import os
+import re
+import uuid
+import gc
+import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Type, TypeVar
@@ -26,6 +30,7 @@ from typing import Any, Dict, Optional, Tuple, Type, TypeVar
 import numpy as np
 import torch
 import torch.nn as nn
+import xgboost as xgb
 
 from .head_pretrain_mlp import HeadPretrainMLP
 from ..configs.definitions import MLPHeadConfig
@@ -197,88 +202,229 @@ class MLPClassifierBackend(nn.Module, ClassifierBackend):
         }
 
 
+class _MaskedNumpyDataIter(xgb.DataIter):
+    """Resettable masked iterator retaining the full host array."""
+
+    def __init__(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        mask: np.ndarray,
+        batch_size: int,
+        cache_prefix: Path,
+        class_name: str,
+    ) -> None:
+        if X.ndim != 2 or X.dtype != np.float32 or not X.flags.c_contiguous:
+            raise ValueError(
+                f"XGBoost class={class_name!r} requires contiguous float32 X with ndim=2; "
+                f"shape={X.shape}, dtype={X.dtype}, contiguous={X.flags.c_contiguous}."
+            )
+        if y.ndim != 1 or len(y) != len(X):
+            raise ValueError(
+                f"XGBoost class={class_name!r} labels must be rank-1 and match X rows; "
+                f"X_shape={X.shape}, y_shape={y.shape}, lengths=({len(X)}, {len(y)})."
+            )
+        if mask.ndim != 1 or len(mask) != len(X) or mask.dtype != bool:
+            raise ValueError(
+                f"XGBoost class={class_name!r} mask must be rank-1 bool matching X; "
+                f"X_shape={X.shape}, mask_shape={mask.shape}, mask_dtype={mask.dtype}."
+            )
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+            raise ValueError(f"XGBoost class={class_name!r} batch_size must be a positive int, got {batch_size!r}.")
+        selected = np.flatnonzero(mask).astype(np.int64, copy=False)
+        if len(selected) == 0:
+            raise ValueError(f"XGBoost class={class_name!r} selected zero rows from mask shape={mask.shape}.")
+        selected_y = y[selected]
+        if not np.all(np.isin(selected_y, (0, 1))):
+            bad = selected_y[~np.isin(selected_y, (0, 1))]
+            raise ValueError(
+                f"XGBoost class={class_name!r} selected labels are not binary; "
+                f"selected_count={len(selected)}, offending_values={bad[:10].tolist()!r}."
+            )
+        self.X = X
+        self.y = y
+        self.selected = selected
+        self.batch_size = batch_size
+        self.class_name = class_name
+        self._cursor = 0
+        self.cache_prefix = cache_prefix
+        super().__init__(
+            cache_prefix=str(cache_prefix),
+            release_data=True,
+            on_host=True,
+            min_cache_page_bytes=0,
+        )
+
+    def reset(self) -> None:
+        self._cursor = 0
+
+    def next(self, input_data: Any) -> bool:
+        if self._cursor >= len(self.selected):
+            return False
+        start = self._cursor
+        stop = min(start + self.batch_size, len(self.selected))
+        rows = self.selected[start:stop]
+        batch_X = self.X[rows]
+        batch_y = self.y[rows].astype(np.float32, copy=True)
+        if not np.isfinite(batch_X).all():
+            bad = np.argwhere(~np.isfinite(batch_X))[:10].tolist()
+            raise ValueError(
+                f"XGBoost class={self.class_name!r} emitted non-finite features; "
+                f"batch_range=({start}, {stop}), bad_positions={bad!r}."
+            )
+        input_data(data=batch_X, label=batch_y)
+        self._cursor = stop
+        return True
+
+
+def _cleanup_xgboost_cache(owned_cache_dir: Path) -> None:
+    """Remove exactly the UUID-specific cache directory owned by one fit."""
+    if owned_cache_dir.exists():
+        shutil.rmtree(owned_cache_dir)
+
+
 class XGBoostClassifierBackend(ClassifierBackend):
-    """XGBoost gradient-boosted tree classifier with GPU support.
+    """Native XGBoost 3.3 external-memory classifier with host cache."""
 
-    Uses ``xgboost.XGBClassifier`` and defaults to GPU acceleration
-    when a CUDA device is available.
-    """
-
-    def __init__(self, params: Optional[Dict[str, Any]] = None):
-        self.params = params or {}
-        # Ensure sensible GPU defaults if the user did not override them
-        merged = {
-            "tree_method": "hist",
-            "device": "cuda",
-            "eval_metric": "logloss",
-        }
-        merged.update(self.params)
-        self.params = merged
+    def __init__(self, params: Optional[Dict[str, Any]] = None, *, num_boost_round: Optional[int] = None, external_memory: Optional[Dict[str, Any]] = None):
+        self.params = dict(params or {})
+        self.num_boost_round = num_boost_round
+        self.external_memory = dict(external_memory or {})
         self.model: Optional[Any] = None
+        self._normalize_params()
+
+    def _normalize_params(self) -> None:
+        if "n_estimators" in self.params:
+            raise ValueError(f"XGBoost native params contain unsupported n_estimators={self.params['n_estimators']!r}; use xgboost_num_boost_round.")
+        self.predict_batch_size = self.params.pop("predict_batch_size", None)
+        if "random_state" in self.params:
+            if "seed" in self.params and self.params["seed"] != self.params["random_state"]:
+                raise ValueError(f"XGBoost params contain conflicting random_state={self.params['random_state']!r} and seed={self.params['seed']!r}.")
+            self.params["seed"] = self.params.pop("random_state")
 
     def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> None:
-        from xgboost import XGBClassifier
+        import xgboost as xgb
 
-        if y.ndim > 1 and y.shape[1] > 1:
-            raise ValueError(
-                f"XGBoost backend only supports binary classification per class. "
-                f"Got y shape {y.shape}. Please fit one backend per class."
-            )
-        y_flat = y.ravel().astype(np.int32)
-        self.model = XGBClassifier(**self.params)
-        assert self.model is not None
-        self.model.fit(X, y_flat, **kwargs)
+        try:
+            mask = kwargs.pop("mask")
+            cache_root = Path(kwargs.pop("cache_root"))
+            class_name = kwargs.pop("class_name")
+        except KeyError as exc:
+            raise TypeError(
+                "XGBoost external-memory fit requires full X plus mask, cache_root, and class_name; "
+                f"missing keyword={exc.args[0]!r}, received keys={sorted(kwargs)!r}."
+            ) from exc
+        if y.ndim != 1:
+            raise ValueError(f"XGBoost class={class_name!r} requires one binary label vector, got y_shape={y.shape}.")
+        if self.num_boost_round is None or self.num_boost_round <= 0:
+            raise ValueError(f"XGBoost class={class_name!r} requires positive num_boost_round, got {self.num_boost_round!r}.")
+        if self.external_memory.get("batch_size", 0) <= 0 or self.external_memory.get("on_host") is not True:
+            raise ValueError(f"XGBoost class={class_name!r} requires explicit host external-memory config, got {self.external_memory!r}.")
+        if self.external_memory.get("min_cache_page_bytes") != 0 or self.external_memory.get("cache_host_ratio") != 1.0:
+            raise ValueError(f"XGBoost class={class_name!r} requires min_cache_page_bytes=0 and cache_host_ratio=1.0, got {self.external_memory!r}.")
+        if not isinstance(cache_root, Path):
+            cache_root = Path(cache_root)
+        cache_root.mkdir(parents=True, exist_ok=True)
+        safe_class = re.sub(r"[^A-Za-z0-9_.-]+", "_", class_name).strip("._") or "class"
+        fit_id = uuid.uuid4().hex
+        owned_cache_dir = cache_root / f"{safe_class}.{fit_id}"
+        owned_cache_dir.mkdir()
+        # Keep XGBoost's prefix filename semantics, while isolating every fit
+        # in its own directory so cleanup cannot touch sibling cache entries.
+        prefix = owned_cache_dir / f"{safe_class}.{fit_id}"
+        iterator = None
+        dtrain = None
+        try:
+            iterator = _MaskedNumpyDataIter(X, y, mask, int(self.external_memory["batch_size"]), prefix, class_name)
+            matrix_kwargs: Dict[str, Any] = {
+                "max_bin": int(self.params["max_bin"]),
+                "cache_host_ratio": 1.0,
+            }
+            if self.external_memory.get("max_quantile_batches") is not None:
+                matrix_kwargs["max_quantile_batches"] = self.external_memory["max_quantile_batches"]
+            dtrain = xgb.ExtMemQuantileDMatrix(iterator, **matrix_kwargs)
+            self.model = xgb.train(dict(self.params), dtrain, num_boost_round=self.num_boost_round)
+        except Exception as exc:
+            raise RuntimeError(
+                f"XGBoost external-memory training failed for class={class_name!r}, "
+                f"selected_count={int(np.asarray(mask, dtype=bool).sum())}, cache_prefix={prefix}: {exc}"
+            ) from exc
+        finally:
+            dtrain = None
+            iterator = None
+            gc.collect()
+            _cleanup_xgboost_cache(owned_cache_dir)
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         if self.model is None:
             raise RuntimeError("XGBoost backend has not been fitted yet.")
-
-        batch_size = int(self.params.get("predict_batch_size", 32768))
-        n_samples = X.shape[0]
-
-        if n_samples <= batch_size:
-            proba = self.model.predict_proba(X)
-        else:
-            chunks = []
-            for start in range(0, n_samples, batch_size):
-                end = min(start + batch_size, n_samples)
-                chunks.append(self.model.predict_proba(X[start:end]))
-            proba = np.vstack(chunks) if chunks[0].ndim == 2 else np.concatenate(chunks)
-
-        # Return probability of the positive class
-        if proba.ndim == 2 and proba.shape[1] >= 2:
-            return proba[:, 1].astype(np.float32)
-        return proba.astype(np.float32)
+        if X.ndim != 2 or X.dtype != np.float32:
+            raise ValueError(f"XGBoost prediction requires rank-2 float32 X, got shape={X.shape}, dtype={X.dtype}.")
+        batch_size = int(self.predict_batch_size)
+        chunks = []
+        for start in range(0, len(X), batch_size):
+            values = np.asarray(self.model.inplace_predict(X[start:start + batch_size], validate_features=False), dtype=np.float32).reshape(-1)
+            if len(values) != min(batch_size, len(X) - start) or not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
+                raise ValueError(f"XGBoost returned invalid probabilities for rows=({start}, {start + len(values)}), values_sample={values[:10].tolist()!r}.")
+            chunks.append(values)
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float32)
 
     def save(self, path: Path) -> None:
         if self.model is None:
             raise RuntimeError("Cannot save an unfitted XGBoost backend.")
         path.parent.mkdir(parents=True, exist_ok=True)
         self.model.save_model(str(path))
-        meta = {"backend": "xgboost", "params": self.params}
-        meta_path = path.with_suffix(".json")
-        with open(meta_path, "w") as fh:
+        meta = {
+            "backend": "xgboost", "model_format": "native_booster_extmem_v1",
+            "params": self.params, "num_boost_round": self.num_boost_round,
+            "predict_batch_size": self.predict_batch_size,
+            "xgboost_version": __import__("xgboost").__version__,
+            "external_memory": self.external_memory,
+        }
+        with open(path.with_suffix(".json"), "w") as fh:
             json.dump(meta, fh, indent=2)
 
     @classmethod
     def load(cls, path: Path, **kwargs: Any) -> "XGBoostClassifierBackend":
-        from xgboost import XGBClassifier
-
+        import xgboost as xgb
         meta_path = path.with_suffix(".json")
+        meta: Dict[str, Any] = {}
         if meta_path.exists():
-            with open(meta_path, "r") as fh:
+            with open(meta_path) as fh:
                 meta = json.load(fh)
-            params = meta.get("params", {})
+        params = dict(meta.get("params", {}))
+        if meta.get("model_format") is None:
+            # Legacy sklearn XGBClassifier UBJ is directly loadable by Booster.
+            # Its wrapper-only fields cannot be passed to the native constructor.
+            legacy_prediction_batch_size = meta.get("predict_batch_size", params.pop("predict_batch_size", 32768))
+            if legacy_prediction_batch_size is None:
+                raise ValueError(
+                    f"Legacy XGBoost metadata has null predict_batch_size for artifact={str(path)!r}; "
+                    "add a positive predict_batch_size to the metadata or retrain."
+                )
+            params.pop("n_estimators", None)
+            inst = cls.__new__(cls)
+            inst.params = params
+            inst.num_boost_round = meta.get("num_boost_round")
+            inst.external_memory = dict(meta.get("external_memory", {}))
+            inst.predict_batch_size = int(legacy_prediction_batch_size)
+            inst.model = None
         else:
-            params = {}
-        inst = cls(params)
-        inst.model = XGBClassifier(**inst.params)
-        assert inst.model is not None
-        inst.model.load_model(str(path))
+            if "predict_batch_size" not in params and "predict_batch_size" in meta:
+                params["predict_batch_size"] = meta["predict_batch_size"]
+            inst = cls(params, num_boost_round=meta.get("num_boost_round"), external_memory=meta.get("external_memory"))
+        inst.model = xgb.Booster()
+        try:
+            inst.model.load_model(str(path))
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to load XGBoost Booster artifact path={str(path)!r}, metadata_format={meta.get('model_format')!r}, "
+                f"xgboost_version={xgb.__version__!r}. The artifact must be valid UBJ or be retrained with the native backend: {exc}"
+            ) from exc
         return inst
 
     def get_config(self) -> Dict[str, Any]:
-        return {"backend": "xgboost", "params": self.params}
+        return {"backend": "xgboost", "params": self.params, "num_boost_round": self.num_boost_round, "external_memory": self.external_memory}
 
 
 class RandomForestClassifierBackend(ClassifierBackend):
@@ -956,6 +1102,8 @@ def create_classifier_backend(
     num_classes: int,
     mlp_head_config: Optional[MLPHeadConfig] = None,
     xgboost_params: Optional[Dict[str, Any]] = None,
+    xgboost_num_boost_round: Optional[int] = None,
+    xgboost_external_memory: Optional[Dict[str, Any]] = None,
     random_forest_params: Optional[Dict[str, Any]] = None,
     tabpfn_params: Optional[Dict[str, Any]] = None,
     tabicl_params: Optional[Dict[str, Any]] = None,
@@ -1038,7 +1186,11 @@ def create_classifier_backend(
         )
 
     if ctype == "xgboost":
-        return XGBoostClassifierBackend(params=xgboost_params)
+        return XGBoostClassifierBackend(
+            params=xgboost_params,
+            num_boost_round=xgboost_num_boost_round,
+            external_memory=xgboost_external_memory,
+        )
 
     if ctype == "random_forest":
         return RandomForestClassifierBackend(params=random_forest_params)

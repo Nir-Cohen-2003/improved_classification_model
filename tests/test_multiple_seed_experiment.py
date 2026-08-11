@@ -6,7 +6,18 @@ from pathlib import Path
 import pytest
 import yaml
 
-from src.experiments.multiple_seeds import _apply_overrides, load_experiment, main, run_experiment, _write_generated, validate_attempt
+from src.experiments.multiple_seeds import (
+    _apply_overrides,
+    _command,
+    _materialize_configs,
+    _runtime_dataclass_identity,
+    _write_generated,
+    load_experiment,
+    main,
+    run_experiment,
+    sha256,
+    validate_attempt,
+)
 from src.configs.definitions import FinetuneTrainingConfig, load_yaml_to_dataclass
 
 
@@ -31,13 +42,13 @@ def test_phases_selection_is_nonforcing_and_validates_unknown_before_writes(tmp_
         (tmp_path / name).write_text("{}")
     path.write_text(yaml.safe_dump(raw))
     manifest = run_experiment(path, dry_run=True, seeds=[0], phases=["p"])
-    assert (tmp_path / "logs" / "generated_configs" / "seed_0" / "p").is_dir()
+    assert not (tmp_path / "logs").exists()
     with pytest.raises(ValueError, match="Unknown requested phase"):
         run_experiment(path, dry_run=True, phases=["missing"])
     assert not (tmp_path / "logs" / "missing").exists()
 
 
-def test_reverse_ablation_dry_run_materializes_three_seed_strict_configs(tmp_path):
+def test_reverse_ablation_dry_run_does_not_persist_artifacts(tmp_path):
     value = yaml.safe_load(Path("configs/multiple_seeds/reverse_ablation/experiment.yaml").read_text())
     value["output_root"] = str(tmp_path / "reverse")
     for phase in value["phases"]:
@@ -46,31 +57,15 @@ def test_reverse_ablation_dry_run_materializes_three_seed_strict_configs(tmp_pat
     path.write_text(yaml.safe_dump(value))
 
     run_experiment(path, dry_run=True)
-    events = [json.loads(line) for line in (tmp_path / "reverse" / "journal.jsonl").read_text().splitlines()]
-    planned = [event for event in events if event["event"] == "phase_dry_run"]
-    assert len(planned) == 9
-    assert all(event["command"][3:6] == ["--stage", "reverse_ablation", "--config"] for event in planned)
-    for event in planned:
-        generated = Path(event["generated_configs"]["reverse_config"])
-        document = yaml.safe_load(generated.read_text())["reverse_ablation_config"]
-        assert document["data_config"]["splitting_seed"] == event["seed"]
-        assert document["training_config"]["random_seed"] == event["seed"]
-        classifier = document["classifier"]
-        if classifier["classifier_type"] == "xgboost":
-            assert classifier["xgboost_params"]["random_state"] == event["seed"]
-        if classifier["classifier_type"] == "tabpfn":
-            assert classifier["ensemble_seed"] == event["seed"]
+    assert not (tmp_path / "reverse").exists()
 
 
 def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path, monkeypatch):
-    reverse_config = tmp_path / "reverse.yaml"
-    reverse_config.write_text(yaml.safe_dump({
-        "reverse_ablation_config": {
-            "data_config": {"placeholder": True},
-            "classifier": {"classifier_type": "mlp"},
-            "training_config": {"random_seed": 0},
-        }
-    }))
+    # Reverse configs are validated with the same strict loader as the
+    # production reverse-ablation CLI; use a complete production fixture so
+    # this test exercises runner marker/orphan handling rather than schema
+    # rejection.
+    reverse_config = Path("configs/reverse_ablation/chemberta-v3_mlp.yaml").resolve()
     experiment = {
         "schema_version": 1,
         "output_root": str(tmp_path / "logs"),
@@ -102,6 +97,7 @@ def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path
             "attempt_id": env["EXPERIMENT_ATTEMPT_ID"],
             "phase": env["EXPERIMENT_PHASE"],
             "phase_digest": env["EXPERIMENT_PHASE_DIGEST"],
+            "semantic_identity": env["EXPERIMENT_SEMANTIC_IDENTITY"],
         }))
         (version / "reverse_ablation_provenance.json").write_text(json.dumps({
             "reverse_ablation": True,
@@ -164,6 +160,20 @@ def test_reverse_ablation_rejects_dependencies(tmp_path):
         load_experiment(path)
 
 
+def test_legacy_attempt_without_attestation_remains_compatible(tmp_path):
+    version = tmp_path / "version_0"
+    version.mkdir()
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    record = {
+        "status": "completed",
+        "version_path": str(version),
+        "attempt_id": "attempt",
+        "phase_digest": "digest",
+        "artifact_profile": "default",
+    }
+    assert validate_attempt(record)
+
+
 def test_validate_reverse_attempt_requires_provenance_predictions_and_mlp_artifact(tmp_path):
     version = tmp_path / "version_0"
     version.mkdir()
@@ -186,7 +196,12 @@ def test_fidelity_phases_share_main_manifest_and_pretraining_dependency():
     assert {phase.name for phase in spec.phases} >= fidelity_names | {"chemberta_v3_pretrain"}
     assert all(phase.dependencies == ("chemberta_v3_pretrain",) for phase in spec.phases if phase.name in fidelity_names)
     assert {phase.name for phase in spec.phases if phase.name.startswith("fidelity_")} == fidelity_names
-    assert spec.ensemble["members"] == ["mlp_from_scratch", "mlp_finetune_encoder", "tabpfn_encoder_ood"]
+    assert spec.ensemble["members"] == ["mlp_from_scratch", "mlp_finetune_encoder"]
+    phases_by_name = {phase.name: phase for phase in spec.phases}
+    assert "mlp_finetune_encoder_no_formula_loss_mask" in phases_by_name
+    no_mask_phase = phases_by_name["mlp_finetune_encoder_no_formula_loss_mask"]
+    assert no_mask_phase.dependencies == ("chemberta_v3_pretrain",)
+    assert no_mask_phase.overrides["training_config"] == {"use_formula_to_mask_loss": False}
 
 
 def test_embedding_fidelity_metadata_requires_complete_condition_matrix(tmp_path):
@@ -246,7 +261,7 @@ def test_canonical_fidelity_mlp_config_binds_seed_checkpoint_and_freezes_encoder
     assert generated_training["freeze_encoder"] is True
 
 
-def test_dry_run_materializes_requested_seed_configs_and_argv(tmp_path):
+def test_dry_run_does_not_materialize_requested_seed_configs(tmp_path):
     sources = {
         "data.yaml": {"data_config": {"splitting_method": "placeholder", "splitting_seed": 0}},
         "model.yaml": {"model_config": {"architecture": {"hidden_dim": 8}}},
@@ -264,18 +279,52 @@ def test_dry_run_materializes_requested_seed_configs_and_argv(tmp_path):
     path.write_text(yaml.safe_dump(value))
 
     run_experiment(path, dry_run=True, seeds=[2])
+    assert not (tmp_path / "logs").exists()
 
-    events = [json.loads(line) for line in (tmp_path / "logs" / "journal.jsonl").read_text().splitlines()]
-    planned = next(event for event in events if event["event"] == "phase_dry_run")
-    generated = {key: Path(path) for key, path in planned["generated_configs"].items()}
-    assert all(path.is_file() for path in generated.values())
-    assert all(str(path) in planned["command"] for path in generated.values())
-    assert not any(str(tmp_path / name) in planned["command"] for name in sources)
-    data = yaml.safe_load(generated["data_config"].read_text())["data_config"]
-    training = yaml.safe_load(generated["training_config"].read_text())["training_config"]
-    assert data["splitting_method"] == "bitbirch_stratified"
-    assert data["splitting_seed"] == 2
-    assert training["random_seed"] == 2
+
+def test_dry_run_orphan_adoption_does_not_mutate_existing_root(tmp_path):
+    output_root = tmp_path / "logs"
+    experiment = _runner_phase_experiment(tmp_path, output_root)
+    output_root.mkdir()
+    version = output_root / "seed_0_p" / "version_0"
+    version.mkdir(parents=True)
+    (version / "best_model.ckpt").write_bytes(b"orphan")
+    (version / "experiment_attempt.json").write_text(json.dumps({
+        "attempt_id": "orphan-attempt", "phase": "p", "phase_digest": "old-digest",
+    }))
+    manifest = {
+        "schema_version": 1, "attempts": {"0:p": {
+            "attempt_id": "orphan-attempt", "seed": 0, "phase": "p",
+            "phase_digest": "old-digest", "status": "running",
+            "artifact_profile": "mlp", "version_path": None,
+        }}, "audit": [], "surplus": [],
+    }
+    manifest_path = output_root / "experiment_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True))
+    before = {path.relative_to(output_root): path.read_bytes() for path in output_root.rglob("*") if path.is_file()}
+    run_experiment(experiment, dry_run=True)
+    after = {path.relative_to(output_root): path.read_bytes() for path in output_root.rglob("*") if path.is_file()}
+    assert after == before
+
+
+def test_dry_run_materializes_effective_training_config_in_plan(tmp_path, capsys):
+    training = tmp_path / "training.yaml"
+    training.write_text(yaml.safe_dump({"training_config": {
+        "random_seed": 0, "epochs": 1, "use_formula_to_mask_loss": False,
+    }}))
+    experiment = _runner_phase_experiment(tmp_path, tmp_path / "logs", training_path=training)
+    run_experiment(experiment, dry_run=True, seeds=[0])
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    plan = next(event for event in events if event["event"] == "phase_dry_run")
+    effective_training = plan["materialized_configs"]["training_config"]["training_config"]
+    assert effective_training["random_seed"] == 0
+    assert effective_training["use_formula_to_mask_loss"] is False
+    generated_training_path = Path(plan["generated_configs"]["training_config"])
+    assert generated_training_path == tmp_path / "logs" / "generated_configs" / "seed_0" / "p" / plan["phase_digest"] / "training.yaml"
+    assert str(training) not in str(generated_training_path)
+    assert plan["command_executable"] is False
+    assert "command" not in plan
+    assert plan["command_preview"][plan["command_preview"].index("--training-config") + 1] == str(generated_training_path)
 
 
 @pytest.mark.parametrize(
@@ -323,6 +372,230 @@ def test_legacy_split_seed_is_rejected(tmp_path):
     path.write_text(yaml.safe_dump(value))
     with pytest.raises(ValueError, match=r"split\.seed.*use each requested experiment seed"):
         load_experiment(path)
+
+
+def _runner_phase_experiment(tmp_path: Path, output_root: Path, training_path: Path | None = None, data_path: Path | None = None) -> Path:
+    value = yaml.safe_load((_config(tmp_path)).read_text())
+    value["output_root"] = str(output_root)
+    value["seeds"] = [0]
+    phase = value["phases"][0]
+    phase.update({
+        "stage": "finetune",
+        "data_config": str((data_path or Path("configs/multiple_seeds/finetune/data.yaml")).resolve()),
+        "model_config": str(Path("configs/multiple_seeds/finetune/model_mlp_from_scratch.yaml").resolve()),
+        "training_config": str((training_path or Path("configs/multiple_seeds/finetune/training_from_scratch.yaml")).resolve()),
+        "artifact_profile": "mlp",
+    })
+    path = tmp_path / f"experiment-{output_root.name}.yaml"
+    path.write_text(yaml.safe_dump(value))
+    return path
+
+
+def _fake_mlp_process(calls: list, command, *, env, check):
+    calls.append(command)
+    root = Path(env["CUSTOM_LOG_DIR"]) / env["CUSTOM_LOG_NAME"]
+    versions = sorted(root.glob("version_*"), key=lambda path: int(path.name.split("_")[1])) if root.exists() else []
+    version = root / f"version_{len(versions)}"
+    version.mkdir(parents=True)
+    (version / "best_model.ckpt").write_bytes(f"checkpoint-{len(versions)}".encode())
+    (version / "experiment_attempt.json").write_text(json.dumps({
+        "attempt_id": env["EXPERIMENT_ATTEMPT_ID"],
+        "phase": env["EXPERIMENT_PHASE"],
+        "phase_digest": env["EXPERIMENT_PHASE_DIGEST"],
+        "semantic_identity": env["EXPERIMENT_SEMANTIC_IDENTITY"],
+    }))
+    return subprocess.CompletedProcess(command, 0)
+
+
+@pytest.mark.parametrize(
+    ("child_name", "expected_load_mode"),
+    [
+        ("fidelity_mlp_fraction_000", "encoder_and_representation_head"),
+        ("mlp_finetune_encoder", "encoder_only"),
+    ],
+)
+def test_legacy_dependent_attempt_reuses_with_materialized_load_mode(tmp_path, child_name, expected_load_mode):
+    """Legacy evidence must skip dependent phases using either load mode."""
+    base = load_experiment("configs/multiple_seeds/experiment.yaml")
+    phases = tuple(
+        phase for phase in base.phases
+        if phase.name in {"chemberta_v3_pretrain", child_name}
+    )
+    spec = replace(base, output_root=tmp_path / "logs", seeds=(0,), phases=phases)
+    attempts = {}
+
+    for phase in phases:
+        parent = attempts.get("0:chemberta_v3_pretrain")
+        if phase.dependencies:
+            checkpoint = Path(parent["version_path"]) / "best_model.ckpt"
+            binding = {
+                "attempt_id": parent["attempt_id"],
+                "checkpoint_path": str(checkpoint),
+                "checkpoint_sha256": sha256(checkpoint),
+            }
+        else:
+            binding = None
+        materialized = _materialize_configs(spec, phase, 0, binding)
+        phase_digest = f"legacy-{phase.name}"
+        generated = _write_generated(spec, phase, 0, phase_digest, binding, materialized)
+        version = tmp_path / "logs" / f"seed_0_{phase.name}" / "version_0"
+        version.mkdir(parents=True)
+        (version / "best_model.ckpt").write_bytes(b"legacy-checkpoint")
+        configs_used = {
+            key: _runtime_dataclass_identity(document, key, phase)
+            for key, document in materialized.items()
+        }
+        (version / "configs_used.json").write_text(json.dumps(configs_used))
+        command = _command(spec, phase, generated, binding)
+        if phase.name == child_name:
+            assert command[command.index("--load-mode") + 1] == expected_load_mode
+        marker = {
+            "attempt_id": f"legacy-{phase.name}",
+            "phase": phase.name,
+            "seed": 0,
+            "phase_digest": phase_digest,
+        }
+        if binding:
+            marker.update({
+                "upstream_checkpoint": binding["checkpoint_path"],
+                "upstream_checkpoint_sha256": binding["checkpoint_sha256"],
+            })
+        (version / "experiment_attempt.json").write_text(json.dumps(marker))
+        attempts[f"0:{phase.name}"] = {
+            "attempt_id": marker["attempt_id"],
+            "seed": 0,
+            "phase": phase.name,
+            "phase_digest": phase_digest,
+            "artifact_profile": phase.artifact_profile,
+            "status": "completed",
+            "version_path": str(version),
+            "binding": binding,
+            "command": command,
+            "generated_configs": {
+                key: {"path": str(path), "sha256": sha256(path)}
+                for key, path in generated.items()
+            },
+        }
+
+    spec.output_root.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "schema_version": 1,
+        "attempts": attempts,
+        "audit": [],
+        "surplus": [],
+        "ensemble": dict(spec.ensemble),
+        "metadata": dict(spec.metadata),
+        "phase_order": [phase.name for phase in phases],
+    }
+    (spec.output_root / "experiment_manifest.json").write_text(json.dumps(manifest))
+
+    experiment_document = yaml.safe_load(Path("configs/multiple_seeds/experiment.yaml").read_text())
+    experiment_document["output_root"] = str(spec.output_root)
+    experiment_document["seeds"] = [0]
+    experiment_path = tmp_path / "experiment.yaml"
+    experiment_path.write_text(yaml.safe_dump(experiment_document))
+    result = run_experiment(experiment_path, seeds=[0], phases=[child_name])
+    assert result["attempts"][f"0:{child_name}"]["attempt_id"] == f"legacy-{child_name}"
+
+
+def test_runner_skips_when_only_annotation_generation_targets_change(tmp_path, monkeypatch):
+    output_root = tmp_path / "annotation-logs"
+    calls: list = []
+    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    original_data = Path("configs/multiple_seeds/finetune/data.yaml").resolve()
+    changed_data = tmp_path / "data-with-extra-annotations.yaml"
+    document = yaml.safe_load(original_data.read_text())
+    document["data_config"]["annotations_to_generate"] = ["chemberta-v3", "all_classes", "fingerprint"]
+    changed_data.write_text(yaml.safe_dump(document, sort_keys=False))
+
+    run_experiment(_runner_phase_experiment(tmp_path, output_root))
+    run_experiment(_runner_phase_experiment(tmp_path, output_root, data_path=changed_data))
+    assert len(calls) == 1
+
+
+def test_runner_reuses_semantics_across_source_paths_and_comments_but_runs_parameter_change(tmp_path, monkeypatch):
+    output_root = tmp_path / "logs"
+    calls: list = []
+    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    first_path = _runner_phase_experiment(tmp_path, output_root)
+    run_experiment(first_path)
+
+    alternate = tmp_path / "alternate-training.yaml"
+    source = Path("configs/multiple_seeds/finetune/training_from_scratch.yaml").resolve()
+    alternate.write_text("# formatting-only source change\n" + source.read_text())
+    second_path = _runner_phase_experiment(tmp_path, output_root, alternate)
+    run_experiment(second_path)
+    assert len(calls) == 1
+
+    document = yaml.safe_load(alternate.read_text())
+    document["training_config"]["epochs"] += 1
+    alternate.write_text(yaml.safe_dump(document, sort_keys=False))
+    run_experiment(second_path)
+    assert len(calls) == 2
+
+
+def test_runner_rejects_snapshot_checkpoint_and_marker_tampering(tmp_path, monkeypatch):
+    for tamper_kind in ("snapshot", "checkpoint", "marker"):
+        output_root = tmp_path / tamper_kind
+        calls: list = []
+        monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+        experiment_path = _runner_phase_experiment(tmp_path, output_root)
+        manifest = run_experiment(experiment_path)
+        record = manifest["attempts"]["0:p"]
+        version = Path(record["version_path"])
+        if tamper_kind == "snapshot":
+            generated = Path(record["generated_configs"]["training_config"]["path"])
+            generated.write_text(generated.read_text() + "# tampered\n")
+            with pytest.raises(ValueError, match="Immutable generated config snapshot"):
+                run_experiment(experiment_path)
+        elif tamper_kind == "checkpoint":
+            checkpoint = version / "best_model.ckpt"
+            checkpoint.write_bytes(b"tampered checkpoint")
+            with pytest.raises(ValueError, match="Published checkpoint integrity.*expected_sha256.*actual_sha256.*path="):
+                run_experiment(experiment_path)
+        else:
+            marker = version / "experiment_attempt.json"
+            marker.write_text(marker.read_text().replace("semantic_identity", "semantic_identity_tampered"))
+            with pytest.raises(ValueError, match="Attempt semantic identity marker mismatch"):
+                run_experiment(experiment_path)
+        assert len(calls) == 1
+
+
+def test_semantic_identity_body_tampering_is_rejected_before_reuse(tmp_path, monkeypatch):
+    output_root = tmp_path / "identity-logs"
+    calls: list = []
+    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    experiment = _runner_phase_experiment(tmp_path, output_root)
+    manifest = run_experiment(experiment)
+    manifest_path = output_root / "experiment_manifest.json"
+    raw = json.loads(manifest_path.read_text())
+    raw["attempts"]["0:p"]["semantic_identity"]["body"]["seed"] = 99
+    manifest_path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="identity_integrity_mismatch.*stored_sha256.*recomputed_sha256"):
+        run_experiment(experiment)
+    assert len(calls) == 1
+
+
+def test_reverse_unknown_field_fails_before_reuse(tmp_path):
+    source = Path("configs/reverse_ablation/chemberta-v3_mlp.yaml").resolve()
+    document = yaml.safe_load(source.read_text())
+    document["reverse_ablation_config"]["unexpected_runner_field"] = True
+    reverse = tmp_path / "reverse-unknown.yaml"
+    reverse.write_text(yaml.safe_dump(document))
+    value = yaml.safe_load(Path("configs/multiple_seeds/reverse_ablation/experiment.yaml").read_text())
+    value["output_root"] = str(tmp_path / "reverse-logs")
+    value["seeds"] = [0]
+    value["phases"] = [{
+        "name": "reverse_ablation_mlp",
+        "stage": "reverse_ablation",
+        "reverse_config": str(reverse),
+        "artifact_profile": "reverse_mlp",
+    }]
+    value["ensemble"]["members"] = ["reverse_ablation_mlp"]
+    experiment = tmp_path / "reverse-unknown-experiment.yaml"
+    experiment.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError, match="Unknown field.*unexpected_runner_field"):
+        run_experiment(experiment, dry_run=True)
 
 
 def test_strict_schema_rejects_unknown_execution_key(tmp_path):

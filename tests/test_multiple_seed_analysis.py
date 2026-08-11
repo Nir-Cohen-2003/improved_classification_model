@@ -10,6 +10,7 @@ from src.analysis.multiple_seeds import (
     _class_size_analysis,
     _ensemble_settings,
     _pairwise_f1_report,
+    _paired_mlp_class_report,
     _rates,
     _validated_split_provenance,
     ensemble,
@@ -26,9 +27,18 @@ def test_rates_publish_zero_f1_when_both_defined_rates_are_zero():
         "valid": [True, True, True],
         "label": [True, True, False],
         "prediction": [False, False, True],
+        "score": [0.9, 0.1, 0.8],
     })
 
-    assert _rates(rows) == {"precision": 0.0, "recall": 0.0, "f1": 0.0, "n": 3}
+    assert _rates(rows) == {"precision": 0.0, "recall": 0.0, "f1": 0.0, "pr_auc": 0.8333333333333333, "n": 3}
+
+
+def test_rates_calculate_pr_auc_from_continuous_scores_not_predictions():
+    rows = pl.DataFrame({
+        "valid": [True, True, True], "label": [1, 1, 0],
+        "prediction": [True, False, True], "score": [0.9, 0.1, 0.8],
+    })
+    assert _rates(rows)["pr_auc"] == pytest.approx(5 / 6)
 
 
 @pytest.mark.parametrize(

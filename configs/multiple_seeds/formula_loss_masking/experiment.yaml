@@ -1,0 +1,59 @@
+schema_version: 1
+output_root: logs/multiple_seeds/
+seeds:
+  - 0
+  - 1
+  - 2
+split:
+  method: bitbirch_stratified
+normalization:
+  threshold: 0.5
+  threshold_strategy: validation_fbeta
+  fbeta_beta: 1.0
+  molecule_pooling: mean
+phases:
+  - name: chemberta_v3_pretrain
+    stage: pretrain
+    data_config: configs/multiple_seeds/pretrain_encoder/data.yaml
+    model_config: configs/multiple_seeds/pretrain_encoder/model.yaml
+    training_config: configs/multiple_seeds/pretrain_encoder/training.yaml
+    dependencies: []
+    artifact_profile: pretraining
+  - name: mlp_finetune_encoder
+    stage: finetune
+    data_config: configs/multiple_seeds/finetune/data.yaml
+    model_config: configs/multiple_seeds/finetune/model_mlp_finetune.yaml
+    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+    dependencies:
+      - chemberta_v3_pretrain
+    artifact_profile: mlp
+  - name: mlp_finetune_encoder_no_formula_loss_mask
+    stage: finetune
+    data_config: configs/multiple_seeds/finetune/data.yaml
+    model_config: configs/multiple_seeds/finetune/model_mlp_finetune.yaml
+    training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+    dependencies:
+      - chemberta_v3_pretrain
+    artifact_profile: mlp
+    overrides:
+      training_config:
+        use_formula_to_mask_loss: false
+ensemble:
+  members:
+    - mlp_finetune_encoder
+    - mlp_finetune_encoder_no_formula_loss_mask
+  combination: unweighted_mean
+  selection:
+    scope: global
+    split: validation
+    metric: f1
+    direction: maximize
+  allow_singletons: true
+  tie_breakers:
+    - configured_subset_order
+metadata:
+  description: Current three-seed controlled comparison of formula-based loss masking.
+  formula_loss_masking:
+    masked_phase: mlp_finetune_encoder
+    unmasked_phase: mlp_finetune_encoder_no_formula_loss_mask
+    requested_class_count: 18

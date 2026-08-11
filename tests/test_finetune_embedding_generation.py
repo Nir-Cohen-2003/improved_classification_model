@@ -13,6 +13,7 @@ from src.configs.definitions import (
     EncoderArchitectureConfig,
     FinetuneDataConfig,
     FinetuneModelConfig,
+    XGBoostExternalMemoryConfig,
 )
 from src.data import target_generation
 from src.data.mol_annotation import annotation_column_name
@@ -39,7 +40,20 @@ def test_finetuned_embedding_override_reaches_constructed_classifier_sources():
 
     config = FinetuneModelConfig(
         encoder_architecture=EncoderArchitectureConfig(hidden_dim=16, depth=0),
-        classifier=ClassifierConfig(classifier_type="xgboost", embedding_source="encoder"),
+        classifier=ClassifierConfig(
+            classifier_type="xgboost",
+            embedding_source="encoder",
+            xgboost_num_boost_round=1,
+            xgboost_external_memory=XGBoostExternalMemoryConfig(
+                batch_size=16, on_host=True, cache_dir="cache",
+                min_cache_page_bytes=0, max_quantile_batches=None,
+                cache_host_ratio=1.0,
+            ),
+            xgboost_params={
+                "objective": "binary:logistic", "tree_method": "hist",
+                "max_bin": 16, "predict_batch_size": 32,
+            },
+        ),
         mask_logic="none",
         use_collision_energy="never",
     )

@@ -1,0 +1,54 @@
+schema_version: 1
+output_root: logs/multiple_seeds
+seeds:
+- 0
+- 1
+- 2
+split:
+  method: bitbirch_stratified
+normalization:
+  threshold: 0.5
+  threshold_strategy: validation_fbeta
+  fbeta_beta: 1.0
+  molecule_pooling: mean
+phases:
+- name: chemberta_v3_pretrain
+  stage: pretrain
+  data_config: configs/multiple_seeds/pretrain_encoder/data.yaml
+  model_config: configs/multiple_seeds/pretrain_encoder/model.yaml
+  training_config: configs/multiple_seeds/pretrain_encoder/training.yaml
+  dependencies: []
+  artifact_profile: pretraining
+- name: xgboost_encoder
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
+- name: xgboost_encoder_unpooled
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost_unpooled.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
+ensemble:
+  members:
+  - xgboost_encoder
+  - xgboost_encoder_unpooled
+  combination: unweighted_mean
+  selection:
+    scope: global
+    split: validation
+    metric: f1
+    direction: maximize
+  allow_singletons: true
+  tie_breakers:
+  - fewer_members
+  - configured_subset_order
+metadata:
+  description: Three-seed bitbirch stratified XGBoost pooling comparison
+  ensemble_authority: non_authoritative

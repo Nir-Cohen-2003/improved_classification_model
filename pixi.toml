@@ -18,8 +18,10 @@ check = {   cmd = "pyrefly check"}
 # Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).
 test-e2e = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m e2e -v -s --log-cli-level=INFO" }
 test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v -s --log-cli-level=INFO" }
-multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml --phases chemberta_v3_pretrain mlp_from_scratch mlp_finetune_encoder tabpfn_encoder_ood" }
+multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml" }
 multiple-seeds-reverse-ablation = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/reverse_ablation/experiment.yaml" }
+formula-loss-masking-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/formula_loss_masking/experiment.yaml --phases mlp_finetune_encoder mlp_finetune_encoder_no_formula_loss_mask" }
+formula-loss-masking-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_formula_loss_masking.py --config configs/multiple_seeds/formula_loss_masking/experiment.yaml --output-dir logs/multiple_seeds/formula_loss_masking/analysis" }
 multiple-seeds-normalize = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase normalize" }
 multiple-seeds-metrics = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase metrics" }
 multiple-seeds-summary = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase summary" }
@@ -222,7 +224,7 @@ numpy = "*"
 numba= "*"
 optuna = "*"
 rdkit = "*"
-py-xgboost ="*"
+py-xgboost = "==3.3.0"
 scikit-learn = ">=1.7.2,<2"
 python-lmdb = "*"
 tensorboard = ">=2.20.0,<3"

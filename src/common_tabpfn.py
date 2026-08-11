@@ -19,7 +19,7 @@ import token_loader
 import numpy as np
 import polars as pl
 import torch
-from sklearn.metrics import f1_score, fbeta_score, log_loss, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import average_precision_score, f1_score, fbeta_score, log_loss, precision_score, recall_score, roc_auc_score
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -868,6 +868,20 @@ def _specificity_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(tn / (tn + fp))
 
 
+def _pr_auc_score(y_true: np.ndarray, y_prob: np.ndarray) -> Optional[float]:
+    """Compute average precision from finite continuous scores when defined."""
+    if len(y_true) == 0 or int((np.asarray(y_true) == 1).sum()) == 0:
+        return None
+    probabilities = np.asarray(y_prob, dtype=np.float64)
+    if not np.isfinite(probabilities).all():
+        return None
+    try:
+        value = float(average_precision_score(y_true, probabilities))
+    except ValueError:
+        return None
+    return value if np.isfinite(value) else None
+
+
 def _compute_split_metrics(
     y_true: np.ndarray, y_prob: np.ndarray, threshold: float
 ) -> Optional[dict]:
@@ -889,12 +903,14 @@ def _compute_split_metrics(
         auroc = float(roc_auc_score(y_true, y_prob))
     except ValueError:
         auroc = None
+    pr_auc = _pr_auc_score(y_true, y_prob)
 
     return {
         "precision": precision,
         "recall": recall,
         "f1": f1,
         "auroc": auroc,
+        "pr_auc": pr_auc,
         "specificity": specificity,
         "tp": tp,
         "fp": fp,
@@ -910,7 +926,7 @@ def _compute_split_metrics(
 def _compute_metrics_at_threshold(
     y_true: np.ndarray, y_prob: np.ndarray, threshold: float, beta: float = 1.0
 ) -> Optional[dict]:
-    """Compute precision, recall, fbeta, specificity, FPR, and AUROC at a given threshold."""
+    """Compute thresholded rates plus AUROC and score-based PR-AUC."""
     if len(y_true) == 0:
         return None
 
@@ -930,12 +946,14 @@ def _compute_metrics_at_threshold(
         auroc = float(roc_auc_score(y_true, y_prob))
     except ValueError:
         auroc = None
+    pr_auc = _pr_auc_score(y_true, y_prob)
 
     return {
         "precision": precision,
         "recall": recall,
         "fbeta": fbeta_val,
         "auroc": auroc,
+        "pr_auc": pr_auc,
         "specificity": specificity,
         "fpr": fpr,
         "tp": tp,
@@ -1091,7 +1109,7 @@ def compute_aggregate_metrics(
 
         # Macro average
         macro: Dict[str, float | None] = {}
-        for key in ("precision", "recall", "f1", "auroc"):
+        for key in ("precision", "recall", "f1", "auroc", "pr_auc"):
             vals = [
                 per_class_metrics[c][split][key]
                 for c in valid_classes
@@ -1262,7 +1280,7 @@ def independent_binary_metrics(y_true: np.ndarray, probs: np.ndarray, valid: np.
     y = np.asarray(y_true, dtype=np.int64)[mask]
     p = np.asarray(probs, dtype=np.float64)[mask]
     if len(y) == 0:
-        return {"valid_count": 0, "n_valid": 0, "support_positive": 0, "support_negative": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0, "precision": None, "recall": None, "f1": None, "specificity": None, "auroc": None, "log_loss": None}
+        return {"valid_count": 0, "n_valid": 0, "support_positive": 0, "support_negative": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0, "precision": None, "recall": None, "f1": None, "specificity": None, "auroc": None, "pr_auc": None, "log_loss": None}
     pred = (p >= threshold).astype(np.int64)
     tp = int(((y == 1) & (pred == 1)).sum()); fp = int(((y == 0) & (pred == 1)).sum())
     tn = int(((y == 0) & (pred == 0)).sum()); fn = int(((y == 1) & (pred == 0)).sum())
@@ -1271,6 +1289,10 @@ def independent_binary_metrics(y_true: np.ndarray, probs: np.ndarray, valid: np.
         auroc_value = float(roc_auc_score(y, p))
         auroc = auroc_value if np.isfinite(auroc_value) else None
     except ValueError: auroc = None
+    # Average precision is score/ranking based (unlike F1, it must not use the
+    # thresholded predictions).  A positive-only population is valid for AP;
+    # an empty or negative-only population is not.
+    pr_auc = _pr_auc_score(y, p)
     try: ll = float(log_loss(y, np.column_stack([1.0 - p, p]), labels=[0, 1]))
     except ValueError: ll = None
     return {"valid_count": len(y), "n_valid": len(y), "support_positive": tp + fn, "support_negative": tn + fp,
@@ -1278,7 +1300,7 @@ def independent_binary_metrics(y_true: np.ndarray, probs: np.ndarray, valid: np.
             "precision": float(precision_score(y, pred, zero_division=0)),
             "recall": float(recall_score(y, pred, zero_division=0)),
             "f1": float(f1_score(y, pred, zero_division=0)),
-            "specificity": specificity, "auroc": auroc, "log_loss": ll}
+            "specificity": specificity, "auroc": auroc, "pr_auc": pr_auc, "log_loss": ll}
 
 
 def _atomic_json(path: Path, value: dict) -> None:
@@ -1492,7 +1514,7 @@ def fit_independent_binary_tabpfn(
     aggregate = {"per_class": per_class, "macro": {}}
     for split in split_order:
         class_metrics = [per_class[c][split] for c in target_names]
-        for key in ("precision", "recall", "f1", "specificity", "auroc", "log_loss"):
+        for key in ("precision", "recall", "f1", "specificity", "auroc", "pr_auc", "log_loss"):
             vals = [m[key] for m in class_metrics if m[key] is not None]
             aggregate["macro"].setdefault(split, {})[key] = float(np.mean(vals)) if vals else None
 

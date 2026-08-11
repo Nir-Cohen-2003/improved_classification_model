@@ -21,6 +21,7 @@ from src.common_tabpfn import (
     _compute_metrics_at_threshold,
     _compute_split_metrics,
     compute_aggregate_metrics,
+    independent_binary_metrics,
 )
 from src.training.trainer import (
     EpochMetricsLogger,
@@ -52,6 +53,16 @@ def _assert_count_contract(record: dict, expected: dict[str, int]) -> None:
     assert all(isinstance(record[key], int) for key in ("tp", "fp", "tn", "fn"))
 
 
+def test_independent_binary_pr_auc_is_ranking_sensitive_and_handles_null_edges() -> None:
+    ranking = independent_binary_metrics(
+        np.array([1, 1, 0]), np.array([0.9, 0.1, 0.8]), np.ones(3, dtype=bool), 0.5
+    )
+    assert ranking["pr_auc"] == pytest.approx(5 / 6)
+    assert independent_binary_metrics(np.array([0, 0]), np.array([0.1, 0.2]), np.ones(2, dtype=bool), 0.5)["pr_auc"] is None
+    assert independent_binary_metrics(np.array([1, 1]), np.array([0.1, 0.2]), np.ones(2, dtype=bool), 0.5)["pr_auc"] == 1.0
+    assert independent_binary_metrics(np.array([1]), np.array([np.nan]), np.ones(1, dtype=bool), 0.5)["pr_auc"] is None
+
+
 def test_mlp_canonical_metrics_match_independent_binary_schema(tmp_path: Path) -> None:
     logits = torch.tensor([[4.0, -4.0], [-4.0, 4.0], [0.0, 0.0]])
     labels = torch.tensor([[1, 0], [0, 1], [1, 1]])
@@ -63,11 +74,11 @@ def test_mlp_canonical_metrics_match_independent_binary_schema(tmp_path: Path) -
     expected_keys = {
         "valid_count", "n_valid", "support_positive", "support_negative",
         "tp", "fp", "tn", "fn", "precision", "recall", "f1",
-        "specificity", "auroc", "log_loss",
+        "specificity", "auroc", "pr_auc", "log_loss",
     }
     assert set(per_class["A"]["train"]) == expected_keys
     assert aggregate["per_class"] == per_class
-    assert set(aggregate["macro"]["test"]) == {"precision", "recall", "f1", "specificity", "auroc", "log_loss"}
+    assert set(aggregate["macro"]["test"]) == {"precision", "recall", "f1", "specificity", "auroc", "pr_auc", "log_loss"}
     assert per_class["A"]["train"]["valid_count"] == 2
     assert per_class["A"]["train"]["n_valid"] == 2
 
@@ -160,6 +171,7 @@ def test_class_counts_ignore_masked_rows_and_metrics_use_exact_counts() -> None:
     )
     assert split_record is not None
     _assert_count_contract(split_record, {"tp": 1, "fp": 1, "tn": 1, "fn": 1})
+    assert split_record["pr_auc"] == pytest.approx(0.5)
 
     threshold_record = _compute_metrics_at_threshold(
         predictions.filter(pl.col("valid_A"))["target_A"].to_numpy(),
@@ -169,6 +181,12 @@ def test_class_counts_ignore_masked_rows_and_metrics_use_exact_counts() -> None:
     )
     assert threshold_record is not None
     _assert_count_contract(threshold_record, {"tp": 1, "fp": 1, "tn": 1, "fn": 1})
+    assert threshold_record["pr_auc"] == pytest.approx(0.5)
+
+    for compute in (_compute_split_metrics, _compute_metrics_at_threshold):
+        assert compute(np.array([]), np.array([]), 0.5) is None
+        assert compute(np.array([0, 0]), np.array([0.1, 0.2]), 0.5)["pr_auc"] is None
+        assert compute(np.array([1, 1]), np.array([0.1, 0.2]), 0.5)["pr_auc"] == 1.0
 
 
 def test_cli_evaluate_emits_one_masked_row_per_class(tmp_path: Path) -> None:

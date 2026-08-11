@@ -15,9 +15,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -35,6 +36,15 @@ _ALLOWED_TIE_BREAKERS = {"fewer_members", "configured_subset_order"}
 # profile for custom predictive phases.
 _SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost", "reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}
 _CONFIG_NAMES = ("data_config", "model_config", "training_config", "reverse_config")
+# Fields added after the historical multi-seed artifacts were written.  Their
+# dataclass defaults are explicit and therefore safe to reconstruct only when
+# the immutable generated snapshot also omits them.
+_LEGACY_OMITTED_DEFAULTS = {
+    "muon_nesterov": True,
+    "muon_ns_steps": 5,
+    "muon_adamw_betas": [0.9, 0.999],
+    "muon_adamw_eps": 1.0e-8,
+}
 
 
 def _fail(path: str, value: Any, expected: str) -> None:
@@ -60,6 +70,12 @@ def _nonempty_str(value: Any, path: str) -> str:
 
 
 def _canonical(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return _canonical(asdict(value))
+    if hasattr(value, "__dict__"):
+        return {str(k): _canonical(v) for k, v in sorted(vars(value).items()) if not str(k).startswith("_")}
     if isinstance(value, Mapping):
         return {str(k): _canonical(v) for k, v in sorted(value.items())}
     if isinstance(value, (list, tuple)):
@@ -379,24 +395,232 @@ def _atomic_json(path: Path, value: Any) -> None:
 
 
 class _Journal:
-    def __init__(self, root: Path):
-        self.root = root; self.path = root / "journal.jsonl"
-        root.mkdir(parents=True, exist_ok=True)
+    def __init__(self, root: Path, *, persist: bool = True):
+        self.root = root; self.path = root / "journal.jsonl"; self.persist = persist
+        if persist:
+            root.mkdir(parents=True, exist_ok=True)
     def event(self, **event: Any) -> None:
         event = {"timestamp": time.time(), **event}
         line = json.dumps(event, sort_keys=True)
         print(line, flush=True)
-        with self.path.open("a") as fh:
-            fh.write(line + "\n"); fh.flush(); os.fsync(fh.fileno())
+        if self.persist:
+            with self.path.open("a") as fh:
+                fh.write(line + "\n"); fh.flush(); os.fsync(fh.fileno())
 
 
 def _phase_digest(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> str:
+    """Legacy/raw identity retained for marker and snapshot compatibility."""
     files = {}
     config_keys = ("reverse_config",) if phase.stage == "reverse_ablation" else ("data_config", "model_config", "training_config")
     for key in config_keys:
         path = Path(getattr(phase, key))
         files[key] = {"path": str(path), "sha256": sha256(path) if path.is_file() else None}
     return digest({"phase": phase.name, "stage": phase.stage, "seed": seed, "split": spec.split, "files": files, "overrides": phase.overrides, "command": phase.command, "artifact_profile": phase.artifact_profile, "binding": binding})
+
+
+def _runtime_dataclass_identity(document: Mapping[str, Any], key: str, phase: PhaseSpec) -> Any:
+    """Return the same semantic values the training CLI materializes at runtime.
+
+    ``load_yaml_to_dataclass`` is deliberately used here rather than a second
+    permissive YAML normalizer.  This keeps defaults, nested coercion, and
+    unknown-key behavior aligned with ``src.training.main``.
+    """
+    from src.configs.definitions import (
+        EncoderPretrainDataConfig, FinetuneDataConfig, FinetuneModelConfig,
+        FinetuneTrainingConfig, HeadPretrainDataConfig, PretrainHeadConfig,
+        PretrainHeadTrainingConfig, PretrainEncoderConfig,
+        PretrainEncoderTrainingConfig, ReverseAblationConfig,
+        load_yaml_to_dataclass,
+    )
+    classes = {
+        "pretrain": {
+            "data_config": EncoderPretrainDataConfig,
+            "model_config": PretrainEncoderConfig,
+            "training_config": PretrainEncoderTrainingConfig,
+        },
+        "finetune": {
+            "data_config": FinetuneDataConfig,
+            "model_config": FinetuneModelConfig,
+            "training_config": FinetuneTrainingConfig,
+        },
+        "head_pretrain": {
+            "data_config": HeadPretrainDataConfig,
+            "model_config": PretrainHeadConfig,
+            "training_config": PretrainHeadTrainingConfig,
+        },
+    }
+    if phase.stage == "reverse_ablation":
+        cls = ReverseAblationConfig
+    else:
+        try:
+            cls = classes[phase.stage][key]
+        except KeyError as exc:
+            raise ValueError(f"Cannot materialize semantic identity for phase={phase.name!r}, stage={phase.stage!r}, config={key!r}.") from exc
+    with tempfile.TemporaryDirectory(prefix="semantic-config-") as directory:
+        path = Path(directory) / f"{key}.yaml"
+        if phase.stage == "reverse_ablation":
+            path.write_text(yaml.safe_dump(document, sort_keys=False))
+        else:
+            path.write_text(yaml.safe_dump(document, sort_keys=False))
+        # Reverse-ablation execution uses the same strict loader as
+        # ``src.training.main``.  In particular, an unknown field must fail
+        # before a completed attempt can be considered for reuse.
+        if phase.stage == "reverse_ablation":
+            config = load_yaml_to_dataclass(path, cls, strict=True)
+        else:
+            try:
+                config = load_yaml_to_dataclass(path, cls)
+            except ValueError:
+                # Dry-run fixtures may intentionally omit fields that the
+                # training CLI validates later. Preserve their effective
+                # materialized mapping for planning, while valid execution
+                # configs always use the runtime dataclass/default semantics.
+                return _canonical(document)
+    if not is_dataclass(config):
+        raise TypeError(f"Runtime config loader returned non-dataclass for phase={phase.name!r}, config={key!r}: {type(config)!r}.")
+    return _canonical(asdict(config))
+
+
+def _materialize_configs(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Build the exact documents used for both snapshots and semantic identity."""
+    if phase.stage == "reverse_ablation":
+        if binding is not None:
+            raise ValueError(f"Reverse-ablation phase {phase.name!r} cannot receive dependency binding {binding!r}.")
+        if phase.reverse_config is None:
+            raise ValueError(f"Reverse-ablation phase {phase.name!r} is missing reverse_config after schema validation.")
+        source = Path(phase.reverse_config)
+        raw = yaml.safe_load(source.read_text())
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("reverse_ablation_config"), Mapping):
+            raise ValueError(f"Reverse config source {source} must contain a reverse_ablation_config mapping, got {raw!r}.")
+        payload = copy.deepcopy(dict(raw["reverse_ablation_config"]))
+        data_payload = payload.get("data_config"); training_payload = payload.get("training_config"); classifier_payload = payload.get("classifier")
+        if not isinstance(data_payload, Mapping) or not isinstance(training_payload, Mapping) or not isinstance(classifier_payload, Mapping):
+            raise ValueError(f"Reverse config source {source} must contain data_config, classifier, and training_config mappings; got keys={sorted(payload)!r}.")
+        payload["data_config"] = dict(data_payload); payload["data_config"]["splitting_method"] = spec.split["method"]; payload["data_config"]["splitting_seed"] = seed
+        payload["training_config"] = dict(training_payload); payload["training_config"]["random_seed"] = seed
+        classifier = dict(classifier_payload); classifier_type = classifier.get("classifier_type")
+        if classifier_type == "xgboost":
+            params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
+        elif classifier_type == "tabpfn": classifier["ensemble_seed"] = seed
+        payload["classifier"] = classifier; payload["output_dir"] = str(spec.output_root)
+        generated = {"reverse_config": {"reverse_ablation_config": payload}}
+    else:
+        generated = {}
+        for key, filename in (("data_config", "data.yaml"), ("model_config", "model.yaml"), ("training_config", "training.yaml")):
+            source = Path(getattr(phase, key)); raw = yaml.safe_load(source.read_text())
+            if not isinstance(raw, Mapping): raise ValueError(f"Generated config source {source} must contain a mapping, got {raw!r}.")
+            wrapper = key if key in raw else None; payload = copy.deepcopy(dict(raw[wrapper] if wrapper else raw))
+            if key == "data_config":
+                payload["splitting_method"] = spec.split["method"]; payload["splitting_seed"] = seed
+            if key == "model_config":
+                classifier = payload.get("classifier")
+                if isinstance(classifier, Mapping):
+                    classifier = dict(classifier); classifier_type = classifier.get("classifier_type")
+                    if classifier_type == "xgboost":
+                        params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
+                    elif classifier_type == "tabpfn": classifier["ensemble_seed"] = seed
+                    payload["classifier"] = classifier
+            if key == "model_config" and phase.dependencies:
+                parent = next(candidate for candidate in spec.phases if candidate.name == phase.dependencies[0])
+                parent_raw = yaml.safe_load(Path(parent.model_config).read_text()); parent_payload = parent_raw["model_config"] if isinstance(parent_raw, Mapping) and "model_config" in parent_raw else parent_raw
+                parent_arch = parent_payload.get("architecture") if isinstance(parent_payload, Mapping) else None
+                if isinstance(parent_arch, Mapping) and "encoder_architecture" in payload: payload["encoder_architecture"] = dict(parent_arch)
+            if key == "training_config":
+                payload["random_seed"] = seed
+                if binding:
+                    payload["checkpoint_path"] = binding["checkpoint_path"]; payload["checkpoint_sha256"] = binding["checkpoint_sha256"]
+                classifier_payload = None; model_document = yaml.safe_load(Path(phase.model_config).read_text()); model_payload = model_document.get("model_config", model_document) if isinstance(model_document, Mapping) else None
+                if isinstance(model_payload, Mapping) and isinstance(model_payload.get("classifier"), Mapping): classifier_payload = model_payload["classifier"]
+                embedding_source = classifier_payload.get("embedding_source", "encoder") if classifier_payload else "encoder"
+                if embedding_source in ("head", "last_hidden_layer"): payload["load_mode"] = "encoder_and_representation_head"
+                elif binding or phase.dependencies: payload["load_mode"] = "encoder_only"
+            document = {wrapper: payload} if wrapper else payload
+            generated[key] = _apply_overrides(document, phase.overrides, config_name=key, phase_name=phase.name, expected_seed=seed) if phase.overrides else document
+    for key, document in generated.items():
+        _validate_generated_invariants(document, key, spec, phase, seed, binding)
+    return generated
+
+
+def _dry_run_config_paths(output_root: Path, phase: PhaseSpec, seed: int, phase_digest: str) -> dict[str, Path]:
+    """Return stable intended generated-config paths without materializing files.
+
+    Dry-run output must describe where a real run would publish configs, but
+    must not expose temporary files that disappear when planning exits.
+    """
+    target = output_root / "generated_configs" / f"seed_{seed}" / phase.name / phase_digest
+    filenames = {
+        "data_config": "data.yaml",
+        "model_config": "model.yaml",
+        "training_config": "training.yaml",
+        "reverse_config": "config.yaml",
+    }
+    return {key: target / filenames[key] for key in phase_config_keys(phase)}
+
+
+def phase_config_keys(phase: PhaseSpec) -> tuple[str, ...]:
+    return ("reverse_config",) if phase.stage == "reverse_ablation" else ("data_config", "model_config", "training_config")
+
+
+def _without_annotation_generation_identity(value: Any, *, section: str | None = None) -> Any:
+    """Remove only explicitly non-identity fields from config sections.
+
+    Annotation generation is a data-preparation request, while the training
+    checkpoint digest is duplicated by the dependency binding.  The latter is
+    excluded only inside ``training_config``; binding checkpoint identity is
+    never normalized away.
+    """
+    if isinstance(value, Mapping):
+        result = {}
+        for key, item in value.items():
+            if section == "data_config" and key == "annotations_to_generate":
+                continue
+            if section == "training_config" and key == "checkpoint_sha256":
+                continue
+            child_section = key if key in {"data_config", "training_config"} else section
+            result[key] = _without_annotation_generation_identity(item, section=child_section)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_without_annotation_generation_identity(item, section=section) for item in value]
+    return value
+
+
+def _reuse_identity(identity: Any) -> Any:
+    """Normalize current and legacy semantic identities for reuse comparison."""
+    if not isinstance(identity, Mapping) or not isinstance(identity.get("body"), Mapping):
+        return identity
+    body = _without_annotation_generation_identity(identity["body"])
+    normalized = dict(identity)
+    normalized["body"] = body
+    normalized["sha256"] = digest(body)
+    return normalized
+
+
+def _checked_identity(identity: Any, *, source: str) -> dict[str, Any]:
+    """Validate an identity's digest before using its body as reuse evidence."""
+    if not isinstance(identity, Mapping) or not isinstance(identity.get("body"), Mapping):
+        raise _legacy_evidence_error(
+            "identity_integrity_mismatch", source=source, observed=identity,
+            expected="mapping with body and sha256",
+        )
+    normalized = _reuse_identity(identity)
+    observed = identity.get("sha256")
+    expected = normalized["sha256"]
+    if observed != expected:
+        raise _legacy_evidence_error(
+            "identity_integrity_mismatch", source=source,
+            stored_sha256=observed, recomputed_sha256=expected,
+        )
+    return normalized
+
+
+def _semantic_identity(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None, materialized: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    configs = {key: _runtime_dataclass_identity(document, key, phase) for key, document in materialized.items()}
+    load_mode = configs.get("training_config", {}).get("load_mode") if isinstance(configs.get("training_config"), Mapping) else None
+    # ``configs`` are already the final materialized execution documents.
+    # Including the raw override spelling here would make equivalent nested
+    # and dotted overrides unnecessarily distinct.
+    body = {"version": 1, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": configs, "command": {"custom": list(phase.command), "stage": phase.stage, "load_mode": load_mode, "uses_checkpoint": binding is not None}, "binding": _canonical(binding)}
+    return _reuse_identity({"version": 1, "sha256": digest(body), "body": body})
 
 
 def _manifest(root: Path) -> dict[str, Any]:
@@ -418,6 +642,20 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
     except (OSError, json.JSONDecodeError): return False
     if marker.get("attempt_id") != record.get("attempt_id") or marker.get("phase_digest") != record.get("phase_digest"):
         return False
+    if "semantic_identity" in record:
+        recorded_identity = _checked_identity(record.get("semantic_identity"), source="manifest.semantic_identity")
+        expected_identity = recorded_identity["sha256"]
+        if marker.get("semantic_identity") != expected_identity:
+            raise ValueError(
+                "Attempt semantic identity marker mismatch: "
+                f"expected={expected_identity!r}, actual={marker.get('semantic_identity')!r}, "
+                f"path={marker_path}."
+            )
+    elif "semantic_identity" in marker:
+        # A legacy manifest may lack the record-level attestation.  It cannot
+        # establish a comparison identity, but retaining the marker is safe;
+        # the legacy branch below still requires its own explicit attestation.
+        pass
     generated = record.get("generated_configs", {})
     for config_name, config_record in generated.items():
         if not isinstance(config_record, Mapping) or not config_record.get("path"):
@@ -433,8 +671,32 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
         checkpoint = Path(str(binding["checkpoint_path"]))
         if not checkpoint.is_file(): return False
         try:
-            if sha256(checkpoint) != binding["checkpoint_sha256"]: return False
+            actual_checkpoint_sha256 = sha256(checkpoint)
         except OSError: return False
+        if actual_checkpoint_sha256 != binding["checkpoint_sha256"]:
+            raise ValueError(
+                "Bound checkpoint integrity validation failed: "
+                f"expected_sha256={binding['checkpoint_sha256']!r}, "
+                f"actual_sha256={actual_checkpoint_sha256!r}, path={checkpoint}."
+            )
+    # New versioned training records attest the bytes of their published
+    # checkpoint.  Legacy records omit this field and remain reusable under
+    # their historical artifact checks.
+    expected_checkpoint_sha256 = record.get("checkpoint_sha256")
+    if expected_checkpoint_sha256 is not None:
+        checkpoint = version / "best_model.ckpt"
+        if not checkpoint.is_file():
+            return False
+        try:
+            actual_checkpoint_sha256 = sha256(checkpoint)
+        except OSError:
+            return False
+        if actual_checkpoint_sha256 != expected_checkpoint_sha256:
+            raise ValueError(
+                "Published checkpoint integrity validation failed: "
+                f"expected_sha256={expected_checkpoint_sha256!r}, "
+                f"actual_sha256={actual_checkpoint_sha256!r}, path={checkpoint}."
+            )
     profile = record.get("artifact_profile", record.get("phase"))
     if profile in {"pretraining", "mlp"} and not (version / "best_model.ckpt").is_file(): return False
     if profile in {"tabpfn", "xgboost"} and not any(version.glob("*predictions*")):
@@ -450,6 +712,270 @@ def _valid_attempt(record: Mapping[str, Any]) -> bool:
     return validate_attempt(record)
 
 
+def _valid_legacy_attestation(record: Mapping[str, Any]) -> bool:
+    """Recognize the prior explicit attestation format without weakening raw checks."""
+    attestation = record.get("semantic_attestation")
+    required = {"version", "phase", "seed", "phase_digest", "generated_configs", "binding", "overrides", "semantic_identity"}
+    return (
+        isinstance(attestation, Mapping)
+        and set(attestation) == required
+        and attestation.get("version") == 1
+        and attestation.get("phase") == record.get("phase")
+        and attestation.get("seed") == record.get("seed")
+        and attestation.get("phase_digest") == record.get("phase_digest")
+        and attestation.get("generated_configs") == record.get("generated_configs")
+        and attestation.get("binding") == record.get("binding")
+        and isinstance(attestation.get("semantic_identity"), Mapping)
+    )
+
+
+def _legacy_evidence_error(reason: str, **details: Any) -> ValueError:
+    rendered = ", ".join(f"{key}={value!r}" for key, value in details.items())
+    return ValueError(f"Legacy reuse rejected: reason={reason}; {rendered}")
+
+
+def _mapping_subset_matches(expected: Any, observed: Any, path: str = "") -> None:
+    """Require every runtime field in ``expected`` in persisted evidence.
+
+    ``configs_used.json`` intentionally contains additional provenance fields.
+    Those fields are useful evidence but are not config identity.  Conversely,
+    a missing runtime field is ambiguous and must fail closed.
+    """
+    if isinstance(expected, Mapping):
+        if not isinstance(observed, Mapping):
+            raise _legacy_evidence_error("resolved_config_mismatch", path=path, expected=expected, observed=observed)
+        for key, value in expected.items():
+            child = f"{path}.{key}" if path else str(key)
+            if path == "training_config" and key == "checkpoint_sha256":
+                # This field is duplicated by the validated dependency binding;
+                # neither its presence nor value belongs to semantic identity.
+                continue
+            if key not in observed:
+                # The generated training checkpoint digest is duplicated by
+                # the binding and deliberately excluded from semantic identity.
+                if ((path == "training_config" and key == "checkpoint_sha256")
+                        or value is None
+                        or (path == "training_config" and key in _LEGACY_OMITTED_DEFAULTS and value == _LEGACY_OMITTED_DEFAULTS[key])):
+                    # Older resolved-config writers omitted newly introduced
+                    # optional fields whose runtime default is known.  This is
+                    # safe only for those defaults; missing non-default fields
+                    # remain fail-closed.
+                    continue
+                raise _legacy_evidence_error("resolved_config_mismatch", path=child, expected=value, observed="<missing>")
+            _mapping_subset_matches(value, observed[key], child)
+        return
+    if isinstance(expected, (list, tuple)):
+        if not isinstance(observed, (list, tuple)) or list(expected) != list(observed):
+            raise _legacy_evidence_error("resolved_config_mismatch", path=path, expected=expected, observed=observed)
+        return
+    if expected != observed:
+        raise _legacy_evidence_error("resolved_config_mismatch", path=path, expected=expected, observed=observed)
+
+
+def _legacy_snapshot_configs(record: Mapping[str, Any], phase: PhaseSpec) -> dict[str, dict[str, Any]]:
+    generated = record.get("generated_configs")
+    expected_keys = {"reverse_config"} if phase.stage == "reverse_ablation" else {"data_config", "model_config", "training_config"}
+    if not isinstance(generated, Mapping) or set(generated) != expected_keys:
+        raise _legacy_evidence_error("legacy_evidence_missing", expected_generated_config_keys=sorted(expected_keys), observed=generated)
+    result: dict[str, dict[str, Any]] = {}
+    for key in expected_keys:
+        item = generated[key]
+        if not isinstance(item, Mapping) or not isinstance(item.get("path"), str) or not isinstance(item.get("sha256"), str):
+            raise _legacy_evidence_error("legacy_evidence_missing", config=key, evidence=item)
+        path = Path(item["path"])
+        if not path.is_file():
+            raise _legacy_evidence_error("legacy_evidence_missing", config=key, path=path)
+        observed_hash = sha256(path)
+        if observed_hash != item["sha256"]:
+            raise _legacy_evidence_error("snapshot_hash_mismatch", config=key, path=path, expected=item["sha256"], observed=observed_hash)
+        raw = yaml.safe_load(path.read_text())
+        if not isinstance(raw, Mapping):
+            raise _legacy_evidence_error("legacy_evidence_missing", config=key, path=path, observed=raw)
+        result[key] = dict(raw)
+    return result
+
+
+def _load_mode_for_model_document(document: Mapping[str, Any], *, binding: Mapping[str, Any] | None) -> str:
+    """Return the load mode used by the normal command materialization path."""
+    if binding is None:
+        return "from_scratch"
+    payload = document.get("model_config", document)
+    classifier = payload.get("classifier", {}) if isinstance(payload, Mapping) else {}
+    source = classifier.get("embedding_source", "encoder") if isinstance(classifier, Mapping) else "encoder"
+    return "encoder_and_representation_head" if source in ("head", "last_hidden_layer") else "encoder_only"
+
+
+def _legacy_marker_seed(marker: Mapping[str, Any], *, record_seed: Any, current_seed: int, marker_path: Path) -> Any:
+    """Resolve and type-check the seed emitted by historical/current writers.
+
+    Historical attempt markers used ``random_seed``; current markers use
+    ``seed``. Accept either spelling, but never allow either the manifest seed
+    or marker seed to be a boolean/non-integer or to disagree with the
+    requested seed.
+    """
+    for field, value in (("record_seed", record_seed), ("current_seed", current_seed)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise _legacy_evidence_error(
+                "seed_invalid_type", field=field, observed_type=type(value).__name__,
+                observed=value, expected="non-boolean integer", path=marker_path,
+            )
+    has_seed = "seed" in marker
+    has_random_seed = "random_seed" in marker
+    if not has_seed and not has_random_seed:
+        raise _legacy_evidence_error(
+            "marker_seed_missing",
+            expected_fields=["seed", "random_seed"],
+            observed_fields=sorted(marker),
+            path=marker_path,
+        )
+    for field in ("seed", "random_seed"):
+        if field in marker and (isinstance(marker[field], bool) or not isinstance(marker[field], int)):
+            raise _legacy_evidence_error(
+                "marker_seed_invalid_type",
+                field=field,
+                observed_type=type(marker[field]).__name__,
+                observed=marker[field],
+                expected="non-boolean integer",
+                path=marker_path,
+            )
+    if has_seed and has_random_seed and marker["seed"] != marker["random_seed"]:
+        raise _legacy_evidence_error(
+            "marker_seed_conflict",
+            expected="seed == random_seed",
+            observed={"seed": marker["seed"], "random_seed": marker["random_seed"]},
+            path=marker_path,
+        )
+    resolved = marker["seed"] if has_seed else marker["random_seed"]
+    if resolved != record_seed or resolved != current_seed:
+        raise _legacy_evidence_error(
+            "marker_seed_mismatch",
+            expected={"record_seed": record_seed, "current_seed": current_seed},
+            observed=resolved,
+            path=marker_path,
+        )
+    return resolved
+
+
+def _legacy_command_semantics(
+    record: Mapping[str, Any],
+    phase: PhaseSpec,
+    binding: Mapping[str, Any] | None,
+    model_document: Mapping[str, Any],
+) -> dict[str, Any]:
+    command = record.get("command")
+    if not isinstance(command, list) or not command:
+        raise _legacy_evidence_error("marker_binding_command_mismatch", field="command", observed=command)
+    expected_stage = phase.stage
+    if "--stage" not in command or command[command.index("--stage") + 1] != expected_stage:
+        raise _legacy_evidence_error("marker_binding_command_mismatch", field="stage", expected=expected_stage, observed=command)
+    load_mode = "from_scratch"
+    if "--load-mode" in command:
+        load_mode = command[command.index("--load-mode") + 1]
+    expected_load_mode = _load_mode_for_model_document(model_document, binding=binding)
+    if load_mode != expected_load_mode:
+        raise _legacy_evidence_error("marker_binding_command_mismatch", field="load_mode", expected=expected_load_mode, observed=load_mode)
+    has_checkpoint = "--checkpoint-path" in command
+    if has_checkpoint != (binding is not None):
+        raise _legacy_evidence_error("marker_binding_command_mismatch", field="checkpoint_flag", expected=binding is not None, observed=has_checkpoint)
+    if binding is not None and command[command.index("--checkpoint-path") + 1] != binding["checkpoint_path"]:
+        raise _legacy_evidence_error("marker_binding_command_mismatch", field="checkpoint_path", expected=binding["checkpoint_path"], observed=command)
+    # Reverse CLI commands always execute from scratch, but reverse configs do
+    # not expose the normal training ``load_mode`` field in the semantic
+    # identity. Keep command validation strict while matching the current
+    # identity shape.
+    identity_load_mode = None if phase.stage == "reverse_ablation" else load_mode
+    return {"custom": list(phase.command), "stage": expected_stage, "load_mode": identity_load_mode, "uses_checkpoint": binding is not None}
+
+
+def _legacy_semantic_identity(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> dict[str, Any]:
+    snapshots = _legacy_snapshot_configs(record, phase)
+    version = Path(str(record["version_path"]))
+    runtime_configs: dict[str, Any] = {}
+    for key, document in snapshots.items():
+        # Reverse-ablation attempts publish only one immutable, fully resolved
+        # config snapshot. They intentionally do not publish configs_used.json;
+        # loading that nonexistent normal-phase artifact would make valid
+        # historical reverse attempts impossible to reuse.
+        runtime_configs[key] = _runtime_dataclass_identity(document, key, phase)
+
+    if phase.stage != "reverse_ablation":
+        configs_path = version / "configs_used.json"
+        if not configs_path.is_file():
+            raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, evidence="configs_used.json")
+        try:
+            resolved = json.loads(configs_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, error=str(exc)) from exc
+        if not isinstance(resolved, Mapping):
+            raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, observed=resolved)
+        for key, runtime in runtime_configs.items():
+            _mapping_subset_matches(runtime, resolved.get(key), key)
+
+    marker_path = version / "experiment_attempt.json"
+    try:
+        marker = json.loads(marker_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise _legacy_evidence_error("marker_binding_command_mismatch", path=marker_path, error=str(exc)) from exc
+    for field in ("phase", "phase_digest"):
+        if marker.get(field) != record.get(field):
+            raise _legacy_evidence_error("marker_binding_command_mismatch", field=field, expected=record.get(field), observed=marker.get(field), path=marker_path)
+    _legacy_marker_seed(marker, record_seed=record.get("seed"), current_seed=seed, marker_path=marker_path)
+    marker_binding = {"attempt_id": marker.get("upstream_checkpoint", None), "checkpoint_sha256": marker.get("upstream_checkpoint_sha256", None)} if binding else None
+    if binding and (marker.get("upstream_checkpoint") != binding["checkpoint_path"] or marker.get("upstream_checkpoint_sha256") != binding["checkpoint_sha256"]):
+        raise _legacy_evidence_error("marker_binding_command_mismatch", field="upstream_checkpoint", expected=binding, observed=marker, path=marker_path)
+    command_document = snapshots["reverse_config"] if phase.stage == "reverse_ablation" else snapshots["model_config"]
+    command_semantics = _legacy_command_semantics(record, phase, binding, command_document)
+    body = {"version": 1, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": runtime_configs, "command": command_semantics, "binding": _canonical(binding)}
+    return _reuse_identity({"version": 1, "sha256": digest(body), "body": body})
+
+
+def _legacy_proof_path(record: Mapping[str, Any]) -> Path:
+    return Path(str(record["version_path"])) / "legacy_reuse_proof.v1.json"
+
+
+def _legacy_reuse(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None, current_identity: Mapping[str, Any], *, dry_run: bool) -> tuple[bool, dict[str, Any]]:
+    """Derive and revalidate a legacy identity from immutable artifact evidence."""
+    # A legacy attestation is only an optional statement about independently
+    # verified evidence.  It is never sufficient to establish identity.  If
+    # both identity forms exist, the attestation explicitly marks the record
+    # as legacy and therefore still requires the full evidence derivation.
+    is_legacy = "semantic_attestation" in record or "semantic_identity" not in record
+    if not is_legacy:
+        recorded = _checked_identity(record["semantic_identity"], source="manifest.semantic_identity")
+        return recorded == current_identity, {"kind": "modern"}
+
+    historical = _legacy_semantic_identity(record, spec, phase, seed, binding)
+    attestation = record.get("semantic_attestation")
+    if attestation is not None:
+        if not _valid_legacy_attestation(record):
+            raise _legacy_evidence_error("attestation_mismatch", observed=attestation)
+        attested = _checked_identity(attestation["semantic_identity"], source="legacy.semantic_attestation")
+        if attested != historical:
+            raise _legacy_evidence_error(
+                "attestation_mismatch", source="legacy.semantic_attestation",
+                attested_sha256=attested["sha256"], derived_sha256=historical["sha256"],
+            )
+
+    if historical != current_identity:
+        return False, {"kind": "legacy", "reason": "semantic_mismatch", "expected": current_identity.get("sha256"), "observed": historical.get("sha256")}
+    proof_path = _legacy_proof_path(record)
+    if proof_path.is_file():
+        try:
+            proof = json.loads(proof_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise _legacy_evidence_error("legacy_evidence_missing", path=proof_path, error=str(exc)) from exc
+        if not isinstance(proof, Mapping) or proof.get("version") != 1:
+            raise _legacy_evidence_error("proof_mismatch", path=proof_path, observed=proof)
+        proof_identity = _checked_identity(proof.get("semantic_identity"), source="legacy_reuse_proof.semantic_identity")
+        expected_record_identity = {key: record.get(key) for key in ("attempt_id", "phase", "seed", "phase_digest", "binding", "generated_configs", "version_path")}
+        if proof_identity != historical or proof.get("record_identity") != expected_record_identity:
+            raise _legacy_evidence_error("proof_mismatch", path=proof_path, observed=proof, expected_identity=historical)
+    elif not dry_run:
+        proof = {"version": 1, "semantic_identity": historical, "record_identity": {key: record.get(key) for key in ("attempt_id", "phase", "seed", "phase_digest", "binding", "generated_configs", "version_path")}}
+        _atomic_json(proof_path, proof)
+    return True, {"kind": "legacy", "migration": "validated" if proof_path.is_file() else "derived"}
+
+
 def _topological(phases: tuple[PhaseSpec, ...]) -> list[PhaseSpec]:
     result: list[PhaseSpec] = []; remaining = list(phases)
     done: set[str] = set()
@@ -460,44 +986,21 @@ def _topological(phases: tuple[PhaseSpec, ...]) -> list[PhaseSpec]:
     return result
 
 
-def _write_generated(spec: ExperimentSpec, phase: PhaseSpec, seed: int, phase_digest: str, binding: Mapping[str, Any] | None) -> dict[str, Path]:
+def _write_generated(spec: ExperimentSpec, phase: PhaseSpec, seed: int, phase_digest: str, binding: Mapping[str, Any] | None, materialized: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Path]:
+    materialized = dict(materialized or _materialize_configs(spec, phase, seed, binding))
     target = spec.output_root / "generated_configs" / f"seed_{seed}" / phase.name / phase_digest
     if phase.stage == "reverse_ablation":
-        if binding is not None:
-            raise ValueError(f"Reverse-ablation phase {phase.name!r} cannot receive dependency binding {binding!r}.")
         expected = {"reverse_config": target / "config.yaml"}
         if target.exists():
             hashes_path = target / "config_hashes.json"
             if not expected["reverse_config"].is_file() or not hashes_path.is_file():
                 raise ValueError(f"Immutable generated reverse config snapshot is incomplete at {target}.")
-            hashes = json.loads(hashes_path.read_text())
-            expected_hashes = {key: sha256(path) for key, path in expected.items()}
+            hashes = json.loads(hashes_path.read_text()); expected_hashes = {key: sha256(path) for key, path in expected.items()}
             if hashes != expected_hashes:
                 raise ValueError(f"Immutable generated reverse config snapshot was modified at {target}; expected hashes={hashes!r}, actual hashes={expected_hashes!r}.")
             return expected
         target.mkdir(parents=True, exist_ok=False)
-        if phase.reverse_config is None:
-            raise ValueError(f"Reverse-ablation phase {phase.name!r} is missing reverse_config after schema validation.")
-        source = Path(phase.reverse_config)
-        raw = yaml.safe_load(source.read_text())
-        if not isinstance(raw, Mapping) or not isinstance(raw.get("reverse_ablation_config"), Mapping):
-            raise ValueError(f"Reverse config source {source} must contain a reverse_ablation_config mapping, got {raw!r}.")
-        payload = copy.deepcopy(dict(raw["reverse_ablation_config"]))
-        data_payload = payload.get("data_config")
-        training_payload = payload.get("training_config")
-        classifier_payload = payload.get("classifier")
-        if not isinstance(data_payload, Mapping) or not isinstance(training_payload, Mapping) or not isinstance(classifier_payload, Mapping):
-            raise ValueError(f"Reverse config source {source} must contain data_config, classifier, and training_config mappings; got keys={sorted(payload)!r}.")
-        payload["data_config"] = dict(data_payload); payload["data_config"]["splitting_method"] = spec.split["method"]; payload["data_config"]["splitting_seed"] = seed
-        payload["training_config"] = dict(training_payload); payload["training_config"]["random_seed"] = seed
-        classifier = dict(classifier_payload); classifier_type = classifier.get("classifier_type")
-        if classifier_type == "xgboost":
-            params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
-        elif classifier_type == "tabpfn":
-            classifier["ensemble_seed"] = seed
-        payload["classifier"] = classifier
-        payload["output_dir"] = str(spec.output_root)
-        generated = target / "config.yaml"; generated.write_text(yaml.safe_dump({"reverse_ablation_config": payload}, sort_keys=False))
+        generated = target / "config.yaml"; generated.write_text(yaml.safe_dump(materialized["reverse_config"], sort_keys=False))
         _atomic_json(target / "binding.json", {"status": "dependency_free"})
         _atomic_json(target / "config_hashes.json", {"reverse_config": sha256(generated)})
         return expected
@@ -506,84 +1009,17 @@ def _write_generated(spec: ExperimentSpec, phase: PhaseSpec, seed: int, phase_di
         hashes_path = target / "config_hashes.json"
         if not all(path.is_file() for path in expected.values()) or not hashes_path.is_file():
             raise ValueError(f"Immutable generated config snapshot is incomplete at {target}; existing files={sorted(p.name for p in target.iterdir())!r}.")
-        hashes = json.loads(hashes_path.read_text())
-        expected_hashes = {key: sha256(path) for key, path in expected.items()}
+        hashes = json.loads(hashes_path.read_text()); expected_hashes = {key: sha256(path) for key, path in expected.items()}
         if hashes != expected_hashes:
             raise ValueError(f"Immutable generated config snapshot was modified at {target}; expected hashes={hashes!r}, actual hashes={expected_hashes!r}.")
         return expected
     target.mkdir(parents=True, exist_ok=False)
-    outputs: dict[str, Path] = {}
+    outputs = {}
     for key, filename in (("data_config", "data.yaml"), ("model_config", "model.yaml"), ("training_config", "training.yaml")):
-        source = Path(getattr(phase, key)); data = yaml.safe_load(source.read_text())
-        if not isinstance(data, Mapping): raise ValueError(f"Generated config source {source} must contain a mapping, got {data!r}.")
-        if key == "data_config":
-            wrapper = "data_config" if "data_config" in data else None
-            payload = dict(data[wrapper] if wrapper else data)
-            payload["splitting_method"] = spec.split["method"]
-            # The requested experiment seed controls both partitioning and
-            # model/training randomness for this complete pipeline run.
-            payload["splitting_seed"] = seed
-            data = {wrapper: payload} if wrapper else payload
-        if key == "model_config":
-            wrapper = "model_config" if "model_config" in data else None
-            payload = dict(data[wrapper] if wrapper else data)
-            if phase.dependencies:
-                parent = next((candidate for candidate in spec.phases if candidate.name == phase.dependencies[0]), None)
-                if parent is not None:
-                    parent_raw = yaml.safe_load(Path(parent.model_config).read_text())
-                    parent_payload = parent_raw["model_config"] if isinstance(parent_raw, Mapping) and "model_config" in parent_raw else parent_raw
-                    parent_arch = parent_payload.get("architecture") if isinstance(parent_payload, Mapping) else None
-                    if isinstance(parent_arch, Mapping) and "encoder_architecture" in payload:
-                        payload["encoder_architecture"] = dict(parent_arch)
-            # The experiment seed controls every model-level source of
-            # stochasticity, including classifiers in root phases that do not
-            # inherit a checkpoint from another phase.
-            classifier = payload.get("classifier")
-            if isinstance(classifier, Mapping):
-                classifier = dict(classifier)
-                if classifier.get("classifier_type") == "xgboost":
-                    params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
-                if classifier.get("classifier_type") == "tabpfn":
-                    # TabPFN reads this from ClassifierConfig itself (not a
-                    # backend-specific params mapping).
-                    classifier["ensemble_seed"] = seed
-                payload["classifier"] = classifier
-            data = {wrapper: payload} if wrapper else payload
-        if key == "training_config":
-            wrapper = "training_config" if "training_config" in data else None
-            payload = dict(data[wrapper] if wrapper else data)
-            payload["random_seed"] = seed
-            if binding:
-                payload["checkpoint_path"] = binding["checkpoint_path"]
-                payload["checkpoint_sha256"] = binding["checkpoint_sha256"]
-            classifier_payload = None
-            model_document = yaml.safe_load(Path(phase.model_config).read_text()) if phase.model_config else None
-            if isinstance(model_document, Mapping):
-                model_payload = model_document.get("model_config", model_document)
-                if isinstance(model_payload, Mapping):
-                    candidate = model_payload.get("classifier")
-                    if isinstance(candidate, Mapping):
-                        classifier_payload = candidate
-            embedding_source = classifier_payload.get("embedding_source", "encoder") if classifier_payload else "encoder"
-            if embedding_source in ("head", "last_hidden_layer"):
-                payload["load_mode"] = "encoder_and_representation_head"
-            elif binding or phase.dependencies:
-                payload["load_mode"] = "encoder_only"
-            data = {wrapper: payload} if wrapper else payload
-        if phase.overrides:
-            data = _apply_overrides(
-                data,
-                phase.overrides,
-                config_name=key,
-                phase_name=phase.name,
-                expected_seed=seed,
-            )
-        _validate_generated_invariants(data, key, spec, phase, seed, binding)
-        out = target / filename; out.write_text(yaml.safe_dump(data, sort_keys=False)); outputs[key] = out
+        out = target / filename; out.write_text(yaml.safe_dump(materialized[key], sort_keys=False)); outputs[key] = out
     _atomic_json(target / "binding.json", binding or {"status": "pending"})
     _atomic_json(target / "config_hashes.json", {key: sha256(path) for key, path in outputs.items()})
     return outputs
-
 
 def _apply_overrides(
     document: Mapping[str, Any],
@@ -723,7 +1159,7 @@ def _validate_generated_invariants(data: Mapping[str, Any], key: str, spec: Expe
         raise ValueError(f"Phase {phase.name!r} override changed managed training_config.checkpoint_path to {payload.get('checkpoint_path')!r}; expected {binding['checkpoint_path']!r}.")
 
 
-def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path], binding: Mapping[str, Any] | None) -> list[str]:
+def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path], binding: Mapping[str, Any] | None, *, model_document: Mapping[str, Any] | None = None) -> list[str]:
     replacements = {"{data_config}": str(configs.get("data_config", "")), "{model_config}": str(configs.get("model_config", "")), "{training_config}": str(configs.get("training_config", "")), "{reverse_config}": str(configs.get("reverse_config", "")), "{checkpoint_path}": str(binding["checkpoint_path"]) if binding else ""}
     if phase.command:
         return [
@@ -738,11 +1174,9 @@ def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path]
         return [sys.executable, "-m", "src.training.main", "--stage", "reverse_ablation", "--config", str(configs["reverse_config"])]
     command = [sys.executable, "-m", "src.training.main", "--stage", phase.stage, "--data-config", str(configs["data_config"]), "--model-config", str(configs["model_config"]), "--training-config", str(configs["training_config"])]
     if binding:
-        model_document = yaml.safe_load(Path(configs["model_config"]).read_text())
-        model_payload = model_document.get("model_config", model_document) if isinstance(model_document, Mapping) else {}
-        classifier = model_payload.get("classifier", {}) if isinstance(model_payload, Mapping) else {}
-        source = classifier.get("embedding_source", "encoder") if isinstance(classifier, Mapping) else "encoder"
-        mode = "encoder_and_representation_head" if source in ("head", "last_hidden_layer") else "encoder_only"
+        if model_document is None:
+            model_document = yaml.safe_load(Path(configs["model_config"]).read_text())
+        mode = _load_mode_for_model_document(model_document, binding=binding)
         command += ["--checkpoint-path", str(binding["checkpoint_path"]), "--load-mode", mode]
     return command
 
@@ -755,7 +1189,11 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
     if unknown_requested:
         raise ValueError(f"Unknown requested phase(s) {unknown_requested!r}; configured={sorted(configured_names)!r}.")
     manifest_path = root / "experiment_manifest.json"
-    root.mkdir(parents=True, exist_ok=True); journal = _Journal(root); manifest = _manifest(root)
+    if not dry_run:
+        root.mkdir(parents=True, exist_ok=True)
+    journal = _Journal(root, persist=not dry_run); manifest = _manifest(root)
+    # Dry-run never writes generated configs. Its plan points at the stable
+    # paths a real run would use under the output root and includes bodies.
     # Persist the exact ensemble order and tie policy beside artifacts so the
     # independent analysis phase never has to rediscover methods lexically.
     manifest["ensemble"] = copy.deepcopy(dict(spec.ensemble))
@@ -787,20 +1225,25 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
                 parent_name = phase.dependencies[0]
                 parent = manifest["attempts"].get(f"{seed}:{parent_name}")
                 if not parent or parent.get("status") != "completed":
-                    # Dry-run still materializes the exact seed-specific configs;
-                    # the printed command must never point at a mutable template.
+                    # Even an incomplete dependency gets a planning-only
+                    # materialization; never print mutable template paths.
+                    materialized_pending = _materialize_configs(spec, phase, seed, None)
                     pdigest = _phase_digest(spec, phase, seed, None)
+                    configs = _dry_run_config_paths(root, phase, seed, pdigest) if dry_run else {"data_config": Path(phase.data_config), "model_config": Path(phase.model_config), "training_config": Path(phase.training_config)}
+                    pending_command = _command(spec, phase, configs, None, model_document=materialized_pending.get("model_config"))
+                    pending_event = {"event": "phase_pending", "seed": seed, "phase": phase.name, "status": "pending", "reason": f"upstream {parent_name} is incomplete", "generated_configs": {key: str(path) for key, path in configs.items()}, "materialized_configs": materialized_pending}
                     if dry_run:
-                        configs = _write_generated(spec, phase, seed, pdigest, None)
+                        pending_event.update({"command_preview": pending_command, "command_executable": False})
                     else:
-                        configs = {"data_config": Path(phase.data_config), "model_config": Path(phase.model_config), "training_config": Path(phase.training_config)}
-                    pending_command = _command(spec, phase, configs, None)
-                    journal.event(event="phase_pending", seed=seed, phase=phase.name, status="pending", reason=f"upstream {parent_name} is incomplete", command=pending_command)
+                        pending_event["command"] = pending_command
+                    journal.event(**pending_event)
                     continue
                 checkpoint = Path(parent["version_path"]) / "best_model.ckpt"
                 binding = {"attempt_id": parent["attempt_id"], "checkpoint_path": str(checkpoint), "checkpoint_sha256": sha256(checkpoint)}
             else: binding = None
+            materialized = _materialize_configs(spec, phase, seed, binding)
             pdigest = _phase_digest(spec, phase, seed, binding)
+            semantic_identity = _semantic_identity(spec, phase, seed, binding, materialized)
             key = f"{seed}:{phase.name}"
             old = manifest["attempts"].get(key)
             # A process can die after Lightning writes a complete version_N but
@@ -819,30 +1262,48 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
                         candidate_record = dict(old); candidate_record.update({"status":"completed", "version_path":str(candidate)})
                         if validate_attempt(candidate_record): matches.append(candidate_record)
                 if len(matches) == 1:
-                    old = matches[0]; manifest["attempts"][key] = old; _atomic_json(manifest_path, manifest)
-                    journal.event(event="orphan_adopted", seed=seed, phase=phase.name, attempt_id=old["attempt_id"], version_path=old["version_path"], status="completed")
+                    old = matches[0]
+                    if not dry_run:
+                        manifest["attempts"][key] = old; _atomic_json(manifest_path, manifest)
+                    journal.event(event="orphan_adopted", seed=seed, phase=phase.name, attempt_id=old["attempt_id"], version_path=old["version_path"], status="completed", persisted=not dry_run)
                 elif len(matches) > 1:
                     raise RuntimeError(f"Ambiguous orphan adoption for {key}: matching complete attempts={[x['version_path'] for x in matches]!r}.")
-            if old and old.get("phase_digest") == pdigest and _valid_attempt(old) and phase.name not in force_requested:
-                journal.event(event="phase_skip", seed=seed, phase=phase.name, phase_digest=pdigest, attempt_id=old["attempt_id"], status="completed")
+            reusable = False
+            reuse_detail: dict[str, Any] = {"kind": "none"}
+            if old and phase.name not in force_requested:
+                if not _valid_attempt(old):
+                    journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason="invalid_attempt", details={"record": key})
+                else:
+                    try:
+                        reusable, reuse_detail = _legacy_reuse(old, spec, phase, seed, binding, semantic_identity, dry_run=dry_run)
+                    except ValueError as exc:
+                        journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason="legacy_evidence_invalid", details={"error": str(exc)})
+                        if not dry_run:
+                            raise
+                    if not reusable:
+                        journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason=reuse_detail.get("reason", "semantic_mismatch"), details=reuse_detail)
+            elif old and phase.name in force_requested:
+                journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason="force", details={"phase": phase.name})
+            if reusable:
+                journal.event(event="phase_skip", seed=seed, phase=phase.name, phase_digest=pdigest, semantic_identity=semantic_identity["sha256"], attempt_id=old["attempt_id"], status="completed", reuse=reuse_detail)
                 continue
             if dry_run:
-                configs = _write_generated(spec, phase, seed, pdigest, binding)
-                planned_command = _command(spec, phase, configs, binding)
-                journal.event(event="phase_dry_run", seed=seed, phase=phase.name, phase_digest=pdigest, status="planned", binding=binding, generated_configs={key: str(path) for key, path in configs.items()}, command=planned_command)
+                configs = _dry_run_config_paths(root, phase, seed, pdigest)
+                planned_command = _command(spec, phase, configs, binding, model_document=materialized.get("model_config"))
+                journal.event(event="phase_dry_run", seed=seed, phase=phase.name, phase_digest=pdigest, status="planned", binding=binding, generated_configs={key: str(path) for key, path in configs.items()}, materialized_configs=materialized, command_preview=planned_command, command_executable=False)
                 continue
             if old and old.get("status") == "completed":
                 manifest.setdefault("surplus", []).append(old)
             attempt_id = uuid.uuid4().hex
-            configs = _write_generated(spec, phase, seed, pdigest, binding)
+            configs = _write_generated(spec, phase, seed, pdigest, binding, materialized)
             version_root = root / f"seed_{seed}_{phase.name}"
             # Lightning owns version_N allocation.  The marker is written by
             # trainer.py once CSVLogger has allocated the immutable directory.
-            env = os.environ.copy(); env.update({"CUSTOM_LOG_DIR": str(root), "CUSTOM_LOG_NAME": f"seed_{seed}_{phase.name}", "EXPERIMENT_ATTEMPT_ID": attempt_id, "EXPERIMENT_PHASE": phase.name, "EXPERIMENT_PHASE_DIGEST": pdigest})
+            env = os.environ.copy(); env.update({"CUSTOM_LOG_DIR": str(root), "CUSTOM_LOG_NAME": f"seed_{seed}_{phase.name}", "EXPERIMENT_ATTEMPT_ID": attempt_id, "EXPERIMENT_PHASE": phase.name, "EXPERIMENT_PHASE_DIGEST": pdigest, "EXPERIMENT_SEMANTIC_IDENTITY": semantic_identity["sha256"]})
             if binding:
                 env.update({"EXPERIMENT_UPSTREAM_CHECKPOINT": binding["checkpoint_path"], "EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256": binding["checkpoint_sha256"]})
             command = _command(spec, phase, configs, binding)
-            record = {"attempt_id": attempt_id, "seed": seed, "phase": phase.name, "phase_digest": pdigest, "artifact_profile": phase.artifact_profile, "status": "running", "binding": binding, "command": command, "generated_configs": {k: {"path": str(v), "sha256": sha256(v)} for k, v in configs.items()}}
+            record = {"attempt_id": attempt_id, "seed": seed, "phase": phase.name, "phase_digest": pdigest, "semantic_identity": semantic_identity, "artifact_profile": phase.artifact_profile, "status": "running", "binding": binding, "command": command, "generated_configs": {k: {"path": str(v), "sha256": sha256(v)} for k, v in configs.items()}}
             manifest["attempts"][key] = record; _atomic_json(manifest_path, manifest)
             start = time.time(); journal.event(event="phase_start", **record)
             try:
@@ -864,7 +1325,8 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
                 journal.event(event="phase_failure", seed=seed, phase=phase.name, attempt_id=attempt_id, status="failed", error=repr(exc), duration=record["duration"])
                 raise
     manifest["audit"].append({"event": "reconciled", "timestamp": time.time(), "seeds": list(selected_seeds), "phases": sorted(selected_names)})
-    _atomic_json(manifest_path, manifest)
+    if not dry_run:
+        _atomic_json(manifest_path, manifest)
     return manifest
 
 

@@ -151,6 +151,7 @@ def _write_experiment_attempt_marker(log_dir: Path, training_cfg: Any) -> None:
         "attempt_id": attempt_id,
         "phase": os.environ.get("EXPERIMENT_PHASE"),
         "phase_digest": os.environ.get("EXPERIMENT_PHASE_DIGEST"),
+        "semantic_identity": os.environ.get("EXPERIMENT_SEMANTIC_IDENTITY"),
         "random_seed": training_cfg.random_seed,
         "upstream_checkpoint": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT"),
         "upstream_checkpoint_sha256": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256"),
@@ -231,7 +232,7 @@ def _write_canonical_mlp_metrics(log_dir: Path, split_metrics: dict[str, dict[st
     aggregate = {"per_class": per_class, "macro": {}}
     for split in expected_splits:
         macro = {}
-        for key in ("precision", "recall", "f1", "specificity", "auroc", "log_loss"):
+        for key in ("precision", "recall", "f1", "specificity", "auroc", "pr_auc", "log_loss"):
             values = [per_class[class_name][split][key] for class_name in per_class if per_class[class_name][split][key] is not None]
             macro[key] = float(np.mean(values)) if values else None
         aggregate["macro"][split] = macro
@@ -2856,11 +2857,29 @@ def _train_non_mlp_classifier(
         fbeta_score,
         precision_score,
         recall_score,
+        average_precision_score,
         roc_auc_score,
     )
 
     classifier_cfg = model.config.classifier
     ctype = classifier_cfg.classifier_type
+    xgb_cache_root: Optional[Path] = None
+    ext_cfg: Any = None
+    if ctype == "xgboost":
+        classifier_cfg.validate_xgboost_config()
+        ext_cfg = classifier_cfg.xgboost_external_memory
+        if ext_cfg is None:
+            raise ValueError("Validated XGBoost configuration unexpectedly has no external-memory settings.")
+        xgb_cache_root = ckpt_dir / ext_cfg.cache_dir
+        xgb_cache_root.mkdir(parents=True, exist_ok=True)
+        logger.info(
+            "XGBoost external-memory policy: cache_root=%s batch_size=%d on_host=true "
+            "min_cache_page_bytes=0 cache_host_ratio=1.0 max_quantile_batches=%r version=%s",
+            xgb_cache_root,
+            ext_cfg.batch_size,
+            ext_cfg.max_quantile_batches,
+            __import__("xgboost").__version__,
+        )
 
     logger.info(
         f"[_train_non_mlp_classifier] Step 1/2: Extracting frozen embeddings for {ctype} classifier. "
@@ -3041,6 +3060,18 @@ def _train_non_mlp_classifier(
             num_classes=2,  # binary per class
             mlp_head_config=classifier_cfg.mlp_head,
             xgboost_params=classifier_cfg.xgboost_params,
+            xgboost_num_boost_round=classifier_cfg.xgboost_num_boost_round,
+            xgboost_external_memory=(
+                {
+                    "batch_size": ext_cfg.batch_size,
+                    "on_host": ext_cfg.on_host,
+                    "cache_dir": ext_cfg.cache_dir,
+                    "min_cache_page_bytes": ext_cfg.min_cache_page_bytes,
+                    "max_quantile_batches": ext_cfg.max_quantile_batches,
+                    "cache_host_ratio": ext_cfg.cache_host_ratio,
+                }
+                if ctype == "xgboost" else None
+            ),
             random_forest_params=classifier_cfg.random_forest_params,
             tabpfn_params=classifier_cfg.tabpfn_params,
             tabicl_params=classifier_cfg.tabicl_params,
@@ -3134,8 +3165,23 @@ def _train_non_mlp_classifier(
         # non-ensemble mode when called via fit() directly)
         # ------------------------------------------------------------------
         try:
-            backend.fit(X_train[train_mask], y_train_c[train_mask])
+            if ctype == "xgboost":
+                assert xgb_cache_root is not None
+                backend.fit(
+                    X_train,
+                    y_train_c,
+                    mask=train_mask,
+                    cache_root=xgb_cache_root,
+                    class_name=class_name,
+                )
+            else:
+                backend.fit(X_train[train_mask], y_train_c[train_mask])
         except Exception as exc:
+            if ctype == "xgboost":
+                raise RuntimeError(
+                    f"XGBoost systemic fit failure for class={class_name!r}, "
+                    f"selected_count={int(train_mask.sum())}: {exc}"
+                ) from exc
             logger.error(f"[{class_name}] Fit failed: {exc}")
             per_class_metrics[class_name] = {
                 "insufficient_data": True,
@@ -3197,8 +3243,17 @@ def _train_non_mlp_classifier(
 
                 try:
                     auroc = float(roc_auc_score(y_true_m, y_prob_m))
+                    auroc = auroc if np.isfinite(auroc) else None
                 except ValueError:
                     auroc = None
+                if int((y_true_m == 1).sum()) == 0 or not np.isfinite(y_prob_m).all():
+                    pr_auc = None
+                else:
+                    try:
+                        pr_auc = float(average_precision_score(y_true_m, y_prob_m))
+                        pr_auc = pr_auc if np.isfinite(pr_auc) else None
+                    except ValueError:
+                        pr_auc = None
 
                 metrics[split_name] = {
                     "precision": precision,
@@ -3207,6 +3262,7 @@ def _train_non_mlp_classifier(
                     "fbeta": fbeta_val,
                     "specificity": specificity,
                     "auroc": auroc,
+                    "pr_auc": pr_auc,
                     "tp": tp,
                     "fp": fp,
                     "tn": tn,
@@ -3331,7 +3387,7 @@ def _train_non_mlp_classifier(
         # Per-metric mean across valid classes; None when no class contributed
         # a finite value for that key (e.g. AUROC when only one class is present).
         macro: Dict[str, Optional[float]] = {}
-        for key in ("precision", "recall", "f1", "fbeta", "specificity", "auroc"):
+        for key in ("precision", "recall", "f1", "fbeta", "specificity", "auroc", "pr_auc"):
             vals = [
                 per_class_metrics[c][split][key]
                 for c in valid_classes
@@ -4611,6 +4667,7 @@ def train_from_configs(
             "attempt_id": attempt_id,
             "phase": os.environ.get("EXPERIMENT_PHASE"),
             "phase_digest": os.environ.get("EXPERIMENT_PHASE_DIGEST"),
+            "semantic_identity": os.environ.get("EXPERIMENT_SEMANTIC_IDENTITY"),
             "seed": int(training_cfg.random_seed),
             "log_dir": str(ckpt_dir),
             "upstream_checkpoint": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT"),

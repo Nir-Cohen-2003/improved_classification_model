@@ -18,7 +18,23 @@ reverse_ablation_config:
   classifier:
     classifier_type: xgboost
     embedding_source: encoder
-    xgboost_params: {tree_method: hist, device: cuda, eval_metric: logloss, max_depth: 5, learning_rate: 0.05, n_estimators: 100}
+    xgboost_num_boost_round: 100
+    xgboost_external_memory:
+      batch_size: 16384
+      on_host: true
+      cache_dir: xgboost_external_memory
+      min_cache_page_bytes: 0
+      max_quantile_batches: null
+      cache_host_ratio: 1.0
+    xgboost_params:
+      objective: binary:logistic
+      tree_method: hist
+      device: cuda
+      eval_metric: logloss
+      max_bin: 256
+      max_depth: 5
+      learning_rate: 0.05
+      predict_batch_size: 32768
   training_config:
     random_seed: 0
     epochs: 1

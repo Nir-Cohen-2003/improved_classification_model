@@ -183,6 +183,18 @@ class MLPHeadConfig:
 
 
 @dataclass
+class XGBoostExternalMemoryConfig:
+    """Required host-cache controls for native XGBoost external-memory training."""
+
+    batch_size: int
+    on_host: bool
+    cache_dir: str
+    min_cache_page_bytes: int
+    max_quantile_batches: Optional[int]
+    cache_host_ratio: float
+
+
+@dataclass
 class ClassifierConfig:
     """Classifier backend configuration.
 
@@ -206,8 +218,10 @@ class ClassifierConfig:
     # MLP-specific architecture
     mlp_head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
 
-    # XGBoost-specific parameters (forwarded to xgboost.XGBClassifier)
+    # Native XGBoost parameters (passed to xgboost.train after validation).
     xgboost_params: Dict[str, Any] = field(default_factory=dict)
+    xgboost_num_boost_round: Optional[int] = None
+    xgboost_external_memory: Optional[XGBoostExternalMemoryConfig] = None
 
     # Random Forest-specific parameters (forwarded to xgboost.XGBRFClassifier)
     random_forest_params: Dict[str, Any] = field(default_factory=dict)
@@ -273,6 +287,8 @@ class ClassifierConfig:
     use_formula_filter_for_negatives: bool = True
 
     def __post_init__(self):
+        if self.classifier_type == "xgboost":
+            self.validate_xgboost_config()
         fraction = self.ablation_ground_truth_embedding_fraction
         if fraction is None:
             return
@@ -298,6 +314,82 @@ class ClassifierConfig:
             raise ValueError(
                 "Embedding-fidelity target registry must attest ChemBERTa-v3 as 384-D; "
                 f"registry dimension={expected_dim!r}."
+            )
+
+    def validate_xgboost_config(self) -> None:
+        """Validate the complete native external-memory XGBoost contract."""
+        if self.xgboost_external_memory is None:
+            raise ValueError(
+                "classifier_type='xgboost' requires explicit xgboost_external_memory; got None."
+            )
+        ext = self.xgboost_external_memory
+        if isinstance(ext, dict):
+            raise TypeError(
+                "classifier.xgboost_external_memory must be parsed as "
+                f"XGBoostExternalMemoryConfig, got dict keys={sorted(ext)}."
+            )
+        if not isinstance(ext.batch_size, int) or isinstance(ext.batch_size, bool) or ext.batch_size <= 0:
+            raise ValueError(f"xgboost_external_memory.batch_size must be > 0, got {ext.batch_size!r}.")
+        if ext.on_host is not True:
+            raise ValueError(
+                "xgboost_external_memory.on_host must be True for host-RAM caching, "
+                f"got {ext.on_host!r}."
+            )
+        cache_dir = Path(ext.cache_dir)
+        if not ext.cache_dir or cache_dir.is_absolute() or ".." in cache_dir.parts:
+            raise ValueError(
+                "xgboost_external_memory.cache_dir must be a non-empty relative directory "
+                f"without parent traversal, got {ext.cache_dir!r}."
+            )
+        if ext.min_cache_page_bytes != 0:
+            raise ValueError(
+                "xgboost_external_memory.min_cache_page_bytes must be exactly 0 to disable "
+                f"page concatenation and minimize VRAM; got {ext.min_cache_page_bytes!r}."
+            )
+        if ext.cache_host_ratio != 1.0:
+            raise ValueError(
+                "xgboost_external_memory.cache_host_ratio must be exactly 1.0 to prefer host RAM "
+                f"over shared VRAM; got {ext.cache_host_ratio!r}."
+            )
+        if ext.max_quantile_batches is not None and ext.max_quantile_batches <= 0:
+            raise ValueError(
+                "xgboost_external_memory.max_quantile_batches must be null or > 0, "
+                f"got {ext.max_quantile_batches!r}."
+            )
+        if self.xgboost_num_boost_round is None or self.xgboost_num_boost_round <= 0:
+            raise ValueError(
+                "classifier.xgboost_num_boost_round must be explicitly > 0 for native training, "
+                f"got {self.xgboost_num_boost_round!r}."
+            )
+        params = self.xgboost_params
+        if "n_estimators" in params:
+            raise ValueError(
+                "classifier.xgboost_params.n_estimators is legacy and unsupported; "
+                f"got {params['n_estimators']!r}. Use xgboost_num_boost_round."
+            )
+        if "random_state" in params and "seed" in params and params["random_state"] != params["seed"]:
+            raise ValueError(
+                "classifier.xgboost_params contains conflicting random_state and seed values: "
+                f"random_state={params['random_state']!r}, seed={params['seed']!r}."
+            )
+        if params.get("objective") != "binary:logistic":
+            raise ValueError(
+                "classifier.xgboost_params.objective must be 'binary:logistic', "
+                f"got {params.get('objective')!r}."
+            )
+        if params.get("tree_method") != "hist":
+            raise ValueError(
+                "classifier.xgboost_params.tree_method must be 'hist', "
+                f"got {params.get('tree_method')!r}."
+            )
+        max_bin = params.get("max_bin")
+        if not isinstance(max_bin, int) or isinstance(max_bin, bool) or max_bin <= 0:
+            raise ValueError(f"classifier.xgboost_params.max_bin must be an explicit positive int, got {max_bin!r}.")
+        predict_batch_size = params.get("predict_batch_size")
+        if not isinstance(predict_batch_size, int) or isinstance(predict_batch_size, bool) or predict_batch_size <= 0:
+            raise ValueError(
+                "classifier.xgboost_params.predict_batch_size must be an explicit positive int, "
+                f"got {predict_batch_size!r}."
             )
 
 
