@@ -388,6 +388,8 @@ def _normalization_records(manifest: Mapping[str, Any], root: Path) -> list[Mapp
     if not isinstance(configured, Mapping):
         raise ValueError(f"Manifest ensemble configuration must be a mapping, got {configured!r}.")
     members = configured.get("members")
+    if members is None:
+        return _normalization_records({**manifest, "ensemble": None}, root)
     if not isinstance(members, list) or not members or any(not isinstance(x, str) for x in members):
         raise ValueError(f"Manifest ensemble.members must be a non-empty list of strings, got {members!r}.")
     if len(set(members)) != len(members):
@@ -1414,12 +1416,14 @@ def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[s
         configured = raw.get("ensemble") if isinstance(raw, Mapping) else None
     if configured is None:
         raise ValueError(
-            f"No persisted ensemble configuration found in {root / 'experiment_manifest.json'} "
-            "or experiment.yaml; analysis requires configured predictive-method order and tie policy."
+            f"Ensemble analysis is disabled for {root / 'experiment_manifest.json'}: "
+            "configure ensemble.members with a non-empty phase list to run ensemble()."
         )
     if not isinstance(configured, Mapping):
         raise ValueError(f"Manifest ensemble configuration must be a mapping, got {configured!r}.")
     members = configured.get("members")
+    if members is None:
+        raise ValueError(f"Ensemble analysis is disabled for {root / 'experiment_manifest.json'}: ensemble.members is null; configure a non-empty phase list to run ensemble().")
     if not isinstance(members, list) or not members or any(not isinstance(x, str) for x in members):
         raise ValueError(f"Manifest ensemble.members must be a non-empty list of strings, got {members!r}.")
     missing = [member for member in members if member not in available]

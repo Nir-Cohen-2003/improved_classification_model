@@ -266,7 +266,7 @@ class ExperimentSpec:
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any], source: Path | None = None) -> "ExperimentSpec":
         _keys(raw, _ALLOWED_ROOT, "root")
-        for key in ("schema_version", "output_root", "seeds", "split", "phases", "ensemble"):
+        for key in ("schema_version", "output_root", "seeds", "split", "phases"):
             if key not in raw:
                 _fail(key, None, "required")
         version = _nonbool_int(raw["schema_version"], "schema_version", 1)
@@ -327,22 +327,31 @@ class ExperimentSpec:
                 beta = normalization["fbeta_beta"]
                 if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(float(beta)) or float(beta) != 1.0:
                     _fail("normalization.fbeta_beta", beta, "exactly 1.0 (validation_macro_f1_v1)")
-        ensemble = raw["ensemble"]
-        if not isinstance(ensemble, Mapping): _fail("ensemble", ensemble, "a mapping")
+        ensemble = raw.get("ensemble")
+        if ensemble is None:
+            ensemble = {"members": None}
+        if not isinstance(ensemble, Mapping): _fail("ensemble", ensemble, "a mapping or null")
         _keys(ensemble, _ALLOWED_ENSEMBLE, "ensemble")
-        if ensemble.get("combination", "unweighted_mean") != "unweighted_mean": _fail("ensemble.combination", ensemble.get("combination"), "'unweighted_mean'")
+        ensemble_disabled = ensemble.get("members") is None
+        if not ensemble_disabled and ensemble.get("combination", "unweighted_mean") != "unweighted_mean": _fail("ensemble.combination", ensemble.get("combination"), "'unweighted_mean'")
         selection = ensemble.get("selection", {})
-        if not isinstance(selection, Mapping): _fail("ensemble.selection", selection, "a mapping")
-        _keys(selection, _ALLOWED_SELECTION, "ensemble.selection")
-        if selection.get("scope", "global") != "global": _fail("ensemble.selection.scope", selection.get("scope"), "'global'")
-        if selection.get("split", "validation") != "validation": _fail("ensemble.selection.split", selection.get("split"), "'validation'")
-        if selection.get("metric", "f1") != "f1": _fail("ensemble.selection.metric", selection.get("metric"), "'f1'")
+        if not ensemble_disabled:
+            if not isinstance(selection, Mapping): _fail("ensemble.selection", selection, "a mapping")
+            _keys(selection, _ALLOWED_SELECTION, "ensemble.selection")
+            if selection.get("scope", "global") != "global": _fail("ensemble.selection.scope", selection.get("scope"), "'global'")
+            if selection.get("split", "validation") != "validation": _fail("ensemble.selection.split", selection.get("split"), "'validation'")
+            if selection.get("metric", "f1") != "f1": _fail("ensemble.selection.metric", selection.get("metric"), "'f1'")
         members = ensemble.get("members")
-        if not isinstance(members, list) or not members or any(not isinstance(x, str) for x in members): _fail("ensemble.members", members, "a non-empty list of phase names")
-        if len(set(members)) != len(members): _fail("ensemble.members", members, "unique phase names")
-        unknown_members = sorted(set(members) - set(names))
+        if ensemble_disabled:
+            members = None
+        elif not isinstance(members, list) or not members or any(not isinstance(x, str) for x in members): _fail("ensemble.members", members, "a non-empty list of phase names or null")
+        if ensemble_disabled:
+            unknown_members = []
+        else:
+            if len(set(members)) != len(members): _fail("ensemble.members", members, "unique phase names")
+            unknown_members = sorted(set(members) - set(names))
         if unknown_members: _fail("ensemble.members", unknown_members, "configured phase names")
-        for member in members:
+        for member in members or ():
             phase = phases[names.index(member)]
             if phase.artifact_profile == "pretraining":
                 _fail(
@@ -357,10 +366,10 @@ class ExperimentSpec:
                     f"a supported predictive profile; allowed={sorted(_SUPPORTED_PREDICTIVE_PROFILES)!r}",
                 )
         tie_breakers = ensemble.get("tie_breakers", [])
-        if not isinstance(tie_breakers, list) or any(not isinstance(x, str) for x in tie_breakers):
+        if not ensemble_disabled and (not isinstance(tie_breakers, list) or any(not isinstance(x, str) for x in tie_breakers)):
             _fail("ensemble.tie_breakers", tie_breakers, f"a list containing only {_ALLOWED_TIE_BREAKERS!r}")
-        unknown_tie_breakers = sorted(set(tie_breakers) - _ALLOWED_TIE_BREAKERS)
-        if unknown_tie_breakers:
+        unknown_tie_breakers = sorted(set(tie_breakers or ()) - _ALLOWED_TIE_BREAKERS)
+        if unknown_tie_breakers and not ensemble_disabled:
             _fail("ensemble.tie_breakers", unknown_tie_breakers, f"a list containing only {_ALLOWED_TIE_BREAKERS!r}")
         # Relative roots follow the process working directory, matching the
         # existing training CLI contract.

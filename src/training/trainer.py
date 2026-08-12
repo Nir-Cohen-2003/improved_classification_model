@@ -1512,30 +1512,49 @@ class GNNLitModule(ptl.LightningModule):
                 targets = all_y.view(-1).long().numpy()
 
         if self.is_multilabel:
-            # If we had target_indices, then flat_classes should be filtered to match
+            # Binary/multilabel MLPs use the same keyed publisher as every
+            # other classifier backend.  The publisher reorders each class by
+            # ID and emits target_*, prob_*, pred_* and valid_* columns.
             current_classes = (
                 self.target_names
                 if self.target_names is not None
                 else [f"class_{i}" for i in range(targets.shape[1])]
             )
-
-            for i, c in enumerate(current_classes):
-                data[f"target_{c}"] = targets[:, i]
-                data[f"pred_{c}"] = preds[:, i]
-                data[f"prob_{c}"] = probs[:, i]
-                data[f"valid_{c}"] = all_possible.numpy()[:, i]
+            if self.logger and self.logger.log_dir:
+                from src.classification_reporting import publish_wide_predictions
+                output_path = Path(self.logger.log_dir) / f"{self.prediction_prefix}_predictions.parquet"
+                ids_array = np.asarray(data.get("mol_label", data.get("spectrum_id")), dtype=np.int64)
+                records = {
+                    class_name: {
+                        self.prediction_prefix: {
+                            "ids": ids_array,
+                            "probs": probs[:, index],
+                            "preds": preds[:, index],
+                            "labels": targets[:, index],
+                            "valid": all_possible.numpy()[:, index],
+                        }
+                    }
+                    for index, class_name in enumerate(current_classes)
+                }
+                publish_wide_predictions(
+                    records,
+                    current_classes,
+                    {self.prediction_prefix: ids_array},
+                    output_path,
+                    id_col_name="mol_label" if strat is not None else "spectrum_id",
+                    splits=(self.prediction_prefix,),
+                )
+                print(f"[GNNLitModule] Saved {self.prediction_prefix} predictions to {output_path}")
         else:
             data["target"] = targets
             data["prediction"] = preds
             for i in range(probs.shape[1]):
                 data[f"prob_class_{i}"] = probs[:, i]
-
-        df = pl.DataFrame(data)
-
-        if self.logger and self.logger.log_dir:
-            out_path = Path(self.logger.log_dir) / f"{self.prediction_prefix}_predictions.parquet"
-            df.write_parquet(out_path)
-            print(f"[GNNLitModule] Saved {self.prediction_prefix} predictions to {out_path}")
+            df = pl.DataFrame(data)
+            if self.logger and self.logger.log_dir:
+                out_path = Path(self.logger.log_dir) / f"{self.prediction_prefix}_predictions.parquet"
+                df.write_parquet(out_path)
+                print(f"[GNNLitModule] Saved {self.prediction_prefix} predictions to {out_path}")
 
         self.test_step_outputs.clear()
 

@@ -9,6 +9,7 @@ from src.analysis.multiple_seeds import (
     _analysis_event,
     _class_size_analysis,
     _ensemble_settings,
+    _normalization_records,
     _pairwise_f1_report,
     _paired_mlp_class_report,
     _rates,
@@ -21,6 +22,38 @@ from src.analysis.multiple_seeds import (
 )
 from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import assignment_digest, class_order_digest, publish
+
+
+@pytest.mark.parametrize("ensemble_config", [None, {"members": None}])
+def test_disabled_ensemble_discovers_predictors_for_normalization_but_not_ensemble(tmp_path, ensemble_config):
+    version = tmp_path / "seed_0_binary_mlp" / "version_0"
+    version.mkdir(parents=True)
+    pl.DataFrame({
+        "split": ["validation"],
+        "base_inchikey": ["M1"],
+        "class": ["A"],
+        "score": [0.8],
+        "label": [1],
+        "valid": [True],
+    }).write_parquet(version / "predictions.parquet")
+    manifest = {
+        "attempts": {
+            "0:binary_mlp": {
+                "status": "completed",
+                "seed": 0,
+                "phase": "binary_mlp",
+                "version_path": str(version),
+            }
+        }
+    }
+    if ensemble_config is not None:
+        manifest["ensemble"] = ensemble_config
+
+    records = _normalization_records(manifest, tmp_path)
+
+    assert records == [manifest["attempts"]["0:binary_mlp"]]
+    with pytest.raises(ValueError, match="Ensemble analysis is disabled"):
+        _ensemble_settings(tmp_path, manifest, {"binary_mlp"})
 
 
 def test_rates_publish_zero_f1_when_both_defined_rates_are_zero():
