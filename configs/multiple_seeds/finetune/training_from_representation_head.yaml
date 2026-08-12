@@ -4,12 +4,12 @@
 training_config:
   random_seed: 0
   # Basic training parameters
-  epochs: 50
+  epochs: 30
   lr: 0.0005
   optimizer: muon
   # Explicitly attested by the regular mlp_on_head contract; no optimizer
   # default may determine this critical regularization setting.
-  weight_decay: 0.0
+  weight_decay: 0.1
   # Explicitly attested by the regular mlp_on_head contract; do not rely on
   # Muon implementation defaults.
   momentum: 0.9
@@ -17,7 +17,7 @@ training_config:
   muon_ns_steps: 5
   muon_adamw_betas: [0.9, 0.999]
   muon_adamw_eps: 1.0e-8
-  batch_size: 256
+  batch_size: 384
   precision: bf16-mixed
 
   # Early stopping
@@ -27,7 +27,6 @@ training_config:
   asl_gamma_neg: 4.0
   asl_gamma_pos: 0.0
   asl_clip: 0.05
-  # Target classes for multi-label classification
   target_classes:
     - amphetamine_common
     - amphetamine_MDA
@@ -84,12 +83,12 @@ training_config:
 
   # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_and_representation_head
-  checkpoint_path: logs/gnn_pretrain/version_33/best_model.ckpt
+  # checkpoint_path: logs/gnn_pretrain/version_33/best_model.ckpt
   # encoder_checkpoint: null
   # head_checkpoint: null
 
   # Whether to freeze encoder weights
-  freeze_encoder: false
+  freeze_encoder: true
 
   # Checkpoint saving
   # checkpoint_dir: logs/gnn_finetune

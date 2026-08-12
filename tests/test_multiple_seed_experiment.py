@@ -27,9 +27,8 @@ def _config(tmp_path: Path) -> Path:
         "output_root": str(tmp_path / "logs"),
         "seeds": [0, 1, 2],
         "split": {"method": "bitbirch_stratified"},
-        "normalization": {"threshold": 0.5, "molecule_pooling": "mean", "fbeta_beta": 1.0},
+        "normalization": {"threshold": 0.5, "threshold_scope": "global", "threshold_strategy": "validation_fbeta", "molecule_pooling": "mean", "fbeta_beta": 1.0},
         "phases": [{"name": "p", "stage": "pretrain", "data_config": "d.yaml", "model_config": "m.yaml", "training_config": "t.yaml"}],
-        "ensemble": {"members": ["p"], "combination": "unweighted_mean", "selection": {"scope": "global", "split": "validation", "metric": "f1"}},
     }
     path = tmp_path / "experiment.yaml"; path.write_text(yaml.safe_dump(value)); return path
 
@@ -71,18 +70,13 @@ def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path
         "output_root": str(tmp_path / "logs"),
         "seeds": [7],
         "split": {"method": "bitbirch_stratified"},
-        "normalization": {"threshold": 0.5, "molecule_pooling": "mean", "fbeta_beta": 1.0},
+        "normalization": {"threshold": 0.5, "threshold_scope": "global", "threshold_strategy": "validation_fbeta", "molecule_pooling": "mean", "fbeta_beta": 1.0},
         "phases": [{
             "name": "reverse_mlp",
             "stage": "reverse_ablation",
             "reverse_config": str(reverse_config),
             "artifact_profile": "reverse_mlp",
         }],
-        "ensemble": {
-            "members": ["reverse_mlp"],
-            "combination": "unweighted_mean",
-            "selection": {"scope": "global", "split": "validation", "metric": "f1"},
-        },
     }
     experiment_path = tmp_path / "experiment.yaml"
     experiment_path.write_text(yaml.safe_dump(experiment))
@@ -196,7 +190,7 @@ def test_fidelity_phases_share_main_manifest_and_pretraining_dependency():
     assert {phase.name for phase in spec.phases} >= fidelity_names | {"chemberta_v3_pretrain"}
     assert all(phase.dependencies == ("chemberta_v3_pretrain",) for phase in spec.phases if phase.name in fidelity_names)
     assert {phase.name for phase in spec.phases if phase.name.startswith("fidelity_")} == fidelity_names
-    assert spec.ensemble["members"] == ["mlp_from_scratch", "mlp_finetune_encoder"]
+    assert "ensemble" not in yaml.safe_load(Path("configs/multiple_seeds/experiment.yaml").read_text())
     phases_by_name = {phase.name: phase for phase in spec.phases}
     assert "mlp_finetune_encoder_no_formula_loss_mask" in phases_by_name
     no_mask_phase = phases_by_name["mlp_finetune_encoder_no_formula_loss_mask"]
@@ -483,7 +477,7 @@ def test_legacy_dependent_attempt_reuses_with_materialized_load_mode(tmp_path, c
         "attempts": attempts,
         "audit": [],
         "surplus": [],
-        "ensemble": dict(spec.ensemble),
+        "normalization": dict(spec.normalization),
         "metadata": dict(spec.metadata),
         "phase_order": [phase.name for phase in phases],
     }
@@ -625,7 +619,7 @@ def test_reverse_unknown_field_fails_before_reuse(tmp_path):
         "reverse_config": str(reverse),
         "artifact_profile": "reverse_mlp",
     }]
-    value["ensemble"]["members"] = ["reverse_ablation_mlp"]
+    # Ensemble membership is now configured only by the standalone ensemble manifest.
     experiment = tmp_path / "reverse-unknown-experiment.yaml"
     experiment.write_text(yaml.safe_dump(value))
     with pytest.raises(ValueError, match="Unknown field.*unexpected_runner_field"):

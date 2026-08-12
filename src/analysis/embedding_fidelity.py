@@ -6,7 +6,9 @@ import math
 from pathlib import Path
 from typing import Any, Mapping, cast
 
+import numpy as np
 import polars as pl
+from sklearn.metrics import average_precision_score
 
 from src.analysis.multiple_seeds import (
     _annotation_path,
@@ -164,37 +166,64 @@ def read_fidelity_predictions(manifest_path: str | Path) -> pl.DataFrame:
     return pl.concat(calibrated, how="vertical_relaxed")
 
 
-def calculate_fidelity_metrics(predictions: pl.DataFrame) -> pl.DataFrame:
-    required = {"seed", "phase", "classifier", "fraction", "split", "class", "label", "prediction", "valid"}
-    missing = sorted(required - set(predictions.columns))
+def _fidelity_metric_required_columns() -> set[str]:
+    return {"seed", "phase", "classifier", "fraction", "split", "class", "label", "score", "prediction", "valid"}
+
+
+def _validate_fidelity_metric_input(predictions: pl.DataFrame, metric_name: str) -> None:
+    missing = sorted(_fidelity_metric_required_columns() - set(predictions.columns))
     if missing:
-        raise ValueError(f"Fidelity metric input is missing columns={missing!r}; columns={predictions.columns!r}.")
-    per_class = (
-        predictions.filter(pl.col("valid")).group_by(["seed", "phase", "classifier", "fraction", "split", "class"])
+        raise ValueError(
+            f"Fidelity {metric_name} input is missing required continuous prediction columns={missing!r}; "
+            f"columns={predictions.columns!r}."
+        )
+
+
+def calculate_fidelity_metrics(predictions: pl.DataFrame) -> pl.DataFrame:
+    """Calculate global metrics over every valid prediction row.
+
+    In particular, global PR-AUC is average precision on the concatenated
+    continuous scores, matching the multiple-seed analysis contract.  The
+    per-class macro value remains available from ``calculate_fidelity_per_class``.
+    """
+    _validate_fidelity_metric_input(predictions, "metric")
+    return (
+        predictions.filter(pl.col("valid")).group_by(["seed", "phase", "classifier", "fraction", "split"])
         .agg(
             pl.col("prediction").cast(pl.Int8).alias("prediction_values"),
             pl.col("label").cast(pl.Int8).alias("label_values"),
+            pl.col("score").cast(pl.Float64).alias("score_values"),
         )
         .with_columns(
             pl.struct(["prediction_values", "label_values"]).map_elements(
                 lambda row: _f1(row["prediction_values"], row["label_values"]), return_dtype=pl.Float64
-            ).alias("f1")
+            ).alias("f1"),
+            pl.struct(["score_values", "label_values"]).map_elements(
+                lambda row: _pr_auc(row["score_values"], row["label_values"]), return_dtype=pl.Float64
+            ).alias("pr_auc"),
         )
-        .drop(["prediction_values", "label_values"])
+        .drop(["prediction_values", "label_values", "score_values"])
     )
-    return per_class.group_by(["seed", "phase", "classifier", "fraction", "split"]).agg(pl.col("f1").mean().alias("f1"))
 
 
 def calculate_fidelity_per_class(predictions: pl.DataFrame) -> pl.DataFrame:
-    required = {"seed", "phase", "classifier", "fraction", "split", "class", "label", "prediction", "valid"}
-    missing = sorted(required - set(predictions.columns))
-    if missing:
-        raise ValueError(f"Fidelity per-class input is missing columns={missing!r}; columns={predictions.columns!r}.")
+    _validate_fidelity_metric_input(predictions, "per-class metric")
     return (
         predictions.filter(pl.col("valid")).group_by(["seed", "phase", "classifier", "fraction", "split", "class"])
-        .agg(pl.col("prediction").cast(pl.Int8).alias("prediction_values"), pl.col("label").cast(pl.Int8).alias("label_values"))
-        .with_columns(pl.struct(["prediction_values", "label_values"]).map_elements(lambda row: _f1(row["prediction_values"], row["label_values"]), return_dtype=pl.Float64).alias("f1"))
-        .drop(["prediction_values", "label_values"])
+        .agg(
+            pl.col("prediction").cast(pl.Int8).alias("prediction_values"),
+            pl.col("label").cast(pl.Int8).alias("label_values"),
+            pl.col("score").cast(pl.Float64).alias("score_values"),
+        )
+        .with_columns(
+            pl.struct(["prediction_values", "label_values"]).map_elements(
+                lambda row: _f1(row["prediction_values"], row["label_values"]), return_dtype=pl.Float64
+            ).alias("f1"),
+            pl.struct(["score_values", "label_values"]).map_elements(
+                lambda row: _pr_auc(row["score_values"], row["label_values"]), return_dtype=pl.Float64
+            ).alias("pr_auc"),
+        )
+        .drop(["prediction_values", "label_values", "score_values"])
     )
 
 
@@ -205,18 +234,38 @@ def _f1(prediction: list[int], label: list[int]) -> float:
     return 0.0 if 2 * tp + fp + fn == 0 else 2 * tp / (2 * tp + fp + fn)
 
 
+def _pr_auc(score: list[float], label: list[int]) -> float | None:
+    """Return canonical average precision, or null for unusable class data."""
+    if not label or not any(int(value) == 1 for value in label):
+        return None
+    scores = np.asarray(score, dtype=float)
+    if not np.isfinite(scores).all():
+        return None
+    value = float(average_precision_score(np.asarray(label, dtype=np.int8), scores))
+    return value if np.isfinite(value) else None
+
+
 def run_artifact_analysis(manifest_path: str | Path, output_root: str | Path | None = None) -> dict[str, Path]:
     manifest_path = Path(manifest_path)
     predictions = read_fidelity_predictions(manifest_path)
     metrics = calculate_fidelity_metrics(predictions)
     per_class = calculate_fidelity_per_class(predictions)
-    endpoint = (
-        metrics.filter(pl.col("split") == "test")
-        .pivot(on="fraction", index=["seed", "classifier"], values="f1")
-        .with_columns((pl.col("1.0") - pl.col("0.0")).alias("endpoint_gain"))
-        if set(["0.0", "1.0"]).issubset(metrics.select("fraction").unique().to_series().cast(pl.String).to_list())
-        else pl.DataFrame()
-    )
+    endpoint_rows = metrics.filter(pl.col("split") == "test")
+    endpoint = pl.DataFrame()
+    if {"0.0", "1.0"}.issubset(endpoint_rows.select("fraction").unique().to_series().cast(pl.String).to_list()):
+        endpoint = endpoint_rows.select(
+            ["seed", "classifier", "fraction", "f1"]
+        ).pivot(on="fraction", index=["seed", "classifier"], values="f1")
+        pr_auc_endpoint = endpoint_rows.select(
+            ["seed", "classifier", "fraction", "pr_auc"]
+        ).pivot(on="fraction", index=["seed", "classifier"], values="pr_auc")
+        pr_auc_endpoint = pr_auc_endpoint.rename({
+            "0.0": "pr_auc_0.0", "1.0": "pr_auc_1.0",
+        })
+        endpoint = endpoint.join(pr_auc_endpoint, on=["seed", "classifier"], how="left").with_columns(
+            (pl.col("1.0") - pl.col("0.0")).alias("endpoint_gain"),
+            (pl.col("pr_auc_1.0") - pl.col("pr_auc_0.0")).alias("pr_auc_endpoint_gain"),
+        )
     root = Path(output_root) if output_root is not None else manifest_path.parent / "analysis" / "embedding_fidelity"
     root.mkdir(parents=True, exist_ok=True)
     paths = {"predictions": root / "embedding_fraction_predictions.parquet", "metrics": root / "embedding_fraction_metrics.parquet", "per_class": root / "embedding_fraction_per_class.parquet", "endpoint_gains": root / "endpoint_gains.parquet"}

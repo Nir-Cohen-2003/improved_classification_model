@@ -329,7 +329,7 @@ def _true_embeddings(record: Mapping[str, Any], root: Path, split: str) -> pl.Da
 
 def _normalization_command(root: Path) -> str:
     """Return the supported normalization command for one artifact root."""
-    return f"pixi run python -m src.analysis.multiple_seeds --root {root.resolve()} --phase normalize"
+    return f"pixi run multiple-seeds-analyze -- --root {root.resolve()}"
 
 
 def _prediction_rows(

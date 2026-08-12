@@ -1,5 +1,5 @@
 schema_version: 1
-output_root: logs/multiple_seeds/
+output_root: logs/multiple_seeds/formula_loss_masking
 seeds:
   - 0
   - 1
@@ -9,6 +9,7 @@ split:
 normalization:
   threshold: 0.5
   threshold_strategy: validation_fbeta
+  threshold_scope: global
   fbeta_beta: 1.0
   molecule_pooling: mean
 phases:
@@ -38,19 +39,6 @@ phases:
     overrides:
       training_config:
         use_formula_to_mask_loss: false
-ensemble:
-  members:
-    - mlp_finetune_encoder
-    - mlp_finetune_encoder_no_formula_loss_mask
-  combination: unweighted_mean
-  selection:
-    scope: global
-    split: validation
-    metric: f1
-    direction: maximize
-  allow_singletons: true
-  tie_breakers:
-    - configured_subset_order
 metadata:
   description: Current three-seed controlled comparison of formula-based loss masking.
   formula_loss_masking:

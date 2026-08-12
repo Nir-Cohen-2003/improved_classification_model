@@ -18,28 +18,14 @@ check = {   cmd = "pyrefly check"}
 # Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).
 test-e2e = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m e2e -v -s --log-cli-level=INFO" }
 test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v -s --log-cli-level=INFO" }
-multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml" }
-multiple-seeds-reverse-ablation = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/reverse_ablation/experiment.yaml" }
-formula-loss-masking-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/formula_loss_masking/experiment.yaml --phases mlp_finetune_encoder mlp_finetune_encoder_no_formula_loss_mask" }
-formula-loss-masking-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_formula_loss_masking.py --config configs/multiple_seeds/formula_loss_masking/experiment.yaml --output-dir logs/multiple_seeds/formula_loss_masking/analysis" }
-multiple-seeds-normalize = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase normalize" }
-multiple-seeds-metrics = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase metrics" }
-multiple-seeds-summary = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase summary" }
-multiple-seeds-selected-analysis = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --config configs/multiple_seeds/analysis_selected_completed.yaml" }
-multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase ensemble" }
-multiple-seeds-fidelity = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml --phases fidelity_mlp_fraction_000 fidelity_mlp_fraction_025 fidelity_mlp_fraction_050 fidelity_mlp_fraction_075 fidelity_mlp_fraction_100 fidelity_tabpfn_fraction_000 fidelity_tabpfn_fraction_025 fidelity_tabpfn_fraction_050 fidelity_tabpfn_fraction_075 fidelity_tabpfn_fraction_100 fidelity_xgboost_fraction_000 fidelity_xgboost_fraction_025 fidelity_xgboost_fraction_050 fidelity_xgboost_fraction_075 fidelity_xgboost_fraction_100" }
-embedding-fidelity-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_fidelity.py --manifest logs/multiple_seeds/experiment_manifest.json" }
-embedding-fidelity-plot = { cmd = "PYTHONPATH=. python scripts/plot_embedding_fidelity.py --metrics logs/multiple_seeds/analysis/embedding_fidelity/embedding_fraction_metrics.parquet --output logs/multiple_seeds/analysis/embedding_fidelity/embedding_fraction_metrics.png" }
-predicted-embedding-bins = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_bins.py --config configs/multiple_seeds/predicted_embedding_bins.yaml" }
-predicted-embedding-bins-plot = { cmd = "PYTHONPATH=. python scripts/plot_predicted_embedding_bins_task.py --analysis-dir logs/multiple_seeds/analysis/predicted_embedding_bins --analysis-config configs/multiple_seeds/predicted_embedding_bins.yaml --cumulative-lower-bound -1 --cumulative-upper-bound 1 --cumulative-threshold-count 101" }
-# Legacy fidelity plotting remains read-only for persisted ladder artifacts; no task invokes its fitting scheduler.
+multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py" }
+multiple-seeds-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py" }
+multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple_seed_experiment.py" }
 
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
-ensemble_test = "python scripts/evaluate_ensemble.py"
 compare-finetuned = "PYTHONPATH=. python scripts/compare_finetuned_models.py --config configs/ensemble/compare_finetuned_models.yaml"
 compare-finetuned-all = "PYTHONPATH=. python scripts/compare_all_finetuned_models.py --config configs/ensemble/compare_all_finetuned_models.yaml"
-evaluate-finetuned-class-metrics = "python scripts/evaluate_finetuned_class_metrics.py"
 score_ood = "python scripts/score_ood.py"
 
 # =============================================================================

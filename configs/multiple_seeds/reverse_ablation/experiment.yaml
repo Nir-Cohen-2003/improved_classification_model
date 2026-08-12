@@ -6,6 +6,7 @@ split:
 normalization:
   threshold: 0.5  # legacy schema marker; predictions use validation calibration
   threshold_strategy: validation_fbeta
+  threshold_scope: global
   fbeta_beta: 1.0
   molecule_pooling: mean
 phases:
@@ -24,16 +25,6 @@ phases:
     reverse_config: configs/reverse_ablation/chemberta-v3_xgboost.yaml
     dependencies: []
     artifact_profile: reverse_xgboost
-ensemble:
-  members: [reverse_ablation_mlp, reverse_ablation_tabpfn, reverse_ablation_xgboost]
-  combination: unweighted_mean
-  selection:
-    scope: global
-    split: validation
-    metric: f1
-    direction: maximize
-  allow_singletons: true
-  tie_breakers: [fewer_members, configured_subset_order]
 metadata:
   description: Ground-truth ChemBERTa-v3 molecular reverse ablation across three seeds
   reverse_ablation: true

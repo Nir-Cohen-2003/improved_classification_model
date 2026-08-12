@@ -4,10 +4,20 @@
 training_config:
   random_seed: 0
   # Basic training parameters
-  epochs: 50
+  epochs: 30
   lr: 0.0005
   optimizer: muon
-  batch_size: 256
+  # Explicitly attested by the regular mlp_on_head contract; no optimizer
+  # default may determine this critical regularization setting.
+  weight_decay: 0.1
+  # Explicitly attested by the regular mlp_on_head contract; do not rely on
+  # Muon implementation defaults.
+  momentum: 0.9
+  muon_nesterov: true
+  muon_ns_steps: 5
+  muon_adamw_betas: [0.9, 0.999]
+  muon_adamw_eps: 1.0e-8
+  batch_size: 384
   precision: bf16-mixed
 
   # Early stopping

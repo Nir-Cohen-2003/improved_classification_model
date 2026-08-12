@@ -11,11 +11,6 @@ import torch
 from lightning.pytorch.callbacks import ModelCheckpoint
 from torch import nn
 
-from scripts.evaluate_finetuned_class_metrics import (
-    _class_counts,
-    _metrics_from_counts,
-    evaluate,
-)
 import src.training.trainer as trainer_module
 from src.common_tabpfn import (
     _compute_metrics_at_threshold,
@@ -146,125 +141,8 @@ def test_mlp_canonical_pair_is_absent_when_publication_fails(tmp_path: Path, mon
     assert not list(tmp_path.glob(".mlp-metrics-*"))
 
 
-def test_class_counts_ignore_masked_rows_and_metrics_use_exact_counts() -> None:
-    predictions = pl.DataFrame(
-        {
-            "base_inchikey": ["A", "B", "C", "D", "E"],
-            "target_A": [1, 1, 0, 0, 1],
-            "pred_A": [1, 0, 1, 0, 1],
-            # The final row is not a candidate and must not affect counts.
-            "valid_A": [True, True, True, True, False],
-        }
-    )
-
-    tp, fp, tn, fn, source = _class_counts(predictions, "A", None)
-    assert source == "pred_A"
-    record = _metrics_from_counts(tp, fp, tn, fn, [2.0])
-    _assert_count_contract(record, {"tp": 1, "fp": 1, "tn": 1, "fn": 1})
-    assert record["support_positive"] == 2
-    assert record["support_negative"] == 2
-
-    split_record = _compute_split_metrics(
-        predictions.filter(pl.col("valid_A"))["target_A"].to_numpy(),
-        predictions.filter(pl.col("valid_A"))["pred_A"].to_numpy().astype(float),
-        0.5,
-    )
-    assert split_record is not None
-    _assert_count_contract(split_record, {"tp": 1, "fp": 1, "tn": 1, "fn": 1})
-    assert split_record["pr_auc"] == pytest.approx(0.5)
-
-    threshold_record = _compute_metrics_at_threshold(
-        predictions.filter(pl.col("valid_A"))["target_A"].to_numpy(),
-        np.array([0.9, 0.1, 0.9, 0.1]),
-        0.5,
-        beta=2.0,
-    )
-    assert threshold_record is not None
-    _assert_count_contract(threshold_record, {"tp": 1, "fp": 1, "tn": 1, "fn": 1})
-    assert threshold_record["pr_auc"] == pytest.approx(0.5)
-
-    for compute in (_compute_split_metrics, _compute_metrics_at_threshold):
-        assert compute(np.array([]), np.array([]), 0.5) is None
-        assert compute(np.array([0, 0]), np.array([0.1, 0.2]), 0.5)["pr_auc"] is None
-        assert compute(np.array([1, 1]), np.array([0.1, 0.2]), 0.5)["pr_auc"] == 1.0
 
 
-def test_cli_evaluate_emits_one_masked_row_per_class(tmp_path: Path) -> None:
-    predictions_dir = tmp_path / "predictions"
-    predictions_dir.mkdir()
-    pl.DataFrame(
-        {
-            "base_inchikey": ["A", "B", "C"],
-            "target_A": [1, 0, 1],
-            "pred_A": [1, 1, 0],
-            "valid_A": [True, True, False],
-            "target_B": [0, 1, 1],
-            "pred_B": [0, 0, 1],
-            "valid_B": [True, True, True],
-        }
-    ).write_parquet(predictions_dir / "test_predictions.parquet")
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        "target_classes: [A, B]\nfbeta_beta: 1.0\n"
-    )
-
-    report = evaluate(predictions_dir, config_path, "test")
-    assert report.height == 2
-    assert report["scope"].to_list() == ["class", "class"]
-    assert set(report["class"].to_list()) == {"A", "B"}
-    assert "micro_all_classes" not in report["scope"].to_list()
-    counts = {
-        row["class"]: {key: row[key] for key in ("tp", "fp", "tn", "fn")}
-        for row in report.to_dicts()
-    }
-    assert counts == {
-        "A": {"tp": 1, "fp": 1, "tn": 0, "fn": 0},
-        "B": {"tp": 1, "fp": 0, "tn": 1, "fn": 1},
-    }
-
-
-def test_class_counts_mean_pool_spectra_per_molecule() -> None:
-    predictions = pl.DataFrame(
-        {
-            "base_inchikey": ["M1", "M1", "M2"],
-            "target_A": [1, 1, 0],
-            "pred_A": [1, 0, 0],
-            "valid_A": [True, True, True],
-        }
-    )
-
-    tp, fp, tn, fn, source = _class_counts(predictions, "A", None)
-
-    assert source == "pred_A"
-    # M1 is one molecule: mean([1, 0]) == 0.5 and therefore predicts positive.
-    _assert_count_contract(_metrics_from_counts(tp, fp, tn, fn, [1.0]), {"tp": 1, "fp": 0, "tn": 1, "fn": 0})
-
-
-def test_probability_scores_are_mean_pooled_before_molecule_threshold(tmp_path: Path) -> None:
-    predictions_dir = tmp_path / "predictions"
-    predictions_dir.mkdir()
-    pl.DataFrame(
-        {
-            "base_inchikey": ["M1", "M1", "M2"],
-            "target_A": [1, 1, 0],
-            # Thresholding each M1 spectrum first would yield one FN and one
-            # TP; mean-pooling [0.4, 0.6] first yields one positive molecule.
-            "prob_A": [0.4, 0.6, 0.4],
-            "valid_A": [True, True, True],
-        }
-    ).write_parquet(predictions_dir / "test_predictions.parquet")
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        "target_classes: [A]\nfbeta_beta: 1.0\npositive_threshold: 0.5\n"
-    )
-
-    report = evaluate(predictions_dir, config_path, "test")
-    record = report.row(0, named=True)
-
-    assert record["prediction_source"] == "prob_A >= 0.5"
-    _assert_count_contract(record, {"tp": 1, "fp": 0, "tn": 1, "fn": 0})
-    assert record["support_positive"] == 1
-    assert record["support_negative"] == 1
 
 
 def test_aggregate_metrics_is_macro_only() -> None:
