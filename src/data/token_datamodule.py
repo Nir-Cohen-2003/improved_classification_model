@@ -29,6 +29,7 @@ import polars as pl
 from torch.utils.data import DataLoader
 
 from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
+from .association import SplitSpectrumAssociation
 from .batch_utils import MoleculeExclusiveSampler, MoleculeGroupingBatchSampler
 from .cache_validation import validate_existing_token_data
 from .data_preprocessing import (
@@ -888,6 +889,7 @@ class TokenDataEngine:
         self._featurizer_meta: dict = {}
         self._split_meta: dict = {}
         self._bounds: dict = {}
+        self._associations: dict[str, SplitSpectrumAssociation] = {}
         self._prepare_data_done = False
 
         targets_str = self.multi_target if self.multi_target else self.train_annotation
@@ -2422,6 +2424,7 @@ class TokenDataEngine:
         clear ``self.datasets`` to drop references and free memory.
         """
         self.datasets.clear()
+        self._associations.clear()
 
     @log_function
     def setup(self, stage: Optional[str] = None) -> None:
@@ -2712,6 +2715,27 @@ class TokenDataEngine:
     # dataloaders (plain torch.utils.data.DataLoader, NOT PyGDataLoader)
     # ---------------------------------------------------------------------
 
+    def dataset_index_association(self, split: str) -> SplitSpectrumAssociation:
+        """Return the canonical LMDB-order association for a prepared split."""
+        if split in self._associations:
+            return self._associations[split]
+        if split not in self.lmdb_paths:
+            raise ValueError(f"Unknown split={split!r}; available={sorted(self.lmdb_paths)!r}.")
+        if split not in self.datasets:
+            self.setup()
+        dataset = self.datasets[split]
+        identity_path = self.lmdb_dir / f"{split}.parquet"
+        identity = pl.read_parquet(identity_path)
+        if len(dataset) != identity.height:
+            raise ValueError(
+                f"Split association length mismatch for split={split!r}: "
+                f"dataset_length={len(dataset)}, identity_rows={identity.height}, "
+                f"identity_path={identity_path}."
+            )
+        association = SplitSpectrumAssociation.from_lmdb(split, self.lmdb_paths[split], identity)
+        self._associations[split] = association
+        return association
+
     def _ensure_datasets_loaded(self) -> None:
         if not self.datasets:
             print(
@@ -2730,9 +2754,8 @@ class TokenDataEngine:
 
         # Use molecule-grouping sampler for pooling strategies
         if self.pooling_strategy is not None:
-            train_parquet_path = self.lmdb_dir / "train.parquet"
-            train_df = pl.read_parquet(train_parquet_path)
-            mol_labels = train_df["mol_label"].to_list()
+            association = self.dataset_index_association("train")
+            mol_labels = list(association.mol_label)
             sampler = MoleculeGroupingBatchSampler(
                 mol_labels,
                 max_spectra_per_batch=effective_batch_size,
@@ -2753,13 +2776,8 @@ class TokenDataEngine:
             print(
                 "[TokenDataEngine] train_dataloader: Using MoleculeExclusiveSampler for Barlow Twins"
             )
-            train_parquet_path = self.lmdb_dir / "train.parquet"
-            if train_parquet_path.exists():
-                with log_call("pl.read_parquet", path=str(train_parquet_path)):
-                    train_df = pl.read_parquet(train_parquet_path)
-                mol_labels = train_df["mol_label"].to_list()
-            else:
-                mol_labels = None
+            association = self.dataset_index_association("train")
+            mol_labels = list(association.mol_label)
 
             sampler = MoleculeExclusiveSampler(
                 self.datasets["train"],
@@ -2814,13 +2832,13 @@ class TokenDataEngine:
             f"[TokenDataEngine] val_dataloader: requested batch_size={effective_batch_size}"
         )
         if self.pooling_strategy is not None:
-            val_parquet_path = self.lmdb_dir / "val.parquet"
-            val_df = pl.read_parquet(val_parquet_path)
-            mol_labels = val_df["mol_label"].to_list()
+            association = self.dataset_index_association("val")
+            mol_labels = list(association.mol_label)
             sampler = MoleculeGroupingBatchSampler(
                 mol_labels,
                 max_spectra_per_batch=effective_batch_size,
                 shuffle=False,
+                allow_subsample=False,
             )
             dl = DataLoader(
                 self.datasets["val"],
@@ -2853,13 +2871,13 @@ class TokenDataEngine:
             f"[TokenDataEngine] test_dataloader: requested batch_size={effective_batch_size}"
         )
         if self.pooling_strategy is not None:
-            test_parquet_path = self.lmdb_dir / "test.parquet"
-            test_df = pl.read_parquet(test_parquet_path)
-            mol_labels = test_df["mol_label"].to_list()
+            association = self.dataset_index_association("test")
+            mol_labels = list(association.mol_label)
             sampler = MoleculeGroupingBatchSampler(
                 mol_labels,
                 max_spectra_per_batch=effective_batch_size,
                 shuffle=False,
+                allow_subsample=False,
             )
             dl = DataLoader(
                 self.datasets["test"],

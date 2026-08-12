@@ -343,7 +343,7 @@ def _run_mlp(
         for i, name in enumerate(target_names):
             metrics = _metric(y[:, i], probs[:, i], mask[:, i], config.training_config.positive_threshold)
             split_metrics[split][name] = metrics
-            predictions[name][split] = {"probs": probs[:, i], "preds": (probs[:, i] >= config.training_config.positive_threshold).astype(np.int8), "labels": y[:, i].astype(np.int8), "in_bounds": mask[:, i].astype(bool)}
+            predictions[name][split] = {"ids": ids.copy(), "probs": probs[:, i], "preds": (probs[:, i] >= config.training_config.positive_threshold).astype(np.int8), "labels": y[:, i].astype(np.int8), "in_bounds": mask[:, i].astype(bool)}
     validation_labels = np.concatenate([predictions[name]["val"]["labels"] for name in target_names])
     validation_probs = np.concatenate([predictions[name]["val"]["probs"] for name in target_names])
     validation_masks = np.concatenate([predictions[name]["val"]["in_bounds"] for name in target_names])

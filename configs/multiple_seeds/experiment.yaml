@@ -9,6 +9,7 @@ split:
 normalization:
   threshold: 0.5
   threshold_strategy: validation_fbeta
+  threshold_scope: global
   fbeta_beta: 1.0
   molecule_pooling: mean
 phases:

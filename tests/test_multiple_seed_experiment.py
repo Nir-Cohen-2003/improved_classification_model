@@ -534,6 +534,40 @@ def test_runner_reuses_semantics_across_source_paths_and_comments_but_runs_param
     assert len(calls) == 2
 
 
+def test_invalid_legacy_evidence_starts_new_attempt_and_retains_surplus(tmp_path, monkeypatch):
+    output_root = tmp_path / "legacy-recovery"
+    calls: list = []
+    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    experiment = _runner_phase_experiment(tmp_path, output_root)
+    first = run_experiment(experiment)
+    old = first["attempts"]["0:p"]
+    old_version = old["version_path"]
+    phase = load_experiment(experiment).phases[0]
+    configs_used = {
+        key: _runtime_dataclass_identity(yaml.safe_load(Path(item["path"]).read_text()), key, phase)
+        for key, item in old["generated_configs"].items()
+    }
+    (Path(old_version) / "configs_used.json").write_text(json.dumps(configs_used))
+    manifest_path = output_root / "experiment_manifest.json"
+    raw = json.loads(manifest_path.read_text())
+    del raw["attempts"]["0:p"]["semantic_identity"]
+    configs_used["model_config"] = {}
+    (Path(old_version) / "configs_used.json").write_text(json.dumps(configs_used))
+    manifest_path.write_text(json.dumps(raw))
+
+    result = run_experiment(experiment)
+    active = result["attempts"]["0:p"]
+    assert len(calls) == 2
+    assert active["attempt_id"] != old["attempt_id"]
+    assert active["version_path"] != old_version
+    assert any(item["attempt_id"] == old["attempt_id"] and item["version_path"] == old_version for item in result["surplus"])
+    events = [json.loads(line) for line in (output_root / "journal.jsonl").read_text().splitlines()]
+    rejected = [event for event in events if event["event"] == "phase_reuse_rejected"]
+    assert len(rejected) == 1
+    assert rejected[0]["reason"] == "legacy_evidence_invalid"
+    assert any(event["event"] == "phase_start" and event["attempt_id"] == active["attempt_id"] for event in events)
+
+
 def test_runner_rejects_snapshot_checkpoint_and_marker_tampering(tmp_path, monkeypatch):
     for tamper_kind in ("snapshot", "checkpoint", "marker"):
         output_root = tmp_path / tamper_kind

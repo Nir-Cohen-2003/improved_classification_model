@@ -422,6 +422,113 @@ def _normalization_records(manifest: Mapping[str, Any], root: Path) -> list[Mapp
     return records
 
 
+_SELECTED_ANALYSIS_KEYS = {"source_root", "output_root", "seeds", "phases", "normalization", "pair"}
+
+
+def _selected_analysis_config(path: str | Path) -> dict[str, Any]:
+    """Load and validate the standalone, analysis-only workflow contract."""
+    config_path = Path(path).resolve()
+    raw = yaml.safe_load(config_path.read_text())
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Selected analysis config {config_path} must be a mapping, got {raw!r}.")
+    unknown = sorted(set(raw) - _SELECTED_ANALYSIS_KEYS)
+    if unknown:
+        raise ValueError(f"Selected analysis config {config_path} has unknown keys={unknown!r}; allowed={sorted(_SELECTED_ANALYSIS_KEYS)!r}.")
+    missing = sorted(_SELECTED_ANALYSIS_KEYS - set(raw))
+    if missing:
+        raise ValueError(f"Selected analysis config {config_path} is missing required keys={missing!r}.")
+    source = Path(str(raw["source_root"])).expanduser().resolve()
+    output = Path(str(raw["output_root"])).expanduser().resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(f"Selected analysis source_root={source!s} does not exist or is not a directory.")
+    manifest_path = source / "experiment_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Selected analysis source_root={source!s} has no experiment_manifest.json.")
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"Selected analysis output_root={output!s} already exists; delete or move it before retrying.")
+    if output == source:
+        raise ValueError(f"Selected analysis output_root={output!s} resolves to source_root; refusing to overwrite source artifacts.")
+    seeds = raw["seeds"]
+    if not isinstance(seeds, list) or not seeds or any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seeds) or len(set(seeds)) != len(seeds):
+        raise ValueError(f"Selected analysis seeds must be a non-empty list of unique integers, got {seeds!r}.")
+    phases = raw["phases"]
+    if not isinstance(phases, list) or not phases or any(not isinstance(phase, str) or not phase for phase in phases) or len(set(phases)) != len(phases):
+        raise ValueError(f"Selected analysis phases must be a non-empty list of unique strings, got {phases!r}.")
+    normalization = dict(raw["normalization"])
+    normalization.setdefault("threshold_scope", "global")
+    expected_normalization = {"threshold_strategy": "validation_fbeta", "fbeta_beta": 1.0, "molecule_pooling": "mean", "threshold_scope": "global"}
+    if normalization != expected_normalization:
+        raise ValueError(f"Selected analysis normalization must be exactly {expected_normalization!r}, got {normalization!r}.")
+    pair = raw["pair"]
+    if not isinstance(pair, Mapping) or set(pair) != {"method_a", "method_b"} or any(not isinstance(pair[key], str) or not pair[key] for key in ("method_a", "method_b")) or pair["method_a"] == pair["method_b"]:
+        raise ValueError(f"Selected analysis pair must contain distinct non-empty method_a/method_b strings, got {pair!r}.")
+    if pair["method_a"] not in phases or pair["method_b"] not in phases:
+        raise ValueError(f"Selected analysis pair methods must be selected phases; pair={dict(pair)!r}, phases={phases!r}.")
+    return {"source": source, "output": output, "seeds": tuple(seeds), "phases": tuple(phases), "normalization": dict(normalization), "pair": dict(pair), "config_path": config_path}
+
+
+def _build_selected_analysis_manifest(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Select and attest completed source attempts before creating output."""
+    source = Path(config["source"])
+    source_manifest_path = source / "experiment_manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_text())
+    attempts = source_manifest.get("attempts")
+    if not isinstance(attempts, Mapping):
+        raise ValueError(f"Source manifest {source_manifest_path} must contain an attempts mapping, got {attempts!r}.")
+    selected: dict[str, Mapping[str, Any]] = {}
+    for seed in config["seeds"]:
+        for phase in config["phases"]:
+            matches = [record for record in attempts.values() if isinstance(record, Mapping) and record.get("seed") == seed and record.get("phase") == phase and record.get("status") == "completed"]
+            if len(matches) != 1:
+                raise ValueError(f"Selected analysis requires exactly one completed attempt for seed={seed}, phase={phase}; found={len(matches)}, records={matches!r}.")
+            record = dict(matches[0])
+            if not validate_attempt(record):
+                raise ValueError(f"Selected analysis source attempt failed validate_attempt for seed={seed}, phase={phase}: {record!r}.")
+            record["version_path"] = str(Path(str(record["version_path"])).expanduser().resolve())
+            selected[f"{seed}:{phase}"] = record
+    phases = list(config["phases"])
+    return {
+        "schema_version": 1,
+        "analysis_only": True,
+        "seeds": list(config["seeds"]),
+        "phase_order": phases,
+        "normalization": dict(config["normalization"]),
+        "ensemble": {
+            "members": phases,
+            "combination": "unweighted_mean",
+            "allow_singletons": True,
+            "tie_breakers": ["fewer_members", "configured_subset_order"],
+            "selection": {"scope": "global", "split": "validation", "metric": "f1", "direction": "maximize"},
+        },
+        "attempts": selected,
+        "analysis": {
+            "mode": "selected_completed_attempts",
+            "provenance": {"source_root": str(source.resolve()), "source_manifest": str(source_manifest_path.resolve()), "config": str(config["config_path"])},
+            "selected_seeds": list(config["seeds"]),
+            "selected_phases": phases,
+            "pair_policy": dict(config["pair"]),
+            "executed_phases": ["normalize", "metrics", "summary"],
+            "ensemble_executed": False,
+        },
+        "metadata": {"analysis_only": True, "source_manifest": str(source_manifest_path.resolve())},
+        "audit": [],
+        "surplus": [],
+    }
+
+
+def run_selected_analysis(config_path: str | Path) -> Path:
+    """Run normalize, metrics, and summary against an isolated derived root."""
+    config = _selected_analysis_config(config_path)
+    manifest = _build_selected_analysis_manifest(config)
+    output = Path(config["output"])
+    output.mkdir(parents=True)
+    _atomic_json(output / "experiment_manifest.json", manifest)
+    normalize(output)
+    metrics(output)
+    summary(output)
+    return output
+
+
 def normalize(manifest_or_root: str | Path, output: str | Path | None = None) -> Path:
     root = Path(manifest_or_root); root = root.parent if root.name == "experiment_manifest.json" else root
     out = Path(output) if output else root / "analysis" / "normalized"
@@ -481,24 +588,37 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
     beta = float(normalization["fbeta_beta"])
     if beta != 1.0:
         raise ValueError(f"Unsupported normalization.fbeta_beta={beta!r}; expected exactly 1.0 (validation_macro_f1_v1).")
+    threshold_scope = normalization.get("threshold_scope", "global")
+    if threshold_scope not in {"global", "per_class"}:
+        raise ValueError(f"Unsupported normalization.threshold_scope={threshold_scope!r}; expected 'global' or 'per_class'.")
     threshold_records: list[dict[str, Any]] = []
     calibrated_parts: list[pl.DataFrame] = []
     for (seed, method), group in all_rows.group_by(["seed", "method"], maintain_order=True):
         validation = group.filter((pl.col("split").is_in(["validation", "val"])) & pl.col("valid"))
-        calibration = calibrate_threshold(
-            validation.get_column("label").to_numpy(),
-            validation.get_column("score").to_numpy(),
-            validation.get_column("valid").to_numpy(),
-            beta=beta,
-            class_ids=validation.get_column("class").to_numpy(),
-        )
-        calibration.update({"seed": int(seed), "method": str(method), "source": "normalized validation molecule/class rows"})
-        threshold_records.append(calibration)
-        calibrated_parts.append(group.with_columns((pl.col("score") >= calibration["threshold"]).alias("prediction")))
+        if validation.is_empty():
+            raise ValueError(f"Cannot calibrate seed={seed}, method={method}: validation has zero valid validation cell rows.")
+        if threshold_scope == "global":
+            calibrations = {"__global__": calibrate_threshold(
+                validation.get_column("label").to_numpy(), validation.get_column("score").to_numpy(),
+                validation.get_column("valid").to_numpy(), beta=beta,
+            )}
+        else:
+            calibrations = {}
+            for class_name, class_validation in validation.group_by("class", maintain_order=True):
+                calibrations[str(class_name)] = calibrate_threshold(
+                    class_validation.get_column("label").to_numpy(), class_validation.get_column("score").to_numpy(),
+                    class_validation.get_column("valid").to_numpy(), beta=beta,
+                )
+        threshold_records.append({"seed": int(seed), "method": str(method), "scope": threshold_scope, "thresholds": {key: value for key, value in calibrations.items()}})
+        if threshold_scope == "global":
+            calibrated_parts.append(group.with_columns((pl.col("score") >= calibrations["__global__"]["threshold"]).alias("prediction")))
+        else:
+            thresholds = pl.DataFrame({"class": list(calibrations), "_threshold": [item["threshold"] for item in calibrations.values()]})
+            calibrated_parts.append(group.join(thresholds, on="class", how="left").with_columns((pl.col("score") >= pl.col("_threshold")).alias("prediction")).drop("_threshold"))
     all_rows = pl.concat(calibrated_parts, how="vertical_relaxed")
     for seed in all_rows.get_column("seed").unique().to_list(): _atomic_frame(out / f"seed_{seed}" / "predictions.parquet", all_rows.filter(pl.col("seed") == seed))
-    _atomic_json(out / "thresholds.json", {"strategy": strategy, "beta": beta, "policy_id": "validation_macro_f1_v1", "scope": "per_seed_method", "records": threshold_records})
-    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold_strategy": strategy, "fbeta_beta": beta, "policy_id": "validation_macro_f1_v1", "molecule_pooling": "mean", "thresholds": "thresholds.json"})
+    _atomic_json(out / "thresholds.json", {"strategy": strategy, "beta": beta, "policy_id": "validation_macro_f1_v1", "scope": threshold_scope, "records": threshold_records})
+    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold_strategy": strategy, "threshold_scope": threshold_scope, "fbeta_beta": beta, "policy_id": "validation_macro_f1_v1", "molecule_pooling": "mean", "thresholds": "thresholds.json"})
     _analysis_event(root, "normalize", out); return out
 
 def _rates(rows: pl.DataFrame) -> dict[str, float | None]:
@@ -1159,94 +1279,101 @@ def _pairwise_metric_report(global_metrics: pl.DataFrame, metric: str, label: st
 
 
 def _paired_mlp_class_report(
-    out: Path, class_sizes: pl.DataFrame, per_class_metrics: pl.DataFrame
+    out: Path, class_sizes: pl.DataFrame, per_class_metrics: pl.DataFrame,
+    policy: Mapping[str, Any] | None = None,
 ) -> None:
-    """Publish fixed, seed-matched finetuned-encoder versus scratch deltas."""
-    finetuned = "mlp_finetune_encoder"
-    scratch = "mlp_from_scratch"
+    """Publish exact seed/split/class paired F1 and PR-AUC differences.
+
+    ``policy`` is required for config-driven analysis and deliberately avoids
+    the legacy finetuned/from-scratch names.  The legacy output remains for
+    direct analysis of historical roots without a pair policy.
+    """
+    configured = policy is not None
+    if configured:
+        if set(policy) != {"method_a", "method_b"}:
+            raise ValueError(f"Configured pair policy must contain method_a and method_b, got {policy!r}.")
+        method_a, method_b = policy["method_a"], policy["method_b"]
+        if not isinstance(method_a, str) or not isinstance(method_b, str) or not method_a or not method_b or method_a == method_b:
+            raise ValueError(f"Configured pair policy methods must be distinct non-empty strings, got {policy!r}.")
+        stem = "paired_per_class_difference"
+        title = f"Paired {method_a} versus {method_b}"
+    else:
+        method_a, method_b = "mlp_finetune_encoder", "mlp_from_scratch"
+        stem = "paired_mlp_finetune_encoder_vs_from_scratch_per_class"
+        title = "Paired MLP finetuned encoder versus from scratch"
     metric_fields = ("f1", "pr_auc")
+    win_a = "method_a_wins" if configured else "finetuned_wins"
+    win_b = "method_b_wins" if configured else "from_scratch_wins"
     output_columns = ["split", "class", "class_size"] + [
-        field
-        for metric in metric_fields
-        for field in (
-            f"mean_delta_{metric}", f"sd_delta_{metric}",
-            f"finetuned_wins_{metric}", f"from_scratch_wins_{metric}",
-            f"ties_{metric}", f"seed_count_{metric}",
+        field for metric in metric_fields for field in (
+            f"mean_delta_{metric}", f"sd_delta_{metric}", f"{win_a}_{metric}",
+            f"{win_b}_{metric}", f"ties_{metric}", f"seed_count_{metric}",
         )
     ]
-    output_schema = {
-        "split": pl.String, "class": pl.String, "class_size": pl.Int64,
-        **{field: (pl.Float64 if field.startswith(("mean_", "sd_")) else pl.UInt32)
-           for field in output_columns[3:]},
-    }
+    output_schema = {"split": pl.String, "class": pl.String, "class_size": pl.Int64,
+                     **{field: (pl.Float64 if field.startswith(("mean_", "sd_")) else pl.UInt32) for field in output_columns[3:]}}
     empty = pl.DataFrame({column: pl.Series([], dtype=output_schema[column]) for column in output_columns})
-    if not {finetuned, scratch}.issubset(set(per_class_metrics.get_column("method").unique().to_list())):
+    available = set(per_class_metrics.get_column("method").unique().to_list())
+    if not {method_a, method_b}.issubset(available):
+        if configured:
+            raise ValueError(f"Configured paired analysis methods are missing per-class metrics: pair={(method_a, method_b)!r}, available={sorted(available)!r}.")
         for suffix in ("parquet", "json", "md"):
-            path = out / f"paired_mlp_finetune_encoder_vs_from_scratch_per_class.{suffix}"
+            path = out / f"{stem}.{suffix}"
             if suffix == "parquet": _atomic_frame(path, empty)
             elif suffix == "json": _atomic_json(path, [])
-            else: _atomic_text(path, "# Paired MLP finetuned encoder versus from scratch\n\nNo complete named-method pairs were available.\n")
+            else: _atomic_text(path, f"# {title}\n\nNo complete named-method pairs were available.\n")
         return
-
     key_columns = ["seed", "split", "class"]
     duplicate = per_class_metrics.group_by(key_columns + ["method"]).len().filter(pl.col("len") > 1)
     if not duplicate.is_empty():
-        raise ValueError(
-            "Targeted paired MLP analysis requires one row per seed/split/class/method; "
-            f"duplicate keys={duplicate.to_dicts()!r}."
-        )
-    indexed = {
-        (int(row["seed"]), str(row["split"]), str(row["class"]), str(row["method"])): row
-        for row in per_class_metrics.to_dicts()
-    }
-    pair_keys = sorted({key[:3] for key in indexed if key[3] == finetuned} & {key[:3] for key in indexed if key[3] == scratch}, key=lambda key: (key[1], key[2], key[0]))
+        raise ValueError(f"Targeted paired analysis requires one row per seed/split/class/method; duplicate keys={duplicate.to_dicts()!r}.")
+    indexed = {(int(row["seed"]), str(row["split"]), str(row["class"]), str(row["method"])): row for row in per_class_metrics.to_dicts()}
+    pair_keys = sorted({key[:3] for key in indexed if key[3] == method_a} & {key[:3] for key in indexed if key[3] == method_b}, key=lambda key: (key[1], key[2], key[0]))
     known_sizes = {str(row["class"]): int(row["class_size"]) for row in class_sizes.to_dicts()}
     for class_name in {key[2] for key in pair_keys}:
         if class_name not in known_sizes:
             canonical = re.sub(r"_(\d+)_(\d+)$", r"_\1,\2", class_name)
-            if canonical in known_sizes:
-                known_sizes[class_name] = known_sizes[canonical]
-            else:
-                raise ValueError(
-                    "Targeted paired MLP class is absent from class_sizes.parquet; "
-                    f"class={class_name!r}, available_sample={sorted(known_sizes)[:3]!r}."
-                )
+            if canonical in known_sizes: known_sizes[class_name] = known_sizes[canonical]
+            else: raise ValueError(f"Targeted paired class is absent from class_sizes.parquet; class={class_name!r}, available_sample={sorted(known_sizes)[:3]!r}.")
     records = []
     for seed, split, class_name in pair_keys:
-        left = indexed[(seed, split, class_name, finetuned)]
-        right = indexed[(seed, split, class_name, scratch)]
+        left, right = indexed[(seed, split, class_name, method_a)], indexed[(seed, split, class_name, method_b)]
         record = {"split": split, "class": class_name, "class_size": known_sizes[class_name]}
         for metric in metric_fields:
             left_value, right_value = left.get(metric), right.get(metric)
-            deltas = [] if left_value is None or right_value is None else [float(left_value) - float(right_value)]
-            # Collect one seed at a time below, then aggregate by class/split.
-            record[f"__delta_{metric}"] = deltas
+            record[f"__delta_{metric}"] = [] if left_value is None or right_value is None else [float(left_value) - float(right_value)]
         records.append(record)
     rows = []
     for (split, class_name), group in itertools.groupby(records, key=lambda row: (row["split"], row["class"])):
-        grouped = list(group)
-        row = {"split": split, "class": class_name, "class_size": grouped[0]["class_size"]}
+        grouped = list(group); row = {"split": split, "class": class_name, "class_size": grouped[0]["class_size"]}
         for metric in metric_fields:
             deltas = [value for item in grouped for value in item[f"__delta_{metric}"]]
             row[f"mean_delta_{metric}"] = float(np.mean(deltas)) if deltas else None
             row[f"sd_delta_{metric}"] = float(np.std(deltas, ddof=1)) if len(deltas) > 1 else None
-            row[f"finetuned_wins_{metric}"] = sum(value > 0 for value in deltas)
-            row[f"from_scratch_wins_{metric}"] = sum(value < 0 for value in deltas)
+            row[f"{win_a}_{metric}"] = sum(value > 0 for value in deltas)
+            row[f"{win_b}_{metric}"] = sum(value < 0 for value in deltas)
             row[f"ties_{metric}"] = sum(value == 0 for value in deltas)
             row[f"seed_count_{metric}"] = len(deltas)
         rows.append(row)
     result = pl.DataFrame(rows, schema=output_schema).select(output_columns).sort(["split", "class"])
-    _atomic_frame(out / "paired_mlp_finetune_encoder_vs_from_scratch_per_class.parquet", result)
-    _atomic_json(out / "paired_mlp_finetune_encoder_vs_from_scratch_per_class.json", result.to_dicts())
-    lines = ["# Paired MLP finetuned encoder versus from scratch", "", "Delta is finetuned encoder minus from scratch, paired by exact seed, split, and class. F1 and PR-AUC independently exclude null metric values.", "", "| Split | Class | Size | Mean Δ F1 | SD F1 | Finetuned wins F1 | Scratch wins F1 | Ties F1 | N F1 | Mean Δ PR-AUC | SD PR-AUC | Finetuned wins PR-AUC | Scratch wins PR-AUC | Ties PR-AUC | N PR-AUC |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    _atomic_frame(out / f"{stem}.parquet", result)
+    _atomic_json(out / f"{stem}.json", result.to_dicts())
+    lines = [f"# {title}", "", f"Delta is {method_a} minus {method_b}, paired by exact seed, split, and class. F1 and PR-AUC independently exclude null metric values.", ""]
+    headers = ["Split", "Class", "Size"] + [f"Mean Δ {metric.upper()} | SD | {method_a} wins | {method_b} wins | Ties | N" for metric in metric_fields]
+    lines.extend(["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"])
     for row in result.to_dicts():
         fmt = lambda value: "NA" if value is None else f"{float(value):.6g}"
-        lines.append(f"| {row['split']} | {row['class']} | {row['class_size']} | {fmt(row['mean_delta_f1'])} | {fmt(row['sd_delta_f1'])} | {row['finetuned_wins_f1']} | {row['from_scratch_wins_f1']} | {row['ties_f1']} | {row['seed_count_f1']} | {fmt(row['mean_delta_pr_auc'])} | {fmt(row['sd_delta_pr_auc'])} | {row['finetuned_wins_pr_auc']} | {row['from_scratch_wins_pr_auc']} | {row['ties_pr_auc']} | {row['seed_count_pr_auc']} |")
-    _atomic_text(out / "paired_mlp_finetune_encoder_vs_from_scratch_per_class.md", "\n".join(lines) + "\n")
+        values = [row["split"], row["class"], str(row["class_size"])]
+        for metric in metric_fields:
+            values.extend([fmt(row[f"mean_delta_{metric}"]), fmt(row[f"sd_delta_{metric}"]), str(row[f"{win_a}_{metric}"]), str(row[f"{win_b}_{metric}"]), str(row[f"ties_{metric}"]), str(row[f"seed_count_{metric}"])])
+        lines.append("| " + " | ".join(values) + " |")
+    _atomic_text(out / f"{stem}.md", "\n".join(lines) + "\n")
 
 
 def summary(root: str | Path, output: str | Path | None = None) -> Path:
     root=Path(root); source=root / "analysis" / "metrics"; out=Path(output) if output else root / "analysis" / "summary"; global_df=pl.read_parquet(source / "global_metrics.parquet"); class_df=pl.read_parquet(source / "per_class_metrics.parquet")
+    manifest_path = root / "experiment_manifest.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     if "pr_auc" not in global_df.columns:
         global_df = global_df.with_columns(pl.lit(None, dtype=pl.Float64).alias("pr_auc"))
     if "pr_auc" not in class_df.columns:
@@ -1271,7 +1398,8 @@ def summary(root: str | Path, output: str | Path | None = None) -> Path:
         )
     class_sizes = pl.read_parquet(class_size_path).sort("class")
     _class_size_analysis(out, class_sizes, per_class_summary)
-    _paired_mlp_class_report(out, class_sizes, class_df)
+    analysis_policy = manifest.get("analysis", {}).get("pair_policy") if isinstance(manifest.get("analysis"), Mapping) else None
+    _paired_mlp_class_report(out, class_sizes, class_df, analysis_policy)
     _analysis_event(root, "summary", out); return out
 
 def _f1(frame: pl.DataFrame) -> float:
@@ -1642,5 +1770,20 @@ def ensemble(root: str | Path, output: str | Path | None = None) -> Path:
     _analysis_event(root, "ensemble", out); return out
 
 def main(argv=None):
-    p=argparse.ArgumentParser(); p.add_argument("--root",required=True); p.add_argument("--phase",choices=("normalize","metrics","summary","ensemble"),required=True); p.add_argument("--output"); a=p.parse_args(argv); {"normalize":normalize,"metrics":metrics,"summary":summary,"ensemble":ensemble}[a.phase](a.root,a.output); return 0
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config")
+    mode.add_argument("--root")
+    parser.add_argument("--phase", choices=("normalize", "metrics", "summary", "ensemble"))
+    parser.add_argument("--output")
+    args = parser.parse_args(argv)
+    if args.config:
+        if args.phase is not None or args.output is not None:
+            parser.error("--config cannot be combined with --phase or --output; the analysis config owns the isolated output and phases.")
+        run_selected_analysis(args.config)
+    else:
+        if args.phase is None:
+            parser.error("--root requires --phase")
+        {"normalize": normalize, "metrics": metrics, "summary": summary, "ensemble": ensemble}[args.phase](args.root, args.output)
+    return 0
 if __name__ == "__main__": raise SystemExit(main())

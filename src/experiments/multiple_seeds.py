@@ -27,7 +27,7 @@ import yaml
 _ALLOWED_ROOT = {"schema_version", "output_root", "seeds", "split", "phases", "normalization", "ensemble", "metadata"}
 _ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "reverse_config", "dependencies", "overrides", "artifact_profile", "command"}
 _ALLOWED_SPLIT = {"method"}
-_ALLOWED_NORMALIZATION = {"threshold", "molecule_pooling", "threshold_strategy", "fbeta_beta"}
+_ALLOWED_NORMALIZATION = {"threshold", "threshold_scope", "molecule_pooling", "threshold_strategy", "fbeta_beta"}
 _ALLOWED_ENSEMBLE = {"members", "combination", "selection", "metric", "allow_singletons", "tie_breakers"}
 _ALLOWED_SELECTION = {"scope", "split", "metric", "direction"}
 _ALLOWED_TIE_BREAKERS = {"fewer_members", "configured_subset_order"}
@@ -318,6 +318,9 @@ class ExperimentSpec:
         if normalization:
             if normalization.get("threshold", 0.5) != 0.5: _fail("normalization.threshold", normalization.get("threshold"), "0.5; retained only as a legacy schema marker")
             if normalization.get("molecule_pooling", "mean") != "mean": _fail("normalization.molecule_pooling", normalization.get("molecule_pooling"), "'mean'")
+            threshold_scope = normalization.get("threshold_scope", "global")
+            if threshold_scope not in {"global", "per_class"}:
+                _fail("normalization.threshold_scope", threshold_scope, "'global' or 'per_class'")
             strategy = normalization.get("threshold_strategy", "validation_fbeta")
             if strategy != "validation_fbeta": _fail("normalization.threshold_strategy", strategy, "'validation_fbeta'")
             if "fbeta_beta" in normalization:
@@ -584,12 +587,21 @@ def _without_annotation_generation_identity(value: Any, *, section: str | None =
     return value
 
 
+_IDENTITY_VERSION = 2
+
+
 def _reuse_identity(identity: Any) -> Any:
-    """Normalize current and legacy semantic identities for reuse comparison."""
+    """Normalize current and legacy semantic identities for reuse comparison.
+
+    The wrapper version identifies the semantic-identity schema, rather than
+    the artifact's historical producer.  Legacy records can therefore be
+    compared after canonicalization without weakening the body digest check.
+    """
     if not isinstance(identity, Mapping) or not isinstance(identity.get("body"), Mapping):
         return identity
     body = _without_annotation_generation_identity(identity["body"])
     normalized = dict(identity)
+    normalized["version"] = _IDENTITY_VERSION
     normalized["body"] = body
     normalized["sha256"] = digest(body)
     return normalized
@@ -613,14 +625,53 @@ def _checked_identity(identity: Any, *, source: str) -> dict[str, Any]:
     return normalized
 
 
+# Model identities are projections, not exclusions. Backend-specific options
+# belong only to the backend that consumes them.
+_CLASSIFIER_COMMON_IDENTITY_FIELDS = (
+    "classifier_type", "output_mode", "embedding_source", "local_checkpoint",
+    "pooling_strategy", "max_context_size", "negatives_per_instance",
+    "ensemble_seed", "predict_batch_size", "use_formula_filter_for_negatives",
+)
+_CLASSIFIER_BACKEND_IDENTITY_FIELDS = {
+    "mlp": ("mlp_head",),
+    "xgboost": ("xgboost_params", "xgboost_num_boost_round", "xgboost_external_memory"),
+    "tabpfn": ("tabpfn_params",),
+    "tabicl": ("tabicl_params",),
+    "tabfm": ("tabfm_params",),
+    "random_forest": ("random_forest_params",),
+}
+
+def _project_classifier_identity(value: Any) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    backend = value.get("classifier_type")
+    if not isinstance(backend, str):
+        raise ValueError(f"Classifier identity projection requires classifier_type, observed={backend!r}.")
+    allowed = set(_CLASSIFIER_COMMON_IDENTITY_FIELDS) | set(_CLASSIFIER_BACKEND_IDENTITY_FIELDS.get(backend, ()))
+    return {key: _canonical(value[key]) for key in sorted(allowed) if key in value}
+
+def _project_model_identity(value: Any) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    result = {key: _canonical(item) for key, item in value.items() if key != "classifier"}
+    if "classifier" in value:
+        result["classifier"] = _project_classifier_identity(value["classifier"])
+    return result
+
+def _project_identity_configs(configs: Mapping[str, Any]) -> dict[str, Any]:
+    projected = dict(configs)
+    if "model_config" in projected:
+        projected["model_config"] = _project_model_identity(projected["model_config"])
+    return projected
+
 def _semantic_identity(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None, materialized: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    configs = {key: _runtime_dataclass_identity(document, key, phase) for key, document in materialized.items()}
+    configs = _project_identity_configs({key: _runtime_dataclass_identity(document, key, phase) for key, document in materialized.items()})
     load_mode = configs.get("training_config", {}).get("load_mode") if isinstance(configs.get("training_config"), Mapping) else None
     # ``configs`` are already the final materialized execution documents.
     # Including the raw override spelling here would make equivalent nested
     # and dotted overrides unnecessarily distinct.
-    body = {"version": 1, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": configs, "command": {"custom": list(phase.command), "stage": phase.stage, "load_mode": load_mode, "uses_checkpoint": binding is not None}, "binding": _canonical(binding)}
-    return _reuse_identity({"version": 1, "sha256": digest(body), "body": body})
+    body = {"version": _IDENTITY_VERSION, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": configs, "command": {"custom": list(phase.command), "stage": phase.stage, "load_mode": load_mode, "uses_checkpoint": binding is not None}, "binding": _canonical(binding)}
+    return _reuse_identity({"version": _IDENTITY_VERSION, "sha256": digest(body), "body": body})
 
 
 def _manifest(root: Path) -> dict[str, Any]:
@@ -925,8 +976,8 @@ def _legacy_semantic_identity(record: Mapping[str, Any], spec: ExperimentSpec, p
         raise _legacy_evidence_error("marker_binding_command_mismatch", field="upstream_checkpoint", expected=binding, observed=marker, path=marker_path)
     command_document = snapshots["reverse_config"] if phase.stage == "reverse_ablation" else snapshots["model_config"]
     command_semantics = _legacy_command_semantics(record, phase, binding, command_document)
-    body = {"version": 1, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": runtime_configs, "command": command_semantics, "binding": _canonical(binding)}
-    return _reuse_identity({"version": 1, "sha256": digest(body), "body": body})
+    body = {"version": _IDENTITY_VERSION, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": _project_identity_configs(runtime_configs), "command": command_semantics, "binding": _canonical(binding)}
+    return _reuse_identity({"version": _IDENTITY_VERSION, "sha256": digest(body), "body": body})
 
 
 def _legacy_proof_path(record: Mapping[str, Any]) -> Path:
@@ -944,36 +995,44 @@ def _legacy_reuse(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseS
         recorded = _checked_identity(record["semantic_identity"], source="manifest.semantic_identity")
         return recorded == current_identity, {"kind": "modern"}
 
-    historical = _legacy_semantic_identity(record, spec, phase, seed, binding)
-    attestation = record.get("semantic_attestation")
-    if attestation is not None:
-        if not _valid_legacy_attestation(record):
-            raise _legacy_evidence_error("attestation_mismatch", observed=attestation)
-        attested = _checked_identity(attestation["semantic_identity"], source="legacy.semantic_attestation")
-        if attested != historical:
-            raise _legacy_evidence_error(
-                "attestation_mismatch", source="legacy.semantic_attestation",
-                attested_sha256=attested["sha256"], derived_sha256=historical["sha256"],
-            )
+    try:
+        historical = _legacy_semantic_identity(record, spec, phase, seed, binding)
+        attestation = record.get("semantic_attestation")
+        if attestation is not None:
+            if not _valid_legacy_attestation(record):
+                raise _legacy_evidence_error("attestation_mismatch", observed=attestation)
+            attested = _checked_identity(attestation["semantic_identity"], source="legacy.semantic_attestation")
+            if attested != historical:
+                raise _legacy_evidence_error(
+                    "attestation_mismatch", source="legacy.semantic_attestation",
+                    attested_sha256=attested["sha256"], derived_sha256=historical["sha256"],
+                )
 
-    if historical != current_identity:
-        return False, {"kind": "legacy", "reason": "semantic_mismatch", "expected": current_identity.get("sha256"), "observed": historical.get("sha256")}
-    proof_path = _legacy_proof_path(record)
-    if proof_path.is_file():
-        try:
-            proof = json.loads(proof_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            raise _legacy_evidence_error("legacy_evidence_missing", path=proof_path, error=str(exc)) from exc
-        if not isinstance(proof, Mapping) or proof.get("version") != 1:
-            raise _legacy_evidence_error("proof_mismatch", path=proof_path, observed=proof)
-        proof_identity = _checked_identity(proof.get("semantic_identity"), source="legacy_reuse_proof.semantic_identity")
-        expected_record_identity = {key: record.get(key) for key in ("attempt_id", "phase", "seed", "phase_digest", "binding", "generated_configs", "version_path")}
-        if proof_identity != historical or proof.get("record_identity") != expected_record_identity:
-            raise _legacy_evidence_error("proof_mismatch", path=proof_path, observed=proof, expected_identity=historical)
-    elif not dry_run:
-        proof = {"version": 1, "semantic_identity": historical, "record_identity": {key: record.get(key) for key in ("attempt_id", "phase", "seed", "phase_digest", "binding", "generated_configs", "version_path")}}
-        _atomic_json(proof_path, proof)
-    return True, {"kind": "legacy", "migration": "validated" if proof_path.is_file() else "derived"}
+        if historical != current_identity:
+            return False, {"kind": "legacy", "reason": "semantic_mismatch", "expected": current_identity.get("sha256"), "observed": historical.get("sha256")}
+        proof_path = _legacy_proof_path(record)
+        if proof_path.is_file():
+            try:
+                proof = json.loads(proof_path.read_text())
+            except (OSError, json.JSONDecodeError) as exc:
+                raise _legacy_evidence_error("legacy_evidence_missing", path=proof_path, error=str(exc)) from exc
+            if not isinstance(proof, Mapping) or proof.get("version") != 1:
+                raise _legacy_evidence_error("proof_mismatch", path=proof_path, observed=proof)
+            proof_identity = _checked_identity(proof.get("semantic_identity"), source="legacy_reuse_proof.semantic_identity")
+            expected_record_identity = {key: record.get(key) for key in ("attempt_id", "phase", "seed", "phase_digest", "binding", "generated_configs", "version_path")}
+            if proof_identity != historical or proof.get("record_identity") != expected_record_identity:
+                raise _legacy_evidence_error("proof_mismatch", path=proof_path, observed=proof, expected_identity=historical)
+        elif not dry_run:
+            proof = {"version": 1, "semantic_identity": historical, "record_identity": {key: record.get(key) for key in ("attempt_id", "phase", "seed", "phase_digest", "binding", "generated_configs", "version_path")}}
+            _atomic_json(proof_path, proof)
+        return True, {"kind": "legacy", "migration": "validated" if proof_path.is_file() else "derived"}
+    except ValueError as exc:
+        # Legacy records have no trustworthy semantic identity of their own.
+        # Invalid evidence therefore makes them non-reusable; the caller will
+        # retain the record as surplus and create a fresh version.  Modern
+        # identity failures are intentionally outside this scope and still
+        # raise above.
+        return False, {"kind": "legacy", "reason": "legacy_evidence_invalid", "error": str(exc)}
 
 
 def _topological(phases: tuple[PhaseSpec, ...]) -> list[PhaseSpec]:
@@ -1274,12 +1333,7 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
                 if not _valid_attempt(old):
                     journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason="invalid_attempt", details={"record": key})
                 else:
-                    try:
-                        reusable, reuse_detail = _legacy_reuse(old, spec, phase, seed, binding, semantic_identity, dry_run=dry_run)
-                    except ValueError as exc:
-                        journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason="legacy_evidence_invalid", details={"error": str(exc)})
-                        if not dry_run:
-                            raise
+                    reusable, reuse_detail = _legacy_reuse(old, spec, phase, seed, binding, semantic_identity, dry_run=dry_run)
                     if not reusable:
                         journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason=reuse_detail.get("reason", "semantic_mismatch"), details=reuse_detail)
             elif old and phase.name in force_requested:

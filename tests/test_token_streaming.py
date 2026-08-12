@@ -53,6 +53,7 @@ def test_train_dataloaders_use_nonpersistent_forkserver_workers(monkeypatch, tmp
 
     engine = token_datamodule.TokenDataEngine.__new__(token_datamodule.TokenDataEngine)
     engine.datasets = {"train": SimpleNamespace(collate=lambda batch: batch)}
+    engine._associations = {"train": SimpleNamespace(mol_label=(1,), spectrum_id=(1,))}
     engine.batch_size = 2
     engine.lmdb_dir = Path(tmp_path)
     engine.lmdb_dir.joinpath("train.parquet").touch()

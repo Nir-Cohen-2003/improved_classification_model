@@ -25,6 +25,7 @@ formula-loss-masking-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_form
 multiple-seeds-normalize = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase normalize" }
 multiple-seeds-metrics = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase metrics" }
 multiple-seeds-summary = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase summary" }
+multiple-seeds-selected-analysis = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --config configs/multiple_seeds/analysis_selected_completed.yaml" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py --root logs/multiple_seeds --phase ensemble" }
 multiple-seeds-fidelity = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py --config configs/multiple_seeds/experiment.yaml --phases fidelity_mlp_fraction_000 fidelity_mlp_fraction_025 fidelity_mlp_fraction_050 fidelity_mlp_fraction_075 fidelity_mlp_fraction_100 fidelity_tabpfn_fraction_000 fidelity_tabpfn_fraction_025 fidelity_tabpfn_fraction_050 fidelity_tabpfn_fraction_075 fidelity_tabpfn_fraction_100 fidelity_xgboost_fraction_000 fidelity_xgboost_fraction_025 fidelity_xgboost_fraction_050 fidelity_xgboost_fraction_075 fidelity_xgboost_fraction_100" }
 embedding-fidelity-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_fidelity.py --manifest logs/multiple_seeds/experiment_manifest.json" }

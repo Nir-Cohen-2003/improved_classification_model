@@ -17,6 +17,7 @@ from src.analysis.multiple_seeds import (
     metrics,
     normalize,
     summary,
+    run_selected_analysis,
 )
 from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import assignment_digest, class_order_digest, publish

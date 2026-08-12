@@ -19,6 +19,16 @@ import torch
 POOLING_STRATEGIES = ("mean", "median", "density", "robust", "cluster")
 
 
+def molecule_group_plan(mol_label: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return one shared deterministic molecule group plan for a batch."""
+    if mol_label.ndim != 1:
+        raise ValueError(f"Molecule labels must be rank-1 for grouping, got shape={tuple(mol_label.shape)}.")
+    unique_labels, inverse = torch.unique(mol_label, sorted=True, return_inverse=True)
+    if unique_labels.numel() == 0:
+        raise ValueError(f"Molecule labels are empty; cannot construct a group plan from shape={tuple(mol_label.shape)}.")
+    return unique_labels, inverse
+
+
 def _geometric_median_torch(x_g: torch.Tensor, eps: float = 1e-5, max_iter: int = 100) -> torch.Tensor:
     """Compute geometric median via Weiszfeld's algorithm (torch).
 
@@ -180,7 +190,7 @@ def pool_embeddings_torch(
             f"Expected one of {POOLING_STRATEGIES}."
         )
 
-    unique_labels, inverse = torch.unique(mol_label, sorted=True, return_inverse=True)
+    unique_labels, inverse = molecule_group_plan(mol_label)
     M = len(unique_labels)
     d = x.shape[1]
     device = x.device
@@ -270,7 +280,7 @@ def reduce_labels_by_mol_torch(
         - ``mol_labels_unique``: shape ``(M,)`` — the unique mol_labels in
           sorted order. Needed by ``test_step`` for per-molecule ID storage.
     """
-    unique_labels, inverse = torch.unique(mol_label, sorted=True, return_inverse=True)
+    unique_labels, inverse = molecule_group_plan(mol_label)
     M = len(unique_labels)
     C = y.shape[1]
     device = y.device

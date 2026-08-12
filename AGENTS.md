@@ -23,6 +23,7 @@ This document outlines the strict protocols for AI agents and contributors worki
 * **Data Visibility:** Ensure error messages expose the internal state (shapes, types, keys) relevant to the crash to speed up debugging without requiring print-debugging.
 
 ## IV. Configuration & Defaults
+* **Multiple-seed identity maintenance:** When adding a configuration parameter, classify it in the explicit per-stage/backend model-identity inclusion list (or the report identity list when it only affects publication). Never rely on an exclusion list; update the lists and focused reuse tests whenever a new parameter can affect training or persisted reports.
 * **No Silent Fallbacks:** Avoid default arguments that silently mask missing configuration. If a critical parameter is missing from the config file, the program should crash immediately with a clear message, rather than guessing a default value (e.g., `learning_rate=0.001`).
 * **Fail Fast on Missing Data:** Using `getattr` with a default, `.get()` on dictionaries, or similar defensive techniques to handle data that *should* be present is an anti-pattern. If expected data or attributes are missing, do not use silent fallbacks—allow the program to crash explicitly.
 * **Explicit Configs:** Rely on the configuration files for hyperparameters and paths. Do not hardcode "magic numbers" in the source code.

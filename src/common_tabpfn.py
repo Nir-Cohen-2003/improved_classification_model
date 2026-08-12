@@ -1132,46 +1132,46 @@ def save_predictions(
     ids_per_split: Dict[str, np.ndarray],
     output_path: Path,
 ) -> None:
+    """Publish prediction fields through strict keyed joins.
+
+    Prediction records must carry their own ``ids``.  This deliberately rejects
+    historical positional-only records rather than guessing that equal lengths
+    imply equal ordering.
+    """
     split_order = ("train", "val", "test")
-    rows = []
+    frames = []
     for split_name in split_order:
-        sids = ids_per_split[split_name]
-        for sid in sids:
-            rows.append({"spectrum_id": int(sid), "split": split_name})
-
-    df = pl.DataFrame(rows)
-
+        ids = np.asarray(ids_per_split[split_name], dtype=np.int64)
+        if len(np.unique(ids)) != len(ids):
+            raise ValueError(f"Prediction publication split={split_name!r} has duplicate IDs: count={len(ids)}, unique={len(np.unique(ids))}.")
+        frames.append(pl.DataFrame({"spectrum_id": ids, "split": [split_name] * len(ids)}))
+    df = pl.concat(frames, how="vertical")
     for class_name in target_names:
-        safe_name = _get_safe_cname(class_name)
-        probs_col = []
-        preds_col = []
-        labels_col = []
-        in_bounds_col = []
-
+        safe = _get_safe_cname(class_name)
+        pieces = []
         for split_name in split_order:
-            if (
-                class_name in all_predictions
-                and split_name in all_predictions[class_name]
-            ):
-                preds = all_predictions[class_name][split_name]
-                probs_col.extend(preds["probs"].tolist())
-                preds_col.extend(preds["preds"].tolist())
-                labels_col.extend(preds["labels"].tolist())
-                in_bounds_col.extend(preds["in_bounds"].tolist())
-            else:
-                n = len(ids_per_split[split_name])
-                probs_col.extend([0.0] * n)
-                preds_col.extend([0] * n)
-                labels_col.extend([0] * n)
-                in_bounds_col.extend([False] * n)
-
-        df = df.with_columns(
-            pl.Series(f"prob_{safe_name}", probs_col, dtype=pl.Float32),
-            pl.Series(f"pred_{safe_name}", preds_col, dtype=pl.Int8),
-            pl.Series(f"label_{safe_name}", labels_col, dtype=pl.Int8),
-            pl.Series(f"in_bounds_{safe_name}", in_bounds_col, dtype=pl.Boolean),
-        )
-
+            base_ids = np.asarray(ids_per_split[split_name], dtype=np.int64)
+            record = all_predictions.get(class_name, {}).get(split_name)
+            if record is None:
+                record = {"ids": base_ids, "probs": np.zeros(len(base_ids), dtype=np.float32), "preds": np.zeros(len(base_ids), dtype=np.int8), "labels": np.zeros(len(base_ids), dtype=np.int8), "in_bounds": np.zeros(len(base_ids), dtype=bool)}
+            record_ids = record.get("ids")
+            if record_ids is None:
+                raise ValueError(f"Prediction publication class={class_name!r}, split={split_name!r} lacks keyed ids; positional fallback is forbidden.")
+            record_ids = np.asarray(record_ids, dtype=np.int64)
+            if len(np.unique(record_ids)) != len(record_ids):
+                raise ValueError(f"Prediction publication class={class_name!r}, split={split_name!r} has duplicate IDs: count={len(record_ids)}, unique={len(np.unique(record_ids))}.")
+            index = {int(value): position for position, value in enumerate(record_ids.tolist())}
+            missing = sorted(set(int(value) for value in base_ids.tolist()) - set(index))
+            extra = sorted(set(index) - set(int(value) for value in base_ids.tolist()))
+            if missing or extra:
+                raise ValueError(f"Prediction publication class={class_name!r}, split={split_name!r} keyed ID coverage mismatch: missing={missing[:10]!r}, extra={extra[:10]!r}.")
+            order = np.asarray([index[int(value)] for value in base_ids.tolist()], dtype=np.int64)
+            fields = {key: np.asarray(record[key])[order] for key in ("probs", "preds", "labels", "in_bounds")}
+            if any(len(value) != len(base_ids) for value in fields.values()):
+                raise ValueError(f"Prediction publication class={class_name!r}, split={split_name!r} field lengths do not match keyed IDs: expected={len(base_ids)}.")
+            pieces.append(pl.DataFrame({"spectrum_id": base_ids, "split": [split_name] * len(base_ids), f"prob_{safe}": fields["probs"].astype(np.float32), f"pred_{safe}": fields["preds"].astype(np.int8), f"label_{safe}": fields["labels"].astype(np.int8), f"in_bounds_{safe}": fields["in_bounds"].astype(bool)}))
+        df = df.join(pl.concat(pieces, how="vertical"), on=["spectrum_id", "split"], how="left", validate="1:1")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     df.write_parquet(output_path)
 
 
@@ -1325,10 +1325,14 @@ def _validate_independent_binary_inputs(
         missing = [split for split in expected_splits if split not in source]
         if missing:
             raise ValueError(f"{source_name} inputs are missing required splits {missing}; got keys={sorted(source)}.")
-    if ids_by_split is not None:
-        missing = [split for split in expected_splits if split not in ids_by_split]
-        if missing:
-            raise ValueError(f"ids_by_split is missing required splits {missing}; got keys={sorted(ids_by_split)}.")
+    if ids_by_split is None:
+        raise ValueError(
+            "fit_independent_binary_tabpfn requires ids_by_split for keyed publication; "
+            "derive authoritative spectrum_id or mol_label keys before fitting."
+        )
+    missing = [split for split in expected_splits if split not in ids_by_split]
+    if missing:
+        raise ValueError(f"ids_by_split is missing required splits {missing}; got keys={sorted(ids_by_split)}.")
     for split in expected_splits:
         X, y, possible = X_by_split[split], y_by_split[split], possible_by_split[split]
         if X.ndim != 2 or y.ndim != 2 or possible.ndim != 2:
@@ -1453,6 +1457,7 @@ def fit_independent_binary_tabpfn(
             eligible = possible_by_split[split][:, class_idx].astype(bool)
             probs = np.mean(np.stack(split_probs[split]), axis=0).astype(np.float32)
             class_predictions[split] = {
+                "ids": np.asarray(ids_by_split[split], dtype=np.int64),
                 "probs": probs,
                 "preds": (probs >= threshold).astype(np.int8),
                 "labels": y_by_split[split][:, class_idx].astype(np.int8),
@@ -1497,19 +1502,10 @@ def fit_independent_binary_tabpfn(
             item = predictions[class_name][split]
             item["preds"] = (item["probs"] >= threshold).astype(np.int8)
             per_class[class_name][split] = independent_binary_metrics(item["labels"], item["probs"], item["valid"], threshold)
-    rows = [
-        {"split": split, "row_index": row, **({id_col_name: int(ids_by_split[split][row])} if ids_by_split is not None else {})}
-        for split in split_order for row in range(len(X_by_split[split]))
-    ]
-    df = pl.DataFrame(rows)
-    for class_name in target_names:
-        safe = _get_safe_cname(class_name)
-        item = predictions[class_name]
-        for col, key, dtype in (
-            (f"label_{safe}", "labels", pl.Int8), (f"prob_{safe}", "probs", pl.Float32),
-            (f"pred_{safe}", "preds", pl.Int8), (f"valid_{safe}", "valid", pl.Boolean),
-        ):
-            df = df.with_columns(pl.Series(col, [v for split in split_order for v in item[split][key].tolist()], dtype=dtype))
+    # Shared backend-neutral publisher owns keyed wide artifact construction.
+    from src.classification_reporting import publish_wide_predictions
+    publish_wide_predictions(predictions, target_names, ids_by_split, run_dir / "predictions.parquet", id_col_name=id_col_name)
+    df = pl.read_parquet(run_dir / "predictions.parquet")
 
     aggregate = {"per_class": per_class, "macro": {}}
     for split in split_order:

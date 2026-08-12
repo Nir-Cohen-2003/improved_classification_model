@@ -842,6 +842,7 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
             {split: possible for split in ("train", "val", "test")},
             ["first", "second"], 0.5, 10, 99, 4, "cpu", None, 100,
             tmp_path / "fitted",
+            ids_by_split={split: np.arange(6, dtype=np.int64) for split in ("train", "val", "test")},
         )
     assert not manifest_path.exists()
     assert not (tmp_path / "predictions.parquet").exists()
@@ -886,6 +887,7 @@ def test_independent_fit_publishes_complete_manifest(monkeypatch: pytest.MonkeyP
         {split: y for split in ("train", "val", "test")},
         {split: possible for split in ("train", "val", "test")},
         ["target"], 0.5, 4, 1, 3, "cpu", None, 1, Path("fitted_classifier"),
+        ids_by_split={split: np.arange(3, dtype=np.int64) for split in ("train", "val", "test")},
     )
     assert set(aggregate) == {"per_class", "macro"}
     assert aggregate["macro"]["train"]["f1"] is not None

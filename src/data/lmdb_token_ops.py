@@ -48,8 +48,10 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import os
 import shutil
 import struct
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -124,37 +126,67 @@ def _decode_spectrum_id_from_record(record: bytes) -> int:
     return int(sid)
 
 
-def _build_sid_to_idx(env: lmdb.Environment, num_records: int) -> dict[int, int]:
-    """Scan the full token LMDB and build ``{spectrum_id: index}``.
+def scan_ordered_spectrum_ids(env: lmdb.Environment) -> list[int]:
+    """Return spectrum IDs in the LMDB dataset order, validating every key.
 
-    Iterates over a single read transaction / cursor so that LMDB's page
-    cache is reused efficiently. Raises if the number of unique sids does
-    not match ``num_records`` (i.e. duplicate spectrum_ids in the source
-    data — surfaced loudly per AGENTS.md §III).
+    The numeric keys are the only dataset ordinal authority.  In particular,
+    this deliberately does not use cursor order or a sidecar parquet row
+    order; both are allowed to differ from the physical dataset order.
     """
-    sid_to_idx: dict[int, int] = {}
+    count = _read_len(env)
+    if count < 0:
+        raise ValueError(f"LMDB __len__ is negative: count={count}.")
+    ordered: list[int] = []
+    seen: dict[int, int] = {}
     with env.begin() as txn:
-        cursor = txn.cursor()
-        for key, value in cursor:
+        for idx in range(count):
+            key = str(idx).encode("ascii")
+            raw = txn.get(key)
+            if raw is None:
+                raise ValueError(
+                    f"LMDB dataset has missing numeric key index={idx}; "
+                    f"__len__={count}. Keys must be contiguous 0..__len__-1."
+                )
+            sid = _decode_spectrum_id_from_record(bytes(raw))
+            previous = seen.get(sid)
+            if previous is not None:
+                raise ValueError(
+                    f"LMDB dataset has duplicate spectrum_id={sid} at "
+                    f"indices {previous} and {idx}; count={count}."
+                )
+            seen[sid] = idx
+            ordered.append(sid)
+        extra: list[str] = []
+        for key, _value in txn.cursor():
             if key == b"__len__":
                 continue
-            record = bytes(value)
-            sid = _decode_spectrum_id_from_record(record)
-            idx = int(key.decode("ascii"))
-            if sid in sid_to_idx:
+            try:
+                key_text = key.decode("ascii")
+                key_idx = int(key_text)
+            except (UnicodeDecodeError, ValueError) as exc:
                 raise ValueError(
-                    f"Duplicate spectrum_id {sid} in full_tokens LMDB "
-                    f"(at indices {sid_to_idx[sid]} and {idx}). "
-                    f"Full token LMDB must have unique spectrum_ids."
-                )
-            sid_to_idx[sid] = idx
-    if len(sid_to_idx) != num_records:
+                    f"LMDB contains non-numeric dataset key={key!r}; "
+                    f"expected only __len__ and numeric keys 0..{count - 1}."
+                ) from exc
+            if key_text != str(key_idx) or key_idx < 0 or key_idx >= count:
+                extra.append(key_text)
+        if extra:
+            raise ValueError(
+                f"LMDB contains extra/noncanonical dataset keys={extra[:10]!r} "
+                f"(total={len(extra)}); expected numeric keys 0..{count - 1}."
+            )
+    return ordered
+
+
+def _build_sid_to_idx(env: lmdb.Environment, num_records: int) -> dict[int, int]:
+    """Build a spectrum-ID map from the validated numeric dataset order."""
+    ordered = scan_ordered_spectrum_ids(env)
+    if len(ordered) != num_records:
         raise ValueError(
-            f"sid_to_idx mapping has {len(sid_to_idx)} entries but full "
-            f"token LMDB has {num_records} records. Possible duplicate "
-            f"spectrum_ids or a corrupt __len__ key."
+            f"Validated LMDB order has {len(ordered)} records but expected "
+            f"num_records={num_records}; __len__ or LMDB contents changed."
         )
-    return sid_to_idx
+    return {sid: idx for idx, sid in enumerate(ordered)}
 
 
 # ---------------------------------------------------------------------------
@@ -474,13 +506,19 @@ def split_tokens_to_lmdb(
         # Filter split_df by sids present in the full LMDB, in the original order.
         path_str = str(lmdb_path)
         split_sids = split_df["spectrum_id"].to_list()
-        valid_sids: list[int] = []
-        with full_env.begin() as txn:
-            for sid in split_sids:
-                if sid in sid_to_idx:
-                    valid_sids.append(int(sid))
+        if any(sid is None for sid in split_sids):
+            raise ValueError(
+                f"Split {split_name!r} contains null spectrum_id values; "
+                f"null_count={sum(sid is None for sid in split_sids)}."
+            )
+        if len(set(int(sid) for sid in split_sids)) != len(split_sids):
+            raise ValueError(
+                f"Split {split_name!r} contains duplicate spectrum IDs; "
+                f"rows={len(split_sids)}, unique={len(set(int(sid) for sid in split_sids))}."
+            )
+        valid_sids: list[int] = [int(sid) for sid in split_sids if int(sid) in sid_to_idx]
 
-        # Reuse existing split LMDB if entry count already matches.
+        # Reuse only when the complete keyed order matches, never by count.
         if lmdb_path.exists():
             with log_call("lmdb.open(existing_split,readonly)", path=path_str):
                 existing_env = lmdb.open(
@@ -491,41 +529,73 @@ def split_tokens_to_lmdb(
                     lock=False,
                 )
             try:
-                existing_count = _read_len(existing_env)
+                try:
+                    existing_order = scan_ordered_spectrum_ids(existing_env)
+                    existing_error = None
+                except ValueError as exc:
+                    existing_order = None
+                    existing_error = str(exc)
             finally:
                 existing_env.close()
-            if existing_count == len(valid_sids):
+            if existing_order == valid_sids:
                 print(
                     f"[lmdb_token_ops] split_tokens_to_lmdb: LMDB {path_str} "
-                    f"already exists with {existing_count} entries (matches "
-                    f"expected {len(valid_sids)}). Skipping rebuild."
+                    f"already exists with exact keyed spectrum-ID order "
+                    f"({len(existing_order)} entries). Skipping rebuild."
                 )
                 total = len(valid_sids)
             else:
                 print(
                     f"[lmdb_token_ops] split_tokens_to_lmdb: LMDB {path_str} "
-                    f"exists but has {existing_count} entries, expected "
-                    f"{len(valid_sids)}. Rebuilding."
+                    f"does not match requested keyed order; rebuilding. "
+                    f"validation_error={existing_error!r}, "
+                    f"existing_first_ids={existing_order[:5] if existing_order is not None else None!r}, "
+                    f"expected_first_ids={valid_sids[:5]!r}."
                 )
-                # Force rebuild path below
-                if lmdb_path.is_dir():
-                    shutil.rmtree(path_str)
-                else:
-                    lmdb_path.unlink()
+                # Build beside the existing artifact and replace only after
+                # validating the complete keyed order.
+                temporary_path = lmdb_path.with_name(
+                    f".{lmdb_path.name}.rebuild-{uuid.uuid4().hex}"
+                )
+                try:
+                    _write_split_records(
+                        full_env=full_env,
+                        sid_to_idx=sid_to_idx,
+                        valid_sids=valid_sids,
+                        lmdb_path=temporary_path,
+                    )
+                    with lmdb.open(
+                        str(temporary_path), map_size=2**40, subdir=False,
+                        readonly=True, lock=False,
+                    ) as rebuilt_env:
+                        rebuilt_order = scan_ordered_spectrum_ids(rebuilt_env)
+                    if rebuilt_order != valid_sids:
+                        raise ValueError(
+                            f"Rebuilt split LMDB order mismatch for {split_name!r}: "
+                            f"expected first IDs={valid_sids[:5]!r}, "
+                            f"actual first IDs={rebuilt_order[:5]!r}, "
+                            f"expected_count={len(valid_sids)}, actual_count={len(rebuilt_order)}."
+                        )
+                    os.replace(temporary_path, lmdb_path)
+                finally:
+                    if temporary_path.exists():
+                        temporary_path.unlink()
+                total = len(valid_sids)
+        else:
+            temporary_path = lmdb_path.with_name(
+                f".{lmdb_path.name}.build-{uuid.uuid4().hex}"
+            )
+            try:
                 _write_split_records(
                     full_env=full_env,
                     sid_to_idx=sid_to_idx,
                     valid_sids=valid_sids,
-                    lmdb_path=lmdb_path,
+                    lmdb_path=temporary_path,
                 )
-                total = len(valid_sids)
-        else:
-            _write_split_records(
-                full_env=full_env,
-                sid_to_idx=sid_to_idx,
-                valid_sids=valid_sids,
-                lmdb_path=lmdb_path,
-            )
+                os.replace(temporary_path, lmdb_path)
+            finally:
+                if temporary_path.exists():
+                    temporary_path.unlink()
             total = len(valid_sids)
     finally:
         full_env.close()
@@ -807,6 +877,7 @@ def compute_split_metadata(
 
 
 __all__ = [
+    "scan_ordered_spectrum_ids",
     "build_full_tokens",
     "build_full_tokens_from_parquet",
     "split_tokens_to_lmdb",

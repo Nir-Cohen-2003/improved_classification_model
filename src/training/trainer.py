@@ -2272,14 +2272,72 @@ def _save_incremental_metrics(ckpt_dir: Path, per_class_metrics: Dict[str, dict]
         logger.warning(f"Failed to save incremental metrics to {out_path}")
 
 
+def _canonicalize_keyed_values(values: np.ndarray, ids: np.ndarray, association: Any, split: str) -> np.ndarray:
+    """Align one keyed value array to canonical association order."""
+    values = np.asarray(values)
+    ids = np.asarray(ids, dtype=np.int64)
+    if values.shape[0] != ids.shape[0]:
+        raise ValueError(f"Keyed extraction values split={split!r} row mismatch: values_shape={values.shape}, ids_shape={ids.shape}.")
+    if len(np.unique(ids)) != len(ids):
+        raise ValueError(f"Keyed extraction values split={split!r} have duplicate spectrum IDs: count={len(ids)}, unique={len(np.unique(ids))}.")
+    positions = association.align_values({int(sid): index for index, sid in enumerate(ids.tolist())})
+    return values[np.asarray(positions, dtype=np.int64)]
+
+
+def _canonicalize_extraction_rows(
+    split: str,
+    X: np.ndarray,
+    y: np.ndarray,
+    pt: np.ndarray,
+    ids: np.ndarray,
+    mol_labels: Optional[np.ndarray],
+    association: Any,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Restore every extracted array to the canonical LMDB spectrum-key order.
+
+    Arrays produced by caches, dataloaders, and classifier backends are never
+    aligned by their incidental row order.  ``association`` is the sole order
+    authority; duplicate, missing, and extra spectrum keys are rejected.
+    """
+    ids = np.asarray(ids, dtype=np.int64)
+    arrays = {"X": np.asarray(X), "y": np.asarray(y), "possible_targets": np.asarray(pt)}
+    if ids.ndim != 1 or len(np.unique(ids)) != len(ids):
+        raise ValueError(f"Extraction split={split!r} has non-unique spectrum IDs: shape={ids.shape}, unique={len(np.unique(ids))}.")
+    if len(association.spectrum_id) != len(ids):
+        raise ValueError(f"Extraction split={split!r} association row count mismatch: association={len(association.spectrum_id)}, extracted={len(ids)}.")
+    index_by_id = {int(sid): index for index, sid in enumerate(ids.tolist())}
+    order = association.align_values(index_by_id)
+    order_np = np.asarray(order, dtype=np.int64)
+    for name, values in arrays.items():
+        if len(values) != len(ids):
+            raise ValueError(f"Extraction split={split!r} array {name!r} row count mismatch: rows={len(values)}, spectrum_ids={len(ids)}.")
+        arrays[name] = values[order_np]
+    ordered_ids = ids[order_np]
+    ordered_mol = None
+    if mol_labels is not None:
+        mol_labels = np.asarray(mol_labels, dtype=np.int64)
+        if len(mol_labels) != len(ids):
+            raise ValueError(f"Extraction split={split!r} mol_label row count mismatch: mol_labels={len(mol_labels)}, spectrum_ids={len(ids)}.")
+        ordered_mol = mol_labels[order_np]
+    if not np.array_equal(ordered_ids, np.asarray(association.spectrum_id, dtype=np.int64)):
+        raise ValueError(f"Extraction split={split!r} failed canonical spectrum ordering: first_ids={ordered_ids[:5].tolist()}, expected={list(association.spectrum_id[:5])}.")
+    return arrays["X"], arrays["y"], arrays["possible_targets"], ordered_ids, ordered_mol
+
+
 def _pool_classifier_embedding_results(
     results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]],
     pooling_strategy: Optional[str],
+    associations: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Apply the single molecule-pooling epilogue to cache and live results."""
     from src.utils.pooling import pool_embeddings_numpy, reduce_labels_by_mol_numpy
 
     for split, (X, y, pt, ids, mol_labels) in results.items():
+        if associations is not None:
+            if split not in associations:
+                raise ValueError(f"Missing canonical association for extraction split={split!r}; available={sorted(associations)!r}.")
+            X, y, pt, ids, mol_labels = _canonicalize_extraction_rows(split, X, y, pt, ids, mol_labels, associations[split])
+            results[split] = (X, y, pt, ids, mol_labels)
         lengths = {"X": len(X), "y": len(y), "possible_targets": len(pt), "ids": len(ids)}
         if len(set(lengths.values())) != 1:
             raise ValueError(
@@ -2354,6 +2412,7 @@ def _apply_embedding_fidelity_fraction(
     raw_targets: Dict[str, Tuple[np.ndarray, np.ndarray]],
     fraction: float,
     pooling_strategy: Optional[str],
+    associations: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Pool raw predictions, then mix them with pooled targets.
 
@@ -2363,7 +2422,7 @@ def _apply_embedding_fidelity_fraction(
     """
     from src.training.embedding_ablation import mix_embeddings_numpy
 
-    pooled = _pool_classifier_embedding_results(results, pooling_strategy)
+    pooled = _pool_classifier_embedding_results(results, pooling_strategy, associations)
     if pooling_strategy != "mean":
         raise ValueError(
             "Embedding-fidelity mixing requires mean molecule pooling; "
@@ -2417,6 +2476,10 @@ def _extract_embeddings_for_classifier(
             f"got embedding_source={embedding_source!r}, pooling_strategy={pooling_strategy!r}."
         )
     ablation_target_col = annotation_column_name("chemberta-v3") if ablation_fraction is not None else None
+    associations = {
+        split: datamodule.engine.dataset_index_association(split)
+        for split in ("train", "val", "test")
+    }
 
     # Determine where to look for precomputed embeddings.
     # The primary location is always <encoder_checkpoint_dir>/precomputed_embeddings.
@@ -2601,7 +2664,10 @@ def _extract_embeddings_for_classifier(
                             f"Embedding-fidelity target validation requires mol_label for split={split}; "
                             f"available_columns={joined.columns!r}."
                         )
-                    raw_targets[split] = (target, joined["mol_label"].to_numpy().astype(np.int64))
+                    target_ids = joined["spectrum_id"].to_numpy().astype(np.int64)
+                    target = _canonicalize_keyed_values(target, target_ids, associations[split], split)
+                    target_molecules = _canonicalize_keyed_values(joined["mol_label"].to_numpy().astype(np.int64), target_ids, associations[split], split)
+                    raw_targets[split] = (target, target_molecules)
 
                 # Extract possible_targets
                 if "possible_targets" in joined.columns:
@@ -2651,7 +2717,8 @@ def _extract_embeddings_for_classifier(
                     raw_targets,
                     ablation_fraction,
                     pooling_strategy,
-                ) if ablation_fraction is not None else _pool_classifier_embedding_results(results, pooling_strategy)
+                    associations,
+                ) if ablation_fraction is not None else _pool_classifier_embedding_results(results, pooling_strategy, associations)
 
     # ------------------------------------------------------------------
     # Compute embeddings from scratch via the frozen encoder + dataloader.
@@ -2727,7 +2794,11 @@ def _extract_embeddings_for_classifier(
             target = np.concatenate(all_targets).astype(np.float32)
             if not all_mol_labels:
                 raise ValueError("Embedding-fidelity live extraction collected no molecule labels for target validation.")
-            raw_targets[split_name] = (target, np.concatenate(all_mol_labels).astype(np.int64))
+            raw_ids = np.concatenate(all_ids).astype(np.int64)
+            raw_targets[split_name] = (
+                _canonicalize_keyed_values(target, raw_ids, associations[split_name], split_name),
+                _canonicalize_keyed_values(np.concatenate(all_mol_labels).astype(np.int64), raw_ids, associations[split_name], split_name),
+            )
         y = np.concatenate(all_y).astype(np.float32)
         pt = (
             np.concatenate(all_pt).astype(np.float32)
@@ -2827,8 +2898,8 @@ def _extract_embeddings_for_classifier(
     )
 
     if ablation_fraction is not None:
-        return _apply_embedding_fidelity_fraction(results, raw_targets, ablation_fraction, pooling_strategy)
-    return _pool_classifier_embedding_results(results, pooling_strategy)
+        return _apply_embedding_fidelity_fraction(results, raw_targets, ablation_fraction, pooling_strategy, associations)
+    return _pool_classifier_embedding_results(results, pooling_strategy, associations)
 
 
 def _train_non_mlp_classifier(
@@ -3425,6 +3496,9 @@ def _train_non_mlp_classifier(
             "test": ids_test,
         }
         id_col_name = "spectrum_id"
+    for class_predictions in all_predictions.values():
+        for split_name, item in class_predictions.items():
+            item["ids"] = np.asarray(ids_per_split[split_name], dtype=np.int64).copy()
     _save_non_mlp_predictions(
         all_predictions, target_names, ids_per_split,
         ckpt_dir / "predictions.parquet",
@@ -3463,55 +3537,9 @@ def _save_non_mlp_predictions(
     output_path: Path,
     id_col_name: str = "spectrum_id",
 ) -> None:
-    """Save per-class predictions to a Parquet file (same schema as common_tabpfn).
-
-    Args:
-        id_col_name: Column name for the sample identifier. Defaults to
-            ``"spectrum_id"``. When pooling is on, use ``"mol_label"`` to store
-            per-molecule IDs instead.
-    """
-    split_order = ("train", "val", "test")
-    rows = []
-    for split_name in split_order:
-        sids = ids_per_split[split_name]
-        for sid in sids:
-            rows.append({id_col_name: int(sid), "split": split_name})
-
-    df = pl.DataFrame(rows)
-
-    for class_name in target_names:
-        safe_name = class_name.replace("/", "_").replace(" ", "_").replace(":", "_")
-        probs_col = []
-        preds_col = []
-        labels_col = []
-        in_bounds_col = []
-
-        for split_name in split_order:
-            if (
-                class_name in all_predictions
-                and split_name in all_predictions[class_name]
-            ):
-                preds = all_predictions[class_name][split_name]
-                probs_col.extend(preds["probs"].tolist())
-                preds_col.extend(preds["preds"].tolist())
-                labels_col.extend(preds["labels"].tolist())
-                in_bounds_col.extend(preds["in_bounds"].tolist())
-            else:
-                n = len(ids_per_split[split_name])
-                probs_col.extend([0.0] * n)
-                preds_col.extend([0] * n)
-                labels_col.extend([0] * n)
-                in_bounds_col.extend([False] * n)
-
-        df = df.with_columns(
-            pl.Series(f"prob_{safe_name}", probs_col, dtype=pl.Float32),
-            pl.Series(f"pred_{safe_name}", preds_col, dtype=pl.Int8),
-            pl.Series(f"label_{safe_name}", labels_col, dtype=pl.Int8),
-            pl.Series(f"in_bounds_{safe_name}", in_bounds_col, dtype=pl.Boolean),
-        )
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    df.write_parquet(output_path)
+    """Publish predictions through the backend-neutral keyed publisher."""
+    from src.classification_reporting import publish_wide_predictions
+    publish_wide_predictions(all_predictions, target_names, ids_per_split, output_path, id_col_name=id_col_name)
 
 
 def _train_head_pretrain(

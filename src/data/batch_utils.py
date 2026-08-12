@@ -218,6 +218,7 @@ class MoleculeGroupingBatchSampler(Sampler[list[int]]):
         max_spectra_per_batch: int,
         shuffle: bool = True,
         seed: int = 0,
+        allow_subsample: bool = True,
     ):
         if max_spectra_per_batch < 1:
             raise ValueError(
@@ -235,6 +236,7 @@ class MoleculeGroupingBatchSampler(Sampler[list[int]]):
         self.max_spectra_per_batch = max_spectra_per_batch
         self.shuffle = shuffle
         self.seed = seed
+        self.allow_subsample = allow_subsample
 
         # Pre-compute batches using first-fit-decreasing bin-packing.
         self._oversized_warned = False
@@ -264,8 +266,8 @@ class MoleculeGroupingBatchSampler(Sampler[list[int]]):
             indices = self.mol_to_indices[ml]
             mol_size = len(indices)
 
-            if mol_size > self.max_spectra_per_batch:
-                # Oversized molecule: subsample to max_spectra_per_batch.
+            if mol_size > self.max_spectra_per_batch and self.allow_subsample:
+                # Training may subsample oversized molecules to fit the batch limit.
                 # With shuffle=True, a different random subset is drawn each
                 # epoch, so the model still sees all spectra over training.
                 if not self._oversized_warned:
@@ -294,6 +296,16 @@ class MoleculeGroupingBatchSampler(Sampler[list[int]]):
                         batches.append(current_batch)
                     current_batch = list(subsampled)
                     current_size = self.max_spectra_per_batch
+                continue
+
+            if mol_size > self.max_spectra_per_batch:
+                # Evaluation must never drop spectra: emit the complete molecule,
+                # even when it exceeds the nominal batch-size bound.
+                if current_batch:
+                    batches.append(current_batch)
+                batches.append(list(indices))
+                current_batch = []
+                current_size = 0
                 continue
 
             # First-fit: try to add to current batch.
