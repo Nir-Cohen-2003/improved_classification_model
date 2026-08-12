@@ -1,0 +1,16 @@
+schema_version: 1
+root: logs/multiple_seeds
+output_root: logs/multiple_seed_ensembles/xgboost
+members:
+  - subdir: xgboost
+    model: xgboost_encoder
+  - subdir: xgboost
+    model: xgboost_encoder_unpooled
+combination: unweighted_mean
+selection:
+  scope: global
+  split: validation
+  metric: f1
+  direction: maximize
+allow_singletons: true
+tie_breakers: [fewer_members, configured_subset_order]

@@ -1,0 +1,19 @@
+# Cosine accuracy of explicit older pretraining runs; paths are project-root-relative.
+normal_root: logs/multiple_seeds
+pretraining_phase: chemberta_v3_pretrain
+pretraining_version: version_0
+seeds: [0, 1, 2]
+splits: [validation, test]
+model: chemberta_v3_pretrain_head
+embedding_source: head
+embedding_column: head_output
+target_annotation: chemberta-v3
+target_embedding_column: mol_annotation_embedding_chemberta-v3
+output: analysis/predicted_embedding_cosine
+accuracy_lower: 0.9
+accuracy_upper: 1.0
+accuracy_bins: 50
+difference_lower: -0.1
+difference_upper: 0.1
+difference_bins: 50
+force: false
