@@ -4,6 +4,11 @@ from typing import Any
 import numpy as np
 
 
+# Calibration deliberately uses a fixed grid rather than every observed
+# probability. This keeps the search bounded for large validation sets.
+_THRESHOLD_CANDIDATES = np.arange(1001, dtype=float) / 1000.0
+
+
 def calibrate_threshold(labels: np.ndarray, probabilities: np.ndarray, mask: np.ndarray | None = None, *, beta: float, class_ids: np.ndarray | None = None) -> dict[str, Any]:
     """Choose one threshold maximizing unweighted fixed-class macro F-beta."""
     y = np.asarray(labels); p = np.asarray(probabilities)
@@ -47,23 +52,52 @@ def calibrate_threshold(labels: np.ndarray, probabilities: np.ndarray, mask: np.
     if not np.isin(valid_labels, (0, 1)).all():
         bad = valid_labels[~np.isin(valid_labels, (0, 1))][:5]
         raise ValueError(f"Threshold calibration labels must be binary 0/1 on valid validation cells; bad_values={bad.tolist()!r}, count={valid_labels.size}.")
-    candidates = np.unique(np.concatenate((valid_values.astype(float), np.array([0.0, 1.0]))))
+    # Evaluate all 1001 candidates with vectorized cumulative counts for each
+    # class. A class contributes one score even when it has no valid cells,
+    # preserving the fixed-class macro denominator.
+    candidates = _THRESHOLD_CANDIDATES
     beta_sq = beta_value ** 2
-    best_threshold = 0.0; best_score = -1.0
-    for threshold in candidates:
-        scores = []
-        for column in range(y.shape[1]) if group_index is None else range(class_count):
-            keep = valid[:, column] if group_index is None else (valid[:, 0] & (group_index == column))
-            labels_col = y[keep, column if group_index is None else 0]
-            pred_col = p[keep, column if group_index is None else 0] >= threshold
-            tp = float(np.sum(pred_col & (labels_col == 1))); fp = float(np.sum(pred_col & (labels_col == 0))); fn = float(np.sum(~pred_col & (labels_col == 1)))
-            denominator = (1.0 + beta_sq) * tp + beta_sq * fn + fp
-            scores.append(0.0 if denominator == 0.0 else (1.0 + beta_sq) * tp / denominator)
-        score = float(np.mean(scores)) if scores else 0.0
-        if score > best_score or (score == best_score and threshold > best_threshold):
-            best_score = score; best_threshold = float(threshold)
+    macro_scores = np.zeros(candidates.shape, dtype=float)
+    for column in range(y.shape[1]) if group_index is None else range(class_count):
+        if group_index is None:
+            keep = valid[:, column]
+            labels_col = y[keep, column]
+            probabilities_col = p[keep, column]
+        else:
+            keep = valid[:, 0] & (group_index == column)
+            labels_col = y[keep, 0]
+            probabilities_col = p[keep, 0]
+        if labels_col.size == 0:
+            continue
+        order = np.argsort(probabilities_col, kind="stable")
+        sorted_probabilities = probabilities_col[order]
+        sorted_positive = (labels_col[order] == 1).astype(np.int64)
+        cumulative_positive = np.cumsum(sorted_positive, dtype=np.int64)
+        total_positive = int(cumulative_positive[-1])
+        first_predicted = np.searchsorted(sorted_probabilities, candidates, side="left")
+        positives_before = np.zeros(first_predicted.shape, dtype=np.int64)
+        nonzero = first_predicted > 0
+        positives_before[nonzero] = cumulative_positive[first_predicted[nonzero] - 1]
+        true_positive = total_positive - positives_before
+        predicted_positive = sorted_probabilities.size - first_predicted
+        false_positive = predicted_positive - true_positive
+        false_negative = total_positive - true_positive
+        denominator = (1.0 + beta_sq) * true_positive + beta_sq * false_negative + false_positive
+        class_scores = np.divide(
+            (1.0 + beta_sq) * true_positive,
+            denominator,
+            out=np.zeros(candidates.shape, dtype=float),
+            where=denominator != 0.0,
+        )
+        macro_scores += class_scores
+    macro_scores /= class_count
+    best_score = float(np.max(macro_scores))
+    # Candidates are ascending, so the final matching index implements the
+    # historical largest-threshold-on-ties rule.
+    best_index = int(np.flatnonzero(macro_scores == best_score)[-1])
+    best_threshold = float(candidates[best_index])
     metric = "validation_macro_f1" if beta_value == 1.0 else "validation_macro_fbeta"
-    return {"strategy": metric, "beta": beta_value, "threshold": best_threshold, metric: best_score, "validation_fbeta": best_score, "count": int(valid_values.size), "class_count": class_count, "candidate_count": int(candidates.size), "semantics": "unweighted fixed-class macro F-beta over formula-valid validation cells; probability >= threshold; largest threshold on ties"}
+    return {"strategy": metric, "beta": beta_value, "threshold": best_threshold, metric: best_score, "validation_fbeta": best_score, "count": int(valid_values.size), "class_count": class_count, "candidate_count": int(candidates.size), "semantics": "unweighted fixed-class macro F-beta over formula-valid validation cells; probability >= threshold on a fixed 0.001 grid from 0 to 1 inclusive; largest threshold on ties"}
 
 
 def fit_fbeta_threshold(labels: np.ndarray, probabilities: np.ndarray, mask: np.ndarray | None = None, beta: float = 1.0, class_ids: np.ndarray | None = None) -> dict[str, Any]:

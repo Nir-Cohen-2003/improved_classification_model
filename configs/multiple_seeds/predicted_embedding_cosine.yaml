@@ -1,7 +1,7 @@
 # Cosine accuracy of explicit older pretraining runs; paths are project-root-relative.
 normal_root: logs/multiple_seeds
 pretraining_phase: chemberta_v3_pretrain
-pretraining_version: version_0
+pretraining_version: version_1
 seeds: [0, 1, 2]
 splits: [validation, test]
 model: chemberta_v3_pretrain_head

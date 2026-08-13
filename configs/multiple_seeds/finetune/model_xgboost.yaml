@@ -28,6 +28,9 @@ model_config:
       min_cache_page_bytes: 0
       max_quantile_batches: null
       cache_host_ratio: 1.0
+      compute_device: cuda
+      iterator_array_backend: cupy
+      cuda_oom_fallback: cpu
     xgboost_params:
       objective: binary:logistic
       tree_method: hist

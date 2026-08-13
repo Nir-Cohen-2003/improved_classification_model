@@ -3159,6 +3159,9 @@ def _train_non_mlp_classifier(
                     "min_cache_page_bytes": ext_cfg.min_cache_page_bytes,
                     "max_quantile_batches": ext_cfg.max_quantile_batches,
                     "cache_host_ratio": ext_cfg.cache_host_ratio,
+                    "compute_device": ext_cfg.compute_device,
+                    "iterator_array_backend": ext_cfg.iterator_array_backend,
+                    "cuda_oom_fallback": ext_cfg.cuda_oom_fallback,
                 }
                 if ctype == "xgboost" else None
             ),
@@ -3386,6 +3389,7 @@ def _train_non_mlp_classifier(
         per_class_metrics[class_name] = {
             **metrics,
             "insufficient_data": False,
+            **({"xgboost_execution": backend.execution_outcome} if ctype == "xgboost" else {}),
         }
         all_predictions[class_name] = predictions
 
@@ -3537,6 +3541,7 @@ def _train_non_mlp_classifier(
         "classifier_input_dim": model.classifier_input_dim,
         "target_names": target_names,
         "fitted_paths": {k: str(v) for k, v in fitted_paths.items()},
+        "xgboost_execution": ({k: v.get("xgboost_execution") for k, v in per_class_metrics.items() if "xgboost_execution" in v} if ctype == "xgboost" else {}),
     }
     with open(ckpt_dir / "classifier_meta.json", "w") as fh:
         json.dump(classifier_meta, fh, indent=2)

@@ -211,8 +211,9 @@ class _MaskedNumpyDataIter(xgb.DataIter):
         y: np.ndarray,
         mask: np.ndarray,
         batch_size: int,
-        cache_prefix: Path,
+        cache_prefix: Optional[Path],
         class_name: str,
+        array_backend: str = "numpy",
     ) -> None:
         if X.ndim != 2 or X.dtype != np.float32 or not X.flags.c_contiguous:
             raise ValueError(
@@ -248,12 +249,22 @@ class _MaskedNumpyDataIter(xgb.DataIter):
         self.class_name = class_name
         self._cursor = 0
         self.cache_prefix = cache_prefix
-        super().__init__(
-            cache_prefix=str(cache_prefix),
-            release_data=True,
-            on_host=True,
-            min_cache_page_bytes=0,
-        )
+        self.array_backend = array_backend
+        if array_backend == "cupy":
+            try:
+                import cupy as cp
+                self._array_module = cp
+            except Exception as exc:
+                raise RuntimeError(
+                    "XGBoost CUDA external-memory requires a usable Pixi-managed CuPy installation; "
+                    f"import failed with {type(exc).__name__}: {exc}"
+                ) from exc
+            super().__init__(cache_prefix=str(cache_prefix), release_data=True, on_host=True, min_cache_page_bytes=0)
+        elif array_backend == "numpy":
+            self._array_module = np
+            super().__init__()
+        else:
+            raise ValueError(f"XGBoost class={class_name!r} received unsupported iterator array_backend={array_backend!r}.")
 
     def reset(self) -> None:
         self._cursor = 0
@@ -272,6 +283,9 @@ class _MaskedNumpyDataIter(xgb.DataIter):
                 f"XGBoost class={self.class_name!r} emitted non-finite features; "
                 f"batch_range=({start}, {stop}), bad_positions={bad!r}."
             )
+        if self.array_backend == "cupy":
+            batch_X = self._array_module.asarray(batch_X)
+            batch_y = self._array_module.asarray(batch_y)
         input_data(data=batch_X, label=batch_y)
         self._cursor = stop
         return True
@@ -302,58 +316,108 @@ class XGBoostClassifierBackend(ClassifierBackend):
                 raise ValueError(f"XGBoost params contain conflicting random_state={self.params['random_state']!r} and seed={self.params['seed']!r}.")
             self.params["seed"] = self.params.pop("random_state")
 
-    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> None:
-        import xgboost as xgb
+    @staticmethod
+    def _is_cuda_oom(exc: BaseException) -> bool:
+        """Recognize typed CUDA OOMs without classifying generic failures as OOMs."""
+        current: Optional[BaseException] = exc
+        while current is not None:
+            exception_type = type(current)
+            module = exception_type.__module__.lower()
+            name = exception_type.__name__.lower()
+            text = str(current).lower()
+            # CuPy 14 exposes this as cupy.cuda.memory.OutOfMemoryError; its
+            # class name does not contain ``cupy``, so inspect module and name.
+            if module == "cupy.cuda.memory" and name == "outofmemoryerror":
+                return True
+            # XGBoost wraps CUDA allocation failures in XGBoostError. Restrict
+            # text matching to that typed error rather than arbitrary errors
+            # whose message happens to mention CUDA or memory.
+            if module.startswith("xgboost") and name == "xgboosterror":
+                cuda = "cuda" in text
+                oom = any(token in text for token in ("out of memory", "outofmemory", "allocation failed", "alloc failed"))
+                if cuda and oom:
+                    return True
+            current = current.__cause__ or current.__context__
+        return False
 
+    def _fit_attempt(self, X, y, mask, cache_root, class_name, *, device, attempt_id):
+        safe_class = re.sub(r"[^A-Za-z0-9_.-]+", "_", class_name).strip("._") or "class"
+        owned_cache_dir = None
+        iterator = None
+        dtrain = None
+        prefix = None
+        try:
+            batch_size = int(self.external_memory["batch_size"])
+            if device == "cuda":
+                owned_cache_dir = cache_root / f"{safe_class}.{attempt_id}"
+                owned_cache_dir.mkdir(parents=True, exist_ok=False)
+                prefix = owned_cache_dir / f"{safe_class}.{attempt_id}"
+                iterator = _MaskedNumpyDataIter(X, y, mask, batch_size, prefix, class_name, "cupy")
+                matrix_kwargs: Dict[str, Any] = {"max_bin": int(self.params["max_bin"]), "cache_host_ratio": float(self.external_memory["cache_host_ratio"])}
+                if self.external_memory.get("max_quantile_batches") is not None:
+                    matrix_kwargs["max_quantile_batches"] = self.external_memory["max_quantile_batches"]
+                dtrain = xgb.ExtMemQuantileDMatrix(iterator, **matrix_kwargs)
+                params = dict(self.params)
+                params["device"] = "cuda"
+                model = xgb.train(params, dtrain, num_boost_round=self.num_boost_round)
+            else:
+                iterator = _MaskedNumpyDataIter(X, y, mask, batch_size, None, class_name, "numpy")
+                dtrain = xgb.QuantileDMatrix(iterator, max_bin=int(self.params["max_bin"]))
+                params = dict(self.params)
+                params["device"] = "cpu"
+                model = xgb.train(params, dtrain, num_boost_round=self.num_boost_round)
+            return model, {"attempt_id": attempt_id, "device": device, "iterator_backend": "cupy" if device == "cuda" else "numpy", "cache_prefix": str(prefix) if prefix else None, "status": "succeeded"}
+        finally:
+            dtrain = None
+            iterator = None
+            gc.collect()
+            if device == "cuda":
+                try:
+                    import cupy as cp
+                    cp.get_default_memory_pool().free_all_blocks()
+                    cp.get_default_pinned_memory_pool().free_all_blocks()
+                except (ImportError, AttributeError):
+                    pass
+            if owned_cache_dir is not None:
+                _cleanup_xgboost_cache(owned_cache_dir)
+
+    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> None:
         try:
             mask = kwargs.pop("mask")
             cache_root = Path(kwargs.pop("cache_root"))
             class_name = kwargs.pop("class_name")
         except KeyError as exc:
-            raise TypeError(
-                "XGBoost external-memory fit requires full X plus mask, cache_root, and class_name; "
-                f"missing keyword={exc.args[0]!r}, received keys={sorted(kwargs)!r}."
-            ) from exc
+            raise TypeError("XGBoost external-memory fit requires full X plus mask, cache_root, and class_name; " f"missing keyword={exc.args[0]!r}, received keys={sorted(kwargs)!r}.") from exc
         if y.ndim != 1:
             raise ValueError(f"XGBoost class={class_name!r} requires one binary label vector, got y_shape={y.shape}.")
         if self.num_boost_round is None or self.num_boost_round <= 0:
             raise ValueError(f"XGBoost class={class_name!r} requires positive num_boost_round, got {self.num_boost_round!r}.")
-        if self.external_memory.get("batch_size", 0) <= 0 or self.external_memory.get("on_host") is not True:
-            raise ValueError(f"XGBoost class={class_name!r} requires explicit host external-memory config, got {self.external_memory!r}.")
-        if self.external_memory.get("min_cache_page_bytes") != 0 or self.external_memory.get("cache_host_ratio") != 1.0:
-            raise ValueError(f"XGBoost class={class_name!r} requires min_cache_page_bytes=0 and cache_host_ratio=1.0, got {self.external_memory!r}.")
-        if not isinstance(cache_root, Path):
-            cache_root = Path(cache_root)
+        if self.external_memory.get("on_host") is not True or self.external_memory.get("min_cache_page_bytes") != 0:
+            raise ValueError(f"XGBoost class={class_name!r} requires on_host=True and min_cache_page_bytes=0, got {self.external_memory!r}.")
+        cache_host_ratio = self.external_memory.get("cache_host_ratio")
+        if isinstance(cache_host_ratio, bool) or not isinstance(cache_host_ratio, (int, float)) or float(cache_host_ratio) != 1.0:
+            raise ValueError(
+                f"XGBoost class={class_name!r} requires cache_host_ratio exactly 1.0 for host-RAM caching; "
+                f"observed external_memory.cache_host_ratio={cache_host_ratio!r}, external_memory={self.external_memory!r}."
+            )
         cache_root.mkdir(parents=True, exist_ok=True)
-        safe_class = re.sub(r"[^A-Za-z0-9_.-]+", "_", class_name).strip("._") or "class"
-        fit_id = uuid.uuid4().hex
-        owned_cache_dir = cache_root / f"{safe_class}.{fit_id}"
-        owned_cache_dir.mkdir()
-        # Keep XGBoost's prefix filename semantics, while isolating every fit
-        # in its own directory so cleanup cannot touch sibling cache entries.
-        prefix = owned_cache_dir / f"{safe_class}.{fit_id}"
-        iterator = None
-        dtrain = None
+        selected_count = int(np.asarray(mask, dtype=bool).sum())
+        cuda_id = uuid.uuid4().hex
         try:
-            iterator = _MaskedNumpyDataIter(X, y, mask, int(self.external_memory["batch_size"]), prefix, class_name)
-            matrix_kwargs: Dict[str, Any] = {
-                "max_bin": int(self.params["max_bin"]),
-                "cache_host_ratio": 1.0,
-            }
-            if self.external_memory.get("max_quantile_batches") is not None:
-                matrix_kwargs["max_quantile_batches"] = self.external_memory["max_quantile_batches"]
-            dtrain = xgb.ExtMemQuantileDMatrix(iterator, **matrix_kwargs)
-            self.model = xgb.train(dict(self.params), dtrain, num_boost_round=self.num_boost_round)
+            self.model, cuda_outcome = self._fit_attempt(X, y, mask, cache_root, class_name, device="cuda", attempt_id=cuda_id)
+            self.execution_outcome = {"requested_device": "cuda", "effective_device": "cuda", "fallback_policy": self.external_memory["cuda_oom_fallback"], "fallback_used": False, "selected_count": selected_count, "cuda": cuda_outcome}
         except Exception as exc:
-            raise RuntimeError(
-                f"XGBoost external-memory training failed for class={class_name!r}, "
-                f"selected_count={int(np.asarray(mask, dtype=bool).sum())}, cache_prefix={prefix}: {exc}"
-            ) from exc
-        finally:
-            dtrain = None
-            iterator = None
-            gc.collect()
-            _cleanup_xgboost_cache(owned_cache_dir)
+            oom = self._is_cuda_oom(exc)
+            policy = self.external_memory["cuda_oom_fallback"]
+            if not oom or policy != "cpu":
+                raise RuntimeError(f"XGBoost CUDA attempt failed for class={class_name!r}, selected_count={selected_count}, attempt_id={cuda_id}, oom_classified={oom!r}, fallback_policy={policy!r}: {exc}") from exc
+            logger.warning("XGBoost CUDA OOM for class=%r selected_count=%d attempt_id=%s; retrying once on CPU", class_name, selected_count, cuda_id)
+            cpu_id = uuid.uuid4().hex
+            try:
+                self.model, cpu_outcome = self._fit_attempt(X, y, mask, cache_root, class_name, device="cpu", attempt_id=cpu_id)
+            except Exception as cpu_exc:
+                raise RuntimeError(f"XGBoost CUDA OOM then CPU retry failed for class={class_name!r}, cuda_attempt_id={cuda_id}, cpu_attempt_id={cpu_id}: {cpu_exc}") from cpu_exc
+            self.execution_outcome = {"requested_device": "cuda", "effective_device": "cpu", "fallback_policy": policy, "fallback_used": True, "fallback_category": "cuda_oom", "fallback_reason": str(exc), "selected_count": selected_count, "cuda": {"attempt_id": cuda_id, "device": "cuda", "status": "cuda_oom"}, "cpu": cpu_outcome}
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         if self.model is None:
@@ -380,6 +444,7 @@ class XGBoostClassifierBackend(ClassifierBackend):
             "predict_batch_size": self.predict_batch_size,
             "xgboost_version": __import__("xgboost").__version__,
             "external_memory": self.external_memory,
+            "execution_outcome": getattr(self, "execution_outcome", None),
         }
         with open(path.with_suffix(".json"), "w") as fh:
             json.dump(meta, fh, indent=2)
@@ -424,7 +489,7 @@ class XGBoostClassifierBackend(ClassifierBackend):
         return inst
 
     def get_config(self) -> Dict[str, Any]:
-        return {"backend": "xgboost", "params": self.params, "num_boost_round": self.num_boost_round, "external_memory": self.external_memory}
+        return {"backend": "xgboost", "params": self.params, "num_boost_round": self.num_boost_round, "external_memory": self.external_memory, "execution_outcome": getattr(self, "execution_outcome", None)}
 
 
 class RandomForestClassifierBackend(ClassifierBackend):

@@ -1,5 +1,5 @@
 schema_version: 1
-output_root: logs/multiple_seeds/xgboost
+output_root: logs/multiple_seeds
 seeds:
 - 0
 - 1

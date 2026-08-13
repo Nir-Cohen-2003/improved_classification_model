@@ -158,7 +158,7 @@ def _mapping(path: Path) -> pl.DataFrame:
     return frame.select(["spectrum_id", "base_inchikey"])
 
 
-def _load_vector_frame(path: Path, id_column: str, vector_column: str, *, label: str) -> pl.DataFrame:
+def _load_vector_frame(path: Path, id_column: str, vector_column: str, *, label: str, expected_dimension: int | None = None) -> pl.DataFrame:
     if not path.is_file():
         raise FileNotFoundError(f"Missing {label} parquet {path}.")
     frame = pl.read_parquet(path)
@@ -172,6 +172,10 @@ def _load_vector_frame(path: Path, id_column: str, vector_column: str, *, label:
         dimensions.add(_vector(value, identifier=identifier, field=vector_column).size)
     if len(dimensions) != 1:
         raise ValueError(f"{label} {path} has inconsistent vector dimensions={sorted(dimensions)!r}.")
+    if expected_dimension is not None and dimensions != {expected_dimension}:
+        raise ValueError(
+            f"{label} {path} vector dimension mismatch: expected {expected_dimension}, got {sorted(dimensions)!r}."
+        )
     return frame
 
 
@@ -196,7 +200,7 @@ def _report_text(*, summary: pl.DataFrame, model: str, phase: str, version: str,
                  source: str, column: str, target_annotation: str, target_column: str,
                  seeds: list[int], splits: list[str], accuracy_lower: float,
                  accuracy_upper: float, accuracy_bins: int, difference_lower: float,
-                 difference_upper: float, difference_bins: int) -> str:
+                 difference_upper: float, difference_bins: int, inputs: list[dict[str, Any]]) -> str:
     """Render the persisted summary rows without changing their statistical semantics."""
     lines = [
         "# Predicted embedding cosine analysis",
@@ -204,8 +208,25 @@ def _report_text(*, summary: pl.DataFrame, model: str, phase: str, version: str,
         f"- **Model:** `{model}`",
         f"- **Pretraining phase/version:** `{phase}` / `{version}`",
         f"- **Seeds:** {', '.join(str(seed) for seed in seeds)}",
-        f"- **Predicted embedding:** `{source}` / `{column}`",
+        f"- **Predicted embedding:** `{source}` / `{column}` (fixed pretraining head output, 384 dimensions)",
+        "- **Cache manifests:** the manifest primary representation is retained as provenance; when it differs, this analysis uses the persisted `head_output` auxiliary column.",
         f"- **Target embedding:** `{target_annotation}` / `{target_column}`",
+        "",
+        "### Cache representation provenance",
+        "",
+        "| Seed | Manifest primary source | Manifest primary dimension | Analysis source/column |",
+        "|---:|---|---:|---|",
+    ]
+    for item in inputs:
+        primary = item["cache_manifest_primary"]
+        analysis = item["analysis_representation"]
+        lines.append(
+            f"| {item['seed']} | `{primary['embedding_source']}` | {primary['output_dim']} | "
+            f"`{analysis['embedding_source']}` / `{analysis['embedding_column']}` ({analysis['dimension']} dimensions) |"
+        )
+    lines.extend([
+        "",
+        f"- If the manifest primary representation differs from `{source}` / `{column}`, the persisted auxiliary `{column}` column is used for this report.",
         "- **Accuracy:** cosine similarity between each predicted embedding and its target embedding (embedding-only; no classifier, reverse-ablation, or fidelity input).",
         "- **Seed pooling:** rows from all configured seeds are pooled within each split for the reported statistics and plots; seed-level observations remain available in the detailed parquet/CSV files.",
         "",
@@ -215,7 +236,7 @@ def _report_text(*, summary: pl.DataFrame, model: str, phase: str, version: str,
         f"- Cosine differences: `{difference_lower:g}` to `{difference_upper:g}`, {difference_bins} bins.",
         "- Range bounds affect display only; persisted rows and statistics include all values.",
         "",
-    ]
+    ])
     names = {
         "per_spectrum_cosine": "Per-spectrum cosine",
         "per_molecule_mean_cosine": "Mean individual-spectrum cosine",
@@ -275,6 +296,12 @@ def run(config_path: str | Path, *, accuracy_lower: float | None = None, accurac
     for name, value in (("pretraining_phase", phase), ("pretraining_version", version), ("model", model), ("embedding_source", source), ("embedding_column", column), ("target_annotation", target_annotation), ("target_embedding_column", target_column)):
         if not isinstance(value, str) or not value:
             raise ValueError(f"{name} must be a non-empty string; supplied value={value!r}.")
+    if source != "head" or column != "head_output":
+        raise ValueError(
+            "This analysis only supports the pretraining head output: "
+            f"expected embedding_source='head' and embedding_column='head_output', got source={source!r}, column={column!r}."
+        )
+    analysis_dimension = 384
     if not isinstance(seeds, list) or not seeds or any(isinstance(s, bool) or not isinstance(s, int) or s < 0 for s in seeds) or len(set(seeds)) != len(seeds):
         raise ValueError(f"seeds must be unique non-negative integers; supplied value={seeds!r}.")
     splits = config["splits"]
@@ -306,21 +333,21 @@ def run(config_path: str | Path, *, accuracy_lower: float | None = None, accurac
         split_dir = _resolve(resolved_split, Path.cwd())
         cache_manifest_path = run_dir / "precomputed_embeddings" / "manifest.json"
         cache_manifest = _json(cache_manifest_path)
-        if cache_manifest.get("embedding_source") != source:
-            raise ValueError(f"Cache manifest {cache_manifest_path} has embedding_source={cache_manifest.get('embedding_source')!r}, expected {source!r}.")
         if not isinstance(cache_manifest.get("output_dim"), int) or cache_manifest["output_dim"] < 1:
             raise ValueError(f"Cache manifest {cache_manifest_path} has invalid output_dim={cache_manifest.get('output_dim')!r}.")
         if cache_manifest.get("split_dir") != str(split_dir):
             raise ValueError(f"Cache manifest {cache_manifest_path} split_dir={cache_manifest.get('split_dir')!r} disagrees with configs_used resolved_split_dir={str(split_dir)!r}.")
-        seed_input: dict[str, Any] = {"seed": seed, "version_path": str(run_dir), "config_path": str(config_used_path), "config_sha256": _digest(config_used_path), "cache_manifest_path": str(cache_manifest_path), "cache_manifest_sha256": _digest(cache_manifest_path), "splits": {}}
+        manifest_source = cache_manifest["embedding_source"]
+        manifest_dimension = cache_manifest["output_dim"]
+        seed_input: dict[str, Any] = {"seed": seed, "version_path": str(run_dir), "config_path": str(config_used_path), "config_sha256": _digest(config_used_path), "cache_manifest_path": str(cache_manifest_path), "cache_manifest_sha256": _digest(cache_manifest_path), "cache_manifest_primary": {"embedding_source": manifest_source, "output_dim": manifest_dimension}, "analysis_representation": {"embedding_source": source, "embedding_column": column, "dimension": analysis_dimension}, "representation_note": ("Uses persisted head_output auxiliary column because cache manifest primary representation differs." if (manifest_source, manifest_dimension) != (source, analysis_dimension) else "Uses cache representation matching the requested head output."), "splits": {}}
         for requested_split in splits:
             split_name = "val" if requested_split == "validation" else requested_split
             mapping_path = split_dir / f"{split_name}_base.parquet"
             target_path = split_dir / target_annotation / f"{split_name}.parquet"
             cache_path = run_dir / "precomputed_embeddings" / f"{split_name}_embeddings.parquet"
             mapping = _mapping(mapping_path)
-            predicted = _load_vector_frame(cache_path, "spectrum_id", column, label="Predicted embedding cache")
-            target = _load_vector_frame(target_path, "spectrum_id", target_column, label="Target embedding annotation")
+            predicted = _load_vector_frame(cache_path, "spectrum_id", column, label="Predicted embedding cache", expected_dimension=analysis_dimension)
+            target = _load_vector_frame(target_path, "spectrum_id", target_column, label="Target embedding annotation", expected_dimension=analysis_dimension)
             predicted_ids = set(predicted["spectrum_id"].to_list()); target_ids = set(target["spectrum_id"].to_list()); mapping_ids = set(mapping["spectrum_id"].to_list())
             if predicted_ids != target_ids or predicted_ids != mapping_ids:
                 raise ValueError(f"Input spectrum IDs differ for seed={seed}, split={requested_split}: predicted_only={sorted(predicted_ids-target_ids)[:5]!r}, target_only={sorted(target_ids-predicted_ids)[:5]!r}, mapping_only={sorted(mapping_ids-predicted_ids)[:5]!r}.")
@@ -365,9 +392,9 @@ def run(config_path: str | Path, *, accuracy_lower: float | None = None, accurac
                           seeds=seeds, splits=splits, accuracy_lower=accuracy_lower,
                           accuracy_upper=accuracy_upper, accuracy_bins=accuracy_bins,
                           difference_lower=difference_lower, difference_upper=difference_upper,
-                          difference_bins=difference_bins)
+                          difference_bins=difference_bins, inputs=inputs)
     _atomic(output / "report.md", lambda path: path.write_text(report), force=force)
-    _atomic_json(output / "metadata.json", {"analysis_config": {"path": str(config_file), "sha256": _digest(config_file)}, "model": model, "pretraining_phase": phase, "pretraining_version": version, "embedding_source": source, "embedding_column": column, "target_annotation": target_annotation, "target_embedding_column": target_column, "definitions": {"cosine_similarity": "dot(raw predicted vector, target vector)/(non-zero L2 norms)", "mean_spectrum_cosine": "mean per-spectrum cosine per molecule", "best_spectrum_cosine": "maximum per-spectrum cosine per molecule", "averaged_embedding_cosine": "cosine(mean predicted vectors per molecule, target vector)"}, "pooling": "All configured seeds are pooled for summaries and plots; seed remains in detailed rows.", "bounds": {"accuracy": {"lower": accuracy_lower, "upper": accuracy_upper, "bins": accuracy_bins}, "difference": {"lower": difference_lower, "upper": difference_upper, "bins": difference_bins}, "values_are_persisted_unfiltered": True}, "report": "report.md", "seeds": seeds, "splits": splits, "inputs": inputs}, force=force)
+    _atomic_json(output / "metadata.json", {"analysis_config": {"path": str(config_file), "sha256": _digest(config_file)}, "model": model, "pretraining_phase": phase, "pretraining_version": version, "analysis_representation": {"embedding_source": source, "embedding_column": column, "dimension": analysis_dimension}, "embedding_source": source, "embedding_column": column, "target_annotation": target_annotation, "target_embedding_column": target_column, "definitions": {"cosine_similarity": "dot(raw predicted vector, target vector)/(non-zero L2 norms)", "mean_spectrum_cosine": "mean per-spectrum cosine per molecule", "best_spectrum_cosine": "maximum per-spectrum cosine per molecule", "averaged_embedding_cosine": "cosine(mean predicted vectors per molecule, target vector)"}, "pooling": "All configured seeds are pooled for summaries and plots; seed remains in detailed rows.", "bounds": {"accuracy": {"lower": accuracy_lower, "upper": accuracy_upper, "bins": accuracy_bins}, "difference": {"lower": difference_lower, "upper": difference_upper, "bins": difference_bins}, "values_are_persisted_unfiltered": True}, "report": "report.md", "seeds": seeds, "splits": splits, "inputs": inputs}, force=force)
     return output
 
 

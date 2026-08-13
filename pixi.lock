@@ -85,6 +85,8 @@ environments:
       - conda: http://prefix.dev/conda-forge/linux-64/cuda-tileiras-13.1.80-hecca717_3.conda
       - conda: http://prefix.dev/conda-forge/linux-64/cuda-tools-13.1.2-ha770c72_0.conda
       - conda: http://prefix.dev/conda-forge/linux-64/cuda-visual-tools-13.1.2-ha770c72_0.conda
+      - conda: http://prefix.dev/conda-forge/linux-64/cupy-14.1.1-py312h7a2637f_0.conda
+      - conda: http://prefix.dev/conda-forge/linux-64/cupy-core-14.1.1-py312hb359bca_0.conda
       - conda: http://prefix.dev/conda-forge/linux-64/cxx-compiler-1.0.0-hf484d3e_0.tar.bz2
       - conda: http://prefix.dev/conda-forge/linux-64/cyrus-sasl-2.1.28-hd9c7081_0.conda
       - conda: http://prefix.dev/conda-forge/linux-64/dbus-1.16.2-h24cb091_1.conda
@@ -316,7 +318,7 @@ environments:
       - conda: http://prefix.dev/conda-forge/linux-64/s2n-1.7.1-h1cbb8d7_1.conda
       - conda: http://prefix.dev/conda-forge/linux-64/safetensors-0.8.0-py312h868fb18_0.conda
       - conda: http://prefix.dev/conda-forge/linux-64/scikit-learn-1.9.0-np2py312h3226591_0.conda
-      - conda: http://prefix.dev/conda-forge/linux-64/scipy-1.18.0-py312h54fa4ab_0.conda
+      - conda: http://prefix.dev/conda-forge/linux-64/scipy-1.16.3-py312h54fa4ab_2.conda
       - conda: http://prefix.dev/conda-forge/linux-64/sentencepiece-0.2.1-h074af39_3.conda
       - conda: http://prefix.dev/conda-forge/linux-64/sentencepiece-python-0.2.1-py312h64a79d8_3.conda
       - conda: http://prefix.dev/conda-forge/linux-64/sentencepiece-spm-0.2.1-h432359f_3.conda
@@ -398,6 +400,7 @@ environments:
       - conda: http://prefix.dev/conda-forge/noarch/cuda-driver-dev_linux-64-13.1.80-h376f20c_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/cuda-nvcc-dev_linux-64-13.1.115-he91c749_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/cuda-nvvm-dev_linux-64-13.1.115-ha770c72_0.conda
+      - conda: http://prefix.dev/conda-forge/noarch/cuda-pathfinder-1.6.0-pyhc364b38_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/cuda-toolkit-13.1.2-ha804496_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/cuda-version-13.1-h2ff5cdb_3.conda
       - conda: http://prefix.dev/conda-forge/noarch/cycler-0.12.1-pyhcf101f3_2.conda
@@ -462,7 +465,7 @@ environments:
       - conda: http://prefix.dev/conda-forge/noarch/nest-asyncio2-1.7.2-pyhcf101f3_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/networkx-3.6.1-pyhcf101f3_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/nvidia-ml-py-13.610.43-pyhd8ed1ab_0.conda
-      - conda: http://prefix.dev/conda-forge/noarch/optuna-4.9.0-pyhd8ed1ab_0.conda
+      - conda: http://prefix.dev/conda-forge/noarch/optuna-3.6.1-pyhd8ed1ab_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/packaging-26.2-pyhc364b38_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/padelpy-0.1.16-pyhd8ed1ab_0.conda
       - conda: http://prefix.dev/conda-forge/noarch/pandas-flavor-0.8.1-pyhd8ed1ab_0.conda
@@ -592,7 +595,7 @@ packages:
   license: MIT AND Apache-2.0
   license_family: Apache
   purls:
-  - pkg:pypi/aiohttp?source=compressed-mapping
+  - pkg:pypi/aiohttp?source=hash-mapping
   size: 1078273
   timestamp: 1780913823270
 - conda: http://prefix.dev/conda-forge/linux-64/alsa-lib-1.2.16.1-hb03c661_0.conda
@@ -880,7 +883,7 @@ packages:
   - zstd >=1.5.7,<1.6.0a0
   license: BSD-3-Clause AND MIT AND EPL-2.0
   purls:
-  - pkg:pypi/backports-zstd?source=compressed-mapping
+  - pkg:pypi/backports-zstd?source=hash-mapping
   size: 239892
   timestamp: 1781450817988
 - conda: http://prefix.dev/conda-forge/linux-64/binutils_impl_linux-64-2.45.1-default_hfdba357_102.conda
@@ -1499,6 +1502,58 @@ packages:
   purls: []
   size: 20843
   timestamp: 1777645448810
+- conda: http://prefix.dev/conda-forge/linux-64/cupy-14.1.1-py312h7a2637f_0.conda
+  sha256: 9e92f6ebc49b08e71374d576dfef294f6726aee194d05abd2bf83649436d79d9
+  md5: d696b1d4c0b2953f4cbe0960c2e89edd
+  depends:
+  - cuda-cudart-dev_linux-64
+  - cuda-nvrtc
+  - cuda-version >=13,<14.0a0
+  - cupy-core 14.1.1 py312hb359bca_0
+  - libcublas
+  - libcufft
+  - libcurand
+  - libcusolver
+  - libcusparse
+  - python >=3.12,<3.13.0a0
+  - python_abi 3.12.* *_cp312
+  license: MIT
+  license_family: MIT
+  purls: []
+  size: 421060
+  timestamp: 1780316506199
+- conda: http://prefix.dev/conda-forge/linux-64/cupy-core-14.1.1-py312hb359bca_0.conda
+  sha256: 753c50d3f1bc4f2d55eccdd6a8b9689174c247e55ea3a15871e32f06ddb30db0
+  md5: cf4a2b1d4463e6e38bb208b20143c387
+  depends:
+  - __glibc >=2.28,<3.0.a0
+  - cuda-pathfinder >=1.3.4,<2.0a0
+  - libgcc >=14
+  - libstdcxx >=14
+  - numpy >=1.23,<3
+  - numpy >=2.0
+  - python >=3.12,<3.13.0a0
+  - python_abi 3.12.* *_cp312
+  constrains:
+  - cutensor >=2.6.0.4,<3.0a0
+  - cuda-version >=13,<14.0a0
+  - scipy >=1.14,<1.17
+  - libcublas >=13,<14.0a0
+  - libcufft >=12,<13.0a0
+  - nccl >=2.30.4.1,<3.0a0
+  - optuna ~=3.0
+  - __cuda >=13.0
+  - libcurand >=10,<11.0a0
+  - libcusolver >=12,<13.0a0
+  - cupy >=14.1.1,<14.2.0a0
+  - libcusparse >=12,<13.0a0
+  - cuda-nvrtc >=13,<14.0a0
+  license: MIT
+  license_family: MIT
+  purls:
+  - pkg:pypi/cupy?source=hash-mapping
+  size: 33234422
+  timestamp: 1780316414293
 - conda: http://prefix.dev/conda-forge/linux-64/cxx-compiler-1.0.0-hf484d3e_0.tar.bz2
   sha256: 72a84140fccc64e7941aa19affb86d49734c1f2729f13dedeadd588e4a0a68b4
   md5: 5f1c23fd134564eeb5ee730640168c5a
@@ -1552,7 +1607,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/debugpy?source=compressed-mapping
+  - pkg:pypi/debugpy?source=hash-mapping
   size: 2821960
   timestamp: 1780390159181
 - conda: http://prefix.dev/conda-forge/linux-64/dotnet-8.0.408-ha770c72_1.conda
@@ -1873,7 +1928,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/greenlet?source=compressed-mapping
+  - pkg:pypi/greenlet?source=hash-mapping
   size: 266770
   timestamp: 1782524633116
 - conda: http://prefix.dev/conda-forge/linux-64/grpcio-1.78.1-py312h39ee1c6_0.conda
@@ -1952,7 +2007,7 @@ packages:
   license: Apache-2.0
   license_family: APACHE
   purls:
-  - pkg:pypi/hf-xet?source=compressed-mapping
+  - pkg:pypi/hf-xet?source=hash-mapping
   size: 3548957
   timestamp: 1781767564501
 - conda: http://prefix.dev/conda-forge/linux-64/icu-78.3-h33c6efd_0.conda
@@ -3934,7 +3989,7 @@ packages:
   license: PSF-2.0
   license_family: PSF
   purls:
-  - pkg:pypi/matplotlib?source=compressed-mapping
+  - pkg:pypi/matplotlib?source=hash-mapping
   size: 8877024
   timestamp: 1782829532714
 - conda: http://prefix.dev/conda-forge/linux-64/maturin-1.14.1-py310h2b5ca13_0.conda
@@ -4487,7 +4542,7 @@ packages:
   - libwebp-base >=1.6.0,<2.0a0
   license: HPND
   purls:
-  - pkg:pypi/pillow?source=compressed-mapping
+  - pkg:pypi/pillow?source=hash-mapping
   size: 1064129
   timestamp: 1782912080163
 - conda: http://prefix.dev/conda-forge/linux-64/pixman-0.46.4-h54a6638_1.conda
@@ -4519,7 +4574,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/polars-runtime-32?source=compressed-mapping
+  - pkg:pypi/polars-runtime-32?source=hash-mapping
   size: 41920668
   timestamp: 1782814229638
 - conda: http://prefix.dev/conda-forge/linux-64/prometheus-cpp-1.3.0-ha5d0236_0.conda
@@ -4548,7 +4603,7 @@ packages:
   license: Apache-2.0
   license_family: APACHE
   purls:
-  - pkg:pypi/propcache?source=compressed-mapping
+  - pkg:pypi/propcache?source=hash-mapping
   size: 51586
   timestamp: 1780037816755
 - conda: http://prefix.dev/conda-forge/linux-64/protobuf-6.33.5-py312ha7b3241_2.conda
@@ -5038,7 +5093,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/rpds-py?source=compressed-mapping
+  - pkg:pypi/rpds-py?source=hash-mapping
   size: 300259
   timestamp: 1782831325201
 - conda: http://prefix.dev/conda-forge/linux-64/s2n-1.7.1-h1cbb8d7_1.conda
@@ -5066,7 +5121,7 @@ packages:
   license: Apache-2.0
   license_family: APACHE
   purls:
-  - pkg:pypi/safetensors?source=compressed-mapping
+  - pkg:pypi/safetensors?source=hash-mapping
   size: 502350
   timestamp: 1781179687261
 - conda: http://prefix.dev/conda-forge/linux-64/scikit-learn-1.9.0-np2py312h3226591_0.conda
@@ -5088,12 +5143,12 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/scikit-learn?source=compressed-mapping
+  - pkg:pypi/scikit-learn?source=hash-mapping
   size: 10038167
   timestamp: 1780401052981
-- conda: http://prefix.dev/conda-forge/linux-64/scipy-1.18.0-py312h54fa4ab_0.conda
-  sha256: c304dfb0bbf0d824d3706623f6437237d7bfc83941bb7b18f80e05abb10ec79e
-  md5: f8d242c552b0f7f682451ce95879af5e
+- conda: http://prefix.dev/conda-forge/linux-64/scipy-1.16.3-py312h54fa4ab_2.conda
+  sha256: 2f73242ca3164b4f305becb535a8245ff25839a42d4e62b222f866a5bf58b989
+  md5: e82683871cbc4bb257b7694f31a91327
   depends:
   - __glibc >=2.17,<3.0.a0
   - libblas >=3.9.0,<4.0a0
@@ -5103,17 +5158,17 @@ packages:
   - libgfortran5 >=14.3.0
   - liblapack >=3.9.0,<4.0a0
   - libstdcxx >=14
-  - numpy <2.7
+  - numpy <2.6
   - numpy >=1.23,<3
-  - numpy >=2.0.0
+  - numpy >=1.25.2
   - python >=3.12,<3.13.0a0
   - python_abi 3.12.* *_cp312
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/scipy?source=compressed-mapping
-  size: 17104066
-  timestamp: 1781912972195
+  - pkg:pypi/scipy?source=hash-mapping
+  size: 16666973
+  timestamp: 1766108740332
 - conda: http://prefix.dev/conda-forge/linux-64/sentencepiece-0.2.1-h074af39_3.conda
   sha256: 32a9d0d06e3375c8a7d27cb71603259a9b825ec1ba0ce42506ff9d21e6e6bfb1
   md5: afcc248f5ba96dfa06cccd42de0b9f3a
@@ -5295,7 +5350,7 @@ packages:
   license: Apache-2.0
   license_family: Apache
   purls:
-  - pkg:pypi/tornado?source=compressed-mapping
+  - pkg:pypi/tornado?source=hash-mapping
   size: 864705
   timestamp: 1781006801632
 - conda: http://prefix.dev/conda-forge/linux-64/triton-3.7.0-cuda130py312hc6dca4b_0.conda
@@ -5847,7 +5902,7 @@ packages:
   license: PSF-2.0
   license_family: PSF
   purls:
-  - pkg:pypi/aiohappyeyeballs?source=compressed-mapping
+  - pkg:pypi/aiohappyeyeballs?source=hash-mapping
   size: 24690
   timestamp: 1782986823268
 - conda: http://prefix.dev/conda-forge/noarch/aiosignal-1.4.0-pyhd8ed1ab_0.conda
@@ -5876,7 +5931,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/alembic?source=compressed-mapping
+  - pkg:pypi/alembic?source=hash-mapping
   size: 185355
   timestamp: 1782460469542
 - conda: http://prefix.dev/conda-forge/noarch/altair-6.2.2-pyhd8ed1ab_0.conda
@@ -5924,7 +5979,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/anyio?source=compressed-mapping
+  - pkg:pypi/anyio?source=hash-mapping
   size: 161308
   timestamp: 1782357087265
 - conda: http://prefix.dev/conda-forge/noarch/astartes-1.3.3-pyh332efcf_0.conda
@@ -5995,7 +6050,7 @@ packages:
   - python >=3.10
   license: ISC
   purls:
-  - pkg:pypi/certifi?source=compressed-mapping
+  - pkg:pypi/certifi?source=hash-mapping
   size: 133877
   timestamp: 1781719949728
 - conda: http://prefix.dev/conda-forge/noarch/charset-normalizer-3.4.7-pyhd8ed1ab_0.conda
@@ -6043,7 +6098,7 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/click?source=compressed-mapping
+  - pkg:pypi/click?source=hash-mapping
   size: 107155
   timestamp: 1783085363526
 - conda: http://prefix.dev/conda-forge/noarch/colorama-0.4.6-pyhd8ed1ab_1.conda
@@ -6203,6 +6258,19 @@ packages:
   purls: []
   size: 28066
   timestamp: 1768280291614
+- conda: http://prefix.dev/conda-forge/noarch/cuda-pathfinder-1.6.0-pyhc364b38_0.conda
+  sha256: a949bc139e9bc53d9d6dd0fe18b587f3ed49e870fe5994c7b6ae424d698f00cd
+  md5: d154eea5563eb45f05031ef90fed6518
+  depends:
+  - python >=3.10
+  - cuda-version >=12.0,<14
+  - python
+  license: Apache-2.0
+  license_family: APACHE
+  purls:
+  - pkg:pypi/cuda-pathfinder?source=hash-mapping
+  size: 46398
+  timestamp: 1784649204190
 - conda: http://prefix.dev/conda-forge/noarch/cuda-toolkit-13.1.2-ha804496_0.conda
   sha256: b96c474fd251a4ecb9e4dfbaad37129a55515e3964aed850c671376f6c3ee701
   md5: b47c6cb31fffd480ff6666da52fd3a9c
@@ -6258,7 +6326,7 @@ packages:
   license: BSD-2-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/decorator?source=compressed-mapping
+  - pkg:pypi/decorator?source=hash-mapping
   size: 16102
   timestamp: 1779115228886
 - conda: http://prefix.dev/conda-forge/noarch/descriptastorus-2.7.0.4-pyhd8ed1ab_1.conda
@@ -6386,7 +6454,7 @@ packages:
   - python >=3.10
   license: Unlicense
   purls:
-  - pkg:pypi/filelock?source=compressed-mapping
+  - pkg:pypi/filelock?source=hash-mapping
   size: 38993
   timestamp: 1783063554943
 - conda: http://prefix.dev/conda-forge/noarch/font-ttf-dejavu-sans-mono-2.37-hab24e00_0.tar.bz2
@@ -6464,7 +6532,7 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/fsspec?source=compressed-mapping
+  - pkg:pypi/fsspec?source=hash-mapping
   size: 149709
   timestamp: 1781615868173
 - conda: http://prefix.dev/conda-forge/noarch/h11-0.16.0-pyhcf101f3_1.conda
@@ -6502,7 +6570,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/hpack?source=compressed-mapping
+  - pkg:pypi/hpack?source=hash-mapping
   size: 32884
   timestamp: 1782283986153
 - conda: http://prefix.dev/conda-forge/noarch/huggingface_hub-0.36.0-pyhd8ed1ab_0.conda
@@ -6545,7 +6613,7 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/idna?source=compressed-mapping
+  - pkg:pypi/idna?source=hash-mapping
   size: 163869
   timestamp: 1781620148226
 - conda: http://prefix.dev/conda-forge/noarch/importlib-metadata-9.0.0-pyhcf101f3_0.conda
@@ -6620,7 +6688,7 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/ipython?source=compressed-mapping
+  - pkg:pypi/ipython?source=hash-mapping
   size: 658801
   timestamp: 1782482716877
 - conda: http://prefix.dev/conda-forge/noarch/ipython_pygments_lexers-1.1.1-pyhd8ed1ab_0.conda
@@ -6978,7 +7046,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/narwhals?source=compressed-mapping
+  - pkg:pypi/narwhals?source=hash-mapping
   size: 288381
   timestamp: 1782924928916
 - conda: http://prefix.dev/conda-forge/noarch/nest-asyncio2-1.7.2-pyhcf101f3_0.conda
@@ -7021,27 +7089,27 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/nvidia-ml-py?source=compressed-mapping
+  - pkg:pypi/nvidia-ml-py?source=hash-mapping
   size: 50107
   timestamp: 1780355713540
-- conda: http://prefix.dev/conda-forge/noarch/optuna-4.9.0-pyhd8ed1ab_0.conda
-  sha256: f58106ac07591c5080cac7310c9d7bedc401a90d0b944b5d6f7bb87bfb083ca8
-  md5: a3c651a9031d7c918e9965fe0d9c6187
+- conda: http://prefix.dev/conda-forge/noarch/optuna-3.6.1-pyhd8ed1ab_0.conda
+  sha256: e8b203b3437563bea1fb0ef7daab287b4f5c36bca305583c89790b6d99b2a908
+  md5: 273ddb880fe3dda9602c4a28a2be7f23
   depends:
   - alembic >=1.5.0
   - colorlog
   - numpy
   - packaging >=20.0
-  - python >=3.9
+  - python >=3.7
   - pyyaml
-  - sqlalchemy >=1.4.2
+  - sqlalchemy >=1.3.0
   - tqdm
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/optuna?source=compressed-mapping
-  size: 264010
-  timestamp: 1780311044201
+  - pkg:pypi/optuna?source=hash-mapping
+  size: 223132
+  timestamp: 1717679663927
 - conda: http://prefix.dev/conda-forge/noarch/packaging-26.2-pyhc364b38_0.conda
   sha256: 3906abfb6511a3bb309e39b9b1b7bc38f50a723971de2395489fd1f379255890
   md5: 4c06a92e74452cfa53623a81592e8934
@@ -7135,7 +7203,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/platformdirs?source=compressed-mapping
+  - pkg:pypi/platformdirs?source=hash-mapping
   size: 26308
   timestamp: 1779972894916
 - conda: http://prefix.dev/conda-forge/noarch/plotly-6.8.0-pyhd8ed1ab_0.conda
@@ -7189,7 +7257,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/polars?source=compressed-mapping
+  - pkg:pypi/polars?source=hash-mapping
   size: 542486
   timestamp: 1782814229638
 - conda: http://prefix.dev/conda-forge/noarch/posthog-7.21.3-pyhd8ed1ab_0.conda
@@ -7328,7 +7396,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/pydantic-settings?source=compressed-mapping
+  - pkg:pypi/pydantic-settings?source=hash-mapping
   size: 52920
   timestamp: 1781884990751
 - conda: http://prefix.dev/conda-forge/noarch/pygments-2.20.0-pyhd8ed1ab_0.conda
@@ -7428,7 +7496,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/pytest?source=compressed-mapping
+  - pkg:pypi/pytest?source=hash-mapping
   size: 306724
   timestamp: 1782127176429
 - conda: http://prefix.dev/conda-forge/noarch/python-dateutil-2.9.0.post0-pyhe01879c_2.conda
@@ -7867,7 +7935,7 @@ packages:
   - ipywidgets >=6.0
   license: MPL-2.0 and MIT
   purls:
-  - pkg:pypi/tqdm?source=compressed-mapping
+  - pkg:pypi/tqdm?source=hash-mapping
   size: 94965
   timestamp: 1781741268338
 - conda: http://prefix.dev/conda-forge/noarch/traitlets-5.15.1-pyhcf101f3_0.conda
@@ -7935,7 +8003,7 @@ packages:
   license: PSF-2.0
   license_family: PSF
   purls:
-  - pkg:pypi/typing-extensions?source=compressed-mapping
+  - pkg:pypi/typing-extensions?source=hash-mapping
   size: 52631
   timestamp: 1783002732887
 - conda: http://prefix.dev/conda-forge/noarch/tzdata-2025c-hc9c84f9_1.conda
@@ -7983,7 +8051,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/wcwidth?source=compressed-mapping
+  - pkg:pypi/wcwidth?source=hash-mapping
   size: 132415
   timestamp: 1782771807703
 - conda: http://prefix.dev/conda-forge/noarch/werkzeug-3.1.8-pyhcf101f3_0.conda
@@ -8080,7 +8148,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/zipp?source=compressed-mapping
+  - pkg:pypi/zipp?source=hash-mapping
   size: 24190
   timestamp: 1779159948016
 - conda: https://prefix.dev/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda

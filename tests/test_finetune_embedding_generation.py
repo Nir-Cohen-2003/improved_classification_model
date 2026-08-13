@@ -48,9 +48,10 @@ def test_finetuned_embedding_override_reaches_constructed_classifier_sources():
                 batch_size=16, on_host=True, cache_dir="cache",
                 min_cache_page_bytes=0, max_quantile_batches=None,
                 cache_host_ratio=1.0,
+                compute_device="cuda", iterator_array_backend="cupy", cuda_oom_fallback="cpu",
             ),
             xgboost_params={
-                "objective": "binary:logistic", "tree_method": "hist",
+                "objective": "binary:logistic", "tree_method": "hist", "device": "cuda",
                 "max_bin": 16, "predict_batch_size": 32,
             },
         ),

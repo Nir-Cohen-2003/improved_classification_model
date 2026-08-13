@@ -184,7 +184,7 @@ class MLPHeadConfig:
 
 @dataclass
 class XGBoostExternalMemoryConfig:
-    """Required host-cache controls for native XGBoost external-memory training."""
+    """GPU external-memory controls and explicit per-class OOM policy."""
 
     batch_size: int
     on_host: bool
@@ -192,6 +192,9 @@ class XGBoostExternalMemoryConfig:
     min_cache_page_bytes: int
     max_quantile_batches: Optional[int]
     cache_host_ratio: float
+    compute_device: Literal["cuda"]
+    iterator_array_backend: Literal["cupy"]
+    cuda_oom_fallback: Literal["fail", "cpu"]
 
 
 @dataclass
@@ -330,6 +333,12 @@ class ClassifierConfig:
             )
         if not isinstance(ext.batch_size, int) or isinstance(ext.batch_size, bool) or ext.batch_size <= 0:
             raise ValueError(f"xgboost_external_memory.batch_size must be > 0, got {ext.batch_size!r}.")
+        if ext.compute_device != "cuda":
+            raise ValueError(f"xgboost_external_memory.compute_device must be 'cuda', got {ext.compute_device!r}.")
+        if ext.iterator_array_backend != "cupy":
+            raise ValueError(f"xgboost_external_memory.iterator_array_backend must be 'cupy', got {ext.iterator_array_backend!r}.")
+        if ext.cuda_oom_fallback not in {"fail", "cpu"}:
+            raise ValueError(f"xgboost_external_memory.cuda_oom_fallback must be 'fail' or 'cpu', got {ext.cuda_oom_fallback!r}.")
         if ext.on_host is not True:
             raise ValueError(
                 "xgboost_external_memory.on_host must be True for host-RAM caching, "
@@ -346,10 +355,10 @@ class ClassifierConfig:
                 "xgboost_external_memory.min_cache_page_bytes must be exactly 0 to disable "
                 f"page concatenation and minimize VRAM; got {ext.min_cache_page_bytes!r}."
             )
-        if ext.cache_host_ratio != 1.0:
+        if isinstance(ext.cache_host_ratio, bool) or not isinstance(ext.cache_host_ratio, (int, float)) or float(ext.cache_host_ratio) != 1.0:
             raise ValueError(
-                "xgboost_external_memory.cache_host_ratio must be exactly 1.0 to prefer host RAM "
-                f"over shared VRAM; got {ext.cache_host_ratio!r}."
+                "xgboost_external_memory.cache_host_ratio must be exactly 1.0 for host-RAM caching; "
+                f"observed value={ext.cache_host_ratio!r}, type={type(ext.cache_host_ratio).__name__!r}."
             )
         if ext.max_quantile_batches is not None and ext.max_quantile_batches <= 0:
             raise ValueError(
@@ -382,6 +391,8 @@ class ClassifierConfig:
                 "classifier.xgboost_params.tree_method must be 'hist', "
                 f"got {params.get('tree_method')!r}."
             )
+        if params.get("device") != "cuda":
+            raise ValueError(f"classifier.xgboost_params.device must be 'cuda', got {params.get('device')!r}.")
         max_bin = params.get("max_bin")
         if not isinstance(max_bin, int) or isinstance(max_bin, bool) or max_bin <= 0:
             raise ValueError(f"classifier.xgboost_params.max_bin must be an explicit positive int, got {max_bin!r}.")
