@@ -21,6 +21,7 @@ test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e 
 multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py" }
 multiple-seeds-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple_seed_experiment.py" }
+predicted-embedding-cosine = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_cosine.py" }
 
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}

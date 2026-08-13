@@ -15,7 +15,46 @@ import numpy as np
 import polars as pl
 import yaml
 
-from src.analysis.predicted_embedding_bins import _vector, cosine_similarity
+
+
+def _vector(value: Any, *, identifier: Any, field: str) -> np.ndarray:
+    """Parse a finite, non-empty embedding vector with actionable context."""
+    try:
+        result = np.asarray(value, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Embedding field={field!r} for identifier={identifier!r} is not a numeric vector: value={value!r}."
+        ) from exc
+    if result.size == 0 or not np.isfinite(result).all():
+        raise ValueError(
+            f"Embedding field={field!r} for identifier={identifier!r} has empty/non-finite values: value={value!r}."
+        )
+    return result
+
+
+def cosine_similarity(predicted: Any, true: Any, *, identifier: Any = "<unknown>") -> float:
+    """Calculate a strict finite, equal-dimensional, non-zero-norm cosine."""
+    left = _vector(predicted, identifier=identifier, field="predicted")
+    right = _vector(true, identifier=identifier, field="true")
+    if left.shape != right.shape:
+        raise ValueError(
+            f"Cosine dimension mismatch for identifier={identifier!r}: "
+            f"predicted_shape={left.shape}, true_shape={right.shape}."
+        )
+    left_norm = float(np.linalg.norm(left))
+    right_norm = float(np.linalg.norm(right))
+    if not left_norm or not right_norm or not math.isfinite(left_norm) or not math.isfinite(right_norm):
+        raise ValueError(
+            f"Cosine requires non-zero finite norms for identifier={identifier!r}: "
+            f"predicted_norm={left_norm}, true_norm={right_norm}."
+        )
+    score = float(np.dot(left, right) / (left_norm * right_norm))
+    if not math.isfinite(score):
+        raise ValueError(
+            f"Cosine produced a non-finite score for identifier={identifier!r}: "
+            f"predicted={left.tolist()}, true={right.tolist()}."
+        )
+    return score
 
 
 def _digest(path: Path) -> str:
@@ -66,7 +105,7 @@ def _atomic_json(path: Path, value: Any, *, force: bool) -> None:
 
 
 def _atomic_plot(path: Path, figure: Any, *, force: bool) -> None:
-    _atomic(path, lambda p: figure.savefig(p, dpi=150, bbox_inches="tight"), force=force)
+    _atomic(path, lambda p: figure.savefig(p, format="png", dpi=150, bbox_inches="tight"), force=force)
 
 
 def _positive_integer(value: Any, name: str) -> int:
@@ -111,7 +150,7 @@ def _mapping(path: Path) -> pl.DataFrame:
     missing = sorted(required - set(frame.columns))
     if missing:
         raise ValueError(f"Split mapping {path} missing columns={missing!r}; columns={frame.columns!r}.")
-    if frame.select(["spectrum_id", "base_inchikey"]).null_count().row(0) != [0, 0]:
+    if tuple(frame.select(["spectrum_id", "base_inchikey"]).null_count().row(0)) != (0, 0):
         raise ValueError(f"Split mapping {path} has null spectrum_id/base_inchikey values.")
     duplicate = frame.group_by("spectrum_id").len().filter(pl.col("len") != 1)
     if not duplicate.is_empty():
@@ -153,6 +192,70 @@ def _plot_ecdf(values: list[float], path: Path, *, lower: float, upper: float, t
     fig.tight_layout(); _atomic_plot(path, fig, force=force); plt.close(fig)
 
 
+def _report_text(*, summary: pl.DataFrame, model: str, phase: str, version: str,
+                 source: str, column: str, target_annotation: str, target_column: str,
+                 seeds: list[int], splits: list[str], accuracy_lower: float,
+                 accuracy_upper: float, accuracy_bins: int, difference_lower: float,
+                 difference_upper: float, difference_bins: int) -> str:
+    """Render the persisted summary rows without changing their statistical semantics."""
+    lines = [
+        "# Predicted embedding cosine analysis",
+        "",
+        f"- **Model:** `{model}`",
+        f"- **Pretraining phase/version:** `{phase}` / `{version}`",
+        f"- **Seeds:** {', '.join(str(seed) for seed in seeds)}",
+        f"- **Predicted embedding:** `{source}` / `{column}`",
+        f"- **Target embedding:** `{target_annotation}` / `{target_column}`",
+        "- **Accuracy:** cosine similarity between each predicted embedding and its target embedding (embedding-only; no classifier, reverse-ablation, or fidelity input).",
+        "- **Seed pooling:** rows from all configured seeds are pooled within each split for the reported statistics and plots; seed-level observations remain available in the detailed parquet/CSV files.",
+        "",
+        "## Display ranges",
+        "",
+        f"- Cosine accuracy: `{accuracy_lower:g}` to `{accuracy_upper:g}`, {accuracy_bins} bins.",
+        f"- Cosine differences: `{difference_lower:g}` to `{difference_upper:g}`, {difference_bins} bins.",
+        "- Range bounds affect display only; persisted rows and statistics include all values.",
+        "",
+    ]
+    names = {
+        "per_spectrum_cosine": "Per-spectrum cosine",
+        "per_molecule_mean_cosine": "Mean individual-spectrum cosine",
+        "per_molecule_best_cosine": "Best-spectrum cosine",
+        "per_molecule_averaged_embedding_cosine": "Cosine of averaged predicted embedding",
+        "difference_mean_minus_best": "Mean individual-spectrum minus best-spectrum",
+        "difference_mean_minus_averaged": "Mean individual-spectrum minus averaged embedding",
+        "difference_averaged_minus_best": "Averaged embedding minus best-spectrum",
+    }
+    for split in splits:
+        lines.extend([f"## {split.title()}", ""])
+        rows = {row["distribution"]: row for row in summary.filter(pl.col("split") == split).to_dicts()}
+        lines.extend([
+            "| Measure | n | Mean | Sample SD | Min | Max | Below | In range | Above |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for distribution, label in names.items():
+            row = rows[distribution]
+            sd = "NA" if row["sample_std"] is None else f"{row['sample_std']:.6g}"
+            lines.append(
+                f"| {label} | {row['n']} | {row['mean']:.6g} | {sd} | {row['min']:.6g} | {row['max']:.6g} | "
+                f"{row['below_range']} | {row['in_range']} | {row['above_range']} |"
+            )
+        lines.extend([
+            "",
+            "Range-count columns use the applicable display range above (accuracy range for cosine measures, difference range for differences).",
+            "",
+        ])
+    lines.extend([
+        "## Output files",
+        "",
+        "- Detailed observations: `per_spectrum.parquet`, `per_spectrum.csv`, `per_molecule.parquet`, and `per_molecule.csv`.",
+        "- Statistics: `summaries.parquet` and `summaries.csv`.",
+        "- Plots per split: `spectrum_hist_*`, `spectrum_ecdf_*`, `measure_hist_*`, and `difference_hist_*` PNG files.",
+        "- Provenance and configuration: `metadata.json`.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def run(config_path: str | Path, *, accuracy_lower: float | None = None, accuracy_upper: float | None = None,
         accuracy_bins: int | None = None, difference_lower: float | None = None, difference_upper: float | None = None,
         difference_bins: int | None = None, force: bool = False) -> Path:
@@ -186,7 +289,7 @@ def run(config_path: str | Path, *, accuracy_lower: float | None = None, accurac
     _check_bounds(accuracy_lower, accuracy_upper, accuracy_bins, "accuracy"); _check_bounds(difference_lower, difference_upper, difference_bins, "difference")
     output = _resolve(config.get("output", "analysis/predicted_embedding_cosine"), Path.cwd())
     force = force or bool(config.get("force", False))
-    names = ["per_spectrum.parquet", "per_spectrum.csv", "per_molecule.parquet", "per_molecule.csv", "summaries.parquet", "summaries.csv", "metadata.json"]
+    names = ["per_spectrum.parquet", "per_spectrum.csv", "per_molecule.parquet", "per_molecule.csv", "summaries.parquet", "summaries.csv", "metadata.json", "report.md"]
     names += [f"{kind}_{model}_{split}.png" for split in splits for kind in ("spectrum_hist", "spectrum_ecdf", "measure_hist", "difference_hist")]
     existing = [str(output / name) for name in names if (output / name).exists()]
     if existing and not force:
@@ -257,7 +360,14 @@ def run(config_path: str | Path, *, accuracy_lower: float | None = None, accurac
     _atomic_frame(output / "per_spectrum.parquet", spectrum, force=force); _atomic_frame(output / "per_spectrum.csv", spectrum, force=force, csv=True)
     _atomic_frame(output / "per_molecule.parquet", molecule, force=force); _atomic_frame(output / "per_molecule.csv", molecule, force=force, csv=True)
     _atomic_frame(output / "summaries.parquet", summary, force=force); _atomic_frame(output / "summaries.csv", summary, force=force, csv=True)
-    _atomic_json(output / "metadata.json", {"analysis_config": {"path": str(config_file), "sha256": _digest(config_file)}, "model": model, "pretraining_phase": phase, "pretraining_version": version, "embedding_source": source, "embedding_column": column, "target_annotation": target_annotation, "target_embedding_column": target_column, "definitions": {"cosine_similarity": "dot(raw predicted vector, target vector)/(non-zero L2 norms)", "mean_spectrum_cosine": "mean per-spectrum cosine per molecule", "best_spectrum_cosine": "maximum per-spectrum cosine per molecule", "averaged_embedding_cosine": "cosine(mean predicted vectors per molecule, target vector)"}, "pooling": "All configured seeds are pooled for summaries and plots; seed remains in detailed rows.", "bounds": {"accuracy": {"lower": accuracy_lower, "upper": accuracy_upper, "bins": accuracy_bins}, "difference": {"lower": difference_lower, "upper": difference_upper, "bins": difference_bins}, "values_are_persisted_unfiltered": True}, "seeds": seeds, "splits": splits, "inputs": inputs}, force=force)
+    report = _report_text(summary=summary, model=model, phase=phase, version=version, source=source,
+                          column=column, target_annotation=target_annotation, target_column=target_column,
+                          seeds=seeds, splits=splits, accuracy_lower=accuracy_lower,
+                          accuracy_upper=accuracy_upper, accuracy_bins=accuracy_bins,
+                          difference_lower=difference_lower, difference_upper=difference_upper,
+                          difference_bins=difference_bins)
+    _atomic(output / "report.md", lambda path: path.write_text(report), force=force)
+    _atomic_json(output / "metadata.json", {"analysis_config": {"path": str(config_file), "sha256": _digest(config_file)}, "model": model, "pretraining_phase": phase, "pretraining_version": version, "embedding_source": source, "embedding_column": column, "target_annotation": target_annotation, "target_embedding_column": target_column, "definitions": {"cosine_similarity": "dot(raw predicted vector, target vector)/(non-zero L2 norms)", "mean_spectrum_cosine": "mean per-spectrum cosine per molecule", "best_spectrum_cosine": "maximum per-spectrum cosine per molecule", "averaged_embedding_cosine": "cosine(mean predicted vectors per molecule, target vector)"}, "pooling": "All configured seeds are pooled for summaries and plots; seed remains in detailed rows.", "bounds": {"accuracy": {"lower": accuracy_lower, "upper": accuracy_upper, "bins": accuracy_bins}, "difference": {"lower": difference_lower, "upper": difference_upper, "bins": difference_bins}, "values_are_persisted_unfiltered": True}, "report": "report.md", "seeds": seeds, "splits": splits, "inputs": inputs}, force=force)
     return output
 
 
