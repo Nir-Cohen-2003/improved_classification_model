@@ -93,6 +93,33 @@ def sha256(path: Path) -> str:
 
 
 @dataclass(frozen=True)
+class MultipleSeedAttemptFailure:
+    """An attempt-local failure retained for aggregate experiment reporting."""
+
+    seed: int
+    phase: str
+    exception: Exception
+
+
+class MultipleSeedExperimentError(RuntimeError):
+    """Raised after all schedulable attempts finish when one or more failed."""
+
+    def __init__(self, manifest_path: Path, failures: Iterable[MultipleSeedAttemptFailure]):
+        self.manifest_path = Path(manifest_path)
+        self.failures = tuple(failures)
+        if not self.failures:
+            raise ValueError("MultipleSeedExperimentError requires at least one attempt failure.")
+        details = "; ".join(
+            f"{failure.seed}:{failure.phase}: {failure.exception!r}"
+            for failure in self.failures
+        )
+        super().__init__(
+            f"Multiple-seed experiment completed scheduling with {len(self.failures)} failed attempt(s): "
+            f"{details}. Manifest: {self.manifest_path}"
+        )
+
+
+@dataclass(frozen=True)
 class PhaseSpec:
     name: str
     stage: str
@@ -1231,6 +1258,7 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
     else:
         selected_names = set(phase_list or ()) | set(model_list or ())
     force_requested = set(model_list or ())
+    failures: list[MultipleSeedAttemptFailure] = []
     phase_by_name = {p.name: p for p in spec.phases}
     for name in list(selected_names):
         if name not in phase_by_name:
@@ -1337,10 +1365,12 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
                 record.update({"status": "failed", "duration": time.time() - start, "error": repr(exc)})
                 manifest["attempts"][key] = record; _atomic_json(manifest_path, manifest)
                 journal.event(event="phase_failure", seed=seed, phase=phase.name, attempt_id=attempt_id, status="failed", error=repr(exc), duration=record["duration"])
-                raise
+                failures.append(MultipleSeedAttemptFailure(seed=seed, phase=phase.name, exception=exc))
     manifest["audit"].append({"event": "reconciled", "timestamp": time.time(), "seeds": list(selected_seeds), "phases": sorted(selected_names)})
     if not dry_run:
         _atomic_json(manifest_path, manifest)
+    if failures:
+        raise MultipleSeedExperimentError(manifest_path, failures)
     return manifest
 
 

@@ -1,6 +1,6 @@
 """Independent normalization, metric, summary, and ensemble publications."""
 from __future__ import annotations
-import argparse, itertools, json, math, os, re, tempfile
+import argparse, itertools, json, math, os, re, tempfile, warnings
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 import numpy as np
@@ -300,27 +300,54 @@ def _canonicalize(
                     score_by_class[cls_name] = column
         if not score_by_class:
             raise ValueError(f"Prediction artifact is neither canonical long nor wide score columns; columns={cols!r}.")
-        rows: list[dict[str, Any]] = []
-        for row in frame.iter_rows(named=True):
-            for cls_name, score_name in score_by_class.items():
-                target_name = next((x for x in (f"target_{cls_name}", f"label_{cls_name}") if x in cols), label_col)
-                if target_name is None or row.get(target_name) is None:
-                    raise ValueError(f"Wide prediction lacks target_ label for class {cls_name!r}; columns={cols!r}.")
-                valid_name = next(
-                    (
-                        f"{prefix}_{cls_name}"
-                        for prefix in ("valid", "possible_target", "mask", "in_bounds")
-                        if f"{prefix}_{cls_name}" in cols
-                    ),
-                    valid_col,
+        # Keep the expansion in Polars.  The row/class ordering columns retain
+        # the old row-major order, which is useful to reducers with stable ties,
+        # but are removed before the normalized artifact is published.
+        row_order = "__multiple_seeds_row_order"
+        while row_order in cols:
+            row_order = f"_{row_order}"
+        class_order = "__multiple_seeds_class_order"
+        while class_order in cols or class_order == row_order:
+            class_order = f"_{class_order}"
+        source = frame.lazy().with_row_index(row_order)
+        projections: list[pl.LazyFrame] = []
+        for class_index, (cls_name, score_name) in enumerate(score_by_class.items()):
+            target_name = next(
+                (x for x in (f"target_{cls_name}", f"label_{cls_name}") if x in cols),
+                label_col,
+            )
+            valid_name = next(
+                (
+                    f"{prefix}_{cls_name}"
+                    for prefix in ("valid", "possible_target", "mask", "in_bounds")
+                    if f"{prefix}_{cls_name}" in cols
+                ),
+                valid_col,
+            )
+            projections.append(
+                source.select(
+                    [
+                        (pl.col(split_col) if split_col else pl.lit(split_hint or "test")).alias("split"),
+                        pl.col(identity).alias(identity),
+                        pl.lit(cls_name).alias("class"),
+                        pl.col(score_name).alias("score"),
+                        (pl.col(target_name) if target_name else pl.lit(None)).alias("label"),
+                        (pl.col(valid_name) if valid_name else pl.lit(True)).alias("valid"),
+                        pl.col(row_order),
+                        pl.lit(class_index).alias(class_order),
+                    ]
                 )
-                rows.append({
-                    "split": row.get(split_col) if split_col else split_hint or "test",
-                    identity: row[identity], "class": cls_name,
-                    "score": row[score_name], "label": row[target_name],
-                    "valid": row.get(valid_name, True) if valid_name else True,
-                })
-        frame = pl.DataFrame(rows)
+            )
+        frame = (
+            pl.concat(projections, how="vertical_relaxed")
+            .sort([row_order, class_order])
+            .collect()
+        )
+        missing_labels = frame.filter(pl.col("label").is_null())
+        if not missing_labels.is_empty():
+            missing_class = missing_labels.get_column("class").item(0)
+            raise ValueError(f"Wide prediction lacks target_ label for class {missing_class!r}; columns={cols!r}.")
+        frame = frame.drop([row_order, class_order])
         split_col, class_col, score_col, label_col, valid_col = "split", "class", "score", "label", "valid"
     else:
         rename = {split_col: "split", class_col: "class", score_col: "score", label_col: "label"}
@@ -390,13 +417,151 @@ def _source_name(value: str) -> bool:
     return bool(value) and value not in {".", ".."} and not Path(value).is_absolute() and "/" not in value and "\\" not in value
 
 
-def _read_source(root: Path, name: str) -> dict[str, Any]:
-    if not _source_name(name):
-        raise ValueError(f"Invalid source subdirectory name={name!r}; expected an immediate child name without traversal.")
-    source = root / name
-    if not source.is_dir():
-        raise ValueError(f"Source subdirectory {name!r} is missing or is not a directory: {source}.")
+def _is_generated_aggregate_output(source: Path, root: Path) -> bool:
+    """Recognize an analyzer-created aggregate, without relying on its name."""
+    analysis_manifest_path = source / "analysis_manifest.json"
+    if not analysis_manifest_path.is_file():
+        return False
+    try:
+        analysis_manifest = json.loads(analysis_manifest_path.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(analysis_manifest, Mapping):
+        return False
+    aggregate_root = analysis_manifest.get("root")
+    if not isinstance(aggregate_root, str) or not aggregate_root:
+        return False
+    return Path(aggregate_root).expanduser().resolve() == root
+
+
+def _analysis_only_exclusion_reason(source: Path, root: Path) -> str | None:
+    """Return a reason only for an analysis-only manifest tied to this root.
+
+    The flag alone is insufficient: an analysis manifest from another
+    aggregate must remain eligible for normal discovery.
+    """
     manifest_path = source / "experiment_manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(manifest, Mapping):
+        return None
+    metadata = manifest.get("metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    analysis_only = manifest.get("analysis_only") is True or metadata.get("analysis_only") is True
+    source_manifest = metadata.get("source_manifest", manifest.get("source_manifest"))
+    if not analysis_only or not isinstance(source_manifest, str) or not source_manifest:
+        return None
+    source_path = Path(source_manifest).expanduser()
+    if not source_path.is_absolute():
+        source_path = (Path.cwd() / source_path).resolve()
+    else:
+        source_path = source_path.resolve()
+    expected = (root / "experiment_manifest.json").resolve()
+    if source_path != expected:
+        return None
+    return f"analysis-only manifest tied to aggregate root via source_manifest={source_path}"
+
+
+def _skip_reason_category(reason: str) -> str:
+    """Reduce detailed diagnostics to a stable warning category."""
+    text = str(reason)
+    if "unreadable attempt marker" in text:
+        return "unreadable attempt marker"
+    if "invalid attempt marker" in text:
+        return "invalid attempt marker"
+    if "phase/seed does not match" in text:
+        return "attempt marker identity mismatch"
+    if "invalid version_path" in text:
+        return "invalid version path"
+    if "outside manifest inventory" in text:
+        return "outside manifest inventory"
+    if "multiple completed attempts" in text or "conflicting artifacts" in text:
+        return "conflicting duplicate identity"
+    if "not a mapping" in text:
+        return "malformed attempt entry"
+    if "invalid manifest seed" in text or "manifest seeds entry" in text:
+        return "invalid seed"
+    if "validate_attempt" in text or "attempt validation" in text:
+        return "invalid attempt artifact"
+    return text.split(":", 1)[0].strip() or "invalid source"
+
+
+def _warn_grouped_skips(diagnostics: Iterable[Mapping[str, Any]]) -> None:
+    grouped: dict[str, dict[str, int]] = {}
+    for diagnostic in diagnostics:
+        source = str(diagnostic.get("source", "<unknown>"))
+        category = _skip_reason_category(str(diagnostic.get("reason", "invalid source")))
+        source_counts = grouped.setdefault(source, {})
+        source_counts[category] = source_counts.get(category, 0) + 1
+    for source in sorted(grouped):
+        counts = ", ".join(
+            f"{category}={count}" for category, count in sorted(grouped[source].items())
+        )
+        warnings.warn(
+            f"Skipping invalid analysis records/source: source={source}, {counts}. "
+            "Detailed diagnostics are persisted in the output manifests.",
+            UserWarning,
+        )
+
+
+def _validate_manifest_marker_identity(
+    manifest_path: Path,
+    version: Path,
+    phase: Any,
+    seed: int,
+) -> None:
+    marker_path = version / "experiment_attempt.json"
+    try:
+        marker = json.loads(marker_path.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            "Manifest-selected artifact has an unreadable attempt marker: "
+            f"manifest_path={manifest_path}, version_path={version}, marker_path={marker_path}, "
+            f"manifest phase={phase!r}, seed={seed!r}, error={exc}."
+        ) from exc
+    if not isinstance(marker, Mapping):
+        raise ValueError(
+            "Manifest-selected artifact has an invalid attempt marker: "
+            f"manifest_path={manifest_path}, version_path={version}, marker_path={marker_path}, "
+            f"manifest phase={phase!r}, seed={seed!r}, marker={marker!r}."
+        )
+    marker_phase = marker.get("phase")
+    has_seed = "seed" in marker
+    has_random_seed = "random_seed" in marker
+    for field in ("seed", "random_seed"):
+        if field in marker and (type(marker[field]) is not int):
+            raise ValueError(
+                "Manifest-selected artifact has an invalid attempt marker seed field: "
+                f"manifest_path={manifest_path}, version_path={version}, marker_path={marker_path}, "
+                f"field={field!r}, value={marker[field]!r}; expected a non-boolean int."
+            )
+    if has_seed and has_random_seed and marker["seed"] != marker["random_seed"]:
+        raise ValueError(
+            "Manifest-selected artifact has conflicting attempt marker seed fields: "
+            f"manifest_path={manifest_path}, version_path={version}, marker_path={marker_path}, "
+            f"manifest phase={phase!r}, seed={seed!r}, marker phase={marker_phase!r}, "
+            f"marker seed={marker['seed']!r}, marker random_seed={marker['random_seed']!r}."
+        )
+    marker_seed = marker["seed"] if has_seed else marker.get("random_seed")
+    if marker_phase != phase or type(marker_seed) is not type(seed) or marker_seed != seed:
+        raise ValueError(
+            "Manifest-selected artifact phase/seed does not match its attempt marker: "
+            f"manifest_path={manifest_path}, version_path={version}, marker_path={marker_path}, "
+            f"manifest phase={phase!r}, seed={seed!r}, "
+            f"marker phase={marker_phase!r}, seed={marker_seed!r}."
+        )
+
+
+def _read_manifest_source(
+    source: Path,
+    name: str,
+    manifest_path: Path,
+    *,
+    qualify_phase: bool,
+    skip_invalid_records: bool = False,
+) -> dict[str, Any]:
     try:
         manifest = json.loads(manifest_path.read_text())
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -409,61 +574,761 @@ def _read_source(root: Path, name: str) -> dict[str, Any]:
     attempts = manifest.get("attempts")
     if not isinstance(attempts, Mapping):
         raise ValueError(f"Source manifest {manifest_path} must contain attempts mapping, got {attempts!r}.")
-    phases = manifest.get("phase_order", [])
-    if not isinstance(phases, list):
-        phases = [r.get("phase") for r in attempts.values() if isinstance(r, Mapping)]
     selected = []
+    skipped = []
+
+    def skip_record(
+        phase: Any,
+        seed: Any,
+        record: Mapping[str, Any],
+        reason: str,
+        *,
+        attempt_key: Any = None,
+    ) -> None:
+        diagnostic = {
+            "source": str(source.resolve()),
+            "manifest_path": str(manifest_path.resolve()),
+            "attempt_key": attempt_key,
+            "phase": phase,
+            "seed": seed,
+            "version_path": str(record.get("version_path", "")),
+            "reason": reason,
+        }
+        skipped.append(diagnostic)
+
+    # A malformed attempt entry must not disappear silently during automatic
+    # discovery.  Explicit source selection remains fail-fast so a requested
+    # source cannot be mistaken for a complete inventory.
+    for attempt_key, candidate in attempts.items():
+        if isinstance(candidate, Mapping):
+            continue
+        reason = (
+            "attempts entry is not a mapping: "
+            f"attempt_key={attempt_key!r}, type={type(candidate).__name__}, "
+            f"value_summary={repr(candidate)[:200]!r}, manifest_path={manifest_path}"
+        )
+        if not skip_invalid_records:
+            raise ValueError(f"Source {source}: {reason}.")
+        skip_record(None, None, {}, reason, attempt_key=attempt_key)
+
+    valid_seeds: list[int] = []
+    for index, seed in enumerate(seeds):
+        if type(seed) is not int:
+            reason = (
+                "manifest seeds entry is invalid: "
+                f"index={index}, expected a non-boolean int, got {seed!r}"
+            )
+            if not skip_invalid_records:
+                raise ValueError(f"Source {source}, manifest_path={manifest_path}: {reason}.")
+            skip_record(None, seed, {}, reason)
+            continue
+        if seed not in valid_seeds:
+            valid_seeds.append(seed)
+
+    if "phase_order" not in manifest:
+        # Older manifests did not persist phase_order; in that format the
+        # completed predictive records are the phase inventory.
+        phases = [
+            record.get("phase")
+            for record in attempts.values()
+            if isinstance(record, Mapping)
+            and record.get("status") == "completed"
+            and record.get("artifact_profile", "default") in _SUPPORTED_PREDICTIVE_PROFILES
+        ]
+    else:
+        phases = manifest["phase_order"]
+        if not isinstance(phases, list):
+            raise ValueError(f"Source manifest {manifest_path} phase_order must be a list, got {phases!r}.")
+
+    # Inventory every completed predictive record first.  Iterating only over
+    # phase_order/seeds would silently discard records added to a manifest
+    # without declaring them in its publication inventory.
+    groups: list[tuple[Any, int, list[Mapping[str, Any]]]] = []
+    for candidate in attempts.values():
+        if not isinstance(candidate, Mapping):
+            continue
+        if candidate.get("status") != "completed" or candidate.get("artifact_profile", "default") not in _SUPPORTED_PREDICTIVE_PROFILES:
+            continue
+        phase = candidate.get("phase")
+        seed = candidate.get("seed")
+        if type(seed) is not int:
+            reason = (
+                "completed predictive attempt has an invalid manifest seed: "
+                f"expected a non-boolean int, got {seed!r}"
+            )
+            if not skip_invalid_records:
+                raise ValueError(f"Source {source}, phase={phase!r}, seed={seed!r}: {reason}.")
+            skip_record(phase, seed, candidate, reason)
+            continue
+        group = next((item for item in groups if item[0] == phase and item[1] == seed), None)
+        if group is None:
+            groups.append((phase, seed, [candidate]))
+        else:
+            group[2].append(candidate)
+
+    inventory_seeds = set(valid_seeds)
+    inventory_groups: list[tuple[Any, int, list[Mapping[str, Any]]]] = []
     for phase in phases:
-        matches = [r for r in attempts.values() if isinstance(r, Mapping) and r.get("phase") == phase and r.get("status") == "completed" and r.get("artifact_profile", "default") in _SUPPORTED_PREDICTIVE_PROFILES]
-        by_seed: dict[int, Mapping[str, Any]] = {}
-        for match in matches:
-            seed_value = match.get("seed")
-            if isinstance(seed_value, int) and not isinstance(seed_value, bool):
-                by_seed[seed_value] = match
-        for seed in seeds:
-            if seed not in by_seed:
-                continue
-            record = dict(by_seed[seed])
-            version = Path(str(record.get("version_path", ""))).expanduser()
-            # The runner persists paths exactly as resolved from its process
-            # CWD; relative paths therefore resolve against that same CWD,
-            # not against this source directory.
-            record["version_path"] = str(version.resolve())
+        for seed in valid_seeds:
+            group = next((item for item in groups if item[0] == phase and item[1] == seed), None)
+            if group is not None and group not in inventory_groups:
+                inventory_groups.append(group)
+    ordered_groups = inventory_groups + [group for group in groups if group not in inventory_groups]
+
+    for phase, seed, candidates in ordered_groups:
+        phase_declared = phase in phases
+        seed_declared = seed in inventory_seeds
+        if not phase_declared or not seed_declared:
+            missing = []
+            if not phase_declared:
+                missing.append(f"phase={phase!r} is not in phase_order")
+            if not seed_declared:
+                missing.append(f"seed={seed!r} is not in seeds")
+            reason = "completed predictive attempt is outside manifest inventory: " + "; ".join(missing)
+            if len(candidates) > 1:
+                reason += f"; multiple completed attempts claim the same phase/seed: count={len(candidates)}"
+            if not skip_invalid_records:
+                raise ValueError(f"Source {source}, phase={phase!r}, seed={seed!r}: {reason}.")
+            for candidate in candidates:
+                skip_record(phase, seed, candidate, reason)
+            continue
+        if len(candidates) > 1:
+            reason = f"multiple completed attempts claim the same phase/seed: count={len(candidates)}"
+            if not skip_invalid_records:
+                raise ValueError(f"Source {source}, phase={phase!r}, seed={seed} has {len(candidates)} completed attempts.")
+            for candidate in candidates:
+                skip_record(phase, seed, candidate, reason)
+            continue
+
+        record = dict(candidates[0])
+        raw_version = record.get("version_path")
+        if not isinstance(raw_version, str) or not raw_version:
+            reason = (
+                "completed predictive attempt has an invalid version_path: "
+                f"expected a non-empty string, got {raw_version!r}"
+            )
+            if not skip_invalid_records:
+                raise ValueError(f"Source {source}, phase={phase!r}, seed={seed!r}: {reason}.")
+            skip_record(phase, seed, record, reason)
+            continue
+        version = Path(raw_version).expanduser()
+        # The runner persists paths exactly as resolved from its process
+        # CWD; relative paths therefore resolve against that same CWD,
+        # not against this source directory. No version directory is
+        # inferred here: only manifest-declared completed attempts count.
+        record["version_path"] = str(version.resolve())
+        try:
+            _validate_manifest_marker_identity(manifest_path, version, phase, seed)
             if not validate_attempt(record):
-                raise ValueError(f"Source {source}, phase={phase!r}, seed={seed} failed validate_attempt.")
-            record["phase"] = f"{name}/{phase}"
-            record["source_root"] = str(source.resolve())
-            record["normalization"] = dict(manifest.get("normalization", {}))
-            selected.append(record)
-    if not selected:
+                raise ValueError("validate_attempt returned False")
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+            if not skip_invalid_records:
+                raise
+            skip_record(phase, seed, record, str(exc))
+            continue
+        record["phase"] = f"{name}/{phase}" if qualify_phase else str(phase)
+        record["source_root"] = str(source.resolve())
+        record["normalization"] = dict(manifest.get("normalization", {}))
+        selected.append(record)
+    if not selected and not skip_invalid_records:
         raise ValueError(f"Source {source} has no usable completed predictive attempts.")
-    return {"name": name, "root": source, "manifest": manifest, "manifest_path": manifest_path, "records": selected, "seeds": tuple(int(x) for x in seeds), "normalization": dict(manifest.get("normalization", {}))}
+    observed_seeds = tuple(sorted({int(record["seed"]) for record in selected}))
+    return {"name": name, "root": source, "manifest": manifest, "manifest_path": manifest_path, "records": selected, "seeds": observed_seeds, "normalization": dict(manifest.get("normalization", {})), "skipped": skipped}
+
+
+def _read_source(root: Path, name: str) -> dict[str, Any]:
+    if not _source_name(name):
+        raise ValueError(f"Invalid source subdirectory name={name!r}; expected an immediate child name without traversal.")
+    source = root / name
+    if not source.is_dir():
+        raise ValueError(f"Source subdirectory {name!r} is missing or is not a directory: {source}.")
+    return _read_manifest_source(source, name, source / "experiment_manifest.json", qualify_phase=True)
+
+
+def _attested_path(value: Any, root: Path) -> Path | None:
+    """Resolve a persisted relative path from the attested aggregate root.
+
+    The runner may persist paths such as ``logs/multiple_seeds/seed_0/...``
+    while the analyzer is invoked with an absolute root from a different CWD.
+    Prefer existing paths anchored at that root (including the shared path
+    prefix) and never reinterpret them using the analyzer's process CWD.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    path = Path(value).expanduser()
+    if path.is_absolute():
+        return path.resolve()
+    root = root.expanduser().resolve()
+    candidates = [root / path, root.parent / path]
+    parts = path.parts
+    root_parts = root.parts
+    for prefix_length in range(min(len(parts), len(root_parts)), 0, -1):
+        if tuple(root_parts[-prefix_length:]) == parts[:prefix_length]:
+            candidates.append(root / Path(*parts[prefix_length:]))
+            break
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    # Keep a deterministic, root-anchored path for diagnostics and failed
+    # identity matches; no untrusted path is inferred from CWD.
+    return (root / path).resolve()
+
+
+def _canonical_journal_path(value: Any, root: Path) -> Path | None:
+    return _attested_path(value, root)
+
+
+def _direct_seed_shape(name: str) -> tuple[int, str] | None:
+    match = re.fullmatch(r"seed_(-?\d+)_(.+)", name)
+    if match is None:
+        return None
+    return int(match.group(1)), match.group(2)
+
+
+def _direct_seed_source(root: Path, source: Path) -> dict[str, Any]:
+    """Select complete prediction artifacts from one immediate seed directory.
+
+    Direct runner output is intentionally artifact-driven.  A root journal or
+    aggregate manifest describes publication, not whether a version contains a
+    usable run, so neither is consulted for candidate selection here.
+    """
+    shape = _direct_seed_shape(source.name)
+    if shape is None:
+        raise ValueError(f"Direct source has invalid seed-attempt name={source.name!r}.")
+    seed, phase = shape
+    diagnostics: list[dict[str, Any]] = []
+    root_policy: Mapping[str, Any] | None = None
+    root_policy_error: str | None = None
+    root_manifest_path = root / "experiment_manifest.json"
+    if root_manifest_path.is_file():
+        try:
+            payload = json.loads(root_manifest_path.read_text())
+            if not isinstance(payload, Mapping):
+                root_policy_error = f"root experiment manifest is not a mapping: value={payload!r}"
+            elif "normalization" in payload:
+                policy = payload["normalization"]
+                if not isinstance(policy, Mapping) or not policy:
+                    root_policy_error = f"root normalization policy is invalid: value={policy!r}"
+                else:
+                    root_policy = dict(policy)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            root_policy_error = f"root normalization policy is unreadable: error={exc}"
+
+    def skip(version: Path | None, reason: str) -> None:
+        diagnostics.append({
+            "source": str(source.resolve()),
+            "manifest_path": str(root_manifest_path.resolve()),
+            "attempt_key": None,
+            "phase": phase,
+            "seed": seed,
+            "version_path": str(version.resolve()) if version is not None else None,
+            "reason": reason,
+        })
+
+    def read_json(path: Path, label: str) -> Mapping[str, Any]:
+        try:
+            value = json.loads(path.read_text())
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"direct artifact has unreadable {label}: path={path}, error={exc}") from exc
+        if not isinstance(value, Mapping):
+            raise ValueError(f"direct artifact {label} must be a JSON mapping: path={path}, value={value!r}")
+        return value
+
+    def profile_and_policy(config: Mapping[str, Any], version: Path) -> tuple[str, Mapping[str, Any]]:
+        model = config.get("model_config")
+        classifier = model.get("classifier") if isinstance(model, Mapping) else None
+        profile = classifier.get("classifier_type") if isinstance(classifier, Mapping) else None
+        # Reverse artifacts carry their profile in artifact metadata.  Do not
+        # infer a classifier from the human-readable phase name.
+        if not isinstance(profile, str):
+            metadata = config.get("artifact_metadata")
+            profile = metadata.get("artifact_profile") if isinstance(metadata, Mapping) else None
+        if profile == "pretraining" or not isinstance(profile, str):
+            raise ValueError(
+                f"direct artifact is not a supported predictive classifier from captured config: "
+                f"version_path={version}, classifier={profile!r}"
+            )
+        if profile not in _SUPPORTED_PREDICTIVE_PROFILES:
+            raise ValueError(f"direct artifact has unsupported captured classifier profile={profile!r}: version_path={version}")
+        config_seed = config.get("training_config", {}).get("random_seed") if isinstance(config.get("training_config"), Mapping) else None
+        if type(config_seed) is not int or config_seed != seed:
+            raise ValueError(
+                f"direct artifact seed disagrees with directory: version_path={version}, "
+                f"config_seed={config_seed!r}, directory_seed={seed!r}"
+            )
+        training = config.get("training_config")
+        training = training if isinstance(training, Mapping) else {}
+        configured = {
+            "threshold_strategy": training.get("threshold_strategy"),
+            "threshold_scope": "global",
+            "molecule_pooling": "mean",
+            "fbeta_beta": training.get("fbeta_beta"),
+        }
+        positive_threshold = training.get("positive_threshold")
+        if positive_threshold is not None:
+            configured["threshold"] = positive_threshold
+        if any(value is None for key, value in configured.items() if key != "threshold"):
+            if root_policy is None:
+                reason = root_policy_error or "no root normalization policy was provided"
+                raise ValueError(
+                    f"direct artifact has no complete explicit normalization policy: version_path={version}, {reason}"
+                )
+            policy = root_policy
+        else:
+            policy = root_policy if root_policy is not None else configured
+        return profile, dict(policy)
+
+    def validate_prediction_files(version: Path, profile: str) -> None:
+        files = _prediction_files(version)
+        if profile == "mlp":
+            required = {"train", "validation", "test"}
+            if set(files) != required:
+                raise ValueError(
+                    f"MLP direct artifact requires all split files: version_path={version}, "
+                    f"found={sorted(files)!r}, required={sorted(required)!r}"
+                )
+        elif set(files) != {"combined"} and set(files) != {"train", "validation", "test"}:
+            raise ValueError(
+                f"tree direct artifact requires one combined file or all split files: "
+                f"version_path={version}, found={sorted(files)!r}"
+            )
+        seen_splits: set[str] = set()
+        for split_name, artifact in files.items():
+            frame = _read_table(artifact)
+            if frame.is_empty():
+                raise ValueError(f"direct prediction artifact is empty: path={artifact}")
+            split_col = _find_col(frame.columns, ("split", "dataset", "subset"))
+            identity = _find_col(frame.columns, ("base_inchikey", "mol_label", "molecule_id", "spectrum_id", "id"))
+            if identity is None:
+                raise ValueError(f"direct prediction artifact lacks sample identity: path={artifact}, columns={frame.columns!r}")
+            score_columns = [column for column in frame.columns if re.match(r"(?:prob|score|prediction|pred)_[^ ]+", column)]
+            if not score_columns:
+                score_columns = [column for column in (_find_col(frame.columns, ("score", "probability", "prob", "prediction", "predicted_probability")),) if column]
+            if not score_columns:
+                raise ValueError(f"direct prediction artifact lacks score columns: path={artifact}, columns={frame.columns!r}")
+            wide_scores = [column for column in score_columns if re.match(r"(?:prob|score|prediction|pred)_[^ ]+", column)]
+
+            # Separate wide trainer files historically omit a split column, so
+            # their filenames remain the only available declaration.  Whenever
+            # a split column exists (and for every canonical-long artifact),
+            # validate its values rather than trusting the filename.
+            if split_col is None:
+                if split_name == "combined" or not wide_scores:
+                    raise ValueError(
+                        f"direct canonical-long prediction artifact lacks required split column: "
+                        f"path={artifact}, columns={frame.columns!r}"
+                    )
+                declared_splits = None
+            else:
+                values = frame.get_column(split_col).unique().to_list()
+                normalized_values: set[str] = set()
+                for value in values:
+                    if not isinstance(value, str) or value not in {"train", "val", "validation", "test"}:
+                        raise ValueError(
+                            f"direct prediction artifact has invalid declared split values: "
+                            f"path={artifact}, column={split_col!r}, splits={values!r}"
+                        )
+                    normalized_values.add("validation" if value == "val" else value)
+                if frame.get_column(split_col).null_count():
+                    raise ValueError(
+                        f"direct prediction artifact has null declared split values: "
+                        f"path={artifact}, column={split_col!r}, splits={values!r}"
+                    )
+                declared_splits = normalized_values
+
+            expected_split = "validation" if split_name == "validation" else split_name
+            if split_name == "combined":
+                if declared_splits != {"train", "validation", "test"}:
+                    raise ValueError(
+                        f"combined direct prediction artifact lacks train/val/test coverage: "
+                        f"path={artifact}, splits={sorted(declared_splits or set())!r}"
+                    )
+                seen_splits.update(declared_splits)
+            elif declared_splits is None:
+                seen_splits.add(expected_split)
+            elif declared_splits != {expected_split}:
+                raise ValueError(
+                    f"direct prediction artifact split values disagree with its split file: "
+                    f"path={artifact}, expected={expected_split!r}, splits={sorted(declared_splits)!r}"
+                )
+            else:
+                seen_splits.update(declared_splits)
+
+            for score_column in score_columns:
+                if frame.schema[score_column] not in (pl.Float32, pl.Float64, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
+                    raise ValueError(f"direct prediction score column is non-numeric: path={artifact}, column={score_column!r}, dtype={frame.schema[score_column]!r}")
+                invalid_scores = frame.select(
+                    pl.col(score_column).is_null().or_(~pl.col(score_column).is_finite()).any()
+                ).item()
+                if bool(invalid_scores):
+                    raise ValueError(
+                        f"direct prediction score column contains null or non-finite values: "
+                        f"path={artifact}, column={score_column!r}"
+                    )
+            if wide_scores:
+                # A wide artifact must carry a matching target/label and a
+                # matching valid mask for every score class.  A global label or
+                # valid column is an explicit fallback for all classes.
+                global_label = _find_col(frame.columns, ("label", "y_true", "target_value"))
+                global_valid = _find_col(frame.columns, ("valid", "mask", "possible_target"))
+                for score_column in wide_scores:
+                    class_name = re.match(r"(?:prob|score|prediction|pred)_(.+)$", score_column).group(1)
+                    label_columns = {f"target_{class_name}", f"label_{class_name}"}
+                    valid_columns = {f"valid_{class_name}", f"possible_target_{class_name}", f"mask_{class_name}", f"in_bounds_{class_name}"}
+                    label_name = next((column for column in label_columns if column in frame.columns), global_label)
+                    if label_name is None:
+                        raise ValueError(f"wide direct prediction lacks label for class={class_name!r}: path={artifact}, columns={frame.columns!r}")
+                    if frame.get_column(label_name).null_count():
+                        raise ValueError(
+                            f"wide direct prediction has null labels for class={class_name!r}: "
+                            f"path={artifact}, column={label_name!r}, null_count={frame.get_column(label_name).null_count()}"
+                        )
+                    if not valid_columns.intersection(frame.columns) and global_valid is None:
+                        raise ValueError(f"wide direct prediction lacks valid mask for class={class_name!r}: path={artifact}, columns={frame.columns!r}")
+            else:
+                class_column = _find_col(frame.columns, ("class", "class_name"))
+                canonical_score_column = _find_col(frame.columns, ("score", "probability", "prob", "prediction", "predicted_probability"))
+                canonical_label_column = _find_col(frame.columns, ("label", "y_true", "target_value"))
+                if not split_col or class_column is None or canonical_score_column is None or canonical_label_column is None:
+                    raise ValueError(
+                        f"canonical-long prediction artifact requires split/class/score/label columns: "
+                        f"path={artifact}, columns={frame.columns!r}"
+                    )
+                label_null_count = frame.get_column(canonical_label_column).null_count()
+                if label_null_count:
+                    raise ValueError(
+                        f"canonical-long prediction artifact has null labels: "
+                        f"path={artifact}, column={canonical_label_column!r}, null_count={label_null_count}"
+                    )
+                canonical_valid_column = _find_col(frame.columns, ("valid", "mask", "possible_target"))
+                if canonical_valid_column is not None:
+                    valid_null_count = frame.get_column(canonical_valid_column).null_count()
+                    if valid_null_count:
+                        raise ValueError(
+                            f"canonical-long prediction artifact has null valid/mask values: "
+                            f"path={artifact}, column={canonical_valid_column!r}, null_count={valid_null_count}"
+                        )
+
+        if seen_splits != {"train", "validation", "test"}:
+            raise ValueError(f"direct prediction artifacts lack train/val/test coverage: version_path={version}, splits={sorted(seen_splits)!r}")
+
+    versions = sorted(
+        (path for path in source.iterdir() if path.is_dir() and re.fullmatch(r"version_\d+", path.name)),
+        key=lambda path: int(path.name.split("_", 1)[1]), reverse=True,
+    )
+    records: list[dict[str, Any]] = []
+    for version in versions:
+        try:
+            marker_path = version / "experiment_attempt.json"
+            config_path = version / "configs_used.json"
+            if not marker_path.is_file():
+                raise ValueError(f"direct version has no readable experiment_attempt.json: path={marker_path}")
+            if not config_path.is_file():
+                raise ValueError(f"direct version has no readable configs_used.json: path={config_path}")
+            marker = read_json(marker_path, "attempt marker")
+            config = read_json(config_path, "captured config")
+            attempt_id = marker.get("attempt_id")
+            if not isinstance(attempt_id, str) or not attempt_id:
+                raise ValueError(f"direct attempt marker has invalid attempt_id: value={attempt_id!r}")
+            if marker.get("phase") != phase:
+                raise ValueError(f"direct marker phase disagrees with directory: marker_phase={marker.get('phase')!r}, directory_phase={phase!r}")
+            marker_seeds = [marker[field] for field in ("seed", "random_seed") if field in marker and marker[field] is not None]
+            if not marker_seeds:
+                raise ValueError(
+                    f"direct attempt marker lacks strict seed identity: expected seed or random_seed="
+                    f"{seed!r}, marker_path={marker_path}"
+                )
+            if any(type(value) is not int for value in marker_seeds) or any(value != seed for value in marker_seeds):
+                raise ValueError(f"direct marker seed disagrees with directory: marker_seed={marker_seeds!r}, directory_seed={seed!r}")
+            profile, policy = profile_and_policy(config, version)
+            validate_prediction_files(version, profile)
+            record = dict(marker)
+            # The runner's marker stores semantic_identity as its digest
+            # string; validate_attempt expects the richer manifest identity
+            # mapping, so do not copy that marker-only field into the output
+            # manifest record.
+            if not isinstance(record.get("semantic_identity"), Mapping):
+                record.pop("semantic_identity", None)
+            record.update({"status": "completed", "version_path": str(version.resolve()), "phase": phase, "seed": seed,
+                           "attempt_id": attempt_id, "artifact_profile": profile, "source_root": str(source.resolve()),
+                           "normalization": dict(policy), "configs_used_path": str(config_path.resolve())})
+            if _validated_split_provenance(root, record) is None:
+                raise ValueError(f"direct artifact has no usable captured split provenance: config={config_path}")
+            records.append(record)
+            break
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+            skip(version, str(exc))
+    source_policy = dict(records[0]["normalization"]) if records else (dict(root_policy) if root_policy is not None else {})
+    manifest = {"seeds": [seed], "phase_order": [phase], "normalization": source_policy,
+                "attempts": {f"{seed}:{phase}": record for record in records}}
+    return {"name": source.name, "root": source, "manifest": manifest, "manifest_path": root_manifest_path,
+            "records": records, "seeds": (seed,) if records else (), "normalization": source_policy,
+            "skipped": diagnostics}
 
 
 def collect_sources(root: str | Path, subdirs: Iterable[str] | None = None, output: Path | None = None) -> dict[str, Any]:
     root = Path(root).expanduser().resolve()
     if not root.is_dir(): raise ValueError(f"Aggregate root={root} does not exist or is not a directory.")
     requested = list(subdirs) if subdirs is not None else None
-    names = requested if requested is not None else sorted(p.name for p in root.iterdir() if p.is_dir())
-    if requested is not None and (not names or len(set(names)) != len(names)):
-        raise ValueError(f"Explicit --subdirs must be a non-empty list of unique immediate names, got {names!r}.")
+    if requested is not None and (not requested or len(set(requested)) != len(requested)):
+        raise ValueError(f"Explicit --subdirs must be a non-empty list of unique immediate names, got {requested!r}.")
     if output is not None and _path_overlap(root, output):
         raise ValueError(f"Analysis output={output.resolve()} overlaps aggregate root={root}; refusing to clear protected data.")
-    sources=[]; errors=[]
-    for name in names:
-        if output is not None and (root / name).resolve() == output.expanduser().resolve(): continue
-        try: sources.append(_read_source(root, name))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            if requested is not None: errors.append(f"{name!r}: {exc}")
-            else: import warnings; warnings.warn(f"Skipping invalid analysis source {root / name}: {exc}", UserWarning)
-    if errors: raise ValueError("Invalid explicitly selected analysis sources: " + "; ".join(errors))
-    if not sources: raise ValueError(f"No usable source directories found under aggregate root={root}.")
-    seed_sets={source["seeds"] for source in sources}
-    if len(seed_sets) != 1: raise ValueError(f"Selected sources have mismatched seed sets: {[(s['name'], s['seeds']) for s in sources]!r}.")
-    attempts={}
+
+    manifest_path = root / "experiment_manifest.json"
+    automatic = requested is None
+    if automatic:
+        # Discovery reads the root/child manifests and the narrowly attested
+        # direct seed-attempt shape; arbitrary internal directories are never
+        # guessed as analysis sources.
+        candidates: list[tuple[Path, str, Path, bool]] = []
+        direct_candidates: list[Path] = []
+        sources = []
+        skipped = []
+        skipped_sources = []
+        inventory = {
+            "mode": "automatic",
+            "root_manifest": {
+                "path": str(manifest_path),
+                "status": "not_read" if not manifest_path.is_file() else "pending",
+                "reason": "no experiment_manifest.json" if not manifest_path.is_file() else None,
+            },
+            "children": [],
+        }
+
+        child_dirs = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda path: path.name)
+        excluded: list[tuple[Path, Path, str]] = []
+        for source in child_dirs:
+            candidate_manifest = source / "experiment_manifest.json"
+            entry = {
+                "name": source.name,
+                "path": str(source.resolve()),
+                "manifest_path": str(candidate_manifest.resolve()),
+                "status": "not_read",
+                "reason": "no experiment_manifest.json" if not candidate_manifest.is_file() else None,
+            }
+            inventory["children"].append(entry)
+            if _direct_seed_shape(source.name) is not None:
+                # Immediate seed-shaped directories are artifact sources. A
+                # root/child manifest or journal must not suppress or select
+                # them, and their own manifest is not part of this contract.
+                direct_candidates.append(source)
+                continue
+            if not candidate_manifest.is_file():
+                continue
+            resolved = source.resolve()
+            if output is not None and resolved == output.expanduser().resolve():
+                excluded.append((source, candidate_manifest, "requested analysis output"))
+                continue
+            analysis_reason = _analysis_only_exclusion_reason(source, root)
+            if analysis_reason is not None:
+                excluded.append((source, candidate_manifest, analysis_reason))
+                continue
+            if _is_generated_aggregate_output(source, root):
+                excluded.append((source, candidate_manifest, "positively identified generated aggregate output"))
+                continue
+            candidates.append((source, source.name, candidate_manifest, True))
+        if manifest_path.is_file() and not direct_candidates:
+            # Preserve manifest-backed aggregate discovery when no direct seed
+            # artifacts exist. Once direct candidates exist, the root manifest
+            # is policy metadata only and cannot select or conflict with them.
+            candidates.insert(0, (root, root.name, manifest_path, False))
+
+        def skip_source(source_path: Path, candidate_manifest: Path, reason: str, *, excluded_source: bool = False) -> None:
+            diagnostic = {
+                "source": str(source_path.resolve()),
+                "manifest_path": str(candidate_manifest.resolve()),
+                "phase": None,
+                "seed": None,
+                "version_path": None,
+                "reason": reason,
+            }
+            skipped.append(diagnostic)
+            skipped_sources.append(diagnostic)
+            for entry in inventory["children"]:
+                if entry["path"] == str(source_path.resolve()):
+                    entry["status"] = "excluded" if excluded_source else "not_read"
+                    entry["reason"] = reason
+                    break
+            if source_path == root:
+                inventory["root_manifest"]["status"] = "excluded" if excluded_source else "not_read"
+                inventory["root_manifest"]["reason"] = reason
+
+        for source_path, candidate_manifest, reason in excluded:
+            skip_source(source_path, candidate_manifest, reason, excluded_source=True)
+        for source_path, name, candidate_manifest, qualify_phase in candidates:
+            try:
+                source = _read_manifest_source(
+                    source_path, name, candidate_manifest,
+                    qualify_phase=qualify_phase, skip_invalid_records=True,
+                )
+                skipped.extend(source.get("skipped", []))
+                if source["records"]:
+                    sources.append(source)
+                    if source_path == root:
+                        inventory["root_manifest"]["status"] = "read"
+                    else:
+                        next(entry for entry in inventory["children"] if entry["path"] == str(source_path.resolve()))["status"] = "read"
+                else:
+                    skip_source(source_path, candidate_manifest, "manifest has no usable completed predictive records")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                skip_source(source_path, candidate_manifest, str(exc))
+        for source_path in direct_candidates:
+            try:
+                source = _direct_seed_source(root, source_path)
+                skipped.extend(source.get("skipped", []))
+                if source["records"]:
+                    sources.append(source)
+                    entry = next(entry for entry in inventory["children"] if entry["path"] == str(source_path.resolve()))
+                    entry["status"] = "read"
+                    entry["reason"] = None
+                else:
+                    skip_source(source_path, root / "experiment_manifest.json", "direct seed directory has no usable complete prediction artifact")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                skip_source(source_path, root / "experiment_manifest.json", str(exc))
+        if inventory["root_manifest"]["status"] == "pending":
+            # The aggregate manifest is policy metadata only for direct
+            # discovery; reading it must not make it a source selector.
+            inventory["root_manifest"]["status"] = "read"
+            inventory["root_manifest"]["reason"] = None
+    else:
+        skipped_sources = []
+        inventory = {
+            "mode": "explicit",
+            "root_manifest": {"path": str(manifest_path), "status": "not_read", "reason": "automatic discovery disabled"},
+            "children": [],
+        }
+        names = requested
+        sources = []
+        skipped = []
+        errors = []
+        for name in names:
+            if output is not None and (root / name).resolve() == output.expanduser().resolve():
+                continue
+            try:
+                sources.append(_read_source(root, name))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                errors.append(f"{name!r}: {exc}")
+        if errors:
+            raise ValueError("Invalid explicitly selected analysis sources: " + "; ".join(errors))
+    if not sources:
+        raise ValueError(f"No usable source directories found under aggregate root={root}.")
+
+    # Keep only validated records. Identical paths are harmless duplicates;
+    # conflicting artifacts for one identity are ambiguous, so both are
+    # removed and the conflict is permanently recorded in diagnostics.
+    # A single version directory must not be published under two phase
+    # identities, even when one claim came from a journal-recovered source.
+    # Retain the first attested claim deterministically (root manifest
+    # sources are visited before child sources) and reject later claims for
+    # the same version when their phase identity differs.
+    version_owners: dict[Path, tuple[dict[str, Any], Mapping[str, Any], tuple[int, str]]] = {}
     for source in sources:
-        for record in source["records"]: attempts[f"{record['seed']}:{record['phase']}"] = record
-    return {"root": root, "sources": sources, "seeds": next(iter(seed_sets)), "attempts": attempts, "normalization": {}}
+        retained = []
+        for record in source["records"]:
+            raw_version = record.get("version_path")
+            version = Path(str(raw_version)).expanduser().resolve()
+            identity = (int(record["seed"]), str(record["phase"]))
+            previous = version_owners.get(version)
+            if previous is None:
+                version_owners[version] = (source, record, identity)
+                retained.append(record)
+                continue
+            _, _, previous_identity = previous
+            if previous_identity == identity:
+                retained.append(record)
+                continue
+            reason = (
+                "the same version directory is selected under different phase identities: "
+                f"version_path={str(version)!r}, existing_identity={previous_identity!r}, "
+                f"candidate_identity={identity!r}"
+            )
+            skipped.append({
+                "source": str(source["root"]),
+                "manifest_path": str(source["manifest_path"]),
+                "phase": identity[1],
+                "seed": identity[0],
+                "version_path": str(version),
+                "reason": reason,
+            })
+        source["records"] = retained
+
+    attempts: dict[str, Mapping[str, Any]] = {}
+    owners: dict[tuple[int, str], tuple[dict[str, Any], Mapping[str, Any]]] = {}
+    blocked: set[tuple[int, str]] = set()
+    duplicate_reasons: dict[tuple[int, str], str] = {}
+
+    def skip_duplicate(source: Mapping[str, Any], record: Mapping[str, Any], key: tuple[int, str], reason: str) -> None:
+        skipped.append({
+            "source": str(source["root"]),
+            "manifest_path": str(source["manifest_path"]),
+            "phase": key[1],
+            "seed": key[0],
+            "version_path": str(record.get("version_path", "")),
+            "reason": reason,
+        })
+
+    for source in sources:
+        accepted = []
+        for record in source["records"]:
+            key = (int(record["seed"]), str(record["phase"]))
+            if key in blocked:
+                skip_duplicate(
+                    source,
+                    record,
+                    key,
+                    duplicate_reasons[key] + "; candidate arrived after the identity was blocked",
+                )
+                continue
+            previous = owners.get(key)
+            if previous is None:
+                owners[key] = (source, record)
+                accepted.append(record)
+                attempts[f"{key[0]}:{key[1]}"] = record
+                continue
+            previous_source, previous_record = previous
+            if Path(str(previous_record["version_path"])).resolve() == Path(str(record["version_path"])).resolve():
+                continue
+            reason = (
+                "conflicting artifacts claim the same seed/phase: "
+                f"existing_version_path={previous_record['version_path']!r}, "
+                f"candidate_version_path={record['version_path']!r}"
+            )
+            skipped.extend([
+                {"source": str(previous_source["root"]), "manifest_path": str(previous_source["manifest_path"]), "phase": key[1], "seed": key[0], "version_path": str(previous_record["version_path"]), "reason": reason},
+                {"source": str(source["root"]), "manifest_path": str(source["manifest_path"]), "phase": key[1], "seed": key[0], "version_path": str(record["version_path"]), "reason": reason},
+            ])
+            previous_source["records"].remove(previous_record)
+            attempts.pop(f"{key[0]}:{key[1]}", None)
+            owners.pop(key)
+            blocked.add(key)
+            duplicate_reasons[key] = reason
+        source["records"] = accepted
+        source["seeds"] = tuple(sorted({int(record["seed"]) for record in accepted}))
+    sources = [source for source in sources if source["records"]]
+    if not sources or not attempts:
+        if automatic:
+            _warn_grouped_skips(skipped)
+        raise ValueError(f"No usable source directories found under aggregate root={root}.")
+    seeds = tuple(sorted({int(record["seed"]) for record in attempts.values()}))
+    if automatic:
+        _warn_grouped_skips(skipped)
+    source_policies = [dict(source.get("normalization", {})) for source in sources]
+    common_normalization = (
+        source_policies[0]
+        if source_policies and all(policy == source_policies[0] for policy in source_policies[1:])
+        else {}
+    )
+    return {
+        "root": root,
+        "sources": sources,
+        "seeds": seeds,
+        "attempts": attempts,
+        "normalization": common_normalization,
+        "skipped": skipped,
+        "skipped_sources": skipped_sources,
+        "discovery_inventory": inventory,
+    }
 
 
 
@@ -1620,6 +2485,25 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
     })
     _analysis_event(root, "ensemble", out); return out
 
+def _print_discovery_summary(collection: Mapping[str, Any]) -> None:
+    inventory = collection["discovery_inventory"]
+    print("Discovery summary:")
+    root_manifest = inventory["root_manifest"]
+    root_status = root_manifest["status"]
+    root_reason = root_manifest.get("reason")
+    suffix = f" ({root_reason})" if root_reason else ""
+    print(f"  Root manifest: {root_status}{suffix}")
+    children = inventory["children"]
+    for status in ("read", "not_read", "excluded"):
+        rows = [entry for entry in children if entry["status"] == status]
+        if not rows:
+            continue
+        print(f"  {status.replace('_', ' ').title()} directories:")
+        for entry in rows:
+            reason = f" ({entry['reason']})" if entry.get("reason") else ""
+            print(f"    {entry['name']}{reason}")
+
+
 def analyze(root: str | Path, subdirs: Iterable[str] | None = None, output: str | Path | None = None) -> Path:
     root = Path(root).expanduser().resolve()
     out = Path(output).expanduser().resolve() if output else root.parent / f"{root.name}_analysis"
@@ -1630,12 +2514,13 @@ def analyze(root: str | Path, subdirs: Iterable[str] | None = None, output: str 
         import shutil; shutil.rmtree(out)
     out.mkdir(parents=True)
     attempts = collection["attempts"]
-    manifest = {"schema_version": 1, "seeds": list(collection["seeds"]), "phase_order": [r["phase"] for r in attempts.values()], "normalization": {}, "attempts": attempts, "metadata": {"aggregate_root": str(root), "sources": [str(s["manifest_path"]) for s in collection["sources"]]}}
+    manifest = {"schema_version": 1, "seeds": list(collection["seeds"]), "phase_order": [r["phase"] for r in attempts.values()], "normalization": dict(collection["normalization"]), "attempts": attempts, "metadata": {"aggregate_root": str(root), "sources": [str(s["manifest_path"]) for s in collection["sources"]], "skipped_records": collection["skipped"], "skipped_sources": collection["skipped_sources"], "discovery_inventory": collection["discovery_inventory"]}}
     _atomic_json(out / "experiment_manifest.json", manifest)
     normalize(out)
     metrics(out)
     summary(out)
-    _atomic_json(out / "analysis_manifest.json", {"root": str(root), "sources": [s["name"] for s in collection["sources"]], "seeds": list(collection["seeds"]), "methods": [r["phase"] for r in attempts.values()], "stages": ["normalize", "metrics", "summary"]})
+    _atomic_json(out / "analysis_manifest.json", {"root": str(root), "sources": [s["name"] for s in collection["sources"]], "seeds": list(collection["seeds"]), "methods": [r["phase"] for r in attempts.values()], "stages": ["normalize", "metrics", "summary"], "skipped_records": collection["skipped"], "skipped_sources": collection["skipped_sources"], "discovery_inventory": collection["discovery_inventory"]})
+    _print_discovery_summary(collection)
     return out
 
 

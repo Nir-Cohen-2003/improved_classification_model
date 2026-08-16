@@ -1,12 +1,16 @@
 import json
 import math
+import shutil
+import warnings
 from pathlib import Path
 
 import polars as pl
 import pytest
 
+import src.analysis.multiple_seeds as multiple_seeds
 from src.analysis.multiple_seeds import (
     _analysis_event,
+    _canonicalize,
     _class_size_analysis,
     _normalization_records,
     analyze,
@@ -90,6 +94,9 @@ def test_rates_retain_null_f1_for_undefined_cases(rows):
 def _authoritative_split(tmp_path, seed=0):
     split_dir = tmp_path / f"authoritative_split_{seed}"
     split_dir.mkdir(parents=True, exist_ok=True)
+    existing_manifest = split_dir / "split_manifest.json"
+    if existing_manifest.is_file():
+        return split_dir, json.loads(existing_manifest.read_text())
     keys_by_split = {"train": [f"SOURCE_{seed}_TRAIN"], "val": [f"SOURCE_{seed}_VAL"], "test": [f"SOURCE_{seed}_TEST"]}
     assignments = {}
     for fold, split in enumerate(("train", "val", "test")):
@@ -152,7 +159,10 @@ def _write_source_run(root, name, model="model", seed=0):
     source = root / name
     version = source / f"seed_{seed}_{model}" / "version_0"
     version.mkdir(parents=True)
-    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": f"{name}-{model}", "phase_digest": f"digest-{name}-{model}"}))
+    (version / "experiment_attempt.json").write_text(json.dumps({
+        "attempt_id": f"{name}-{model}", "phase": model, "seed": seed,
+        "phase_digest": f"digest-{name}-{model}",
+    }))
     split_dir, published = _authoritative_split(root / name)
     _capture_provenance(version, split_dir, published)
     pl.DataFrame([{"split": "validation", "base_inchikey": "M1", "class": FLAT_CLASSES[0], "score": 0.9, "label": 1, "valid": True}]).write_parquet(version / "predictions.parquet")
@@ -161,12 +171,658 @@ def _write_source_run(root, name, model="model", seed=0):
     return source
 
 
-def test_collect_sources_warns_for_unreadable_auto_discovery(tmp_path):
+def _write_direct_seed_attempt(root, *, seed=0, phase="direct_model", completed=True, journal=True, attempt_id=None, marker_updates=None, end_updates=None, normalization=None, include_normalization=True):
+    source = root / f"seed_{seed}_{phase}"
+    version = source / "version_0"
+    version.mkdir(parents=True)
+    attempt_id = attempt_id or f"attempt-{seed}-{phase}"
+    digest = f"digest-{seed}-{phase}"
+    marker = {
+        "attempt_id": attempt_id, "phase": phase, "seed": seed,
+        "phase_digest": digest,
+    }
+    marker.update(marker_updates or {})
+    (version / "experiment_attempt.json").write_text(json.dumps(marker))
+    split_dir, published = _authoritative_split(root)
+    _capture_provenance(version, split_dir, published)
+    pl.DataFrame([
+        {"split": split, "base_inchikey": f"M_{split}", "class": FLAT_CLASSES[0], "score": 0.9,
+         "label": 1, "valid": True}
+        for split in ("train", "val", "test")
+    ]).write_parquet(version / "predictions.parquet")
+    (version / "configs_used.json").write_text(json.dumps({
+        "resolved_split_dir": str(split_dir),
+        "split_manifest_schema": published["schema"],
+        "split_publication_id": published["publication_id"],
+        "split_manifest_id": published["manifest_id"],
+        "split_assignment_digest": published["assignment_digest"],
+        "model_config": {"classifier": {"classifier_type": "xgboost"}},
+        "training_config": {"random_seed": seed, "threshold_strategy": "validation_fbeta", "fbeta_beta": 1.0},
+    }))
+    if journal:
+        start = {
+            "event": "phase_start", "status": "running", "attempt_id": attempt_id,
+            "seed": seed, "phase": phase, "phase_digest": digest,
+            "artifact_profile": "xgboost",
+        }
+        if include_normalization:
+            start["normalization"] = normalization or {
+                "threshold_strategy": "validation_fbeta", "threshold_scope": "global",
+                "molecule_pooling": "mean", "fbeta_beta": 1.0,
+            }
+        events = [start]
+        if completed:
+            end = {
+                "event": "phase_end", "status": "completed", "attempt_id": attempt_id,
+                "seed": seed, "phase": phase, "version_path": str(version.resolve()),
+            }
+            end.update(end_updates or {})
+            events.append(end)
+        with (root / "journal.jsonl").open("a") as handle:
+            for event in events:
+                handle.write(json.dumps(event) + "\n")
+    return source, version
+
+
+def test_collect_sources_discovers_journal_attested_direct_seed_attempt(tmp_path):
+    _write_direct_seed_attempt(tmp_path)
+    collection = collect_sources(tmp_path)
+    assert set(collection["attempts"]) == {"0:direct_model"}
+    assert collection["attempts"]["0:direct_model"]["phase"] == "direct_model"
+
+
+def test_direct_source_propagates_root_normalization_policy_and_analyzes_end_to_end(tmp_path):
+    root = tmp_path / "logs" / "multiple_seeds"
+    root.mkdir(parents=True)
+    _, version = _write_direct_seed_attempt(root, include_normalization=False)
+    policy = {
+        "threshold_strategy": "validation_fbeta", "threshold_scope": "global",
+        "molecule_pooling": "mean", "fbeta_beta": 1.0,
+    }
+    (root / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0], "normalization": policy, "attempts": {},
+    }))
+
+    collection = collect_sources(root)
+    assert collection["attempts"]["0:direct_model"]["normalization"] == policy
+
+    output = analyze(root, output=tmp_path / "analysis")
+    metadata = json.loads((output / "analysis" / "normalized" / "metadata.json").read_text())
+    assert metadata["policies"]["direct_model"] == policy
+
+
+def test_direct_source_analyzes_without_root_manifest_journal_or_child_manifest(tmp_path):
+    root = tmp_path / "logs" / "multiple_seeds"
+    root.mkdir(parents=True)
+    _write_direct_seed_attempt(root, journal=False)
+
+    output = analyze(root, output=tmp_path / "analysis")
+    manifest = json.loads((output / "experiment_manifest.json").read_text())
+    assert set(manifest["attempts"]) == {"0:direct_model"}
+    assert (output / "analysis" / "summary" / "global_summary.json").is_file()
+
+
+def test_collect_sources_does_not_recover_manifest_child_from_journal_twice(tmp_path):
+    source, version = _write_direct_seed_attempt(tmp_path)
+    policy = {
+        "threshold_strategy": "validation_fbeta", "threshold_scope": "global",
+        "molecule_pooling": "mean", "fbeta_beta": 1.0,
+    }
+    (source / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0], "phase_order": ["direct_model"], "normalization": policy,
+        "attempts": {"0:direct_model": {
+            "status": "completed", "seed": 0, "phase": "direct_model",
+            "artifact_profile": "xgboost", "attempt_id": "attempt-0-direct_model",
+            "phase_digest": "digest-0-direct_model", "version_path": str(version),
+        }},
+    }))
+
+    collection = collect_sources(tmp_path)
+    assert len(collection["attempts"]) == 1
+    assert collection["attempts"]["0:direct_model"]["version_path"] == str(version.resolve())
+    assert not any("same version directory" in item["reason"] for item in collection["skipped"])
+
+
+def test_collect_sources_resolves_runner_relative_journal_path_from_absolute_root(tmp_path, monkeypatch):
+    root = tmp_path / "logs" / "multiple_seeds"
+    root.mkdir(parents=True)
+    _, version = _write_direct_seed_attempt(root)
+    journal = root / "journal.jsonl"
+    events = [json.loads(line) for line in journal.read_text().splitlines()]
+    events[-1]["version_path"] = "logs/multiple_seeds/seed_0_direct_model/version_0"
+    journal.write_text("".join(json.dumps(event) + "\n" for event in events))
+    other_cwd = tmp_path / "unrelated-cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    collection = collect_sources(root.resolve())
+    assert collection["attempts"]["0:direct_model"]["version_path"] == str(version.resolve())
+
+
+def test_collect_sources_ignores_missing_journal_completion_for_complete_direct_artifact(tmp_path):
+    _write_direct_seed_attempt(tmp_path, completed=False)
+    collection = collect_sources(tmp_path)
+    assert "0:direct_model" in collection["attempts"]
+
+
+def test_collect_sources_discovers_direct_attempt_without_journal(tmp_path):
+    _write_direct_seed_attempt(tmp_path, journal=False)
+    collection = collect_sources(tmp_path)
+    assert "0:direct_model" in collection["attempts"]
+
+
+def test_collect_sources_ignores_root_journal_identity_for_direct_attempt(tmp_path):
+    _write_direct_seed_attempt(tmp_path, end_updates={"attempt_id": "other-attempt"})
+    collection = collect_sources(tmp_path)
+    assert "0:direct_model" in collection["attempts"]
+
+
+def test_direct_discovery_falls_back_from_incomplete_newest_version(tmp_path):
+    source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    newest = source / "version_1"
+    shutil.copytree(version, newest)
+    (newest / "predictions.parquet").unlink()
+
+    collection = collect_sources(tmp_path)
+    assert collection["attempts"]["0:direct_model"]["version_path"] == str(version.resolve())
+    assert any("No prediction artifact" in item["reason"] for item in collection["skipped"])
+
+
+@pytest.mark.parametrize("invalid_column", ["label", "valid"])
+def test_direct_discovery_falls_back_from_newer_canonical_artifact_with_null_values(tmp_path, invalid_column):
+    source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    newest = source / "version_1"
+    shutil.copytree(version, newest)
+    predictions = pl.read_parquet(newest / "predictions.parquet").with_columns(
+        pl.lit(None).cast(pl.Boolean if invalid_column == "valid" else pl.Int64).alias(invalid_column)
+    )
+    predictions.write_parquet(newest / "predictions.parquet")
+
+    collection = collect_sources(tmp_path)
+    assert collection["attempts"]["0:direct_model"]["version_path"] == str(version.resolve())
+    assert any("canonical-long prediction artifact has null" in item["reason"] for item in collection["skipped"])
+
+
+@pytest.mark.parametrize("bad_score", [float("nan"), None])
+def test_direct_discovery_rejects_null_and_nonfinite_scores(tmp_path, bad_score):
+    _source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    frame = pl.read_parquet(version / "predictions.parquet").with_columns(pl.lit(bad_score).alias("score"))
+    frame.write_parquet(version / "predictions.parquet")
+
+    with pytest.raises(ValueError, match="No usable source directories"):
+        collect_sources(tmp_path)
+
+
+def test_direct_discovery_validates_declared_split_values_not_split_filenames(tmp_path):
+    _source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    frame = pl.read_parquet(version / "predictions.parquet").with_columns(pl.lit("test").alias("split"))
+    frame.write_parquet(version / "predictions.parquet")
+
+    with pytest.raises(ValueError, match="No usable source directories"):
+        collect_sources(tmp_path)
+
+
+def test_direct_discovery_requires_marker_seed_identity(tmp_path):
+    _source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    marker_path = version / "experiment_attempt.json"
+    marker = json.loads(marker_path.read_text())
+    marker.pop("seed")
+    marker_path.write_text(json.dumps(marker))
+
+    with pytest.raises(ValueError, match="No usable source directories"):
+        collect_sources(tmp_path)
+
+
+def test_direct_discovery_accepts_wide_global_label_and_valid_fallbacks(tmp_path):
+    _source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    pl.DataFrame({
+        "split": ["train", "val", "test"], "base_inchikey": ["M_train", "M_val", "M_test"],
+        "prob_A": [0.9, 0.8, 0.7], "target_A": [1, 1, 0], "valid": [True, True, True],
+    }).write_parquet(version / "predictions.parquet")
+
+    collection = collect_sources(tmp_path)
+    assert set(collection["attempts"]) == {"0:direct_model"}
+
+
+def test_direct_discovery_rejects_marker_config_seed_mismatch(tmp_path):
+    _source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    config = json.loads((version / "configs_used.json").read_text())
+    config["training_config"]["random_seed"] = 9
+    (version / "configs_used.json").write_text(json.dumps(config))
+
+    with pytest.raises(ValueError, match="No usable source directories"):
+        collect_sources(tmp_path)
+
+
+def test_direct_discovery_requires_explicit_normalization_policy(tmp_path):
+    _source, version = _write_direct_seed_attempt(tmp_path, journal=False)
+    config = json.loads((version / "configs_used.json").read_text())
+    config["training_config"] = {"random_seed": 0}
+    (version / "configs_used.json").write_text(json.dumps(config))
+
+    with pytest.raises(ValueError, match="No usable source directories"):
+        collect_sources(tmp_path)
+
+
+def test_collect_sources_does_not_infer_non_seed_directories(tmp_path):
+    source = tmp_path / "ordinary_run" / "version_0"
+    source.mkdir(parents=True)
+    (source / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "orphan"}))
+    with pytest.raises(ValueError, match="No usable source directories"):
+        collect_sources(tmp_path)
+
+
+def test_collect_sources_blocks_conflicting_direct_and_manifest_identity(tmp_path):
+    _, direct_version = _write_direct_seed_attempt(tmp_path)
+    manifest_version = tmp_path / "manifest_version"
+    manifest_version.mkdir()
+    (manifest_version / "experiment_attempt.json").write_text(json.dumps({
+        "attempt_id": "manifest-attempt", "phase": "direct_model", "seed": 0,
+        "phase_digest": "manifest-digest",
+    }))
+    pl.DataFrame([{"split": "validation", "base_inchikey": "M1", "class": FLAT_CLASSES[0], "score": 0.9, "label": 1, "valid": True}]).write_parquet(manifest_version / "predictions.parquet")
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0], "phase_order": ["direct_model"],
+        "attempts": {"0:direct_model": {
+            "status": "completed", "seed": 0, "phase": "direct_model",
+            "artifact_profile": "xgboost", "attempt_id": "manifest-attempt",
+            "phase_digest": "manifest-digest", "version_path": str(manifest_version.resolve()),
+        }},
+    }))
+    _write_direct_seed_attempt(tmp_path, seed=1, phase="other_model")
+    collection = collect_sources(tmp_path)
+    assert set(collection["attempts"]) == {"0:direct_model", "1:other_model"}
+    assert not any("conflicting artifacts claim the same seed/phase" in item["reason"] for item in collection["skipped"])
+
+
+def test_collect_sources_inventories_unmanifested_auto_discovery(tmp_path):
     _write_source_run(tmp_path, "good")
     (tmp_path / "broken").mkdir()
-    with pytest.warns(UserWarning, match="broken"):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         collection = collect_sources(tmp_path)
     assert [source["name"] for source in collection["sources"]] == ["good"]
+    assert not any("broken" in str(item.message) for item in caught)
+    broken = next(item for item in collection["discovery_inventory"]["children"] if item["name"] == "broken")
+    assert broken["status"] == "not_read"
+    assert broken["reason"] == "no experiment_manifest.json"
+
+
+def test_collect_sources_does_not_exclude_valid_prefix_named_child(tmp_path):
+    _write_source_run(tmp_path, "analysis_valid")
+
+    collection = collect_sources(tmp_path)
+
+    assert [source["name"] for source in collection["sources"]] == ["analysis_valid"]
+    assert not collection["skipped"]
+
+
+def test_collect_sources_excludes_identified_generated_aggregate_with_diagnostic(tmp_path):
+    _write_source_run(tmp_path, "good")
+    generated = _write_source_run(tmp_path, "analysis_generated")
+    (generated / "analysis_manifest.json").write_text(json.dumps({"root": str(tmp_path.resolve())}))
+
+    with pytest.warns(UserWarning, match="positively identified generated aggregate output"):
+        collection = collect_sources(tmp_path)
+
+    assert [source["name"] for source in collection["sources"]] == ["good"]
+    assert any(
+        item["source"] == str(generated.resolve())
+        and "positively identified generated aggregate output" in item["reason"]
+        for item in collection["skipped"]
+    )
+    entry = next(item for item in collection["discovery_inventory"]["children"] if item["name"] == "analysis_generated")
+    assert entry["status"] == "excluded"
+
+
+def test_collect_sources_excludes_analysis_only_selected_manifest_without_record_noise(tmp_path):
+    _write_source_run(tmp_path, "good")
+    selected = _write_source_run(tmp_path, "analysis_selected_completed")
+    selected_manifest = json.loads((selected / "experiment_manifest.json").read_text())
+    selected_manifest["analysis_only"] = True
+    selected_manifest["metadata"] = {
+        "analysis_only": True,
+        "source_manifest": str((tmp_path / "experiment_manifest.json").resolve()),
+    }
+    (selected / "experiment_manifest.json").write_text(json.dumps(selected_manifest))
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0], "attempts": {}}))
+
+    with pytest.warns(UserWarning, match="analysis-only manifest tied") as caught:
+        collection = collect_sources(tmp_path)
+
+    assert len([item for item in caught if "analysis-only manifest tied" in str(item.message)]) == 1
+    assert [source["name"] for source in collection["sources"]] == ["good"]
+    excluded = [item for item in collection["skipped"] if item["source"] == str(selected.resolve())]
+    assert len(excluded) == 1
+    assert excluded[0]["phase"] is None
+    entry = next(item for item in collection["discovery_inventory"]["children"] if item["name"] == selected.name)
+    assert entry["status"] == "excluded"
+
+
+def test_collect_sources_groups_record_warnings_but_preserves_details(tmp_path):
+    source = _write_source_run(tmp_path, "source")
+    manifest = json.loads((source / "experiment_manifest.json").read_text())
+    manifest["seeds"] = [0, 1]
+    manifest["phase_order"] = ["model", "stale"]
+    manifest["attempts"]["1:stale"] = {
+        "status": "completed", "seed": 1, "phase": "stale", "artifact_profile": "xgboost",
+        "attempt_id": "missing", "phase_digest": "missing", "version_path": str(tmp_path / "missing"),
+    }
+    (source / "experiment_manifest.json").write_text(json.dumps(manifest))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        collection = collect_sources(tmp_path)
+    assert len(caught) == 1
+    assert "unreadable attempt marker=1" in str(caught[0].message)
+    assert len(collection["skipped"]) == 1
+    assert collection["skipped"][0]["phase"] == "stale"
+
+
+def test_collect_sources_skips_invalid_manifest_seed_entries_automatically(tmp_path):
+    source = _write_source_run(tmp_path, "source")
+    manifest = json.loads((source / "experiment_manifest.json").read_text())
+    manifest["seeds"] = [0, False, 1.0, "not-an-int"]
+    (source / "experiment_manifest.json").write_text(json.dumps(manifest))
+
+    with pytest.warns(UserWarning, match=r"invalid seed=3"):
+        collection = collect_sources(tmp_path)
+
+    invalid = [item for item in collection["skipped"] if "manifest seeds entry is invalid" in item["reason"]]
+    assert [item["seed"] for item in invalid] == [False, 1.0, "not-an-int"]
+    assert set(collection["attempts"]) == {"0:source/model"}
+
+    with pytest.raises(ValueError, match="manifest seeds entry is invalid"):
+        collect_sources(tmp_path, ["source"])
+
+
+def test_collect_sources_skips_non_mapping_attempt_automatically(tmp_path):
+    source = _write_source_run(tmp_path, "source")
+    manifest = json.loads((source / "experiment_manifest.json").read_text())
+    manifest["attempts"]["0:malformed"] = ["not", "an", "attempt"]
+    (source / "experiment_manifest.json").write_text(json.dumps(manifest))
+
+    with pytest.warns(UserWarning, match=r"malformed attempt entry=1"):
+        collection = collect_sources(tmp_path)
+
+    diagnostics = [
+        item for item in collection["skipped"]
+        if item["attempt_key"] == "0:malformed"
+    ]
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["manifest_path"] == str((source / "experiment_manifest.json").resolve())
+    assert "attempts entry is not a mapping" in diagnostics[0]["reason"]
+    assert "value_summary" in diagnostics[0]["reason"]
+    assert set(collection["attempts"]) == {"0:source/model"}
+
+
+def test_collect_sources_rejects_non_mapping_attempt_explicitly(tmp_path):
+    source = _write_source_run(tmp_path, "source")
+    manifest = json.loads((source / "experiment_manifest.json").read_text())
+    manifest["attempts"]["0:malformed"] = None
+    (source / "experiment_manifest.json").write_text(json.dumps(manifest))
+
+    with pytest.raises(
+        ValueError,
+        match=r"attempt_key='0:malformed'.*type=NoneType.*value_summary.*manifest_path",
+    ):
+        collect_sources(tmp_path, ["source"])
+
+
+def test_collect_sources_skips_completed_record_with_malformed_manifest_seed(tmp_path):
+    bad = _write_source_run(tmp_path, "bad", model="bad_model")
+    manifest = json.loads((bad / "experiment_manifest.json").read_text())
+    manifest["attempts"]["0:bad_model"]["seed"] = "not-an-int"
+    (bad / "experiment_manifest.json").write_text(json.dumps(manifest))
+    _write_source_run(tmp_path, "good")
+
+    with pytest.warns(UserWarning, match=r"invalid seed=1"):
+        collection = collect_sources(tmp_path)
+
+    assert any(
+        item["source"] == str(bad.resolve())
+        and item["phase"] == "bad_model"
+        and item["seed"] == "not-an-int"
+        and "invalid manifest seed" in item["reason"]
+        for item in collection["skipped"]
+    )
+    assert [source["name"] for source in collection["sources"]] == ["good"]
+
+
+def test_collect_sources_skips_completed_attempts_outside_manifest_inventory(tmp_path):
+    source = _write_source_run(tmp_path, "source")
+    manifest = json.loads((source / "experiment_manifest.json").read_text())
+    manifest["attempts"].update({
+        "9:rogue": {
+            "status": "completed", "seed": 9, "phase": "rogue",
+            "artifact_profile": "xgboost", "version_path": str(tmp_path / "rogue-a"),
+        },
+        "9:rogue-copy": {
+            "status": "completed", "seed": 9, "phase": "rogue",
+            "artifact_profile": "xgboost", "version_path": str(tmp_path / "rogue-b"),
+        },
+        "0:undeclared": {
+            "status": "completed", "seed": 0, "phase": "undeclared",
+            "artifact_profile": "xgboost", "version_path": str(tmp_path / "undeclared"),
+        },
+    })
+    (source / "experiment_manifest.json").write_text(json.dumps(manifest))
+
+    with pytest.warns(UserWarning, match="outside manifest inventory"):
+        collection = collect_sources(tmp_path)
+
+    assert set(collection["attempts"]) == {"0:source/model"}
+    rogue = [item for item in collection["skipped"] if item["seed"] == 9 and item["phase"] == "rogue"]
+    assert len(rogue) == 2
+    assert all("multiple completed attempts claim the same phase/seed" in item["reason"] for item in rogue)
+    assert any(item["phase"] == "undeclared" and item["seed"] == 0 for item in collection["skipped"])
+
+    with pytest.raises(ValueError, match="outside manifest inventory"):
+        collect_sources(tmp_path, ["source"])
+
+
+def test_collect_sources_skips_completed_record_with_missing_version_path(tmp_path):
+    bad = _write_source_run(tmp_path, "bad", model="bad_model")
+    manifest = json.loads((bad / "experiment_manifest.json").read_text())
+    manifest["attempts"]["0:bad_model"]["version_path"] = None
+    (bad / "experiment_manifest.json").write_text(json.dumps(manifest))
+    _write_source_run(tmp_path, "good")
+
+    with pytest.warns(UserWarning, match=r"invalid version path=1"):
+        collection = collect_sources(tmp_path)
+
+    assert any(
+        item["source"] == str(bad.resolve())
+        and item["phase"] == "bad_model"
+        and "non-empty string" in item["reason"]
+        for item in collection["skipped"]
+    )
+    assert [source["name"] for source in collection["sources"]] == ["good"]
+
+
+def test_collect_sources_warns_for_every_conflicting_duplicate_after_blocking(tmp_path, monkeypatch):
+    for name in ("first", "second", "third", "good"):
+        source = tmp_path / name
+        source.mkdir()
+        (source / "experiment_manifest.json").write_text("{}")
+
+    def fake_read(source, name, manifest_path, *, qualify_phase, skip_invalid_records=False):
+        version = source / "version_0"
+        seed, phase = (1, "other") if name == "good" else (0, "model")
+        return {
+            "name": name,
+            "root": source,
+            "manifest": {},
+            "manifest_path": manifest_path,
+            "records": [{"seed": seed, "phase": phase, "version_path": str(version)}],
+            "seeds": (seed,),
+            "normalization": {},
+            "skipped": [],
+        }
+
+    monkeypatch.setattr(multiple_seeds, "_read_manifest_source", fake_read)
+    with pytest.warns(UserWarning, match=r"conflicting duplicate identity=1"):
+        collection = collect_sources(tmp_path)
+
+    assert len(collection["skipped"]) == 3
+    assert all(item["seed"] == 0 and item["phase"] == "model" for item in collection["skipped"])
+    assert set(collection["attempts"]) == {"1:other"}
+
+
+def test_collect_sources_uses_root_manifest_and_recorded_version_paths(tmp_path):
+    attempts = {}
+    versions = {}
+    for seed in (0, 1):
+        version = tmp_path / f"artifact_{seed}" / "version_0"
+        version.mkdir(parents=True)
+        attempt_id, digest = f"attempt-{seed}", f"digest-{seed}"
+        (version / "experiment_attempt.json").write_text(json.dumps({
+            "attempt_id": attempt_id, "phase": "model", "random_seed": seed,
+            "phase_digest": digest,
+        }))
+        split_dir, published = _authoritative_split(tmp_path, seed=seed)
+        _capture_provenance(version, split_dir, published)
+        pl.DataFrame([{
+            "split": "validation", "base_inchikey": f"M{seed}",
+            "class": FLAT_CLASSES[0], "score": 0.9, "label": 1, "valid": True,
+        }]).write_parquet(version / "predictions.parquet")
+        versions[seed] = version.resolve()
+        attempts[f"{seed}:model"] = {
+            "status": "completed", "seed": seed, "phase": "model",
+            "artifact_profile": "xgboost", "attempt_id": attempt_id,
+            "phase_digest": digest, "version_path": str(version),
+        }
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0, 1], "phase_order": ["model"], "attempts": attempts,
+    }))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        collection = collect_sources(tmp_path)
+
+    assert not caught
+    assert [source["root"] for source in collection["sources"]] == [tmp_path.resolve()]
+    assert {record["phase"] for record in collection["sources"][0]["records"]} == {"model"}
+    assert {int(record["seed"]): Path(record["version_path"]) for record in collection["sources"][0]["records"]} == versions
+
+
+def test_collect_sources_skips_stale_root_record_and_keeps_valid_child(tmp_path):
+    child = _write_source_run(tmp_path, "child")
+    version = child / "seed_0_model" / "version_0"
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0, 1], "phase_order": ["model", "stale"],
+        "attempts": {
+            "0:model": {
+                "status": "completed", "seed": 0, "phase": "model",
+                "artifact_profile": "xgboost", "attempt_id": "child-model",
+                "phase_digest": "digest-child-model", "version_path": str(version),
+            },
+            "1:stale": {
+                "status": "completed", "seed": 1, "phase": "stale",
+                "artifact_profile": "xgboost", "attempt_id": "missing",
+                "phase_digest": "digest-missing", "version_path": str(tmp_path / "relocated" / "version_0"),
+            },
+        },
+    }))
+
+    with pytest.warns(UserWarning, match=r"unreadable attempt marker=1"):
+        collection = collect_sources(tmp_path)
+
+    assert collection["seeds"] == (0,)
+    assert {record["phase"] for record in collection["attempts"].values()} == {"model"}
+    assert any(item["phase"] == "stale" and item["seed"] == 1 for item in collection["skipped"])
+    assert any("same version directory is selected under different phase identities" in item["reason"] for item in collection["skipped"])
+
+
+def test_collect_sources_skips_conflicting_duplicate_identity(tmp_path):
+    child = _write_source_run(tmp_path, "child")
+    root_version = tmp_path / "root_version"
+    shutil.copytree(child / "seed_0_model" / "version_0", root_version)
+    marker = json.loads((root_version / "experiment_attempt.json").read_text())
+    marker["phase"] = "child/model"
+    marker["attempt_id"] = "root-conflict"
+    (root_version / "experiment_attempt.json").write_text(json.dumps(marker))
+    _write_source_run(tmp_path, "good")
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0], "phase_order": ["child/model"],
+        "attempts": {"0:child/model": {
+            "status": "completed", "seed": 0, "phase": "child/model",
+            "artifact_profile": "xgboost", "attempt_id": "root-conflict",
+            "phase_digest": "digest-child-model", "version_path": str(root_version),
+        }},
+    }))
+
+    with pytest.warns(UserWarning, match=r"conflicting duplicate identity=1"):
+        collection = collect_sources(tmp_path)
+
+    assert [source["name"] for source in collection["sources"]] == ["good"]
+    assert all(record["phase"] != "child/model" for record in collection["attempts"].values())
+    assert any(item["phase"] == "child/model" for item in collection["skipped"])
+
+
+def test_collect_sources_rejects_manifest_marker_phase_seed_mismatch(tmp_path):
+    _write_source_run(tmp_path, "source")
+    marker_path = tmp_path / "source" / "seed_0_model" / "version_0" / "experiment_attempt.json"
+    marker = json.loads(marker_path.read_text())
+    marker["phase"] = "other"
+    marker["seed"] = 9
+    marker_path.write_text(json.dumps(marker))
+
+    with pytest.raises(ValueError, match=r"manifest phase='model', seed=0.*marker phase='other', seed=9"):
+        collect_sources(tmp_path, ["source"])
+
+
+def test_collect_sources_rejects_conflicting_marker_seed_spellings(tmp_path):
+    _write_source_run(tmp_path, "source")
+    marker_path = tmp_path / "source" / "seed_0_model" / "version_0" / "experiment_attempt.json"
+    marker = json.loads(marker_path.read_text())
+    marker["random_seed"] = 9
+    marker_path.write_text(json.dumps(marker))
+
+    with pytest.raises(ValueError, match=r"marker seed=0, marker random_seed=9"):
+        collect_sources(tmp_path, ["source"])
+
+
+@pytest.mark.parametrize(
+    ("seed", "field", "value"),
+    [
+        (0, "random_seed", False),
+        (0, "seed", False),
+        (1, "random_seed", 1.0),
+        (1, "seed", 1.0),
+    ],
+)
+def test_collect_sources_rejects_non_boolean_int_marker_seed_fields(tmp_path, seed, field, value):
+    _write_source_run(tmp_path, "source", seed=seed)
+    marker_path = tmp_path / "source" / f"seed_{seed}_model" / "version_0" / "experiment_attempt.json"
+    marker = json.loads(marker_path.read_text())
+    marker[field] = value
+    marker_path.write_text(json.dumps(marker))
+
+    with pytest.raises(ValueError) as exc_info:
+        collect_sources(tmp_path, ["source"])
+
+    message = str(exc_info.value)
+    assert f"marker_path={marker_path}" in message
+    assert f"field={field!r}" in message
+    assert f"value={value!r}" in message
+
+
+def test_discovery_summary_prints_deterministic_directory_statuses(tmp_path, capsys):
+    multiple_seeds._print_discovery_summary({
+        "discovery_inventory": {
+            "root_manifest": {"status": "read", "reason": None},
+            "children": [
+                {"name": "zeta", "status": "excluded", "reason": "analysis-only"},
+                {"name": "alpha", "status": "not_read", "reason": "no experiment_manifest.json"},
+                {"name": "beta", "status": "read", "reason": None},
+            ],
+        },
+    })
+    output = capsys.readouterr().out
+    assert "Root manifest: read" in output
+    assert output.index("beta") < output.index("alpha") < output.index("zeta")
+    assert "alpha (no experiment_manifest.json)" in output
+    assert "zeta (analysis-only)" in output
 
 
 def test_analyze_runs_normalize_metrics_and_summary_together(tmp_path):
@@ -177,6 +833,10 @@ def test_analyze_runs_normalize_metrics_and_summary_together(tmp_path):
     assert (output / "analysis" / "normalized" / "seed_0" / "predictions.parquet").is_file()
     assert (output / "analysis" / "metrics" / "global_metrics.parquet").is_file()
     assert (output / "analysis" / "summary" / "global_summary.parquet").is_file()
+    output_manifest = json.loads((output / "experiment_manifest.json").read_text())
+    analysis_manifest = json.loads((output / "analysis_manifest.json").read_text())
+    assert output_manifest["metadata"]["discovery_inventory"]["mode"] == "explicit"
+    assert analysis_manifest["discovery_inventory"]["mode"] == "explicit"
 
 
 def test_analysis_explicit_missing_source_crashes(tmp_path):
@@ -215,6 +875,106 @@ def test_analysis_event_writes_journal_without_stdout(tmp_path, capsys):
     assert event["event"] == "analysis_publication"
     assert event["phase"] == "summary"
     assert event["output"] == str(output)
+
+
+def test_canonicalize_wide_multi_class_pairs_class_specific_and_fallback_columns():
+    frame = pl.DataFrame(
+        {
+            "split": ["validation", "test"],
+            "base_inchikey": ["M1", "M2"],
+            "prob_A": [0.9, 0.2],
+            "prob_B": [0.1, 0.8],
+            "prob_C": [0.7, 0.3],
+            "target_A": [1, 0],
+            "label_B": [1, 0],
+            "label": [0, 1],
+            "valid_A": [True, False],
+            "mask_B": [False, True],
+            "valid": [True, True],
+        }
+    )
+
+    result = _canonicalize(frame, seed=3, method="mlp")
+
+    assert result.sort(["base_inchikey", "class"]).select(
+        ["base_inchikey", "class", "score", "label", "valid"]
+    ).to_dicts() == [
+        {"base_inchikey": "M1", "class": "A", "score": 0.9, "label": 1, "valid": True},
+        {"base_inchikey": "M1", "class": "B", "score": 0.1, "label": 1, "valid": False},
+        {"base_inchikey": "M1", "class": "C", "score": 0.7, "label": 0, "valid": True},
+        {"base_inchikey": "M2", "class": "A", "score": 0.2, "label": 0, "valid": False},
+        {"base_inchikey": "M2", "class": "B", "score": 0.8, "label": 0, "valid": True},
+        {"base_inchikey": "M2", "class": "C", "score": 0.3, "label": 1, "valid": True},
+    ]
+
+
+def test_canonicalize_wide_preserves_row_major_class_order_without_sorting():
+    frame = pl.DataFrame(
+        {
+            "base_inchikey": ["M1", "M2"],
+            "prob_B": [0.2, 0.8],
+            "prob_A": [0.9, 0.1],
+            "target_B": [0, 1],
+            "target_A": [1, 0],
+        }
+    )
+
+    result = _canonicalize(frame, seed=3, method="mlp")
+
+    assert result.select(["base_inchikey", "class", "score", "label"]).to_dicts() == [
+        {"base_inchikey": "M1", "class": "B", "score": 0.2, "label": 0},
+        {"base_inchikey": "M1", "class": "A", "score": 0.9, "label": 1},
+        {"base_inchikey": "M2", "class": "B", "score": 0.8, "label": 1},
+        {"base_inchikey": "M2", "class": "A", "score": 0.1, "label": 0},
+    ]
+
+
+def test_canonicalize_wide_prefers_prob_prefix_when_score_columns_collide():
+    frame = pl.DataFrame(
+        {
+            "base_inchikey": ["M1"],
+            "score_A": [0.1],
+            "pred_A": [0.2],
+            "prob_A": [0.9],
+            "pred_B": [0.8],
+            "target_A": [1],
+            "target_B": [1],
+        }
+    )
+
+    result = _canonicalize(frame, seed=3, method="mlp")
+
+    assert result.select(["class", "score"]).to_dicts() == [
+        {"class": "A", "score": 0.9},
+        {"class": "B", "score": 0.8},
+    ]
+
+
+def test_canonicalize_wide_reports_missing_target_column_diagnostic():
+    frame = pl.DataFrame({"base_inchikey": ["M1"], "prob_A": [0.9]})
+
+    with pytest.raises(
+        ValueError,
+        match=r"Wide prediction lacks target_ label for class 'A'; columns=.*base_inchikey",
+    ):
+        _canonicalize(frame, seed=3, method="mlp")
+
+
+def test_canonicalize_wide_reports_class_for_null_target():
+    frame = pl.DataFrame(
+        {
+            "base_inchikey": ["M1"],
+            "prob_A": [0.9],
+            "prob_B": [0.1],
+            "target_A": [1],
+            "target_B": [None],
+        },
+        schema={"base_inchikey": pl.String, "prob_A": pl.Float64, "prob_B": pl.Float64,
+                "target_A": pl.Int64, "target_B": pl.Int64},
+    )
+
+    with pytest.raises(ValueError, match="class 'B'"):
+        _canonicalize(frame, seed=3, method="mlp")
 
 
 def test_normalize_real_mlp_wide_and_spectrum_mapping_without_repooling(tmp_path):

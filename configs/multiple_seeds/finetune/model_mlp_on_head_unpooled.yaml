@@ -21,7 +21,7 @@ model_config:
     # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
     # metrics from prior runs.
     pooling_strategy: null
-    ablation_ground_truth_embedding_fraction: 0.0
+    ablation_ground_truth_embedding_fraction: null
     mlp_head:
       hidden_layers_sizes: [512, 64]
       use_layer_norm: true

@@ -13,6 +13,7 @@ preview = ["pixi-build"]
 
 
 [tasks]
+info-score-correlation = { cmd = "PYTHONPATH=. python scripts/analyze_info_score_correlation.py --config configs/multiple_seeds/info_score_correlation.yaml" }
 test_drug_classes = {   cmd = "PYTHONPATH=. python scripts/test_drug_classes.py --input "}
 check = {   cmd = "pyrefly check"}
 # Real temporary-directory end-to-end tier (never uses shared logs/LMDB paths).

@@ -45,3 +45,8 @@ analysis_results/
 models/
 plans/
 analysis/
+# Keep analysis implementation modules trackable without unignoring generated analysis output.
+!src/analysis/
+src/analysis/*
+!src/analysis/*_correlation.py
+!src/analysis/*_data.py

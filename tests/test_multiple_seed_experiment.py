@@ -12,13 +12,14 @@ from src.experiments.multiple_seeds import (
     _materialize_configs,
     _runtime_dataclass_identity,
     _write_generated,
+    MultipleSeedExperimentError,
     load_experiment,
     main,
     run_experiment,
     sha256,
     validate_attempt,
 )
-from src.configs.definitions import FinetuneTrainingConfig, load_yaml_to_dataclass
+from src.configs.definitions import FinetuneModelConfig, FinetuneTrainingConfig, load_yaml_to_dataclass
 
 
 def _config(tmp_path: Path) -> Path:
@@ -103,9 +104,14 @@ def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path
         return subprocess.CompletedProcess(command, 1)
 
     monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", fake_reverse_process)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(MultipleSeedExperimentError) as failure:
         run_experiment(experiment_path)
 
+    assert len(failure.value.failures) == 1
+    assert failure.value.failures[0].seed == 7
+    assert failure.value.failures[0].phase == "reverse_mlp"
+    assert isinstance(failure.value.failures[0].exception, subprocess.CalledProcessError)
+    assert failure.value.failures[0].exception.returncode == 1
     assert len(calls) == 1
     command, env = calls[0]
     assert command[command.index("--stage") + 1] == "reverse_ablation"
@@ -321,6 +327,16 @@ def test_dry_run_materializes_effective_training_config_in_plan(tmp_path, capsys
     assert plan["command_preview"][plan["command_preview"].index("--training-config") + 1] == str(generated_training_path)
 
 
+def test_unpooled_head_model_config_disables_fidelity_ablation():
+    config = load_yaml_to_dataclass(
+        Path("configs/multiple_seeds/finetune/model_mlp_on_head_unpooled.yaml"),
+        FinetuneModelConfig,
+    )
+    assert config.classifier.embedding_source == "head"
+    assert config.classifier.pooling_strategy is None
+    assert config.classifier.ablation_ground_truth_embedding_fraction is None
+
+
 @pytest.mark.parametrize(
     ("classifier_type", "expected_path"),
     [
@@ -399,6 +415,77 @@ def _fake_mlp_process(calls: list, command, *, env, check):
         "semantic_identity": env["EXPERIMENT_SEMANTIC_IDENTITY"],
     }))
     return subprocess.CompletedProcess(command, 0)
+
+
+def test_failed_attempts_do_not_block_independent_seeds_or_same_seed_dependents(tmp_path, monkeypatch):
+    value = yaml.safe_load((_config(tmp_path)).read_text())
+    value["seeds"] = [0, 1, 2]
+    value["phases"] = [
+        {
+            "name": "parent",
+            "stage": "pretrain",
+            "data_config": str(Path("configs/multiple_seeds/pretrain_encoder/data.yaml").resolve()),
+            "model_config": str(Path("configs/multiple_seeds/pretrain_encoder/model.yaml").resolve()),
+            "training_config": str(Path("configs/multiple_seeds/pretrain_encoder/training.yaml").resolve()),
+            "artifact_profile": "pretraining",
+        },
+        {
+            "name": "child",
+            "stage": "finetune",
+            "data_config": str(Path("configs/multiple_seeds/finetune/data.yaml").resolve()),
+            "model_config": str(Path("configs/multiple_seeds/finetune/model_mlp_finetune.yaml").resolve()),
+            "training_config": str(Path("configs/multiple_seeds/finetune/training_from_encoder.yaml").resolve()),
+            "dependencies": ["parent"],
+            "artifact_profile": "mlp",
+        },
+    ]
+    output_root = tmp_path / "continuation-logs"
+    value["output_root"] = str(output_root)
+    experiment_path = tmp_path / "continuation.yaml"
+    experiment_path.write_text(yaml.safe_dump(value))
+    calls = []
+    failed = {"seed_0_parent", "seed_2_child"}
+
+    def fake_process(command, *, env, check):
+        assert check is False
+        log_name = env["CUSTOM_LOG_NAME"]
+        calls.append((command, env.copy()))
+        if log_name in failed:
+            return subprocess.CompletedProcess(command, 1)
+        root = Path(env["CUSTOM_LOG_DIR"]) / log_name
+        version = root / "version_0"
+        version.mkdir(parents=True)
+        (version / "best_model.ckpt").write_bytes(log_name.encode())
+        (version / "experiment_attempt.json").write_text(json.dumps({
+            "attempt_id": env["EXPERIMENT_ATTEMPT_ID"],
+            "phase": env["EXPERIMENT_PHASE"],
+            "phase_digest": env["EXPERIMENT_PHASE_DIGEST"],
+            "semantic_identity": env["EXPERIMENT_SEMANTIC_IDENTITY"],
+        }))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", fake_process)
+    with pytest.raises(MultipleSeedExperimentError) as failure:
+        run_experiment(experiment_path)
+
+    assert [(item.seed, item.phase) for item in failure.value.failures] == [(0, "parent"), (2, "child")]
+    assert all(isinstance(item.exception, subprocess.CalledProcessError) for item in failure.value.failures)
+    assert [env["CUSTOM_LOG_NAME"] for _, env in calls] == [
+        "seed_0_parent", "seed_1_parent", "seed_2_parent", "seed_1_child", "seed_2_child",
+    ]
+    manifest = json.loads((output_root / "experiment_manifest.json").read_text())
+    assert manifest["attempts"]["0:parent"]["status"] == "failed"
+    assert manifest["attempts"]["1:parent"]["status"] == "completed"
+    assert manifest["attempts"]["2:parent"]["status"] == "completed"
+    assert "0:child" not in manifest["attempts"]
+    assert manifest["attempts"]["1:child"]["status"] == "completed"
+    assert manifest["attempts"]["2:child"]["status"] == "failed"
+    assert manifest["attempts"]["1:child"]["binding"]["checkpoint_path"] == manifest["attempts"]["1:parent"]["version_path"] + "/best_model.ckpt"
+    assert manifest["attempts"]["2:child"]["binding"]["checkpoint_path"] == manifest["attempts"]["2:parent"]["version_path"] + "/best_model.ckpt"
+    events = [json.loads(line) for line in (output_root / "journal.jsonl").read_text().splitlines()]
+    pending = [event for event in events if event["event"] == "phase_pending"]
+    assert [(event["seed"], event["phase"]) for event in pending] == [(0, "child")]
+    assert manifest["audit"][-1]["event"] == "reconciled"
 
 
 @pytest.mark.parametrize(

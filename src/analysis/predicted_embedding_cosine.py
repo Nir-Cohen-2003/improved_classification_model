@@ -15,6 +15,7 @@ import numpy as np
 import polars as pl
 import yaml
 
+from src.analysis.predicted_embedding_data import digest as _shared_digest
 
 
 def _vector(value: Any, *, identifier: Any, field: str) -> np.ndarray:
@@ -80,6 +81,10 @@ def _json(path: Path) -> Mapping[str, Any]:
 def _resolve(value: str | Path, base: Path) -> Path:
     path = Path(value).expanduser()
     return path if path.is_absolute() else (base / path).resolve()
+
+
+# Keep provenance hashing identical across cached-embedding analyses.
+_digest = _shared_digest
 
 
 def _atomic(path: Path, writer: Any, *, force: bool) -> None:
