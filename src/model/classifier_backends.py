@@ -683,6 +683,7 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
         predict_batch_size: int,
         save_dir: Optional[Path] = None,
         ensemble_predictions_dir: Optional[Path] = None,
+        eval_splits: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
         from src.common_tabpfn import fit_and_evaluate_ensemble
@@ -713,7 +714,7 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
             balance_ratio=1.0,  # unused in ensemble mode, kept for API compat
             seed=seed,
             device=self.device,
-            eval_splits=["train", "val", "test"],
+            eval_splits=(eval_splits if eval_splits is not None else ["train", "val", "test"]),
             predict_batch_size=predict_batch_size,
             ensemble_predictions_dir=ensemble_predictions_dir,
             checkpoint_path=self._checkpoint_path,

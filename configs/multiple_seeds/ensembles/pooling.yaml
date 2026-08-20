@@ -8,7 +8,7 @@ combination: unweighted_mean
 selection:
   scope: global
   split: validation
-  metric: f1
+  metric: pr_auc
   direction: maximize
 allow_singletons: true
 tie_breakers: [fewer_members, configured_subset_order]

@@ -756,6 +756,45 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
     assert not list(tmp_path.glob(".tabpfn_manifest*"))
 
 
+def test_generic_tabpfn_ensemble_can_skip_train_predictions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    predict_calls: list[int] = []
+
+    class FakeClassifier:
+        def __init__(self, **kwargs):
+            self.classes_ = np.array([0, 1])
+
+        def fit(self, X, y):
+            pass
+
+        def predict_proba(self, X):
+            predict_calls.append(len(X))
+            p = np.full(len(X), 0.75, dtype=np.float32)
+            return np.column_stack([1 - p, p])
+
+    fake_tabpfn = types.ModuleType("tabpfn")
+    fake_tabpfn.TabPFNClassifier = FakeClassifier
+    monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
+    import src.common_tabpfn as common
+
+    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    y = np.array([1, 0, 0])
+    possible = np.array([1, 1, 0])
+    X = np.arange(12, dtype=np.float32).reshape(3, 4)
+    metrics, predictions = common.fit_and_evaluate_ensemble(
+        backend="tabpfn", X_train=X, y_train=y, pt_train=possible,
+        X_val=X, y_val=y, pt_val=possible, X_test=X, y_test=y, pt_test=possible,
+        class_idx=0, class_name="target", threshold=0.5, save_dir=None,
+        max_context_size=4, negatives_per_instance=1, balance_ratio=1.0,
+        seed=3, device="cpu", eval_splits=["val", "test"], predict_batch_size=1,
+        ensemble_predictions_dir=tmp_path / "ensemble",
+    )
+
+    assert len(predict_calls) == 4
+    assert set(predictions) == {"val", "test"}
+    assert set(metrics) == {"val", "test", "context_size", "context_pos", "context_neg", "n_instances", "insufficient_data"}
+    assert not list((tmp_path / "ensemble").glob("**/*train.npy"))
+
+
 def test_classifier_config_has_no_resume_flag() -> None:
     from src.configs.definitions import ClassifierConfig
 
@@ -813,3 +852,47 @@ def test_independent_fit_publishes_complete_manifest(monkeypatch: pytest.MonkeyP
     assert "Preflight: classes total=1" in caplog.text
     assert "Class complete 1/1" in caplog.text
     assert "predict_proba_seconds=" in caplog.text
+
+
+def test_independent_tabpfn_can_skip_train_predictions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    predict_calls: list[int] = []
+
+    class FakeClassifier:
+        def __init__(self, **kwargs):
+            self.classes_ = np.array([0, 1])
+
+        def fit(self, X, y):
+            pass
+
+        def predict_proba(self, X):
+            predict_calls.append(len(X))
+            p = np.full(len(X), 0.75, dtype=np.float32)
+            return np.column_stack([1 - p, p])
+
+    fake_tabpfn = types.ModuleType("tabpfn")
+    fake_tabpfn.TabPFNClassifier = FakeClassifier
+    monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
+    import src.common_tabpfn as common
+
+    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    y = np.array([[1], [0], [0]])
+    possible = np.array([[1], [1], [0]])
+    X = np.arange(12, dtype=np.float32).reshape(3, 4)
+    _, predictions, aggregate = fit_independent_binary_tabpfn(
+        {split: X for split in ("train", "val", "test")},
+        {split: y for split in ("train", "val", "test")},
+        {split: possible for split in ("train", "val", "test")},
+        ["target"], 0.5, 4, 1, 3, "cpu", None, 1, Path("fitted_classifier"),
+        ids_by_split={split: np.arange(3, dtype=np.int64) for split in ("train", "val", "test")},
+        eval_splits=["val", "test"],
+    )
+
+    # Two eligible rows on each evaluated split, with batch_size=1; train would
+    # add two more calls if it were evaluated.
+    assert len(predict_calls) == 4
+    assert set(predictions["target"]) == {"val", "test"}
+    assert set(aggregate["macro"]) == {"val", "test"}
+    assert set(pl.read_parquet(tmp_path / "predictions.parquet")["split"].unique()) == {"val", "test"}
+    manifest = json.loads((tmp_path / "tabpfn_manifest.json").read_text())
+    assert manifest["evaluated_splits"] == ["val", "test"]

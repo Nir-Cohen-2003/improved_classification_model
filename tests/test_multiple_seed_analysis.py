@@ -16,6 +16,7 @@ from src.analysis.multiple_seeds import (
     analyze,
     collect_sources,
     _pairwise_f1_report,
+    _pairwise_metric_report,
     _rates,
     _ensemble_from_root,
     _validated_split_provenance,
@@ -26,6 +27,278 @@ from src.analysis.multiple_seeds import (
 )
 from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import assignment_digest, class_order_digest, publish
+from src.training.trainer import _write_tabpfn_manifest
+
+
+def _write_normalized_ensemble_fixture(root, methods=("a/m1", "a/m2")):
+    for seed in (0, 1):
+        seed_dir = root / "analysis" / "normalized" / f"seed_{seed}"
+        seed_dir.mkdir(parents=True)
+        rows = []
+        for split in ("validation", "test"):
+            for molecule, label in (("positive", 1), ("negative", 0)):
+                for index, method in enumerate(methods):
+                    if split == "validation":
+                        score = ((0.9, 0.1), (0.6, 0.4))[seed][index] if label else ((0.8, 0.2), (0.7, 0.3))[seed][index]
+                    else:
+                        score = ((0.2, 0.8), (0.3, 0.7))[seed][index] if label else ((0.1, 0.9), (0.4, 0.6))[seed][index]
+                    rows.append({"seed": seed, "method": method, "split": split, "base_inchikey": molecule,
+                                 "class": "A", "score": score, "label": label, "valid": True,
+                                 "prediction": score >= 0.5})
+        pl.DataFrame(rows).write_parquet(seed_dir / "predictions.parquet")
+    (root / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0, 1],
+        "normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0},
+        "ensemble": {"members": list(methods), "allow_singletons": True,
+                      "tie_breakers": ["configured_subset_order"],
+                      "selection": {"scope": "global", "split": "validation", "metric": "pr_auc", "direction": "maximize"}},
+    }))
+
+
+def test_pr_auc_selection_can_differ_from_f1_selection(tmp_path):
+    methods = ("a/m1", "a/m2", "a/m3")
+    scores = {
+        0: {
+            "a/m1": [0.4749, 0.2684, 0.7405, 0.1247, 0.8672, 0.0076],
+            "a/m2": [0.6903, 0.5583, 0.6986, 0.0985, 0.7804, 0.1669],
+            "a/m3": [0.1422, 0.5874, 0.7449, 0.9997, 0.3136, 0.2516],
+        },
+        1: {
+            "a/m1": [0.0772, 0.2204, 0.7315, 0.7034, 0.1942, 0.7699],
+            "a/m2": [0.8594, 0.8420, 0.8941, 0.3313, 0.2490, 0.0406],
+            "a/m3": [0.2023, 0.1182, 0.8878, 0.6380, 0.2895, 0.6827],
+        },
+    }
+    labels = [1, 1, 1, 0, 0, 0]
+    for seed in (0, 1):
+        rows = []
+        for method in methods:
+            for split in ("validation", "test"):
+                rows.extend({
+                    "seed": seed, "method": method, "split": split,
+                    "base_inchikey": f"M_{split}_{index}_{seed}", "class": "A",
+                    "score": score, "label": labels[index], "valid": True,
+                    "prediction": score >= 0.5,
+                } for index, score in enumerate(scores[seed][method]))
+        seed_dir = tmp_path / "analysis" / "normalized" / f"seed_{seed}"
+        seed_dir.mkdir(parents=True)
+        pl.DataFrame(rows).write_parquet(seed_dir / "predictions.parquet")
+    manifest = {
+        "seeds": [0, 1], "normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0},
+        "ensemble": {"members": list(methods), "allow_singletons": True, "tie_breakers": ["configured_subset_order"], "selection": {"scope": "global", "split": "validation", "metric": "pr_auc", "direction": "maximize"}},
+    }
+    manifest_path = tmp_path / "experiment_manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    _ensemble_from_root(tmp_path)
+    pr_auc_selected = json.loads((tmp_path / "analysis" / "ensemble" / "selection.json").read_text())["selected_subset"]
+    manifest["ensemble"]["selection"]["metric"] = "f1"
+    manifest_path.write_text(json.dumps(manifest))
+    _ensemble_from_root(tmp_path)
+    f1_selected = json.loads((tmp_path / "analysis" / "ensemble" / "selection.json").read_text())["selected_subset"]
+    assert pr_auc_selected == "a/m2+a/m3"
+    assert f1_selected == "a/m2"
+
+
+def test_ensemble_selection_metric_and_test_ranking_are_published(tmp_path):
+    _write_normalized_ensemble_fixture(tmp_path)
+    for seed in (0, 1):
+        path = tmp_path / "analysis" / "normalized" / f"seed_{seed}" / "predictions.parquet"
+        frame = pl.read_parquet(path).with_columns(
+            pl.when((pl.col("split") == "test") & (pl.col("method") == "a/m1"))
+            .then(pl.lit(0.1))
+            .when((pl.col("split") == "test") & (pl.col("method") == "a/m2"))
+            .then(pl.when(pl.col("label") == 1).then(pl.lit(0.99)).otherwise(pl.lit(0.01)))
+            .otherwise(pl.col("score")).alias("score")
+        )
+        frame.write_parquet(path)
+    _ensemble_from_root(tmp_path)
+    selection = json.loads((tmp_path / "analysis" / "ensemble" / "selection.json").read_text())
+    assert selection["metric"] == "pr_auc"
+    assert selection["ranking"] == {"split": "test", "metric": "pr_auc", "semantics": "post-hoc presentation only; no test values affect subset selection", "sample_sd": "ddof=1"}
+    assert [option["rank"] for option in selection["options"]] == [1, 2, 3]
+    assert selection["selected_subset"] == "a/m1"
+    assert selection["options"][0]["subset"] == "a/m2"
+    assert all("test_metric_mean" in option and "test_metric_sd" in option and "test_seed_count" in option for option in selection["options"])
+    assert selection["options"][0]["test_seed_count"] == 2
+
+
+def test_ensemble_metric_specific_seed_count_excludes_null_pr_auc(tmp_path):
+    _write_normalized_ensemble_fixture(tmp_path)
+    validation = tmp_path / "analysis" / "normalized" / "seed_1" / "predictions.parquet"
+    frame = pl.read_parquet(validation).with_columns(
+        pl.when(pl.col("split") == "validation").then(pl.lit(0)).otherwise(pl.col("label")).alias("label")
+    )
+    frame.write_parquet(validation)
+    _ensemble_from_root(tmp_path)
+    selection = json.loads((tmp_path / "analysis" / "ensemble" / "selection.json").read_text())
+    selected = selection["selection_summary"]
+    assert selected["pr_auc_seed_count"] == 1
+    assert selected["seed_count"] == 1
+    assert selection["selected_test_seed_count"] == 2
+
+
+def test_named_model_sets_publish_paired_reports_and_delta_sd(tmp_path):
+    _write_normalized_ensemble_fixture(tmp_path)
+    manifest = json.loads((tmp_path / "experiment_manifest.json").read_text())
+    manifest["ensemble"]["model_sets"] = [
+        {"name": "ensemble", "members": [{"subdir": "a", "model": "m1"}, {"subdir": "a", "model": "m2"}]},
+        {"name": "singleton", "members": [{"subdir": "a", "model": "m1"}]},
+    ]
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps(manifest))
+    _ensemble_from_root(tmp_path)
+    output = tmp_path / "analysis" / "ensemble"
+    assert (output / "per_seed_summary.parquet").is_file()
+    report = (output / "pairwise_f1_differences.txt").read_text()
+    assert "delta = F1(method_a) - F1(method_b)" in report
+    assert "ensemble" in report and "singleton" in report and "seed_count" in report
+    selection = json.loads((output / "selection.json").read_text())
+    assert {item["name"] for item in selection["model_sets"]} == {"ensemble", "singleton"}
+    assert "validation | ensemble | singleton" in report
+    assert all(item["thresholds"] for item in selection["model_sets"])
+    assert (output / "pairwise_pr_auc_differences.txt").is_file()
+    assert any(json.loads(line)["event"] == "analysis_publication" for line in (tmp_path / "journal.jsonl").read_text().splitlines())
+    rows = pl.read_parquet(output / "per_seed_summary.parquet")
+    assert set(rows["method"].unique()) == {"ensemble", "singleton"}
+    delta = rows.filter(pl.col("split") == "test").group_by("method").agg(pl.col("f1").mean()).sort("method")
+    assert delta.height == 2
+
+
+def test_model_sets_require_at_least_two_named_nonempty_sets(tmp_path):
+    _write_normalized_ensemble_fixture(tmp_path)
+    manifest = json.loads((tmp_path / "experiment_manifest.json").read_text())
+    manifest["ensemble"]["model_sets"] = [{"name": "only", "members": [{"subdir": "a", "model": "m1"}]}]
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="at least two"):
+        _ensemble_from_root(tmp_path)
+
+
+def test_named_model_sets_support_more_than_two_overlapping_pairs(tmp_path):
+    _write_normalized_ensemble_fixture(tmp_path)
+    manifest = json.loads((tmp_path / "experiment_manifest.json").read_text())
+    manifest["ensemble"]["model_sets"] = [
+        {"name": "m1_m2", "members": [{"subdir": "a", "model": "m1"}, {"subdir": "a", "model": "m2"}]},
+        {"name": "m1", "members": [{"subdir": "a", "model": "m1"}]},
+        {"name": "m2", "members": [{"subdir": "a", "model": "m2"}]},
+    ]
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps(manifest))
+    _ensemble_from_root(tmp_path)
+    report = (tmp_path / "analysis" / "ensemble" / "pairwise_pr_auc_differences.txt").read_text()
+    assert report.count("validation") == 3
+    data_rows = [line for line in report.splitlines() if line.startswith(("validation", "test"))]
+    assert len(data_rows) == 6
+    assert sum("m1_m2" in line for line in data_rows) == 4
+
+
+def test_allowed_member_sets_select_validation_subset_and_publish_report(tmp_path):
+    _write_normalized_ensemble_fixture(tmp_path)
+    manifest = json.loads((tmp_path / "experiment_manifest.json").read_text())
+    manifest["ensemble"].update({
+        "allow_singletons": False,
+        "model_sets_mode": "allowed_members",
+        "model_sets": [
+            {"name": "wide", "members": [{"subdir": "a", "model": "m1"}, {"subdir": "a", "model": "m2"}]},
+            {"name": "singleton", "members": [{"subdir": "a", "model": "m1"}]},
+        ],
+    })
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps(manifest))
+    _ensemble_from_root(tmp_path)
+    output = tmp_path / "analysis" / "ensemble"
+    summaries = json.loads((output / "model_sets_summary.json").read_text())
+    wide = next(item for item in summaries if item["name"] == "wide")
+    assert wide["allowed_members"] == ["a/m1", "a/m2"]
+    assert wide["selected_subset"] == ["a/m1"]
+    assert wide["selection"]["split"] == "validation"
+    assert wide["test"]["split"] == "test"
+    assert "Test metrics are reported post hoc" in (output / "model_set_selection.md").read_text()
+    rows = pl.read_parquet(output / "per_seed_summary.parquet")
+    assert set(rows["method"].unique()) == {"wide", "singleton"}
+    pairwise = (output / "pairwise_pr_auc_differences.txt").read_text()
+    data_rows = [line for line in pairwise.splitlines() if line.startswith(("validation", "test"))]
+    assert len(data_rows) == 2 and all("wide" in line and "singleton" in line for line in data_rows)
+
+
+def test_collect_sources_accepts_explicit_aggregate_root_sentinel(tmp_path, monkeypatch):
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({"seeds": [0], "attempts": {}}))
+    version = tmp_path / "version"
+    version.mkdir()
+
+    def fake_read(source, name, manifest_path, *, qualify_phase, skip_invalid_records=False):
+        assert source == tmp_path.resolve()
+        assert name == "."
+        assert qualify_phase is False
+        return {
+            "name": name, "root": source, "manifest": {"seeds": [0]},
+            "manifest_path": manifest_path, "records": [{"seed": 0, "phase": "model", "version_path": str(version)}],
+            "seeds": (0,), "normalization": {}, "skipped": [],
+        }
+
+    monkeypatch.setattr(multiple_seeds, "_read_manifest_source", fake_read)
+    collection = collect_sources(tmp_path, ["."])
+    assert collection["sources"][0]["name"] == "."
+    assert collection["attempts"]["0:model"]["phase"] == "model"
+
+
+def test_collect_sources_root_selection_ignores_unselected_unfinished_model(tmp_path):
+    good_source = _write_source_run(tmp_path, "source", model="good")
+    child_manifest = json.loads((good_source / "experiment_manifest.json").read_text())
+    good_record = child_manifest["attempts"]["0:good"]
+    broken_version = tmp_path / "unfinished" / "version_0"
+    broken_version.mkdir(parents=True)
+    broken_record = dict(good_record)
+    broken_record.update({"phase": "unfinished", "version_path": str(broken_version)})
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0],
+        "phase_order": ["good", "unfinished"],
+        "normalization": child_manifest["normalization"],
+        "attempts": {"0:good": good_record, "0:unfinished": broken_record},
+    }))
+
+    selected = collect_sources(
+        tmp_path,
+        ["."],
+        selected_pairs=[(".", "good")],
+    )
+    assert set(selected["attempts"]) == {"0:good"}
+
+    with pytest.raises(ValueError, match=r"unreadable attempt marker.*unfinished"):
+        collect_sources(
+            tmp_path,
+            ["."],
+            selected_pairs=[(".", "unfinished")],
+        )
+
+
+def test_collect_sources_rejects_analysis_only_aggregate_root_sentinel(tmp_path):
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "analysis_only": True,
+        "metadata": {"source_manifest": str(tmp_path / "experiment_manifest.json")},
+        "seeds": [0], "attempts": {},
+    }))
+    with pytest.raises(ValueError, match="analysis-only"):
+        collect_sources(tmp_path, ["."])
+
+
+def test_collect_sources_rejects_analysis_only_root_linked_to_another_aggregate(tmp_path):
+    other_root = tmp_path / "other_aggregate"
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "analysis_only": True,
+        "metadata": {
+            "analysis_only": True,
+            "source_manifest": str(other_root / "experiment_manifest.json"),
+        },
+        "seeds": [0], "attempts": {},
+    }))
+    with pytest.raises(ValueError, match=r"analysis-only.*analysis_only=true"):
+        collect_sources(tmp_path, ["."])
+
+
+def test_ensemble_root_sentinel_requires_exact_phase_identity():
+    assert not multiple_seeds._ensemble_record_matches(
+        {"phase": "other/model"}, (".", "model")
+    )
+    assert multiple_seeds._ensemble_record_matches(
+        {"phase": "model"}, (".", "model")
+    )
 
 
 def test_ensemble_global_summary_retains_pr_auc_aggregation(tmp_path):
@@ -44,7 +317,7 @@ def test_ensemble_global_summary_retains_pr_auc_aggregation(tmp_path):
         "normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0},
         "ensemble": {"members": ["model"], "allow_singletons": True,
                       "tie_breakers": ["configured_subset_order"],
-                      "selection": {"split": "validation", "metric": "f1"}},
+                      "selection": {"scope": "global", "split": "validation", "metric": "f1", "direction": "maximize"}},
     }))
 
     _ensemble_from_root(tmp_path)
@@ -155,7 +428,7 @@ def _capture_provenance(version, split_dir, published):
     }))
 
 
-def _write_source_run(root, name, model="model", seed=0):
+def _write_source_run(root, name, model="model", seed=0, splits=("validation",)):
     source = root / name
     version = source / f"seed_{seed}_{model}" / "version_0"
     version.mkdir(parents=True)
@@ -165,7 +438,7 @@ def _write_source_run(root, name, model="model", seed=0):
     }))
     split_dir, published = _authoritative_split(root / name)
     _capture_provenance(version, split_dir, published)
-    pl.DataFrame([{"split": "validation", "base_inchikey": "M1", "class": FLAT_CLASSES[0], "score": 0.9, "label": 1, "valid": True}]).write_parquet(version / "predictions.parquet")
+    pl.DataFrame([{"split": split, "base_inchikey": f"M_{split}", "class": FLAT_CLASSES[0], "score": 0.9, "label": 1, "valid": True} for split in splits]).write_parquet(version / "predictions.parquet")
     manifest = {"seeds": [seed], "phase_order": [model], "normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0}, "attempts": {f"{seed}:{model}": {"status": "completed", "seed": seed, "phase": model, "artifact_profile": "xgboost", "attempt_id": f"{name}-{model}", "phase_digest": f"digest-{name}-{model}", "version_path": str(version)}}}
     (source / "experiment_manifest.json").write_text(json.dumps(manifest))
     return source
@@ -846,7 +1119,7 @@ def test_analysis_explicit_missing_source_crashes(tmp_path):
 
 
 def test_standalone_ensemble_manifest_selects_source_model(tmp_path):
-    _write_source_run(tmp_path, "run_a")
+    _write_source_run(tmp_path, "run_a", splits=("train", "validation", "test"))
     output = tmp_path.parent / "ensemble_output"
     manifest = tmp_path / "ensemble.yaml"
     manifest.write_text(
@@ -857,12 +1130,236 @@ def test_standalone_ensemble_manifest_selects_source_model(tmp_path):
         "combination: unweighted_mean\n"
         "selection:\n  scope: global\n  split: validation\n  metric: f1\n  direction: maximize\n"
         "allow_singletons: true\n"
+        "model_sets_mode: allowed_members\n"
         "tie_breakers: [configured_subset_order]\n"
     )
     result = ensemble(manifest)
     assert result == output
     assert (result / "selection.json").is_file()
     assert (output / "ensemble_manifest.json").is_file()
+    generated = json.loads((result / "experiment_manifest.json").read_text())
+    assert generated["ensemble"]["model_sets_mode"] == "allowed_members"
+
+
+def test_standalone_ensemble_rejects_manifest_validation_only_attempt(tmp_path):
+    _write_source_run(tmp_path, "validation_only")
+    output = tmp_path.parent / "ensemble_output"
+    manifest = tmp_path / "ensemble.yaml"
+    manifest.write_text(
+        "schema_version: 1\n"
+        f"root: {tmp_path}\n"
+        f"output_root: {output}\n"
+        "members:\n  - subdir: validation_only\n    model: model\n"
+        "combination: unweighted_mean\n"
+        "selection:\n  scope: global\n  split: validation\n  metric: f1\n  direction: maximize\n"
+        "allow_singletons: true\n"
+        "tie_breakers: [configured_subset_order]\n"
+    )
+    with pytest.raises(ValueError, match=r"source=.*validation_only.*record=.*version_path=.*predictions"):
+        ensemble(manifest)
+
+
+def _tabpfn_val_test_version(tmp_path):
+    source = _write_source_run(tmp_path, "tabpfn_validation", splits=("val", "test"))
+    source_manifest_path = source / "experiment_manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_text())
+    source_manifest["attempts"]["0:model"]["artifact_profile"] = "tabpfn"
+    source_manifest_path.write_text(json.dumps(source_manifest))
+    version = source / "seed_0_model" / "version_0"
+    (version / "tabpfn_manifest.json").write_text(json.dumps({
+        "schema": "tabpfn_independent_binary", "mode": "independent_binary", "version": 2,
+        "evaluated_splits": ["val", "test"], "complete": True, "completion": "complete",
+    }))
+    return version
+
+
+def _tabpfn_legacy_version(tmp_path, *, splits=("train", "val", "test"), predict_train_split=None):
+    source = _write_source_run(tmp_path, "tabpfn_legacy", splits=splits)
+    source_manifest_path = source / "experiment_manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_text())
+    source_manifest["attempts"]["0:model"]["artifact_profile"] = "tabpfn"
+    source_manifest_path.write_text(json.dumps(source_manifest))
+    version = source / "seed_0_model" / "version_0"
+    (version / "tabpfn_manifest.json").write_text(json.dumps({
+        "schema": "tabpfn_independent_binary", "mode": "independent_binary", "version": 2,
+        "complete": True, "completion": "complete",
+    }))
+    if predict_train_split is not None:
+        config_path = version / "configs_used.json"
+        config = json.loads(config_path.read_text())
+        config["model_config"] = {"classifier": {"predict_train_split": predict_train_split}}
+        config_path.write_text(json.dumps(config))
+    return version
+
+
+def test_tabpfn_legacy_manifest_without_split_policy_requires_all_splits(tmp_path):
+    version = _tabpfn_legacy_version(tmp_path / "complete")
+    multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+    incomplete = _tabpfn_legacy_version(tmp_path / "incomplete", splits=("val", "test"))
+    with pytest.raises(ValueError, match="required split coverage"):
+        multiple_seeds._validate_prediction_files(incomplete, "tabpfn")
+
+
+def test_tabpfn_legacy_manifest_classifier_mapping_without_policy_defaults_to_all_splits(tmp_path):
+    version = _tabpfn_legacy_version(tmp_path / "complete")
+    config_path = version / "configs_used.json"
+    config = json.loads(config_path.read_text())
+    config["model_config"] = {"classifier": {"output_mode": "independent_binary"}}
+    config_path.write_text(json.dumps(config))
+    multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+    incomplete = _tabpfn_legacy_version(tmp_path / "incomplete", splits=("val", "test"))
+    incomplete_config_path = incomplete / "configs_used.json"
+    incomplete_config = json.loads(incomplete_config_path.read_text())
+    incomplete_config["model_config"] = {"classifier": {"output_mode": "independent_binary"}}
+    incomplete_config_path.write_text(json.dumps(incomplete_config))
+    with pytest.raises(ValueError, match="required split coverage"):
+        multiple_seeds._validate_prediction_files(incomplete, "tabpfn")
+
+
+def test_tabpfn_legacy_manifest_rejects_malformed_present_train_policy(tmp_path):
+    for index, policy in enumerate(("false", None)):
+        version = _tabpfn_legacy_version(tmp_path / f"malformed_{index}")
+        config_path = version / "configs_used.json"
+        config = json.loads(config_path.read_text())
+        config["model_config"] = {"classifier": {"predict_train_split": policy}}
+        config_path.write_text(json.dumps(config))
+        with pytest.raises(ValueError, match="must be boolean"):
+            multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+
+def test_tabpfn_legacy_manifest_uses_explicit_false_train_policy(tmp_path):
+    version = _tabpfn_legacy_version(tmp_path, splits=("val", "test"), predict_train_split=False)
+    multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+
+def test_tabpfn_manifest_rejects_malformed_present_evaluated_splits(tmp_path):
+    version = _tabpfn_val_test_version(tmp_path)
+    manifest_path = version / "tabpfn_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["evaluated_splits"] = ["validation"]
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="unsupported or duplicate evaluated_splits"):
+        multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+
+def test_tabpfn_val_test_manifest_rejects_incomplete_or_invalid_metadata(tmp_path):
+    invalid_manifests = [
+        {"complete": False},
+        {"schema": None},
+        {"completion": None},
+        {"version": 1},
+    ]
+    for index, update in enumerate(invalid_manifests):
+        version = _tabpfn_val_test_version(tmp_path / f"invalid_{index}")
+        manifest_path = version / "tabpfn_manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest.update(update)
+        if "schema" in update and update["schema"] is None:
+            manifest.pop("schema")
+        if "completion" in update and update["completion"] is None:
+            manifest.pop("completion")
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError, match="incomplete or has invalid schema/completion"):
+            multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+
+def test_tabpfn_val_test_manifest_rejects_conflicting_classifier_metadata(tmp_path):
+    version = _tabpfn_val_test_version(tmp_path)
+    (version / "classifier_meta.json").write_text(json.dumps({
+        "backend": "tabpfn", "evaluated_splits": ["train", "val", "test"],
+    }))
+    with pytest.raises(ValueError, match="conflicts with classifier metadata"):
+        multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+
+def test_generic_tabpfn_manifest_round_trips_through_analysis_validation(tmp_path):
+    version = _write_source_run(tmp_path, "generic_tabpfn", splits=("val", "test")) / "seed_0_model" / "version_0"
+    source_manifest_path = tmp_path / "generic_tabpfn" / "experiment_manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_text())
+    source_manifest["attempts"]["0:model"]["artifact_profile"] = "tabpfn"
+    source_manifest_path.write_text(json.dumps(source_manifest))
+
+    _write_tabpfn_manifest(
+        version,
+        mode="categorical",
+        evaluated_splits=("val", "test"),
+        target_names=[FLAT_CLASSES[0]],
+        id_col_name="base_inchikey",
+    )
+
+    manifest = json.loads((version / "tabpfn_manifest.json").read_text())
+    assert manifest == {
+        "complete": True,
+        "completion": "complete",
+        "evaluated_splits": ["val", "test"],
+        "id_col_name": "base_inchikey",
+        "mode": "categorical",
+        "predictions_path": "predictions.parquet",
+        "schema": "tabpfn_categorical",
+        "target_order": [FLAT_CLASSES[0]],
+        "version": 1,
+    }
+    multiple_seeds._validate_prediction_files(version, "tabpfn")
+
+
+def test_standalone_ensemble_accepts_tabpfn_val_test_artifact_with_explicit_policy(tmp_path):
+    source = _write_source_run(tmp_path, "tabpfn", splits=("val", "test"))
+    source_manifest_path = source / "experiment_manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_text())
+    source_manifest["attempts"]["0:model"]["artifact_profile"] = "tabpfn"
+    source_manifest_path.write_text(json.dumps(source_manifest))
+    version = source / "seed_0_model" / "version_0"
+    (version / "tabpfn_manifest.json").write_text(json.dumps({
+        "schema": "tabpfn_independent_binary",
+        "mode": "independent_binary",
+        "version": 2,
+        "evaluated_splits": ["val", "test"],
+        "complete": True,
+        "completion": "complete",
+    }))
+    output = tmp_path.parent / "tabpfn_ensemble_output"
+    manifest = tmp_path / "tabpfn_ensemble.yaml"
+    manifest.write_text(
+        "schema_version: 1\n"
+        f"root: {tmp_path}\n"
+        f"output_root: {output}\n"
+        "members:\n  - subdir: tabpfn\n    model: model\n"
+        "combination: unweighted_mean\n"
+        "selection:\n  scope: global\n  split: validation\n  metric: f1\n  direction: maximize\n"
+        "allow_singletons: true\n"
+        "tie_breakers: [configured_subset_order]\n"
+    )
+
+    result = ensemble(manifest)
+
+    assert result == output
+    assert set(pl.read_parquet(output / "analysis" / "normalized" / "seed_0" / "predictions.parquet")["split"].unique()) == {"val", "test"}
+    assert (output / "selection.json").is_file()
+
+
+def test_standalone_ensemble_rejects_tabpfn_val_test_artifact_without_policy(tmp_path):
+    source = _write_source_run(tmp_path, "tabpfn", splits=("val", "test"))
+    source_manifest_path = source / "experiment_manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_text())
+    source_manifest["attempts"]["0:model"]["artifact_profile"] = "tabpfn"
+    source_manifest_path.write_text(json.dumps(source_manifest))
+    output = tmp_path.parent / "tabpfn_missing_policy_output"
+    manifest = tmp_path / "tabpfn_missing_policy.yaml"
+    manifest.write_text(
+        "schema_version: 1\n"
+        f"root: {tmp_path}\n"
+        f"output_root: {output}\n"
+        "members:\n  - subdir: tabpfn\n    model: model\n"
+        "combination: unweighted_mean\n"
+        "selection:\n  scope: global\n  split: validation\n  metric: f1\n  direction: maximize\n"
+        "allow_singletons: true\n"
+        "tie_breakers: [configured_subset_order]\n"
+    )
+
+    with pytest.raises(ValueError, match="required"):
+        ensemble(manifest)
 
 
 def test_analysis_event_writes_journal_without_stdout(tmp_path, capsys):
@@ -993,6 +1490,10 @@ def test_normalize_real_mlp_wide_and_spectrum_mapping_without_repooling(tmp_path
     tree_version = tmp_path / "seed_0_tabpfn_encoder" / "version_0"; tree_version.mkdir(parents=True)
     (tree_version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "tab", "phase_digest": "t"}))
     pl.DataFrame({"split": ["validation", "test"], "base_inchikey": ["M1", "M1"], "class": ["A", "A"], "score": [0.9, 0.1], "label": [1, 1], "valid": [True, True]}).write_parquet(tree_version / "predictions.parquet")
+    (tree_version / "tabpfn_manifest.json").write_text(json.dumps({
+        "schema": "tabpfn_independent_binary", "mode": "independent_binary", "version": 2,
+        "evaluated_splits": ["val", "test"], "complete": True, "completion": "complete",
+    }))
     manifest = {"normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0}, "attempts": {
         "0:mlp_from_scratch": {"status": "completed", "seed": 0, "phase": "mlp_from_scratch", "artifact_profile": "mlp", "attempt_id": "mlp", "phase_digest": "d", "version_path": str(mlp_version), "generated_configs": {"data_config": {"path": str(data_config)} }},
         "0:tabpfn_encoder": {"status": "completed", "seed": 0, "phase": "tabpfn_encoder", "artifact_profile": "tabpfn", "attempt_id": "tab", "phase_digest": "t", "version_path": str(tree_version)},
@@ -1155,6 +1656,10 @@ def test_normalize_combined_non_mlp_wide_uses_in_bounds_and_pooled_mol_label(tmp
             "in_bounds_A": [False, True, True, False],
         }
     ).write_parquet(version / "predictions.parquet")
+    (version / "tabpfn_manifest.json").write_text(json.dumps({
+        "schema": "tabpfn_independent_binary", "mode": "independent_binary", "version": 2,
+        "evaluated_splits": ["val", "test"], "complete": True, "completion": "complete",
+    }))
     manifest = {
         "normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0},
         "attempts": {
@@ -1333,6 +1838,77 @@ def test_metrics_emit_existing_global_f1(tmp_path):
         "f1_when_both_rates_defined_zero": 0.0,
         "f1_when_either_rate_undefined": None,
     }
+
+
+def test_metrics_publish_confusion_and_authoritative_population_json(tmp_path):
+    split_dir, published = _authoritative_split(tmp_path)
+    version = tmp_path / "seed_0_model" / "version_0"
+    version.mkdir(parents=True)
+    _capture_provenance(version, split_dir, published)
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    rows = [
+        {"seed": 0, "method": "model", "split": "validation", "base_inchikey": "TP", "class": FLAT_CLASSES[0], "score": 0.9, "label": 1, "valid": True, "prediction": True},
+        {"seed": 0, "method": "model", "split": "validation", "base_inchikey": "FP", "class": FLAT_CLASSES[0], "score": 0.8, "label": 0, "valid": True, "prediction": True},
+        {"seed": 0, "method": "model", "split": "validation", "base_inchikey": "TN", "class": FLAT_CLASSES[0], "score": 0.1, "label": 0, "valid": True, "prediction": False},
+        {"seed": 0, "method": "model", "split": "validation", "base_inchikey": "FN", "class": FLAT_CLASSES[0], "score": 0.2, "label": 1, "valid": True, "prediction": False},
+        {"seed": 0, "method": "model", "split": "validation", "base_inchikey": "ignored", "class": FLAT_CLASSES[0], "score": 0.9, "label": 1, "valid": False, "prediction": True},
+        {"seed": 0, "method": "model", "split": "test", "base_inchikey": "TEST", "class": FLAT_CLASSES[1], "score": 0.9, "label": 1, "valid": True, "prediction": True},
+    ]
+    pl.DataFrame(rows).write_parquet(version / "predictions.parquet")
+    normalized = tmp_path / "analysis" / "normalized" / "seed_0"
+    normalized.mkdir(parents=True)
+    pl.DataFrame(rows).write_parquet(normalized / "predictions.parquet")
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0],
+        "normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0},
+        "attempts": {"0:model": {"status": "completed", "seed": 0, "phase": "model", "artifact_profile": "xgboost", "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version)}},
+    }))
+
+    metrics(tmp_path)
+    output = tmp_path / "analysis" / "metrics"
+    confusion = json.loads((output / "per_class_confusion_counts.json").read_text())
+    row = next(item for item in confusion if item["class"] == FLAT_CLASSES[0] and item["split"] == "validation")
+    assert set(row) == {"seed", "method", "split", "fold", "class", "true_positive", "false_positive", "true_negative", "false_negative"}
+    assert row["fold"] == "validation"
+    assert {key: row[key] for key in ("true_positive", "false_positive", "true_negative", "false_negative")} == {"true_positive": 1, "false_positive": 1, "true_negative": 1, "false_negative": 1}
+    populations = json.loads((output / "per_class_population_counts.json").read_text())
+    assert all("method" not in item and "model" not in item for item in populations)
+    positive = next(item for item in populations if item["seed"] == 0 and item["split"] == "train" and item["class"] == FLAT_CLASSES[0])
+    assert set(positive) == {"seed", "split", "fold", "class", "positive_spectra", "negative_spectra", "positive_molecules", "negative_molecules"}
+    assert positive["fold"] == "train"
+    assert (positive["positive_spectra"], positive["negative_spectra"], positive["positive_molecules"], positive["negative_molecules"]) == (1, 0, 1, 0)
+    negative = next(item for item in populations if item["seed"] == 0 and item["split"] == "test" and item["class"] == FLAT_CLASSES[2])
+    assert (negative["positive_spectra"], negative["negative_spectra"], negative["positive_molecules"], negative["negative_molecules"]) == (0, 1, 0, 1)
+    assert (output / "global_metrics.parquet").is_file()
+    assert (output / "per_class_metrics.parquet").is_file()
+
+
+def test_metrics_confusion_json_canonicalizes_prediction_class_alias(tmp_path):
+    alias = "benzodiazepine_1_4"
+    canonical = "benzodiazepine_1,4"
+    split_dir, published = _authoritative_split(tmp_path)
+    version = tmp_path / "seed_0_model" / "version_0"
+    version.mkdir(parents=True)
+    _capture_provenance(version, split_dir, published)
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    row = {"seed": 0, "method": "model", "split": "validation", "base_inchikey": "M", "class": alias, "score": 0.9, "label": 1, "valid": True, "prediction": True}
+    pl.DataFrame([row]).write_parquet(version / "predictions.parquet")
+    normalized = tmp_path / "analysis" / "normalized" / "seed_0"
+    normalized.mkdir(parents=True)
+    pl.DataFrame([row]).write_parquet(normalized / "predictions.parquet")
+    (tmp_path / "experiment_manifest.json").write_text(json.dumps({
+        "seeds": [0],
+        "normalization": {"threshold_strategy": "validation_fbeta", "threshold_scope": "global", "molecule_pooling": "mean", "fbeta_beta": 1.0},
+        "attempts": {"0:model": {"status": "completed", "seed": 0, "phase": "model", "artifact_profile": "xgboost", "attempt_id": "attempt", "phase_digest": "digest", "version_path": str(version)}},
+    }))
+
+    metrics(tmp_path)
+    output = tmp_path / "analysis" / "metrics"
+    confusion = json.loads((output / "per_class_confusion_counts.json").read_text())
+    assert any(item["class"] == canonical for item in confusion)
+    assert all(item["class"] != alias for item in confusion)
+    populations = json.loads((output / "per_class_population_counts.json").read_text())
+    assert any(item["class"] == canonical for item in populations)
 
 
 def test_metrics_uses_validated_split_annotations_for_multilabel_population(tmp_path):
@@ -1583,6 +2159,19 @@ def test_summary_pairwise_f1_differences_match_seeds_and_render_singleton_sd(tmp
     assert "0.6" in test
     assert "NA" in test
     assert test.rstrip().endswith("1")
+
+
+def test_pairwise_metric_report_renders_sample_delta_sd():
+    metrics = pl.DataFrame([
+        {"seed": 0, "method": "ensemble", "split": "test", "pr_auc": 0.8},
+        {"seed": 0, "method": "singleton", "split": "test", "pr_auc": 0.5},
+        {"seed": 1, "method": "ensemble", "split": "test", "pr_auc": 0.6},
+        {"seed": 1, "method": "singleton", "split": "test", "pr_auc": 0.2},
+    ])
+    report = _pairwise_metric_report(metrics, "pr_auc", "PR-AUC")
+    assert "0.35" in report
+    assert "0.0707107" in report
+    assert "seed_count" in report
 
 
 def test_pairwise_f1_report_counts_oriented_wins_losses_and_ties():

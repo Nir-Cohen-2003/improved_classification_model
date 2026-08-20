@@ -288,6 +288,8 @@ class ClassifierConfig:
     # rows allowed by the per-class formula feasibility mask. Prediction
     # validity always uses that mask regardless of this setting.
     use_formula_filter_for_negatives: bool = True
+    # Evaluation/publication policy only; does not affect fitting or model identity.
+    predict_train_split: bool = True
 
     def __post_init__(self):
         if self.classifier_type == "xgboost":

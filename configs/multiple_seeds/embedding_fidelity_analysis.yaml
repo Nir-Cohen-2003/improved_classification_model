@@ -1,0 +1,6 @@
+schema_version: 1
+experiment_root: logs/multiple_seeds
+experiment_subdirectories:
+  - .
+output_directory: logs/multiple_seed_reports/embedding_fidelity
+overwrite: false

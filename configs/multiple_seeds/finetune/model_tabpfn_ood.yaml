@@ -7,6 +7,7 @@ model_config:
   classifier:
     classifier_type: tabpfn
     output_mode: independent_binary
+    predict_train_split: false
     embedding_source: head
     tabpfn_params: {}
     # local_checkpoint: models/tabpfn-v3-classifier-v3_default.ckpt

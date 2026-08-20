@@ -2,7 +2,7 @@
 from __future__ import annotations
 import argparse, itertools, json, math, os, re, tempfile, warnings
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 import numpy as np
 import polars as pl
 from sklearn.metrics import average_precision_score
@@ -417,6 +417,11 @@ def _source_name(value: str) -> bool:
     return bool(value) and value not in {".", ".."} and not Path(value).is_absolute() and "/" not in value and "\\" not in value
 
 
+def _ensemble_source_name(value: str) -> bool:
+    """Accept an explicit aggregate-root sentinel without weakening child lookup."""
+    return value == "." or _source_name(value)
+
+
 def _is_generated_aggregate_output(source: Path, root: Path) -> bool:
     """Recognize an analyzer-created aggregate, without relying on its name."""
     analysis_manifest_path = source / "analysis_manifest.json"
@@ -432,6 +437,29 @@ def _is_generated_aggregate_output(source: Path, root: Path) -> bool:
     if not isinstance(aggregate_root, str) or not aggregate_root:
         return False
     return Path(aggregate_root).expanduser().resolve() == root
+
+
+def _root_analysis_only_reason(source: Path) -> str | None:
+    """Return a reason when an explicitly marked root is an analysis output.
+
+    Aggregate-root selection is different from child discovery: an
+    ``analysis_only`` marker is authoritative regardless of which aggregate
+    appears in ``source_manifest``.
+    """
+    for manifest_name in ("experiment_manifest.json", "analysis_manifest.json"):
+        manifest_path = source / manifest_name
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(manifest, Mapping):
+            continue
+        metadata = manifest.get("metadata")
+        if manifest.get("analysis_only") is True or (
+            isinstance(metadata, Mapping) and metadata.get("analysis_only") is True
+        ):
+            return f"analysis-only metadata declares analysis_only=true in {manifest_path}"
+    return None
 
 
 def _analysis_only_exclusion_reason(source: Path, root: Path) -> str | None:
@@ -561,6 +589,7 @@ def _read_manifest_source(
     *,
     qualify_phase: bool,
     skip_invalid_records: bool = False,
+    selected_phases: Collection[str] | None = None,
 ) -> dict[str, Any]:
     try:
         manifest = json.loads(manifest_path.read_text())
@@ -576,6 +605,7 @@ def _read_manifest_source(
         raise ValueError(f"Source manifest {manifest_path} must contain attempts mapping, got {attempts!r}.")
     selected = []
     skipped = []
+    selected_phase_set = None if selected_phases is None else set(selected_phases)
 
     def skip_record(
         phase: Any,
@@ -602,6 +632,9 @@ def _read_manifest_source(
     for attempt_key, candidate in attempts.items():
         if isinstance(candidate, Mapping):
             continue
+        # A non-mapping entry has no phase identity, so it cannot be proven to
+        # be outside an explicitly selected root model. Keep the existing
+        # strict failure instead of silently hiding arbitrary corruption.
         reason = (
             "attempts entry is not a mapping: "
             f"attempt_key={attempt_key!r}, type={type(candidate).__name__}, "
@@ -632,6 +665,7 @@ def _read_manifest_source(
             record.get("phase")
             for record in attempts.values()
             if isinstance(record, Mapping)
+            and (selected_phase_set is None or record.get("phase") in selected_phase_set)
             and record.get("status") == "completed"
             and record.get("artifact_profile", "default") in _SUPPORTED_PREDICTIVE_PROFILES
         ]
@@ -639,13 +673,24 @@ def _read_manifest_source(
         phases = manifest["phase_order"]
         if not isinstance(phases, list):
             raise ValueError(f"Source manifest {manifest_path} phase_order must be a list, got {phases!r}.")
+        if selected_phase_set is not None:
+            phases = [phase for phase in phases if phase in selected_phase_set]
+            # A root manifest can lag behind its attempts inventory while a
+            # run is still publishing.  Explicit root selection identifies
+            # the requested phase, so retain that exact identity; unrelated
+            # phase entries remain filtered out before artifact validation.
+            phases = list(dict.fromkeys([*phases, *selected_phase_set]))
 
     # Inventory every completed predictive record first.  Iterating only over
     # phase_order/seeds would silently discard records added to a manifest
-    # without declaring them in its publication inventory.
+    # without declaring them in its publication inventory.  For an explicitly
+    # selected aggregate root, filter by phase *before* validating paths or
+    # attempt markers: unrelated unfinished records are not selected models.
     groups: list[tuple[Any, int, list[Mapping[str, Any]]]] = []
     for candidate in attempts.values():
         if not isinstance(candidate, Mapping):
+            continue
+        if selected_phase_set is not None and candidate.get("phase") not in selected_phase_set:
             continue
         if candidate.get("status") != "completed" or candidate.get("artifact_profile", "default") not in _SUPPORTED_PREDICTIVE_PROFILES:
             continue
@@ -730,15 +775,50 @@ def _read_manifest_source(
         record["source_root"] = str(source.resolve())
         record["normalization"] = dict(manifest.get("normalization", {}))
         selected.append(record)
+    if selected_phase_set is not None and not skip_invalid_records:
+        selected_by_phase = {
+            phase: {int(record["seed"]) for record in selected if record.get("phase") == phase}
+            for phase in selected_phase_set
+        }
+        missing = {
+            phase: sorted(set(valid_seeds) - selected_by_phase[phase])
+            for phase in selected_phase_set
+            if set(valid_seeds) - selected_by_phase[phase]
+        }
+        if missing:
+            raise ValueError(
+                f"Source {source} has missing completed attempts for explicitly selected phases: "
+                f"phase_seed_gaps={missing!r}, declared_seeds={valid_seeds!r}."
+            )
     if not selected and not skip_invalid_records:
         raise ValueError(f"Source {source} has no usable completed predictive attempts.")
     observed_seeds = tuple(sorted({int(record["seed"]) for record in selected}))
     return {"name": name, "root": source, "manifest": manifest, "manifest_path": manifest_path, "records": selected, "seeds": observed_seeds, "normalization": dict(manifest.get("normalization", {})), "skipped": skipped}
 
 
-def _read_source(root: Path, name: str) -> dict[str, Any]:
+def _read_source(
+    root: Path,
+    name: str,
+    *,
+    selected_phases: Collection[str] | None = None,
+) -> dict[str, Any]:
+    if name == ".":
+        source = root
+        manifest_path = source / "experiment_manifest.json"
+        analysis_reason = _root_analysis_only_reason(source)
+        if analysis_reason is not None:
+            raise ValueError(
+                f"Aggregate root source={source} is analysis-only: {analysis_reason}; "
+                "select the predictive aggregate root, not its analysis output."
+            )
+        if not manifest_path.is_file():
+            raise ValueError(f"Aggregate root source is missing its manifest: {manifest_path}.")
+        kwargs = {"qualify_phase": False}
+        if selected_phases is not None:
+            kwargs["selected_phases"] = selected_phases
+        return _read_manifest_source(source, name, manifest_path, **kwargs)
     if not _source_name(name):
-        raise ValueError(f"Invalid source subdirectory name={name!r}; expected an immediate child name without traversal.")
+        raise ValueError(f"Invalid source subdirectory name={name!r}; expected an immediate child name or '.' for the aggregate root.")
     source = root / name
     if not source.is_dir():
         raise ValueError(f"Source subdirectory {name!r} is missing or is not a directory: {source}.")
@@ -783,6 +863,257 @@ def _direct_seed_shape(name: str) -> tuple[int, str] | None:
     if match is None:
         return None
     return int(match.group(1)), match.group(2)
+
+
+def _tabpfn_split_set(raw_splits: Any, *, path: Path) -> set[str]:
+    if not isinstance(raw_splits, list) or not raw_splits or any(not isinstance(split, str) for split in raw_splits):
+        raise ValueError(
+            f"TabPFN split metadata must explicitly declare a non-empty evaluated_splits list: "
+            f"path={path}, evaluated_splits={raw_splits!r}"
+        )
+    normalized = {"validation" if split == "val" else split for split in raw_splits}
+    if len(normalized) != len(raw_splits) or normalized not in ({"validation", "test"}, {"train", "validation", "test"}):
+        raise ValueError(
+            f"TabPFN split metadata declares unsupported or duplicate evaluated_splits: "
+            f"path={path}, evaluated_splits={raw_splits!r}, normalized={sorted(normalized)!r}"
+        )
+    return normalized
+
+
+def _tabpfn_legacy_evaluated_splits(version: Path) -> set[str]:
+    """Infer split coverage for manifests written before ``evaluated_splits``.
+
+    The captured classifier config is the only legacy policy signal.  Older
+    runs without ``predict_train_split`` were not configured to skip train
+    predictions, whereas an explicit false value means validation and test
+    only.
+    """
+    config_path = version / "configs_used.json"
+    if not config_path.is_file():
+        return {"train", "validation", "test"}
+    config = json.loads(config_path.read_text())
+    if not isinstance(config, Mapping):
+        raise ValueError(f"Captured config must be a JSON mapping: path={config_path}, value={config!r}")
+    model = config.get("model_config")
+    classifier = model.get("classifier") if isinstance(model, Mapping) else None
+    if classifier is None:
+        return {"train", "validation", "test"}
+    if not isinstance(classifier, Mapping):
+        raise ValueError(f"Captured classifier config must be a JSON mapping: path={config_path}, value={classifier!r}")
+    if "predict_train_split" not in classifier:
+        return {"train", "validation", "test"}
+    predict_train_split = classifier["predict_train_split"]
+    if type(predict_train_split) is not bool:
+        raise ValueError(
+            f"Captured TabPFN train-prediction policy must be boolean: "
+            f"path={config_path}, predict_train_split={predict_train_split!r}"
+        )
+    return {"train", "validation", "test"} if predict_train_split else {"validation", "test"}
+
+
+def _tabpfn_evaluated_splits(version: Path) -> set[str] | None:
+    """Read the completed producer manifest's split policy.
+
+    ``classifier_meta.json`` is model metadata, not a publication marker.  It
+    may corroborate a manifest, but it must never make a partial artifact
+    consumable by itself.  Manifests predating ``evaluated_splits`` use the
+    captured train-prediction policy for backward compatibility.
+    """
+    manifest_path = version / "tabpfn_manifest.json"
+    if not manifest_path.is_file():
+        return None
+    payload = json.loads(manifest_path.read_text())
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"TabPFN manifest must be a JSON mapping: path={manifest_path}, value={payload!r}")
+    producer_contracts = {
+        ("tabpfn_independent_binary", "independent_binary"): 2,
+        ("tabpfn_categorical", "categorical"): 1,
+    }
+    contract_key = (payload.get("schema"), payload.get("mode"))
+    expected_version = producer_contracts.get(contract_key)
+    required = {
+        "schema": contract_key[0],
+        "mode": contract_key[1],
+        "version": expected_version,
+        "complete": True,
+        "completion": "complete",
+    }
+    mismatches = {
+        key: {"actual": payload.get(key), "expected": expected}
+        for key, expected in required.items()
+        if expected is None
+        or payload.get(key) != expected
+        or (key == "version" and type(payload.get(key)) is not int)
+        or (key == "complete" and type(payload.get(key)) is not bool)
+    }
+    if mismatches:
+        raise ValueError(
+            f"TabPFN manifest is incomplete or has invalid schema/completion metadata: "
+            f"path={manifest_path}, mismatches={mismatches!r}"
+        )
+    evaluated_splits = (
+        _tabpfn_split_set(payload["evaluated_splits"], path=manifest_path)
+        if "evaluated_splits" in payload
+        else _tabpfn_legacy_evaluated_splits(version)
+    )
+
+    metadata_path = version / "classifier_meta.json"
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text())
+        if not isinstance(metadata, Mapping):
+            raise ValueError(f"TabPFN classifier metadata must be a JSON mapping: path={metadata_path}, value={metadata!r}")
+        if metadata.get("backend") == "tabpfn" and "evaluated_splits" in metadata:
+            metadata_splits = _tabpfn_split_set(metadata["evaluated_splits"], path=metadata_path)
+            if "evaluated_splits" in payload and metadata_splits != evaluated_splits:
+                raise ValueError(
+                    f"TabPFN manifest conflicts with classifier metadata evaluated_splits: "
+                    f"manifest_path={manifest_path}, manifest={sorted(evaluated_splits)!r}, "
+                    f"metadata_path={metadata_path}, metadata={sorted(metadata_splits)!r}"
+                )
+    return evaluated_splits
+
+
+def _validate_prediction_files(version: Path, profile: str) -> None:
+        files = _prediction_files(version)
+        tabpfn_splits = _tabpfn_evaluated_splits(version) if profile == "tabpfn" else None
+        required_splits = tabpfn_splits or {"train", "validation", "test"}
+        file_splits = set(files)
+        if profile == "mlp":
+            required = {"train", "validation", "test"}
+            if file_splits != required:
+                raise ValueError(
+                    f"MLP direct artifact requires all split files: version_path={version}, "
+                    f"found={sorted(files)!r}, required={sorted(required)!r}"
+                )
+        elif file_splits != {"combined"} and file_splits != required_splits:
+            policy = "explicit TabPFN evaluated_splits metadata" if profile == "tabpfn" else "all train/val/test splits"
+            raise ValueError(
+                f"direct artifact requires one combined file or {policy}: "
+                f"version_path={version}, found={sorted(files)!r}, required={sorted(required_splits)!r}"
+            )
+        seen_splits: set[str] = set()
+        for split_name, artifact in files.items():
+            frame = _read_table(artifact)
+            if frame.is_empty():
+                raise ValueError(f"direct prediction artifact is empty: path={artifact}")
+            split_col = _find_col(frame.columns, ("split", "dataset", "subset"))
+            identity = _find_col(frame.columns, ("base_inchikey", "mol_label", "molecule_id", "spectrum_id", "id"))
+            if identity is None:
+                raise ValueError(f"direct prediction artifact lacks sample identity: path={artifact}, columns={frame.columns!r}")
+            score_columns = [column for column in frame.columns if re.match(r"(?:prob|score|prediction|pred)_[^ ]+", column)]
+            if not score_columns:
+                score_columns = [column for column in (_find_col(frame.columns, ("score", "probability", "prob", "prediction", "predicted_probability")),) if column]
+            if not score_columns:
+                raise ValueError(f"direct prediction artifact lacks score columns: path={artifact}, columns={frame.columns!r}")
+            wide_scores = [column for column in score_columns if re.match(r"(?:prob|score|prediction|pred)_[^ ]+", column)]
+
+            # Separate wide trainer files historically omit a split column, so
+            # their filenames remain the only available declaration.  Whenever
+            # a split column exists (and for every canonical-long artifact),
+            # validate its values rather than trusting the filename.
+            if split_col is None:
+                if split_name == "combined" or not wide_scores:
+                    raise ValueError(
+                        f"direct canonical-long prediction artifact lacks required split column: "
+                        f"path={artifact}, columns={frame.columns!r}"
+                    )
+                declared_splits = None
+            else:
+                values = frame.get_column(split_col).unique().to_list()
+                normalized_values: set[str] = set()
+                for value in values:
+                    if not isinstance(value, str) or value not in {"train", "val", "validation", "test"}:
+                        raise ValueError(
+                            f"direct prediction artifact has invalid declared split values: "
+                            f"path={artifact}, column={split_col!r}, splits={values!r}"
+                        )
+                    normalized_values.add("validation" if value == "val" else value)
+                if frame.get_column(split_col).null_count():
+                    raise ValueError(
+                        f"direct prediction artifact has null declared split values: "
+                        f"path={artifact}, column={split_col!r}, splits={values!r}"
+                    )
+                declared_splits = normalized_values
+
+            expected_split = "validation" if split_name == "validation" else split_name
+            if split_name == "combined":
+                if declared_splits != required_splits:
+                    raise ValueError(
+                        f"combined direct prediction artifact lacks the explicitly required split coverage: "
+                        f"path={artifact}, splits={sorted(declared_splits or set())!r}, "
+                        f"required={sorted(required_splits)!r}"
+                    )
+                seen_splits.update(declared_splits)
+            elif declared_splits is None:
+                seen_splits.add(expected_split)
+            elif declared_splits != {expected_split}:
+                raise ValueError(
+                    f"direct prediction artifact split values disagree with its split file: "
+                    f"path={artifact}, expected={expected_split!r}, splits={sorted(declared_splits)!r}"
+                )
+            else:
+                seen_splits.update(declared_splits)
+
+            for score_column in score_columns:
+                if frame.schema[score_column] not in (pl.Float32, pl.Float64, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
+                    raise ValueError(f"direct prediction score column is non-numeric: path={artifact}, column={score_column!r}, dtype={frame.schema[score_column]!r}")
+                invalid_scores = frame.select(
+                    pl.col(score_column).is_null().or_(~pl.col(score_column).is_finite()).any()
+                ).item()
+                if bool(invalid_scores):
+                    raise ValueError(
+                        f"direct prediction score column contains null or non-finite values: "
+                        f"path={artifact}, column={score_column!r}"
+                    )
+            if wide_scores:
+                # A wide artifact must carry a matching target/label and a
+                # matching valid mask for every score class.  A global label or
+                # valid column is an explicit fallback for all classes.
+                global_label = _find_col(frame.columns, ("label", "y_true", "target_value"))
+                global_valid = _find_col(frame.columns, ("valid", "mask", "possible_target"))
+                for score_column in wide_scores:
+                    class_name = re.match(r"(?:prob|score|prediction|pred)_(.+)$", score_column).group(1)
+                    label_columns = {f"target_{class_name}", f"label_{class_name}"}
+                    valid_columns = {f"valid_{class_name}", f"possible_target_{class_name}", f"mask_{class_name}", f"in_bounds_{class_name}"}
+                    label_name = next((column for column in label_columns if column in frame.columns), global_label)
+                    if label_name is None:
+                        raise ValueError(f"wide direct prediction lacks label for class={class_name!r}: path={artifact}, columns={frame.columns!r}")
+                    if frame.get_column(label_name).null_count():
+                        raise ValueError(
+                            f"wide direct prediction has null labels for class={class_name!r}: "
+                            f"path={artifact}, column={label_name!r}, null_count={frame.get_column(label_name).null_count()}"
+                        )
+                    if not valid_columns.intersection(frame.columns) and global_valid is None:
+                        raise ValueError(f"wide direct prediction lacks valid mask for class={class_name!r}: path={artifact}, columns={frame.columns!r}")
+            else:
+                class_column = _find_col(frame.columns, ("class", "class_name"))
+                canonical_score_column = _find_col(frame.columns, ("score", "probability", "prob", "prediction", "predicted_probability"))
+                canonical_label_column = _find_col(frame.columns, ("label", "y_true", "target_value"))
+                if not split_col or class_column is None or canonical_score_column is None or canonical_label_column is None:
+                    raise ValueError(
+                        f"canonical-long prediction artifact requires split/class/score/label columns: "
+                        f"path={artifact}, columns={frame.columns!r}"
+                    )
+                label_null_count = frame.get_column(canonical_label_column).null_count()
+                if label_null_count:
+                    raise ValueError(
+                        f"canonical-long prediction artifact has null labels: "
+                        f"path={artifact}, column={canonical_label_column!r}, null_count={label_null_count}"
+                    )
+                canonical_valid_column = _find_col(frame.columns, ("valid", "mask", "possible_target"))
+                if canonical_valid_column is not None:
+                    valid_null_count = frame.get_column(canonical_valid_column).null_count()
+                    if valid_null_count:
+                        raise ValueError(
+                            f"canonical-long prediction artifact has null valid/mask values: "
+                            f"path={artifact}, column={canonical_valid_column!r}, null_count={valid_null_count}"
+                        )
+
+        if seen_splits != required_splits:
+            raise ValueError(
+                f"direct prediction artifacts lack required split coverage: version_path={version}, "
+                f"splits={sorted(seen_splits)!r}, required={sorted(required_splits)!r}"
+            )
 
 
 def _direct_seed_source(root: Path, source: Path) -> dict[str, Any]:
@@ -878,139 +1209,7 @@ def _direct_seed_source(root: Path, source: Path) -> dict[str, Any]:
             policy = root_policy if root_policy is not None else configured
         return profile, dict(policy)
 
-    def validate_prediction_files(version: Path, profile: str) -> None:
-        files = _prediction_files(version)
-        if profile == "mlp":
-            required = {"train", "validation", "test"}
-            if set(files) != required:
-                raise ValueError(
-                    f"MLP direct artifact requires all split files: version_path={version}, "
-                    f"found={sorted(files)!r}, required={sorted(required)!r}"
-                )
-        elif set(files) != {"combined"} and set(files) != {"train", "validation", "test"}:
-            raise ValueError(
-                f"tree direct artifact requires one combined file or all split files: "
-                f"version_path={version}, found={sorted(files)!r}"
-            )
-        seen_splits: set[str] = set()
-        for split_name, artifact in files.items():
-            frame = _read_table(artifact)
-            if frame.is_empty():
-                raise ValueError(f"direct prediction artifact is empty: path={artifact}")
-            split_col = _find_col(frame.columns, ("split", "dataset", "subset"))
-            identity = _find_col(frame.columns, ("base_inchikey", "mol_label", "molecule_id", "spectrum_id", "id"))
-            if identity is None:
-                raise ValueError(f"direct prediction artifact lacks sample identity: path={artifact}, columns={frame.columns!r}")
-            score_columns = [column for column in frame.columns if re.match(r"(?:prob|score|prediction|pred)_[^ ]+", column)]
-            if not score_columns:
-                score_columns = [column for column in (_find_col(frame.columns, ("score", "probability", "prob", "prediction", "predicted_probability")),) if column]
-            if not score_columns:
-                raise ValueError(f"direct prediction artifact lacks score columns: path={artifact}, columns={frame.columns!r}")
-            wide_scores = [column for column in score_columns if re.match(r"(?:prob|score|prediction|pred)_[^ ]+", column)]
-
-            # Separate wide trainer files historically omit a split column, so
-            # their filenames remain the only available declaration.  Whenever
-            # a split column exists (and for every canonical-long artifact),
-            # validate its values rather than trusting the filename.
-            if split_col is None:
-                if split_name == "combined" or not wide_scores:
-                    raise ValueError(
-                        f"direct canonical-long prediction artifact lacks required split column: "
-                        f"path={artifact}, columns={frame.columns!r}"
-                    )
-                declared_splits = None
-            else:
-                values = frame.get_column(split_col).unique().to_list()
-                normalized_values: set[str] = set()
-                for value in values:
-                    if not isinstance(value, str) or value not in {"train", "val", "validation", "test"}:
-                        raise ValueError(
-                            f"direct prediction artifact has invalid declared split values: "
-                            f"path={artifact}, column={split_col!r}, splits={values!r}"
-                        )
-                    normalized_values.add("validation" if value == "val" else value)
-                if frame.get_column(split_col).null_count():
-                    raise ValueError(
-                        f"direct prediction artifact has null declared split values: "
-                        f"path={artifact}, column={split_col!r}, splits={values!r}"
-                    )
-                declared_splits = normalized_values
-
-            expected_split = "validation" if split_name == "validation" else split_name
-            if split_name == "combined":
-                if declared_splits != {"train", "validation", "test"}:
-                    raise ValueError(
-                        f"combined direct prediction artifact lacks train/val/test coverage: "
-                        f"path={artifact}, splits={sorted(declared_splits or set())!r}"
-                    )
-                seen_splits.update(declared_splits)
-            elif declared_splits is None:
-                seen_splits.add(expected_split)
-            elif declared_splits != {expected_split}:
-                raise ValueError(
-                    f"direct prediction artifact split values disagree with its split file: "
-                    f"path={artifact}, expected={expected_split!r}, splits={sorted(declared_splits)!r}"
-                )
-            else:
-                seen_splits.update(declared_splits)
-
-            for score_column in score_columns:
-                if frame.schema[score_column] not in (pl.Float32, pl.Float64, pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
-                    raise ValueError(f"direct prediction score column is non-numeric: path={artifact}, column={score_column!r}, dtype={frame.schema[score_column]!r}")
-                invalid_scores = frame.select(
-                    pl.col(score_column).is_null().or_(~pl.col(score_column).is_finite()).any()
-                ).item()
-                if bool(invalid_scores):
-                    raise ValueError(
-                        f"direct prediction score column contains null or non-finite values: "
-                        f"path={artifact}, column={score_column!r}"
-                    )
-            if wide_scores:
-                # A wide artifact must carry a matching target/label and a
-                # matching valid mask for every score class.  A global label or
-                # valid column is an explicit fallback for all classes.
-                global_label = _find_col(frame.columns, ("label", "y_true", "target_value"))
-                global_valid = _find_col(frame.columns, ("valid", "mask", "possible_target"))
-                for score_column in wide_scores:
-                    class_name = re.match(r"(?:prob|score|prediction|pred)_(.+)$", score_column).group(1)
-                    label_columns = {f"target_{class_name}", f"label_{class_name}"}
-                    valid_columns = {f"valid_{class_name}", f"possible_target_{class_name}", f"mask_{class_name}", f"in_bounds_{class_name}"}
-                    label_name = next((column for column in label_columns if column in frame.columns), global_label)
-                    if label_name is None:
-                        raise ValueError(f"wide direct prediction lacks label for class={class_name!r}: path={artifact}, columns={frame.columns!r}")
-                    if frame.get_column(label_name).null_count():
-                        raise ValueError(
-                            f"wide direct prediction has null labels for class={class_name!r}: "
-                            f"path={artifact}, column={label_name!r}, null_count={frame.get_column(label_name).null_count()}"
-                        )
-                    if not valid_columns.intersection(frame.columns) and global_valid is None:
-                        raise ValueError(f"wide direct prediction lacks valid mask for class={class_name!r}: path={artifact}, columns={frame.columns!r}")
-            else:
-                class_column = _find_col(frame.columns, ("class", "class_name"))
-                canonical_score_column = _find_col(frame.columns, ("score", "probability", "prob", "prediction", "predicted_probability"))
-                canonical_label_column = _find_col(frame.columns, ("label", "y_true", "target_value"))
-                if not split_col or class_column is None or canonical_score_column is None or canonical_label_column is None:
-                    raise ValueError(
-                        f"canonical-long prediction artifact requires split/class/score/label columns: "
-                        f"path={artifact}, columns={frame.columns!r}"
-                    )
-                label_null_count = frame.get_column(canonical_label_column).null_count()
-                if label_null_count:
-                    raise ValueError(
-                        f"canonical-long prediction artifact has null labels: "
-                        f"path={artifact}, column={canonical_label_column!r}, null_count={label_null_count}"
-                    )
-                canonical_valid_column = _find_col(frame.columns, ("valid", "mask", "possible_target"))
-                if canonical_valid_column is not None:
-                    valid_null_count = frame.get_column(canonical_valid_column).null_count()
-                    if valid_null_count:
-                        raise ValueError(
-                            f"canonical-long prediction artifact has null valid/mask values: "
-                            f"path={artifact}, column={canonical_valid_column!r}, null_count={valid_null_count}"
-                        )
-
-        if seen_splits != {"train", "validation", "test"}:
-            raise ValueError(f"direct prediction artifacts lack train/val/test coverage: version_path={version}, splits={sorted(seen_splits)!r}")
+    validate_prediction_files = _validate_prediction_files
 
     versions = sorted(
         (path for path in source.iterdir() if path.is_dir() and re.fullmatch(r"version_\d+", path.name)),
@@ -1066,12 +1265,19 @@ def _direct_seed_source(root: Path, source: Path) -> dict[str, Any]:
             "skipped": diagnostics}
 
 
-def collect_sources(root: str | Path, subdirs: Iterable[str] | None = None, output: Path | None = None) -> dict[str, Any]:
+def collect_sources(
+    root: str | Path,
+    subdirs: Iterable[str] | None = None,
+    output: Path | None = None,
+    *,
+    selected_pairs: Iterable[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     root = Path(root).expanduser().resolve()
     if not root.is_dir(): raise ValueError(f"Aggregate root={root} does not exist or is not a directory.")
     requested = list(subdirs) if subdirs is not None else None
+    selected_pairs = list(selected_pairs) if selected_pairs is not None else None
     if requested is not None and (not requested or len(set(requested)) != len(requested)):
-        raise ValueError(f"Explicit --subdirs must be a non-empty list of unique immediate names, got {requested!r}.")
+        raise ValueError(f"Explicit --subdirs must be a non-empty list of unique source names (or '.' for the aggregate root), got {requested!r}.")
     if output is not None and _path_overlap(root, output):
         raise ValueError(f"Analysis output={output.resolve()} overlaps aggregate root={root}; refusing to clear protected data.")
 
@@ -1202,11 +1408,16 @@ def collect_sources(root: str | Path, subdirs: Iterable[str] | None = None, outp
         sources = []
         skipped = []
         errors = []
+        requested_phase_by_source = {}
+        if selected_pairs is not None:
+            for source_name, model_name in selected_pairs:
+                requested_phase_by_source.setdefault(source_name, set()).add(model_name)
         for name in names:
             if output is not None and (root / name).resolve() == output.expanduser().resolve():
                 continue
             try:
-                sources.append(_read_source(root, name))
+                selected_phases = requested_phase_by_source.get(name) if name == "." else None
+                sources.append(_read_source(root, name, selected_phases=selected_phases))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 errors.append(f"{name!r}: {exc}")
         if errors:
@@ -1344,6 +1555,9 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
         method = str(record.get("phase", ""))
         if not method:
             raise ValueError(f"Predictive attempt is missing phase/method identity: {record!r}.")
+        profile = str(record.get("artifact_profile", "default"))
+        if profile == "tabpfn":
+            _validate_prediction_files(version, profile)
         for split_name, source in _prediction_files(version).items():
             raw = _read_table(source)
             # Combined artifacts can contain rows from multiple splits. Each
@@ -1633,8 +1847,133 @@ def _publish_class_sizes(
     return result
 
 
+def _authoritative_population_counts(root: Path, manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Count class labels in every validated spectrum and molecule split.
+
+    Spectrum counts use every annotation row. Molecule counts use the OR of
+    that molecule's spectrum annotations, matching the split's class contract.
+    The attempt records identify the seed; duplicate records for one seed must
+    resolve to identical populations so this publication stays model
+    independent.
+    """
+    records = _normalization_records(manifest, root)
+    if not records:
+        attempts = manifest.get("attempts")
+        records = [record for record in attempts.values() if isinstance(record, Mapping) and record.get("status") == "completed"] if isinstance(attempts, Mapping) else []
+    if not records:
+        raise ValueError("Cannot publish population counts without completed attempts carrying captured split provenance.")
+
+    by_seed: dict[int, list[tuple[Path, dict[str, Any]]]] = {}
+    for record in records:
+        seed = record.get("seed")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError(f"Cannot publish population counts: attempt has invalid seed={seed!r}; record={record!r}.")
+        provenance = _validated_split_provenance(root, record)
+        if provenance is None:
+            raise ValueError(
+                "Cannot publish population counts: prediction attempt lacks validated captured split provenance; "
+                f"record={record!r}."
+            )
+        split_dir, payload = provenance
+        candidates = by_seed.setdefault(seed, [])
+        if all(existing[0] != split_dir for existing in candidates):
+            candidates.append((split_dir, payload))
+
+    def count_source(seed: int, split_dir: Path, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        classes = payload["flat_classes"]
+        if classes != list(FLAT_CLASSES):
+            raise ValueError(
+                f"Validated split manifest at {split_dir / 'split_manifest.json'} has flat_classes={classes!r}, "
+                f"expected active FLAT_CLASSES={list(FLAT_CLASSES)!r}."
+            )
+        molecule_key = payload["molecule_key"]
+        rows: list[dict[str, Any]] = []
+        for raw_split in ("train", "val", "test"):
+            path = split_dir / f"{raw_split}_base.parquet"
+            schema = pl.scan_parquet(path).collect_schema()
+            required = {molecule_key, "universal_all_classes"}
+            missing = sorted(required - set(schema.names()))
+            if missing:
+                raise ValueError(
+                    f"Authoritative split annotation {path} is missing required columns={missing!r}; "
+                    f"available={schema.names()!r}, molecule_key={molecule_key!r}."
+                )
+            annotation_dtype = schema["universal_all_classes"]
+            if not isinstance(annotation_dtype, pl.Array) or annotation_dtype.shape != (len(classes),):
+                raise ValueError(
+                    f"Authoritative split annotation {path} has universal_all_classes dtype={annotation_dtype!r}; "
+                    f"expected fixed Array with shape={(len(classes),)}."
+                )
+            frame = pl.read_parquet(path).select([molecule_key, "universal_all_classes"])
+            if frame.get_column(molecule_key).null_count():
+                raise ValueError(
+                    f"Authoritative split annotation {path} has null molecule keys; "
+                    f"null_count={frame.get_column(molecule_key).null_count()}, molecule_key={molecule_key!r}."
+                )
+            values = np.asarray(frame.get_column("universal_all_classes").to_list(), dtype=float).reshape((frame.height, len(classes)))
+            if not np.isfinite(values).all() or (values < 0).any() or (values > 1).any():
+                raise ValueError(
+                    f"Authoritative split annotations at {path} contain values outside finite [0, 1]; "
+                    f"shape={values.shape!r}, sample={frame.head(3).to_dicts()!r}."
+                )
+            molecule_frame = frame.group_by(molecule_key).agg(
+                [pl.col("universal_all_classes").arr.get(index).max().alias(f"_class_{index}") for index in range(len(classes))]
+            )
+            molecule_values = np.asarray(
+                molecule_frame.select([f"_class_{index}" for index in range(len(classes))]).to_numpy(), dtype=float
+            )
+            if molecule_values.shape != (molecule_frame.height, len(classes)):
+                raise ValueError(
+                    f"Authoritative molecule population aggregation at {path} produced shape={molecule_values.shape!r}; "
+                    f"expected={(molecule_frame.height, len(classes))!r}."
+                )
+            positive_spectra = (values > 0.5).sum(axis=0)
+            positive_molecules = (molecule_values > 0.5).sum(axis=0)
+            split_name = "validation" if raw_split == "val" else raw_split
+            for class_name, spectrum_positive, molecule_positive in zip(classes, positive_spectra, positive_molecules):
+                rows.append({
+                    "seed": seed, "split": split_name, "fold": split_name, "class": class_name,
+                    "positive_spectra": int(spectrum_positive),
+                    "negative_spectra": int(frame.height - spectrum_positive),
+                    "positive_molecules": int(molecule_positive),
+                    "negative_molecules": int(molecule_frame.height - molecule_positive),
+                })
+        return rows
+
+    output: list[dict[str, Any]] = []
+    for seed, provenances in sorted(by_seed.items()):
+        candidates = [count_source(seed, split_dir, payload) for split_dir, payload in provenances]
+        reference = candidates[0]
+        if any(candidate != reference for candidate in candidates[1:]):
+            raise ValueError(
+                "Cannot publish population counts: one seed has inconsistent captured split populations; "
+                f"seed={seed!r}, candidate_counts={[len(candidate) for candidate in candidates]!r}."
+            )
+        output.extend(reference)
+    return output
+
+
+def _canonical_output_class(class_name: str) -> str:
+    """Use the authoritative class spelling for newly published JSON rows."""
+    canonical = re.sub(r"_(\d+)_(\d+)$", r"_\1,\2", class_name)
+    return canonical if canonical in FLAT_CLASSES else class_name
+
+
+def _confusion_counts(rows: pl.DataFrame) -> dict[str, int]:
+    """Return molecule-level confusion counts from the metric population."""
+    valid = rows.filter(pl.col("valid"))
+    labels = valid.get_column("label").to_numpy().astype(bool)
+    predictions = valid.get_column("prediction").to_numpy().astype(bool)
+    return {
+        "true_positive": int(np.sum(labels & predictions)),
+        "false_positive": int(np.sum(~labels & predictions)),
+        "true_negative": int(np.sum(~labels & ~predictions)),
+        "false_negative": int(np.sum(labels & ~predictions)),
+    }
+
+
 def metrics(root: str | Path, output: str | Path | None = None) -> Path:
-    root=Path(root); normalized=root / "analysis" / "normalized"; out=Path(output) if output else root / "analysis" / "metrics"; global_rows=[]; class_rows=[]
+    root=Path(root); normalized=root / "analysis" / "normalized"; out=Path(output) if output else root / "analysis" / "metrics"; global_rows=[]; class_rows=[]; confusion_rows=[]
     manifest = json.loads((root / "experiment_manifest.json").read_text())
     sources = sorted(normalized.glob("seed_*/predictions.parquet"))
     all_frames = {int(source.parent.name.split("_")[1]): pl.read_parquet(source) for source in sources}
@@ -1656,11 +1995,21 @@ def metrics(root: str | Path, output: str | Path | None = None) -> Path:
                 if subset.is_empty(): continue
                 split_name = "validation" if split=="val" else split
                 r=_rates(subset); global_rows.append({"seed":seed,"method":method,"split":split_name,**r})
-                for name in subset.get_column("class").unique().to_list(): class_rows.append({"seed":seed,"method":method,"split":split_name,"class":name,**_rates(subset.filter(pl.col("class")==name))})
+                for name in subset.get_column("class").unique().to_list():
+                    class_subset = subset.filter(pl.col("class")==name)
+                    class_rows.append({"seed":seed,"method":method,"split":split_name,"class":name,**_rates(class_subset)})
+                    confusion_rows.append({"seed":seed,"method":method,"split":split_name,"fold":split_name,"class":_canonical_output_class(str(name)),**_confusion_counts(class_subset)})
     if not global_rows: raise ValueError(f"No normalized validation/test rows found under {normalized}.")
+    class_order = {name: index for index, name in enumerate(FLAT_CLASSES)}
+    def confusion_sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        class_name = str(row["class"])
+        return (str(row["method"]), str(row["split"]), int(row["seed"]), class_order.get(class_name, len(class_order)), class_name)
+    confusion_rows.sort(key=confusion_sort_key)
     _publish_class_sizes(root, manifest, frames, out)
+    _atomic_json(out / "per_class_population_counts.json", _authoritative_population_counts(root, manifest))
     global_frame = pl.DataFrame(global_rows).sort(["method", "split", "seed"])
     class_frame = pl.DataFrame(class_rows).sort(["method", "split", "class", "seed"])
+    _atomic_json(out / "per_class_confusion_counts.json", confusion_rows)
     _atomic_frame(out / "global_metrics.parquet", global_frame)
     _atomic_frame(out / "per_class_metrics.parquet", class_frame)
     _atomic_json(out / "metadata.json", {"threshold_strategy":"validation_fbeta","threshold_source":"../normalized/thresholds.json","metrics":["precision","recall","f1","pr_auc"],"pr_auc":"average_precision_score from valid continuous score values; null with no valid rows, no positive labels, or non-finite scores","zero_denominator":{"precision_or_recall":"null when its denominator is zero","f1_when_both_rates_defined_zero":0.0,"f1_when_either_rate_undefined":None},"class_macro":"unweighted","global":"recomputed from rows"})
@@ -2120,8 +2469,8 @@ def _f1(frame: pl.DataFrame) -> float:
     return float(_rates(frame)["f1"] or 0.0)
 
 
-def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[str]) -> tuple[tuple[str, ...], bool, tuple[str, ...], str]:
-    """Load predictive order and tie policy persisted by the experiment runner."""
+def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[str]) -> tuple[tuple[str, ...], bool, tuple[str, ...], str, str, str, tuple[tuple[str, tuple[str, ...]], ...]]:
+    """Load predictive order, selection policy, and model-set selection mode."""
     configured = manifest.get("ensemble")
     if configured is None and (root / "experiment.yaml").is_file():
         raw = yaml.safe_load((root / "experiment.yaml").read_text())
@@ -2154,10 +2503,53 @@ def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[s
     selection = configured.get("selection", {})
     if not isinstance(selection, Mapping):
         raise ValueError(f"Manifest ensemble.selection must be a mapping, got {selection!r}.")
-    split = selection.get("split", "validation")
+    if set(selection) != {"scope", "split", "metric", "direction"} or selection.get("scope") != "global":
+        raise ValueError(f"Ensemble selection must explicitly declare scope=global, split=validation, metric=f1/pr_auc, direction=maximize; got {selection!r}.")
+    split = selection["split"]
     if split != "validation":
         raise ValueError(f"Only validation ensemble selection is supported, got split={split!r}.")
-    return methods, bool(configured.get("allow_singletons", True)), tuple(tie_breakers), split
+    selection_metric = selection["metric"]
+    if selection_metric not in {"f1", "pr_auc"}:
+        raise ValueError(f"Unsupported ensemble selection.metric={selection_metric!r}; expected one of ['f1', 'pr_auc'].")
+    if selection["direction"] != "maximize":
+        raise ValueError(f"Only maximize ensemble selection is supported, got direction={selection['direction']!r}.")
+
+    model_sets_mode = configured.get("model_sets_mode", "fixed")
+    if model_sets_mode not in {"fixed", "allowed_members"}:
+        raise ValueError(f"Unsupported ensemble.model_sets_mode={model_sets_mode!r}; expected 'fixed' or 'allowed_members'.")
+    raw_sets = configured.get("model_sets", [])
+    if raw_sets is None:
+        raw_sets = []
+    if not isinstance(raw_sets, list) or len(raw_sets) not in (0,) and len(raw_sets) < 2:
+        raise ValueError(f"ensemble.model_sets must be omitted or a list of at least two mappings, got {raw_sets!r}.")
+    model_sets: list[tuple[str, tuple[str, ...]]] = []
+    names: set[str] = set()
+    for model_set in raw_sets:
+        if not isinstance(model_set, Mapping) or set(model_set) != {"name", "members"}:
+            raise ValueError(f"Each ensemble.model_sets entry must contain exactly name/members, got {model_set!r}.")
+        name = model_set["name"]
+        members = model_set["members"]
+        if not isinstance(name, str) or not name.strip() or name in names:
+            raise ValueError(f"ensemble.model_sets names must be unique non-empty strings, got {name!r}.")
+        if not isinstance(members, list) or not members:
+            raise ValueError(f"Model set {name!r} must have a non-empty members list, got {members!r}.")
+        pairs: list[str] = []
+        for member in members:
+            if not isinstance(member, Mapping) or set(member) != {"subdir", "model"}:
+                raise ValueError(f"Model set {name!r} members must contain exactly subdir/model, got {member!r}.")
+            subdir, model = member["subdir"], member["model"]
+            if not (isinstance(subdir, str) and _ensemble_source_name(subdir) and isinstance(model, str) and _source_name(model)):
+                raise ValueError(f"Invalid model set {name!r} member={member!r}; subdir must be a safe name or '.', and model must be a non-empty safe name.")
+            pair = f"{subdir}/{model}"
+            if pair in pairs:
+                raise ValueError(f"Model set {name!r} contains duplicate member={pair!r}.")
+            pairs.append(pair)
+        missing = [pair for pair in pairs if pair not in available]
+        if missing:
+            raise ValueError(f"Model set {name!r} references unresolved members={missing!r}; available={sorted(available)!r}.")
+        names.add(name)
+        model_sets.append((name, tuple(pairs)))
+    return methods, bool(configured.get("allow_singletons", True)), tuple(tie_breakers), split, selection_metric, model_sets_mode, tuple(model_sets)
 
 
 def _configured_seeds(manifest: Mapping[str, Any], root: Path, frames: Mapping[int, pl.DataFrame]) -> tuple[int, ...]:
@@ -2342,18 +2734,30 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
     available=set().union(*(set(x.get_column("method").unique().to_list()) for x in frames.values())) if frames else set()
     if not available: raise ValueError(f"No normalized methods under {norm}.")
     manifest = json.loads((root / "experiment_manifest.json").read_text())
-    methods, allow_singletons, tie_breakers, selection_split = _ensemble_settings(root, manifest, available)
+    methods, allow_singletons, tie_breakers, selection_split, selection_metric, model_sets_mode, model_sets = _ensemble_settings(root, manifest, available)
+    all_methods = tuple(dict.fromkeys(methods + tuple(member for _name, members in model_sets for member in members)))
     minimum_size = 1 if allow_singletons else 2
     subsets=[s for n in range(minimum_size,len(methods)+1) for s in itertools.combinations(methods,n)]
     if not subsets:
         raise ValueError(f"Ensemble configuration produced no subsets: members={methods!r}, allow_singletons={allow_singletons!r}.")
     configured_seeds = _configured_seeds(manifest, root, frames)
     wide_frames = {
-        seed: _ensemble_wide_rows(frames[seed], methods)
+        seed: _ensemble_wide_rows(frames[seed], all_methods)
         for seed in configured_seeds
     }
+    # In ``allowed_members`` mode each named set is a universe, not a fixed
+    # group.  Enumerate every non-empty subset independently of the global
+    # singleton setting; fixed mode retains the historical behavior.
+    model_set_candidates: dict[str, tuple[tuple[str, ...], ...]] = {}
+    for name, members in model_sets:
+        minimum = 1 if model_sets_mode == "allowed_members" else len(members)
+        model_set_candidates[name] = tuple(
+            subset for size in range(minimum, len(members) + 1)
+            for subset in itertools.combinations(members, size)
+        )
+    candidate_subsets = [subset for candidates in model_set_candidates.values() for subset in candidates]
     _validate_ensemble_validation_coverage(
-        wide_frames, subsets, configured_seeds, selection_split, methods
+        wide_frames, subsets + candidate_subsets, configured_seeds, selection_split, all_methods
     )
     available_splits = _available_ensemble_splits(frames, configured_seeds)
     normalization = manifest.get("normalization")
@@ -2367,7 +2771,7 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
     for subset in subsets:
         subset_name = "+".join(subset)
         for seed in configured_seeds:
-            grouped = _wide_subset_rows(wide_frames[seed], subset, methods, seed)
+            grouped = _wide_subset_rows(wide_frames[seed], subset, all_methods, seed)
             validation_rows = grouped.filter((pl.col("split") == selection_split) & pl.col("valid"))
             calibration = calibrate_threshold(
                 validation_rows.get_column("label").to_numpy(),
@@ -2385,14 +2789,34 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
                     rows = rows.with_columns((pl.col("score") >= threshold).alias("prediction"))
                     per_seed.append({"subset":subset_name,"seed":seed,"split":split,**_rates(rows)})
     per_seed_frame = pl.DataFrame(per_seed)
+    model_set_per_seed: list[dict[str, Any]] = []
+    model_set_thresholds: list[dict[str, Any]] = []
+    for name, candidates in model_set_candidates.items():
+        for candidate_order, members in enumerate(candidates):
+            candidate_name = "+".join(members)
+            for seed in configured_seeds:
+                grouped = _wide_subset_rows(wide_frames[seed], members, all_methods, seed)
+                validation_rows = grouped.filter((pl.col("split") == selection_split) & pl.col("valid"))
+                calibration = calibrate_threshold(
+                    validation_rows.get_column("label").to_numpy(), validation_rows.get_column("score").to_numpy(),
+                    validation_rows.get_column("valid").to_numpy(), beta=threshold_beta,
+                    class_ids=validation_rows.get_column("class").to_numpy(),
+                )
+                model_set_thresholds.append({"name": name, "candidate": candidate_name, "candidate_order": candidate_order, "seed": int(seed), **calibration})
+                for split in available_splits:
+                    rows = grouped.filter(pl.col("split") == split)
+                    if not rows.is_empty():
+                        rows = rows.with_columns((pl.col("score") >= calibration["threshold"]).alias("prediction"))
+                        model_set_per_seed.append({"set_name": name, "candidate": candidate_name, "candidate_order": candidate_order, "seed": seed, "split": split, **_rates(rows)})
+    model_set_frame = pl.DataFrame(model_set_per_seed)
     validation = per_seed_frame.filter(pl.col("split") == selection_split)
     if validation.is_empty(): raise ValueError("No validation rows available for ensemble selection.")
     # ``itertools.combinations`` preserves the configured member order.  The
     # configured tie policy, rather than lexical discovery, decides ties.
-    scores=validation.group_by("subset", maintain_order=True).agg(pl.col("f1").mean().alias("f1_mean"),pl.col("precision").mean().alias("precision_mean"),pl.col("recall").mean().alias("recall_mean"),pl.len().alias("seed_count"))
+    scores=validation.group_by("subset", maintain_order=True).agg([pl.col(metric).mean().alias(f"{metric}_mean") for metric in ("precision", "recall", "f1", "pr_auc")] + [pl.col(metric).count().alias(f"{metric}_seed_count") for metric in ("precision", "recall", "f1", "pr_auc")] + [pl.col(selection_metric).count().alias("seed_count")])
     order={"+".join(s):i for i,s in enumerate(subsets)}
     def selection_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
-        key: list[Any] = [row["f1_mean"] if row["f1_mean"] is not None else -math.inf]
+        key: list[Any] = [row[f"{selection_metric}_mean"] if row[f"{selection_metric}_mean"] is not None else -math.inf]
         subset = tuple(row["subset"].split("+"))
         for tie_breaker in tie_breakers:
             if tie_breaker == "fewer_members":
@@ -2400,7 +2824,6 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
             elif tie_breaker == "configured_subset_order":
                 key.append(-order[row["subset"]])
         return tuple(key)
-    selection_metric = "f1"
     selected = max(scores.to_dicts(), key=selection_key)
     selected_name = str(selected["subset"])
     selected_thresholds = [record for record in threshold_records if record["subset"] == selected_name]
@@ -2412,7 +2835,9 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
         "validation_per_seed.parquet", "validation_per_seed.json",
         "validation_per_class_per_seed.parquet", "validation_per_class_per_seed.json",
         "validation_summary.parquet", "validation_summary.json",
-        "selection.json", "thresholds.json",
+        "selection.json", "thresholds.json", "global_summary.json",
+        "per_seed_summary.parquet", "per_seed_summary.json", "model_sets_summary.json", "model_set_selection.md",
+        "pairwise_f1_differences.txt", "pairwise_pr_auc_differences.txt",
         "test_selected_per_seed.parquet", "test_selected_per_seed.json",
     ):
         (out / artifact).unlink(missing_ok=True)
@@ -2435,53 +2860,144 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
             aggregate = rows.select(
                 [pl.col(metric).mean().alias(f"{metric}_mean") for metric in ("precision", "recall", "f1", "pr_auc")]
                 + [pl.col(metric).std(ddof=1).alias(f"{metric}_std") for metric in ("precision", "recall", "f1", "pr_auc")]
-                + [pl.len().alias("seed_count")]
+                + [pl.col(metric).count().alias(f"{metric}_seed_count") for metric in ("precision", "recall", "f1", "pr_auc")]
+                + [pl.col(selection_metric).count().alias("seed_count")]
             ).to_dicts()[0]
             global_summary.append({"subset":subset_name,"split":split,**aggregate})
     _atomic_json(out / "global_summary.json", global_summary)
 
-    summary_by_subset_split = {
-        (row["subset"], row["split"]): row for row in global_summary
-    }
+    summary_by_subset_split = {(row["subset"], row["split"]): row for row in global_summary}
+    order={"+".join(s):i for i,s in enumerate(subsets)}
+    def ranked_options(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        def test_key(row: Mapping[str, Any]) -> tuple[float, int]:
+            value = row.get("test_metric_mean")
+            return (float(value) if value is not None else -math.inf, -int(row["configured_order"]))
+        ranked = sorted(rows, key=test_key, reverse=True)
+        return [{**row, "rank": index} for index, row in enumerate(ranked, 1)]
+
     options = []
     for subset in subsets:
         subset_name = "+".join(subset)
         selection_row = summary_by_subset_split[(subset_name, selection_split)]
         test_row = summary_by_subset_split.get((subset_name, "test"))
+        test_metric_mean = None if test_row is None else test_row.get(f"{selection_metric}_mean")
+        test_metric_sd = None if test_row is None else test_row.get(f"{selection_metric}_std")
         options.append({
-            "subset": subset_name,
-            "selected": subset_name == selected_name,
-            "selection": {
-                "split": selection_split,
-                "metric": selection_metric,
-                **{
-                    key: value for key, value in selection_row.items()
-                    if key not in {"subset", "split"}
-                },
-            },
-            # Validation-only collections are valid ensemble inputs.  Keep the
-            # option published and make the unavailable test report explicit;
-            # when test rows exist this retains the existing object unchanged.
-            "test": None if test_row is None else {
-                "split": "test",
-                "metric": selection_metric,
-                **{
-                    key: value for key, value in test_row.items()
-                    if key not in {"subset", "split"}
-                },
-            },
+            "subset": subset_name, "selected": subset_name == selected_name,
+            "configured_order": order[subset_name],
+            "selection": {"split": selection_split, "metric": selection_metric, **{key: value for key, value in selection_row.items() if key not in {"subset", "split"}}},
+            "test": None if test_row is None else {"split": "test", "metric": selection_metric, **{key: value for key, value in test_row.items() if key not in {"subset", "split"}}},
+            "test_metric_mean": test_metric_mean, "test_metric_sd": test_metric_sd,
+            "test_seed_count": None if test_row is None else test_row.get("seed_count"),
         })
+    options = ranked_options(options)
+    for option in options:
+        option.pop("configured_order", None)
+
+    # Select exactly one candidate per named model set using validation only.
+    if model_sets:
+        # The selected frame is the sole input to pairwise reports.
+        candidate_validation = model_set_frame.filter(pl.col("split") == selection_split)
+        candidate_scores = candidate_validation.group_by(["set_name", "candidate", "candidate_order"], maintain_order=True).agg(
+            [pl.col(metric).mean().alias(f"{metric}_mean") for metric in ("precision", "recall", "f1", "pr_auc")]
+            + [pl.col(metric).count().alias(f"{metric}_seed_count") for metric in ("precision", "recall", "f1", "pr_auc")]
+            + [pl.col(selection_metric).count().alias("seed_count")]
+        )
+        selected_model_set_candidates: dict[str, tuple[str, ...]] = {}
+        for name, candidates in model_set_candidates.items():
+            rows = candidate_scores.filter(pl.col("set_name") == name)
+            candidate_order_map = {"+".join(candidate): index for index, candidate in enumerate(candidates)}
+            def candidate_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+                key: list[Any] = [row[f"{selection_metric}_mean"] if row[f"{selection_metric}_mean"] is not None else -math.inf]
+                members = tuple(str(row["candidate"]).split("+"))
+                for tie_breaker in tie_breakers:
+                    if tie_breaker == "fewer_members":
+                        key.append(-len(members))
+                    elif tie_breaker == "configured_subset_order":
+                        key.append(-candidate_order_map[str(row["candidate"])])
+                return tuple(key)
+            selected_candidate = max(rows.to_dicts(), key=candidate_key)
+            selected_candidate_name = str(selected_candidate["candidate"])
+            selected_model_set_candidates[name] = tuple(selected_candidate_name.split("+"))
+        selected_set_frame = pl.concat(
+            [
+                model_set_frame.filter((pl.col("set_name") == name) & (pl.col("candidate") == "+".join(members)))
+                .with_columns(pl.lit(name).alias("method"))
+                for name, members in selected_model_set_candidates.items()
+            ], how="vertical"
+        ).drop(["set_name", "candidate", "candidate_order"])
+        model_set_frame = selected_set_frame
+
+        def aggregate_set_rows(rows: pl.DataFrame, split: str) -> dict[str, Any] | None:
+            split_rows = rows.filter(pl.col("split") == split)
+            if split_rows.is_empty():
+                return None
+            return split_rows.select(
+                [pl.col(metric).mean().alias(f"{metric}_mean") for metric in ("precision", "recall", "f1", "pr_auc")]
+                + [pl.col(metric).std(ddof=1).alias(f"{metric}_std") for metric in ("precision", "recall", "f1", "pr_auc")]
+                + [pl.col(metric).count().alias(f"{metric}_seed_count") for metric in ("precision", "recall", "f1", "pr_auc")]
+                + [pl.col(selection_metric).count().alias("seed_count")]
+            ).to_dicts()[0]
+
+        model_set_rows: list[dict[str, Any]] = []
+        for configured_order, (name, allowed_members) in enumerate(model_sets):
+            selected_members = selected_model_set_candidates[name]
+            rows = model_set_frame.filter(pl.col("method") == name)
+            selection_summary = aggregate_set_rows(rows, selection_split)
+            test_summary = aggregate_set_rows(rows, "test")
+            model_set_rows.append({
+                "name": name, "configured_order": configured_order,
+                "allowed_members": list(allowed_members), "selected_subset": list(selected_members),
+                "selection": {"split": selection_split, "metric": selection_metric, **selection_summary},
+                "test": None if test_summary is None else {"split": "test", "metric": selection_metric, **test_summary},
+                "test_metric_mean": None if test_summary is None else test_summary.get(f"{selection_metric}_mean"),
+                "test_metric_sd": None if test_summary is None else test_summary.get(f"{selection_metric}_std"),
+                "test_seed_count": None if test_summary is None else test_summary.get("seed_count"),
+                "thresholds": [record for record in model_set_thresholds if record["name"] == name and record["candidate"] == "+".join(selected_members)],
+            })
+        ranked_model_sets = ranked_options(model_set_rows)
+        for row in ranked_model_sets:
+            row.pop("configured_order", None)
+
+    else:
+        model_set_frame = pl.DataFrame({"method": pl.Series([], dtype=pl.String), "seed": pl.Series([], dtype=pl.Int64), "split": pl.Series([], dtype=pl.String)})
+        ranked_model_sets = []
+
+    _atomic_frame(out / "per_seed_summary.parquet", model_set_frame)
+    _atomic_json(out / "per_seed_summary.json", model_set_frame.to_dicts())
+    if model_sets:
+        _atomic_text(out / "pairwise_f1_differences.txt", _pairwise_metric_report(model_set_frame, "f1", "F1"))
+        _atomic_text(out / "pairwise_pr_auc_differences.txt", _pairwise_metric_report(model_set_frame, "pr_auc", "PR-AUC"))
+    _atomic_json(out / "model_sets_summary.json", ranked_model_sets)
+    report_lines = [
+        "# Model-set subset selection", "",
+        f"Selection: {selection_split} {selection_metric} ({manifest.get('ensemble', {}).get('model_sets_mode', 'fixed')} mode).",
+        "Test metrics are reported post hoc and were never used to select subsets.", "",
+    ]
+    for row in ranked_model_sets:
+        report_lines.extend([
+            f"## {row['name']}", "",
+            f"- Allowed members: {', '.join(row['allowed_members'])}",
+            f"- Selected members: {', '.join(row['selected_subset'])}",
+            f"- Validation: {json.dumps(row['selection'], sort_keys=True)}",
+            f"- Test: {json.dumps(row['test'], sort_keys=True)}", "",
+        ])
+    _atomic_text(out / "model_set_selection.md", "\n".join(report_lines))
+    selected_option = next(option for option in options if option["selected"])
     _atomic_json(out / "selection.json", {
         "split": selection_split, "metric": selection_metric, "selected_subset": selected_name,
-        "selection_summary": selected, "thresholds": selected_thresholds,
+        "model_sets_mode": model_sets_mode,
+        "selection_summary": selected, "selected_test": selected_option["test"],
+        "selected_test_metric_mean": selected_option["test_metric_mean"],
+        "selected_test_metric_sd": selected_option["test_metric_sd"],
+        "selected_test_seed_count": selected_option["test_seed_count"], "thresholds": selected_thresholds,
         "threshold_calibration": {
-            "strategy": "validation_macro_f1",
-            "beta": threshold_beta,
-            "split": selection_split,
-            "selection_metric": selection_metric,
-            "semantics": "thresholds maximize unweighted fixed-class validation macro-F1; subset selection uses validation mean F1",
+            "strategy": "validation_macro_f1", "beta": threshold_beta,
+            "split": selection_split, "selection_metric": selection_metric,
+            "semantics": "thresholds maximize unweighted fixed-class validation macro-F1; subset selection uses validation metric mean",
         },
-        "options": options,
+        "ranking": {"split": "test", "metric": selection_metric, "semantics": "post-hoc presentation only; no test values affect subset selection", "sample_sd": "ddof=1"},
+        "options": options, "model_sets": ranked_model_sets,
     })
     _analysis_event(root, "ensemble", out); return out
 
@@ -2524,14 +3040,22 @@ def analyze(root: str | Path, subdirs: Iterable[str] | None = None, output: str 
     return out
 
 
-_ENSEMBLE_KEYS = {"schema_version", "root", "output_root", "members", "combination", "selection", "allow_singletons", "tie_breakers"}
+def _ensemble_record_matches(record: Mapping[str, Any], pair: tuple[str, str]) -> bool:
+    """Match a requested model, keeping root and child phase identities distinct."""
+    phase = record.get("phase", "")
+    if pair[0] == ".":
+        return phase == pair[1]
+    return str(phase).split("/", 1)[-1] == pair[1]
+
+
+_ENSEMBLE_KEYS = {"schema_version", "root", "output_root", "members", "combination", "selection", "allow_singletons", "tie_breakers", "model_sets_mode", "model_sets"}
 
 def _load_ensemble_manifest(path: str | Path) -> dict[str, Any]:
     path = Path(path).expanduser().resolve(); raw = yaml.safe_load(path.read_text())
     if not isinstance(raw, Mapping): raise ValueError(f"Ensemble manifest must be a mapping, got {raw!r}.")
     unknown = sorted(set(raw) - _ENSEMBLE_KEYS)
     if unknown: raise ValueError(f"Ensemble manifest has unknown keys={unknown!r}; allowed={sorted(_ENSEMBLE_KEYS)!r}.")
-    missing = sorted(_ENSEMBLE_KEYS - set(raw))
+    missing = sorted((_ENSEMBLE_KEYS - {"model_sets", "model_sets_mode"}) - set(raw))
     if missing: raise ValueError(f"Ensemble manifest is missing required keys={missing!r}.")
     if raw["schema_version"] != 1 or raw["combination"] != "unweighted_mean": raise ValueError(f"Unsupported ensemble schema/combination: schema_version={raw['schema_version']!r}, combination={raw['combination']!r}.")
     members = raw["members"]
@@ -2540,34 +3064,87 @@ def _load_ensemble_manifest(path: str | Path) -> dict[str, Any]:
     for member in members:
         if not isinstance(member, Mapping) or set(member) != {"subdir", "model"}: raise ValueError(f"Each ensemble member must contain exactly subdir/model, got {member!r}.")
         pair=(member["subdir"], member["model"])
-        if not all(isinstance(x, str) and _source_name(x) for x in pair): raise ValueError(f"Invalid ensemble member names: {member!r}.")
+        if not (isinstance(pair[0], str) and _ensemble_source_name(pair[0]) and isinstance(pair[1], str) and _source_name(pair[1])):
+            raise ValueError(f"Invalid ensemble member names: {member!r}; subdir must be a safe name or '.', and model must be a non-empty safe name.")
         pairs.append(pair)
     if len(set(pairs)) != len(pairs): raise ValueError(f"Duplicate ensemble members={pairs!r}.")
     selection=raw["selection"]
-    if selection != {"scope":"global", "split":"validation", "metric":"f1", "direction":"maximize"}: raise ValueError(f"Ensemble selection must be global validation f1 maximize, got {selection!r}.")
+    if not isinstance(selection, Mapping) or set(selection) != {"scope", "split", "metric", "direction"} or selection.get("scope") != "global" or selection.get("split") != "validation" or selection.get("direction") != "maximize" or selection.get("metric") not in {"f1", "pr_auc"}:
+        raise ValueError(f"Ensemble selection must be global validation f1/pr_auc maximize, got {selection!r}.")
     if not isinstance(raw["allow_singletons"], bool): raise ValueError(f"allow_singletons must be boolean, got {raw['allow_singletons']!r}.")
+    model_sets_mode = raw.get("model_sets_mode", "fixed")
+    if model_sets_mode not in {"fixed", "allowed_members"}: raise ValueError(f"model_sets_mode must be 'fixed' or 'allowed_members', got {model_sets_mode!r}.")
+    model_sets = raw.get("model_sets", [])
+    if model_sets is None:
+        model_sets = []
+    if not isinstance(model_sets, list) or (len(model_sets) != 0 and len(model_sets) < 2):
+        raise ValueError(f"model_sets must be omitted or a list of at least two mappings, got {model_sets!r}.")
+    names: set[str] = set()
+    for model_set in model_sets:
+        if not isinstance(model_set, Mapping) or set(model_set) != {"name", "members"}:
+            raise ValueError(f"Each model_sets entry must contain exactly name/members, got {model_set!r}.")
+        name, set_members = model_set["name"], model_set["members"]
+        if not isinstance(name, str) or not name.strip() or name in names:
+            raise ValueError(f"model_sets names must be unique non-empty strings, got {name!r}.")
+        if not isinstance(set_members, list) or not set_members:
+            raise ValueError(f"Model set {name!r} must have a non-empty members list, got {set_members!r}.")
+        pairs_in_set: list[tuple[str, str]] = []
+        for member in set_members:
+            if not isinstance(member, Mapping) or set(member) != {"subdir", "model"}:
+                raise ValueError(f"Model set {name!r} members must contain exactly subdir/model, got {member!r}.")
+            pair = (member["subdir"], member["model"])
+            if not (isinstance(pair[0], str) and _ensemble_source_name(pair[0]) and isinstance(pair[1], str) and _source_name(pair[1])):
+                raise ValueError(f"Invalid model set {name!r} member={member!r}; subdir must be a safe name or '.', and model must be a non-empty safe name.")
+            if pair in pairs_in_set:
+                raise ValueError(f"Model set {name!r} contains duplicate member={pair!r}.")
+            pairs_in_set.append(pair)
+        names.add(name)
     ties=raw["tie_breakers"]
     if not isinstance(ties, list) or not ties or len(set(ties)) != len(ties) or ties[-1] != "configured_subset_order" or any(x not in {"fewer_members", "configured_subset_order"} for x in ties): raise ValueError(f"Invalid deterministic tie_breakers={ties!r}.")
-    return dict(raw) | {"_path": path, "_pairs": pairs}
+    return dict(raw) | {"_path": path, "_pairs": pairs, "model_sets_mode": model_sets_mode, "model_sets": model_sets}
 
 
 def ensemble(manifest: str | Path) -> Path:
     spec = _load_ensemble_manifest(manifest)
     root = Path(spec["root"]).expanduser().resolve(); output = Path(spec["output_root"]).expanduser().resolve()
     if _path_overlap(output, root): raise ValueError(f"Ensemble output={output} overlaps aggregate root={root}; refusing to clear protected data.")
-    collection = collect_sources(root, sorted({pair[0] for pair in spec["_pairs"]}), output)
+    set_pairs = [
+        (member["subdir"], member["model"])
+        for model_set in spec["model_sets"]
+        for member in model_set["members"]
+    ]
+    all_pairs = list(dict.fromkeys(spec["_pairs"] + set_pairs))
+    collection = collect_sources(
+        root,
+        sorted({pair[0] for pair in all_pairs}),
+        output,
+        selected_pairs=all_pairs,
+    )
     by_pair={}
     for source in collection["sources"]:
-        for pair in spec["_pairs"]:
+        for pair in all_pairs:
             if pair[0] != source["name"]: continue
-            matches=[r for r in source["records"] if r.get("phase", "").split("/", 1)[-1] == pair[1]]
+            matches=[r for r in source["records"] if _ensemble_record_matches(r, pair)]
             if len(matches) != len(source["seeds"]): raise ValueError(f"Ensemble member {pair!r} does not have exactly one completed attempt per seed.")
             policy=source["normalization"]
             required={"threshold_strategy":"validation_fbeta", "molecule_pooling":"mean", "threshold_scope":"global", "fbeta_beta":1.0}
             if any(policy.get(k) != v for k,v in required.items()): raise ValueError(f"Ensemble member {pair!r} has incompatible normalization policy={policy!r}; required={required!r}.")
             for record in matches:
-                record=dict(record); record["phase"] = f"{pair[0]}/{pair[1]}"; record["normalization"] = dict(policy); by_pair[(pair, int(record["seed"]))] = record
-    if len(by_pair) != len(spec["_pairs"])*len(collection["seeds"]): raise ValueError(f"Ensemble selected member records are incomplete: expected pairs={spec['_pairs']!r}, seeds={collection['seeds']!r}.")
+                record = dict(record)
+                version = Path(str(record["version_path"])).expanduser()
+                try:
+                    _validate_prediction_files(version, str(record.get("artifact_profile", "default")))
+                except (OSError, UnicodeError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+                    raise ValueError(
+                        "Manifest-backed ensemble rejected an incomplete prediction artifact: "
+                        f"source={source['root']!s}, record={record.get('attempt_id')!r}, "
+                        f"phase={record.get('phase')!r}, seed={record.get('seed')!r}, "
+                        f"version_path={version!s}, error={exc}"
+                    ) from exc
+                record["phase"] = f"{pair[0]}/{pair[1]}"
+                record["normalization"] = dict(policy)
+                by_pair[(pair, int(record["seed"]))] = record
+    if len(by_pair) != len(all_pairs)*len(collection["seeds"]): raise ValueError(f"Ensemble selected member records are incomplete: expected pairs={all_pairs!r}, seeds={collection['seeds']!r}.")
     if output.exists():
         import shutil; shutil.rmtree(output)
     output.mkdir(parents=True)
@@ -2578,6 +3155,8 @@ def ensemble(manifest: str | Path) -> Path:
         "selection": spec["selection"],
         "allow_singletons": spec["allow_singletons"],
         "tie_breakers": spec["tie_breakers"],
+        "model_sets_mode": spec["model_sets_mode"],
+        "model_sets": spec["model_sets"],
     }
     shared_normalization = {
         "threshold": 0.5,

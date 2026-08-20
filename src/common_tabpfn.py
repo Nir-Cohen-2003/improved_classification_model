@@ -1355,12 +1355,20 @@ def fit_independent_binary_tabpfn(
     seed: int, device: str, checkpoint_path: Optional[str], predict_batch_size: int, output_dir: Path,
     tabpfn_kwargs: Optional[dict[str, Any]] = None, ids_by_split: Optional[dict[str, np.ndarray]] = None,
     id_col_name: str = "spectrum_id", use_formula_filter_for_negatives: bool = True,
-    beta: float = 1.0,
+    beta: float = 1.0, eval_splits: Optional[List[str]] = None,
 ) -> tuple[dict, dict, dict]:
     if float(beta) != 1.0:
         raise ValueError(f"fit_independent_binary_tabpfn requires beta=1.0 (validation_macro_f1_v1), got {beta!r}.")
     """Fit all independent-binary classes before publishing a complete run."""
-    split_order = ("train", "val", "test")
+    all_splits = ("train", "val", "test")
+    split_order = tuple(all_splits if eval_splits is None else eval_splits)
+    if set(split_order) != {"val", "test"} and set(split_order) != set(all_splits):
+        raise ValueError(
+            "Independent-binary TabPFN evaluation must select exactly ('train', 'val', 'test') "
+            f"or ('val', 'test'); got eval_splits={list(split_order)!r}."
+        )
+    if len(split_order) != len(set(split_order)):
+        raise ValueError(f"Independent-binary TabPFN evaluation splits must be unique; got eval_splits={list(split_order)!r}.")
     root = Path(output_dir).resolve().parent
     root.mkdir(parents=True, exist_ok=True)
     output_dir = Path(output_dir).resolve()
@@ -1475,12 +1483,13 @@ def fit_independent_binary_tabpfn(
             "context_sizes": [{"positive": c["n_positive"], "negative": c["n_negative"]} for c in contexts],
         })
         logger.info(
-            "[TabPFN independent_binary] Class complete %d/%d: %s; train F1=%s (valid=%d), val F1=%s (valid=%d), test F1=%s (valid=%d)",
-            class_idx + 1, len(target_names), class_name,
-            *[value for split in split_order for value in (
-                f"{class_metrics[split]['f1']:.4f}" if class_metrics[split]["f1"] is not None else "N/A",
-                class_metrics[split]["n_valid"],
-            )],
+            "[TabPFN independent_binary] Class complete %d/%d: %s; evaluated_splits=%s; %s",
+            class_idx + 1, len(target_names), class_name, list(split_order), ", ".join(
+                f"{split} F1={class_metrics[split]['f1']:.4f} (valid={class_metrics[split]['n_valid']})"
+                if class_metrics[split]["f1"] is not None
+                else f"{split} F1=N/A (valid={class_metrics[split]['n_valid']})"
+                for split in split_order
+            ),
         )
 
     # Calibrate one global threshold from validation cells only, after member
@@ -1504,7 +1513,10 @@ def fit_independent_binary_tabpfn(
             per_class[class_name][split] = independent_binary_metrics(item["labels"], item["probs"], item["valid"], threshold)
     # Shared backend-neutral publisher owns keyed wide artifact construction.
     from src.classification_reporting import publish_wide_predictions
-    publish_wide_predictions(predictions, target_names, ids_by_split, run_dir / "predictions.parquet", id_col_name=id_col_name)
+    publish_wide_predictions(
+        predictions, target_names, ids_by_split, run_dir / "predictions.parquet",
+        id_col_name=id_col_name, splits=split_order,
+    )
     df = pl.read_parquet(run_dir / "predictions.parquet")
 
     aggregate = {"per_class": per_class, "macro": {}}
@@ -1526,6 +1538,7 @@ def fit_independent_binary_tabpfn(
 
     manifest = {
         "mode": "independent_binary",
+        "evaluated_splits": list(split_order),
         "schema": "tabpfn_independent_binary",
         "version": 2,
         "complete": True,

@@ -2994,6 +2994,9 @@ def _train_non_mlp_classifier(
     X_train, y_train, pt_train, ids_train, mol_labels_train = embeddings["train"]
     X_val, y_val, pt_val, ids_val, mol_labels_val = embeddings["val"]
     X_test, y_test, pt_test, ids_test, mol_labels_test = embeddings["test"]
+    eval_splits = ("train", "val", "test")
+    if ctype == "tabpfn" and not classifier_cfg.predict_train_split:
+        eval_splits = ("val", "test")
 
     if ctype == "tabpfn" and classifier_cfg.output_mode == "independent_binary":
         from src.common_tabpfn import fit_independent_binary_tabpfn
@@ -3023,6 +3026,7 @@ def _train_non_mlp_classifier(
             ids_by_split=ids_by_split,
             id_col_name=id_col_name,
             beta=float(training_cfg.fbeta_beta),
+            eval_splits=list(eval_splits),
         )
         validation_labels = []
         validation_probs = []
@@ -3130,6 +3134,8 @@ def _train_non_mlp_classifier(
                 ("val", (X_val, y_val_c, pt_val_c)),
                 ("test", (X_test, y_test_c, pt_test_c)),
             ]:
+                if split_name not in eval_splits:
+                    continue
                 mask = pt_s > 0.5
                 all_predictions[class_name][split_name] = {
                     "probs": np.zeros(len(y_s), dtype=np.float32),
@@ -3203,6 +3209,7 @@ def _train_non_mlp_classifier(
                     predict_batch_size=classifier_cfg.predict_batch_size,
                     save_dir=fitted_dir,
                     ensemble_predictions_dir=ensemble_preds_dir,
+                    eval_splits=list(eval_splits),
                 )
             except (ValueError, RuntimeError) as exc:
                 logger.error(f"[{class_name}] Ensemble fit failed: {exc}")
@@ -3216,6 +3223,8 @@ def _train_non_mlp_classifier(
                     ("val", (X_val, y_val_c, pt_val_c)),
                     ("test", (X_test, y_test_c, pt_test_c)),
                 ]:
+                    if split_name not in eval_splits:
+                        continue
                     mask = pt_s > 0.5
                     all_predictions[class_name][split_name] = {
                         "probs": np.zeros(len(y_s), dtype=np.float32),
@@ -3286,6 +3295,8 @@ def _train_non_mlp_classifier(
                 ("val", (X_val, y_val_c, pt_val_c)),
                 ("test", (X_test, y_test_c, pt_test_c)),
             ]:
+                if split_name not in eval_splits:
+                    continue
                 mask = pt_s > 0.5
                 all_predictions[class_name][split_name] = {
                     "probs": np.zeros(len(y_s), dtype=np.float32),
@@ -3460,7 +3471,7 @@ def _train_non_mlp_classifier(
 
     # 3. Aggregate metrics
     aggregate: Dict[str, dict] = {}
-    for split in ("train", "val", "test"):
+    for split in eval_splits:
         valid_classes = [
             cname
             for cname, m in per_class_metrics.items()
@@ -3526,6 +3537,7 @@ def _train_non_mlp_classifier(
         all_predictions, target_names, ids_per_split,
         ckpt_dir / "predictions.parquet",
         id_col_name=id_col_name,
+        splits=eval_splits,
     )
 
     # Save metrics JSONs
@@ -3540,11 +3552,20 @@ def _train_non_mlp_classifier(
         "embedding_source": classifier_cfg.embedding_source,
         "classifier_input_dim": model.classifier_input_dim,
         "target_names": target_names,
+        "evaluated_splits": list(eval_splits),
         "fitted_paths": {k: str(v) for k, v in fitted_paths.items()},
         "xgboost_execution": ({k: v.get("xgboost_execution") for k, v in per_class_metrics.items() if "xgboost_execution" in v} if ctype == "xgboost" else {}),
     }
     with open(ckpt_dir / "classifier_meta.json", "w") as fh:
         json.dump(classifier_meta, fh, indent=2)
+    if ctype == "tabpfn":
+        _write_tabpfn_manifest(
+            ckpt_dir,
+            mode=classifier_cfg.output_mode,
+            evaluated_splits=eval_splits,
+            target_names=target_names,
+            id_col_name=id_col_name,
+        )
 
     return {
         "per_class_metrics": per_class_metrics,
@@ -3560,10 +3581,60 @@ def _save_non_mlp_predictions(
     ids_per_split: Dict[str, np.ndarray],
     output_path: Path,
     id_col_name: str = "spectrum_id",
+    splits: Tuple[str, ...] = ("train", "val", "test"),
 ) -> None:
     """Publish predictions through the backend-neutral keyed publisher."""
     from src.classification_reporting import publish_wide_predictions
-    publish_wide_predictions(all_predictions, target_names, ids_per_split, output_path, id_col_name=id_col_name)
+    publish_wide_predictions(
+        all_predictions, target_names, ids_per_split, output_path,
+        id_col_name=id_col_name, splits=splits,
+    )
+
+
+def _write_tabpfn_manifest(
+    output_dir: Path,
+    *,
+    mode: str,
+    evaluated_splits: Tuple[str, ...],
+    target_names: List[str],
+    id_col_name: str,
+) -> None:
+    """Atomically attest a completed generic TabPFN prediction artifact.
+
+    The manifest is deliberately published only after predictions and metrics
+    have been written.  Analysis uses this marker to accept a val/test-only
+    artifact without treating an incomplete or metadata-only run as usable.
+    """
+    if mode != "categorical":
+        raise ValueError(f"Generic TabPFN manifest requires mode='categorical', got mode={mode!r}.")
+    if tuple(evaluated_splits) not in (("train", "val", "test"), ("val", "test")):
+        raise ValueError(
+            "Generic TabPFN manifest requires evaluated_splits=('train', 'val', 'test') "
+            f"or ('val', 'test'), got {evaluated_splits!r}."
+        )
+    manifest = {
+        "mode": mode,
+        "evaluated_splits": list(evaluated_splits),
+        "schema": "tabpfn_categorical",
+        "version": 1,
+        "complete": True,
+        "completion": "complete",
+        "target_order": list(target_names),
+        "id_col_name": id_col_name,
+        "predictions_path": "predictions.parquet",
+    }
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = output_dir / "tabpfn_manifest.json"
+    fd, temp_path = tempfile.mkstemp(prefix=f".{manifest_path.name}.", dir=output_dir)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(manifest, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(temp_path, manifest_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def _train_head_pretrain(
