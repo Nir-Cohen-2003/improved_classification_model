@@ -1139,23 +1139,55 @@ def test_standalone_ensemble_manifest_selects_source_model(tmp_path):
     assert (output / "ensemble_manifest.json").is_file()
     generated = json.loads((result / "experiment_manifest.json").read_text())
     assert generated["ensemble"]["model_sets_mode"] == "allowed_members"
+    normalized = pl.read_parquet(output / "analysis" / "normalized" / "seed_0" / "predictions.parquet")
+    assert set(normalized.get_column("split").unique()) == {"validation", "test"}
 
 
-def test_standalone_ensemble_rejects_manifest_validation_only_attempt(tmp_path):
-    _write_source_run(tmp_path, "validation_only")
+@pytest.mark.parametrize("train_mode", ["absent", "incompatible"])
+def test_standalone_ensemble_ignores_train_artifact(tmp_path, train_mode):
+    source = _write_source_run(tmp_path, "run_a", splits=("validation", "test"))
+    version = source / "seed_0_model" / "version_0"
+    combined = pl.read_parquet(version / "predictions.parquet")
+    (version / "predictions.parquet").unlink()
+    combined.filter(pl.col("split") == "validation").write_parquet(version / "val_predictions.parquet")
+    combined.filter(pl.col("split") == "test").write_parquet(version / "test_predictions.parquet")
+    if train_mode == "incompatible":
+        pl.DataFrame({"split": ["train"], "score": ["not-a-score"]}).write_parquet(version / "train_predictions.parquet")
+    output = tmp_path.parent / f"ensemble_output_{train_mode}"
+    manifest = tmp_path / f"ensemble_{train_mode}.yaml"
+    manifest.write_text(
+        "schema_version: 1\n"
+        f"root: {tmp_path}\n"
+        f"output_root: {output}\n"
+        "members:\n  - subdir: run_a\n    model: model\n"
+        "combination: unweighted_mean\n"
+        "selection:\n  scope: global\n  split: validation\n  metric: f1\n  direction: maximize\n"
+        "evaluated_splits: [validation, test]\n"
+        "allow_singletons: true\n"
+        "tie_breakers: [configured_subset_order]\n"
+    )
+    ensemble(manifest)
+    normalized = pl.read_parquet(output / "analysis" / "normalized" / "seed_0" / "predictions.parquet")
+    assert set(normalized.get_column("split").unique()) == {"validation", "test"}
+
+
+@pytest.mark.parametrize("present_split", ["validation", "test"])
+def test_standalone_ensemble_rejects_missing_evaluated_split(tmp_path, present_split):
+    _write_source_run(tmp_path, "incomplete", splits=(present_split,))
     output = tmp_path.parent / "ensemble_output"
     manifest = tmp_path / "ensemble.yaml"
     manifest.write_text(
         "schema_version: 1\n"
         f"root: {tmp_path}\n"
         f"output_root: {output}\n"
-        "members:\n  - subdir: validation_only\n    model: model\n"
+        "members:\n  - subdir: incomplete\n    model: model\n"
         "combination: unweighted_mean\n"
         "selection:\n  scope: global\n  split: validation\n  metric: f1\n  direction: maximize\n"
+        "evaluated_splits: [validation, test]\n"
         "allow_singletons: true\n"
         "tie_breakers: [configured_subset_order]\n"
     )
-    with pytest.raises(ValueError, match=r"source=.*validation_only.*record=.*version_path=.*predictions"):
+    with pytest.raises(ValueError, match=r"source=.*incomplete.*record=.*version_path=.*required split coverage"):
         ensemble(manifest)
 
 

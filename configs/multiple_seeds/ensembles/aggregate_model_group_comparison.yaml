@@ -9,6 +9,7 @@ members:
   - {subdir: ., model: mlp_on_head_unpooled}
   - {subdir: ., model: mlp_from_scratch}
 combination: unweighted_mean
+evaluated_splits: [validation, test]
 selection:
   scope: global
   split: validation

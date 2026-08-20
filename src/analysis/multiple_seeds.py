@@ -973,30 +973,42 @@ def _tabpfn_evaluated_splits(version: Path) -> set[str] | None:
     return evaluated_splits
 
 
-def _validate_prediction_files(version: Path, profile: str) -> None:
+def _validate_prediction_files(
+    version: Path, profile: str, evaluated_splits: set[str] | None = None
+) -> None:
         files = _prediction_files(version)
         tabpfn_splits = _tabpfn_evaluated_splits(version) if profile == "tabpfn" else None
-        required_splits = tabpfn_splits or {"train", "validation", "test"}
+        required_splits = evaluated_splits or tabpfn_splits or {"train", "validation", "test"}
         file_splits = set(files)
-        if profile == "mlp":
+        if evaluated_splits is None and profile == "mlp":
             required = {"train", "validation", "test"}
             if file_splits != required:
                 raise ValueError(
                     f"MLP direct artifact requires all split files: version_path={version}, "
                     f"found={sorted(files)!r}, required={sorted(required)!r}"
                 )
-        elif file_splits != {"combined"} and file_splits != required_splits:
-            policy = "explicit TabPFN evaluated_splits metadata" if profile == "tabpfn" else "all train/val/test splits"
+        elif file_splits != {"combined"} and not required_splits.issubset(file_splits):
+            policy = "configured evaluated_splits" if evaluated_splits is not None else (
+                "explicit TabPFN evaluated_splits metadata" if profile == "tabpfn" else "all train/val/test splits"
+            )
             raise ValueError(
                 f"direct artifact requires one combined file or {policy}: "
                 f"version_path={version}, found={sorted(files)!r}, required={sorted(required_splits)!r}"
             )
         seen_splits: set[str] = set()
         for split_name, artifact in files.items():
+            expected_file_split = "validation" if split_name == "validation" else split_name
+            if evaluated_splits is not None and split_name != "combined" and expected_file_split not in evaluated_splits:
+                continue
             frame = _read_table(artifact)
             if frame.is_empty():
                 raise ValueError(f"direct prediction artifact is empty: path={artifact}")
             split_col = _find_col(frame.columns, ("split", "dataset", "subset"))
+            if split_name == "combined" and evaluated_splits is not None and split_col is not None:
+                # A configured ensemble evaluates only validation/test.  Drop
+                # all other combined-artifact rows before validating scores,
+                # labels, masks, or identities.
+                frame = frame.filter(pl.col(split_col).is_in(tuple((*required_splits, "val"))))
             identity = _find_col(frame.columns, ("base_inchikey", "mol_label", "molecule_id", "spectrum_id", "id"))
             if identity is None:
                 raise ValueError(f"direct prediction artifact lacks sample identity: path={artifact}, columns={frame.columns!r}")
@@ -1544,10 +1556,24 @@ def collect_sources(
 
 
 
+def _manifest_evaluated_splits(manifest: Mapping[str, Any]) -> set[str] | None:
+    ensemble = manifest.get("ensemble")
+    if not isinstance(ensemble, Mapping) or "evaluated_splits" not in ensemble:
+        return None
+    evaluated_splits = ensemble["evaluated_splits"]
+    if evaluated_splits != ["validation", "test"]:
+        raise ValueError(
+            "Ensemble evaluated_splits must explicitly be ['validation', 'test']; "
+            f"got {evaluated_splits!r}."
+        )
+    return set(evaluated_splits)
+
+
 def normalize(manifest_or_root: str | Path, output: str | Path | None = None) -> Path:
     root = Path(manifest_or_root); root = root.parent if root.name == "experiment_manifest.json" else root
     out = Path(output) if output else root / "analysis" / "normalized"
     manifest = json.loads((root / "experiment_manifest.json").read_text())
+    evaluated_splits = _manifest_evaluated_splits(manifest)
     frames=[]
     for record in _normalization_records(manifest, root):
         version = Path(record["version_path"])
@@ -1556,9 +1582,12 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
         if not method:
             raise ValueError(f"Predictive attempt is missing phase/method identity: {record!r}.")
         profile = str(record.get("artifact_profile", "default"))
-        if profile == "tabpfn":
-            _validate_prediction_files(version, profile)
+        if evaluated_splits is not None:
+            _validate_prediction_files(version, profile, evaluated_splits)
         for split_name, source in _prediction_files(version).items():
+            expected_split = "validation" if split_name == "validation" else split_name
+            if evaluated_splits is not None and split_name != "combined" and expected_split not in evaluated_splits:
+                continue
             raw = _read_table(source)
             # Combined artifacts can contain rows from multiple splits. Each
             # split has its own mapping (and potentially colliding spectrum or
@@ -1567,6 +1596,8 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
             if split_name == "combined":
                 split_col = _find_col(raw.columns, ("split", "dataset", "subset"))
                 if split_col is not None:
+                    if evaluated_splits is not None:
+                        raw = raw.filter(pl.col(split_col).is_in(tuple((*evaluated_splits, "val"))))
                     split_values = raw.get_column(split_col).unique(maintain_order=True).to_list()
                     if any(not isinstance(value, str) or not value for value in split_values):
                         raise ValueError(
@@ -1574,6 +1605,8 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
                             f"columns={raw.columns!r}."
                         )
                     for split_value in split_values:
+                        if evaluated_splits is not None and ("validation" if split_value == "val" else split_value) not in evaluated_splits:
+                            continue
                         annotation = (
                             _annotation_path(record_root, record, split_value)
                             if _requires_annotation_mapping(raw)
@@ -2469,8 +2502,8 @@ def _f1(frame: pl.DataFrame) -> float:
     return float(_rates(frame)["f1"] or 0.0)
 
 
-def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[str]) -> tuple[tuple[str, ...], bool, tuple[str, ...], str, str, str, tuple[tuple[str, tuple[str, ...]], ...]]:
-    """Load predictive order, selection policy, and model-set selection mode."""
+def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[str]) -> tuple[tuple[str, ...], bool, tuple[str, ...], str, str, str, tuple[tuple[str, tuple[str, ...]], ...], tuple[str, ...]]:
+    """Load predictive order, selection policy, model-set mode, and split contract."""
     configured = manifest.get("ensemble")
     if configured is None and (root / "experiment.yaml").is_file():
         raw = yaml.safe_load((root / "experiment.yaml").read_text())
@@ -2517,6 +2550,12 @@ def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[s
     model_sets_mode = configured.get("model_sets_mode", "fixed")
     if model_sets_mode not in {"fixed", "allowed_members"}:
         raise ValueError(f"Unsupported ensemble.model_sets_mode={model_sets_mode!r}; expected 'fixed' or 'allowed_members'.")
+    evaluated_splits = configured.get("evaluated_splits", ["validation", "test"])
+    if evaluated_splits != ["validation", "test"]:
+        raise ValueError(
+            "Ensemble evaluated_splits must explicitly be ['validation', 'test']; "
+            f"got {evaluated_splits!r}."
+        )
     raw_sets = configured.get("model_sets", [])
     if raw_sets is None:
         raw_sets = []
@@ -2549,7 +2588,7 @@ def _ensemble_settings(root: Path, manifest: Mapping[str, Any], available: set[s
             raise ValueError(f"Model set {name!r} references unresolved members={missing!r}; available={sorted(available)!r}.")
         names.add(name)
         model_sets.append((name, tuple(pairs)))
-    return methods, bool(configured.get("allow_singletons", True)), tuple(tie_breakers), split, selection_metric, model_sets_mode, tuple(model_sets)
+    return methods, bool(configured.get("allow_singletons", True)), tuple(tie_breakers), split, selection_metric, model_sets_mode, tuple(model_sets), tuple(evaluated_splits)
 
 
 def _configured_seeds(manifest: Mapping[str, Any], root: Path, frames: Mapping[int, pl.DataFrame]) -> tuple[int, ...]:
@@ -2585,17 +2624,23 @@ def _canonicalize_ensemble_keys(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _available_ensemble_splits(frames: Mapping[int, pl.DataFrame], seeds: tuple[int, ...]) -> tuple[str, ...]:
-    """Derive the split contract from the canonicalized normalized inputs."""
-    names = {
+def _available_ensemble_splits(
+    frames: Mapping[int, pl.DataFrame], seeds: tuple[int, ...], evaluated_splits: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Return the explicitly configured publication splits after availability checks."""
+    available = {
         str(split)
         for seed in seeds
         for split in frames[seed].get_column("split").unique().to_list()
     }
-    if not names:
-        raise ValueError(f"Configured normalized seeds have no split rows: seeds={list(seeds)!r}.")
-    priority = {"validation": 0, "train": 1, "test": 2}
-    return tuple(sorted(names, key=lambda name: (priority.get(name, 3), name)))
+    missing = [split for split in evaluated_splits if split not in available]
+    if missing:
+        raise ValueError(
+            "Ensemble configured evaluated splits are unavailable in normalized inputs: "
+            f"missing={missing!r}, configured={list(evaluated_splits)!r}, "
+            f"available={sorted(available)!r}, seeds={list(seeds)!r}."
+        )
+    return evaluated_splits
 
 
 def _wide_column(prefix: str, index: int) -> str:
@@ -2664,11 +2709,11 @@ def _wide_subset_rows(wide: pl.DataFrame, subset: tuple[str, ...], methods: tupl
     ).with_columns((pl.col("score") >= 0.5).alias("prediction"))
 
 
-def _validate_ensemble_validation_coverage(
+def _validate_ensemble_split_coverage(
     wide_frames: Mapping[int, pl.DataFrame], subsets: Iterable[tuple[str, ...]],
-    seeds: tuple[int, ...], selection_split: str, methods: tuple[str, ...]
+    seeds: tuple[int, ...], evaluated_splits: tuple[str, ...], methods: tuple[str, ...]
 ) -> None:
-    """Require every configured subset/member to have aligned selection rows per seed."""
+    """Require every configured subset/member to have aligned rows per evaluated split and seed."""
     diagnostics: list[dict[str, Any]] = []
     for subset in subsets:
         subset_name = "+".join(subset)
@@ -2677,52 +2722,55 @@ def _validate_ensemble_validation_coverage(
             if wide is None:
                 diagnostics.append({"seed": seed, "subset": subset_name, "members": list(subset), "reason": "normalized seed is missing"})
                 continue
-            selection = wide.filter(pl.col("split") == selection_split)
             member_columns = {
                 member: _wide_column("count", methods.index(member))
                 for member in subset
             }
-            if selection.is_empty():
-                diagnostics.append(
-                    {
-                        "seed": seed,
-                        "subset": subset_name,
-                        "members": list(subset),
-                        "reason": f"no {selection_split} rows for subset",
-                    }
-                )
-                continue
-            missing_members = [
-                member
-                for member, count_column in member_columns.items()
-                if selection.filter(pl.col(count_column) > 0).is_empty()
-            ]
-            if missing_members:
-                diagnostics.extend(
-                    {
-                        "seed": seed,
-                        "subset": subset_name,
-                        "member": member,
-                        "reason": f"no {selection_split} rows for member",
-                    }
-                    for member in missing_members
-                )
-                continue
-            try:
-                subset_selection = _wide_subset_rows(selection, subset, methods, seed)
-            except ValueError as exc:
-                diagnostics.append({"seed": seed, "subset": subset_name, "members": list(subset), "reason": str(exc)})
-                continue
-            if subset_selection.is_empty():
-                diagnostics.append({"seed": seed, "subset": subset_name, "members": list(subset), "reason": f"no {selection_split} rows for subset"})
+            for evaluated_split in evaluated_splits:
+                selection = wide.filter(pl.col("split") == evaluated_split)
+                if selection.is_empty():
+                    diagnostics.append(
+                        {
+                            "seed": seed,
+                            "split": evaluated_split,
+                            "subset": subset_name,
+                            "members": list(subset),
+                            "reason": f"no {evaluated_split} rows for subset",
+                        }
+                    )
+                    continue
+                missing_members = [
+                    member
+                    for member, count_column in member_columns.items()
+                    if selection.filter(pl.col(count_column) > 0).is_empty()
+                ]
+                if missing_members:
+                    diagnostics.extend(
+                        {
+                            "seed": seed,
+                            "split": evaluated_split,
+                            "subset": subset_name,
+                            "member": member,
+                            "reason": f"no {evaluated_split} rows for member",
+                        }
+                        for member in missing_members
+                    )
+                    continue
+                try:
+                    subset_selection = _wide_subset_rows(selection, subset, methods, seed)
+                except ValueError as exc:
+                    diagnostics.append({"seed": seed, "split": evaluated_split, "subset": subset_name, "members": list(subset), "reason": str(exc)})
+                    continue
+                if subset_selection.is_empty():
+                    diagnostics.append({"seed": seed, "split": evaluated_split, "subset": subset_name, "members": list(subset), "reason": f"no {evaluated_split} rows for subset"})
     if diagnostics:
         labels = "; ".join(
-            f"seed={item['seed']}, subset={item['subset']}, "
+            f"seed={item['seed']}, split={item.get('split', '<all>')}, subset={item['subset']}, "
             f"member={item.get('member', '<all>')}: {item['reason']}"
             for item in diagnostics
         )
         raise ValueError(
-            "Ensemble requires every configured member and subset to have aligned validation rows for every configured seed; "
+            "Ensemble requires every configured member and subset to have aligned rows for every evaluated split and seed; "
             f"diagnostics={labels}; details={json.dumps(diagnostics, sort_keys=True)}"
         )
 
@@ -2734,15 +2782,19 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
     available=set().union(*(set(x.get_column("method").unique().to_list()) for x in frames.values())) if frames else set()
     if not available: raise ValueError(f"No normalized methods under {norm}.")
     manifest = json.loads((root / "experiment_manifest.json").read_text())
-    methods, allow_singletons, tie_breakers, selection_split, selection_metric, model_sets_mode, model_sets = _ensemble_settings(root, manifest, available)
+    methods, allow_singletons, tie_breakers, selection_split, selection_metric, model_sets_mode, model_sets, evaluated_splits = _ensemble_settings(root, manifest, available)
     all_methods = tuple(dict.fromkeys(methods + tuple(member for _name, members in model_sets for member in members)))
     minimum_size = 1 if allow_singletons else 2
     subsets=[s for n in range(minimum_size,len(methods)+1) for s in itertools.combinations(methods,n)]
     if not subsets:
         raise ValueError(f"Ensemble configuration produced no subsets: members={methods!r}, allow_singletons={allow_singletons!r}.")
     configured_seeds = _configured_seeds(manifest, root, frames)
+    evaluated_frames = {
+        seed: frames[seed].filter(pl.col("split").is_in(evaluated_splits))
+        for seed in configured_seeds
+    }
     wide_frames = {
-        seed: _ensemble_wide_rows(frames[seed], all_methods)
+        seed: _ensemble_wide_rows(evaluated_frames[seed], all_methods)
         for seed in configured_seeds
     }
     # In ``allowed_members`` mode each named set is a universe, not a fixed
@@ -2756,10 +2808,10 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
             for subset in itertools.combinations(members, size)
         )
     candidate_subsets = [subset for candidates in model_set_candidates.values() for subset in candidates]
-    _validate_ensemble_validation_coverage(
-        wide_frames, subsets + candidate_subsets, configured_seeds, selection_split, all_methods
+    available_splits = _available_ensemble_splits(evaluated_frames, configured_seeds, evaluated_splits)
+    _validate_ensemble_split_coverage(
+        wide_frames, subsets + candidate_subsets, configured_seeds, evaluated_splits, all_methods
     )
-    available_splits = _available_ensemble_splits(frames, configured_seeds)
     normalization = manifest.get("normalization")
     if not isinstance(normalization, Mapping) or "fbeta_beta" not in normalization:
         raise ValueError("Ensemble manifest is missing required normalization.fbeta_beta; expected exactly 1.0 (validation_macro_f1_v1).")
@@ -3048,14 +3100,14 @@ def _ensemble_record_matches(record: Mapping[str, Any], pair: tuple[str, str]) -
     return str(phase).split("/", 1)[-1] == pair[1]
 
 
-_ENSEMBLE_KEYS = {"schema_version", "root", "output_root", "members", "combination", "selection", "allow_singletons", "tie_breakers", "model_sets_mode", "model_sets"}
+_ENSEMBLE_KEYS = {"schema_version", "root", "output_root", "members", "combination", "selection", "evaluated_splits", "allow_singletons", "tie_breakers", "model_sets_mode", "model_sets"}
 
 def _load_ensemble_manifest(path: str | Path) -> dict[str, Any]:
     path = Path(path).expanduser().resolve(); raw = yaml.safe_load(path.read_text())
     if not isinstance(raw, Mapping): raise ValueError(f"Ensemble manifest must be a mapping, got {raw!r}.")
     unknown = sorted(set(raw) - _ENSEMBLE_KEYS)
     if unknown: raise ValueError(f"Ensemble manifest has unknown keys={unknown!r}; allowed={sorted(_ENSEMBLE_KEYS)!r}.")
-    missing = sorted((_ENSEMBLE_KEYS - {"model_sets", "model_sets_mode"}) - set(raw))
+    missing = sorted((_ENSEMBLE_KEYS - {"evaluated_splits", "model_sets", "model_sets_mode"}) - set(raw))
     if missing: raise ValueError(f"Ensemble manifest is missing required keys={missing!r}.")
     if raw["schema_version"] != 1 or raw["combination"] != "unweighted_mean": raise ValueError(f"Unsupported ensemble schema/combination: schema_version={raw['schema_version']!r}, combination={raw['combination']!r}.")
     members = raw["members"]
@@ -3074,6 +3126,12 @@ def _load_ensemble_manifest(path: str | Path) -> dict[str, Any]:
     if not isinstance(raw["allow_singletons"], bool): raise ValueError(f"allow_singletons must be boolean, got {raw['allow_singletons']!r}.")
     model_sets_mode = raw.get("model_sets_mode", "fixed")
     if model_sets_mode not in {"fixed", "allowed_members"}: raise ValueError(f"model_sets_mode must be 'fixed' or 'allowed_members', got {model_sets_mode!r}.")
+    evaluated_splits = raw.get("evaluated_splits", ["validation", "test"])
+    if evaluated_splits != ["validation", "test"]:
+        raise ValueError(
+            "Ensemble evaluated_splits must explicitly be ['validation', 'test']; "
+            f"got {evaluated_splits!r}."
+        )
     model_sets = raw.get("model_sets", [])
     if model_sets is None:
         model_sets = []
@@ -3101,7 +3159,13 @@ def _load_ensemble_manifest(path: str | Path) -> dict[str, Any]:
         names.add(name)
     ties=raw["tie_breakers"]
     if not isinstance(ties, list) or not ties or len(set(ties)) != len(ties) or ties[-1] != "configured_subset_order" or any(x not in {"fewer_members", "configured_subset_order"} for x in ties): raise ValueError(f"Invalid deterministic tie_breakers={ties!r}.")
-    return dict(raw) | {"_path": path, "_pairs": pairs, "model_sets_mode": model_sets_mode, "model_sets": model_sets}
+    return dict(raw) | {
+        "_path": path,
+        "_pairs": pairs,
+        "evaluated_splits": evaluated_splits,
+        "model_sets_mode": model_sets_mode,
+        "model_sets": model_sets,
+    }
 
 
 def ensemble(manifest: str | Path) -> Path:
@@ -3133,7 +3197,11 @@ def ensemble(manifest: str | Path) -> Path:
                 record = dict(record)
                 version = Path(str(record["version_path"])).expanduser()
                 try:
-                    _validate_prediction_files(version, str(record.get("artifact_profile", "default")))
+                    _validate_prediction_files(
+                        version,
+                        str(record.get("artifact_profile", "default")),
+                        set(spec["evaluated_splits"]),
+                    )
                 except (OSError, UnicodeError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                     raise ValueError(
                         "Manifest-backed ensemble rejected an incomplete prediction artifact: "
@@ -3153,6 +3221,7 @@ def ensemble(manifest: str | Path) -> Path:
         "members": [f"{a}/{b}" for a, b in spec["_pairs"]],
         "combination": spec["combination"],
         "selection": spec["selection"],
+        "evaluated_splits": spec["evaluated_splits"],
         "allow_singletons": spec["allow_singletons"],
         "tie_breakers": spec["tie_breakers"],
         "model_sets_mode": spec["model_sets_mode"],
