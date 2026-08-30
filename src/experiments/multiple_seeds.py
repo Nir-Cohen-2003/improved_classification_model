@@ -613,6 +613,32 @@ def _checked_identity(identity: Any, *, source: str) -> dict[str, Any]:
     return normalized
 
 
+def _identity_for_reuse_comparison(identity: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Apply only the model-kind compatibility migration to a checked identity.
+
+    Before ``model_kind`` was added, spectral-token phases omitted the field
+    from their stored model config. This migration is deliberately applied
+    after ``_checked_identity``: it changes comparison semantics without
+    weakening the historical identity digest check. Explicit model kinds,
+    including ``formula_cls_mlp``, are never rewritten.
+    """
+    body = identity["body"]
+    configs = body.get("configs")
+    model_config = configs.get("model_config") if isinstance(configs, Mapping) else None
+    if not isinstance(model_config, Mapping) or "model_kind" in model_config:
+        return dict(identity), False
+
+    compatible = copy.deepcopy(dict(identity))
+    compatible_body = copy.deepcopy(dict(body))
+    compatible_configs = copy.deepcopy(dict(configs))
+    compatible_model_config = copy.deepcopy(dict(model_config))
+    compatible_model_config["model_kind"] = "spectral_token"
+    compatible_configs["model_config"] = compatible_model_config
+    compatible_body["configs"] = compatible_configs
+    compatible["body"] = compatible_body
+    return _reuse_identity(compatible), True
+
+
 # Model identities are projections, not exclusions. Backend-specific options
 # belong only to the backend that consumes them.
 _CLASSIFIER_COMMON_IDENTITY_FIELDS = (
@@ -980,8 +1006,32 @@ def _legacy_reuse(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseS
     # as legacy and therefore still requires the full evidence derivation.
     is_legacy = "semantic_attestation" in record or "semantic_identity" not in record
     if not is_legacy:
+        # Validate the stored digest before applying the narrow compatibility
+        # migration for identities predating the model_kind field.
         recorded = _checked_identity(record["semantic_identity"], source="manifest.semantic_identity")
-        return recorded == current_identity, {"kind": "modern"}
+        current_configs = current_identity["body"].get("configs")
+        current_model_config = current_configs.get("model_config") if isinstance(current_configs, Mapping) else None
+        # Pretraining identities legitimately predate and do not expose the
+        # finetune model_kind field; only compare the compatibility default
+        # when the current phase has that field to compare.
+        if isinstance(current_model_config, Mapping) and "model_kind" in current_model_config:
+            comparable, normalized_model_kind = _identity_for_reuse_comparison(recorded)
+        else:
+            comparable, normalized_model_kind = recorded, False
+        if comparable == current_identity:
+            detail = {"kind": "modern"}
+            if normalized_model_kind:
+                detail["comparison_normalization"] = "missing model_kind treated as spectral_token"
+            return True, detail
+        detail = {
+            "kind": "modern",
+            "reason": "semantic_mismatch",
+            "expected_sha256": current_identity.get("sha256"),
+            "observed_sha256": comparable.get("sha256"),
+        }
+        if normalized_model_kind:
+            detail["comparison_normalization"] = "missing model_kind treated as spectral_token"
+        return False, detail
 
     try:
         historical = _legacy_semantic_identity(record, spec, phase, seed, binding)

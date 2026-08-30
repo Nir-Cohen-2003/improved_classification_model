@@ -17,12 +17,87 @@ import torch.nn as nn
 from ..configs import FinetuneModelConfig, MLPHeadConfig
 from ..data.mol_annotation import EMBEDDING_DIMS
 from .mlp_heads import create_mlp_head
-from .spectral_token_encoder import SpectralTokenEncoder
+from .spectral_token_encoder import (
+    CLS_CONT_INDICES_ALWAYS,
+    CLS_CONT_INDICES_NEVER,
+    CLS_CONT_INDICES_WHEN_AVAILABLE,
+    SpectralTokenEncoder,
+)
+from .featurizers import get_formula_featurizer
 from ..training.embedding_ablation import pool_and_mix_torch
 
 
+class FormulaClsMLPEncoder(nn.Module):
+    """Fresh CLS-only formula and acquisition-metadata encoder.
+
+    This intentionally never reads fragment formulae, fragment continuous
+    features, positions, lengths, or attention masks.  ``batch.offsets[:-1]``
+    identifies the precursor formula row for each packed spectrum, and
+    ``batch.cls_cont`` carries the five CLS metadata values.
+    """
+
+    def __init__(
+        self,
+        config: FinetuneModelConfig,
+        norm_vec_formula_elements: torch.Tensor,
+        max_dbe_val: torch.Tensor,
+        mask_logic: str,
+    ):
+        super().__init__()
+        if config.encoder_architecture is None:
+            raise ValueError(
+                "FormulaClsMLPEncoder requires encoder_architecture; "
+                f"got {config.encoder_architecture!r}."
+            )
+        if config.use_collision_energy is None:
+            raise ValueError(
+                "FormulaClsMLPEncoder requires use_collision_energy to be resolved; "
+                f"got {config.use_collision_energy!r}."
+            )
+        arch = config.encoder_architecture
+        self.mask_logic = mask_logic
+        self.formula_length = arch.formula_length
+        self.hidden_dim = arch.hidden_dim
+        self.use_collision_energy = config.use_collision_energy
+        self.formula_featurizer = get_formula_featurizer(
+            featurizer_type=arch.formula_featurizer_type,
+            formula_length=arch.formula_length,
+            norm_vec_formula_elements=torch.as_tensor(norm_vec_formula_elements).float()[: arch.formula_length],
+            max_dbe_val=torch.as_tensor(max_dbe_val).float(),
+            include_dbe=False,
+        )
+        formula_dim = self.formula_featurizer.get_output_dim()
+        self.formula_proj = nn.Linear(formula_dim, self.hidden_dim)
+        slices = {
+            "always": CLS_CONT_INDICES_ALWAYS,
+            "never": CLS_CONT_INDICES_NEVER,
+            "when_available": CLS_CONT_INDICES_WHEN_AVAILABLE,
+        }
+        self._cls_cont_slice = slices[self.use_collision_energy]
+        self.cls_cont_proj = nn.Linear(len(self._cls_cont_slice), self.hidden_dim)
+        self.cls_proj = nn.Linear(self.hidden_dim * 2, self.hidden_dim)
+        self.output_dim = self.hidden_dim
+
+    def forward(self, batch) -> torch.Tensor:
+        cls_indices = batch.offsets[:-1]
+        cls_formula = batch.formula[cls_indices]
+        cls_formula_emb = self.formula_proj(self.formula_featurizer(cls_formula))
+
+        cls_cont = batch.cls_cont
+        if cls_cont.shape[-1] != 5:
+            raise ValueError(
+                "FormulaClsMLPEncoder requires TokenBatch.cls_cont to have exactly "
+                "5 columns before collision-energy mode slicing: "
+                f"got shape={tuple(cls_cont.shape)}, columns={cls_cont.shape[-1]}, "
+                f"expected_columns=5, use_collision_energy={self.use_collision_energy!r}, "
+                f"cls_cont_slice={self._cls_cont_slice}."
+            )
+        cls_cont_emb = self.cls_cont_proj(cls_cont[:, self._cls_cont_slice])
+        return self.cls_proj(torch.cat([cls_formula_emb, cls_cont_emb], dim=-1))
+
+
 class SimpleTokenClassifier(nn.Module):
-    """Token encoder + optional pretraining head + classifier backend.
+    """Token/CLS encoder + optional pretraining head + classifier backend.
 
     Mirrors the architecture modes of ``SimpleGNNClassifier``:
 
@@ -62,12 +137,30 @@ class SimpleTokenClassifier(nn.Module):
     ):
         super().__init__()
         self.config = config
-        self.encoder = SpectralTokenEncoder(
-            config,
-            norm_vec_formula_elements,
-            max_dbe_val,
-            mask_logic=mask_logic,
-        )
+        if config.model_kind == "formula_cls_mlp" and pretraining_head is not None:
+            raise ValueError(
+                "model_kind='formula_cls_mlp' cannot receive a pretraining_head; "
+                f"got pretraining_head={type(pretraining_head).__name__!r}."
+            )
+        if config.model_kind == "formula_cls_mlp" and embedding_target_dim is not None:
+            raise ValueError(
+                "model_kind='formula_cls_mlp' cannot construct an embedding head; "
+                f"got embedding_target_dim={embedding_target_dim!r}."
+            )
+        if config.model_kind == "formula_cls_mlp":
+            self.encoder = FormulaClsMLPEncoder(
+                config,
+                norm_vec_formula_elements,
+                max_dbe_val,
+                mask_logic=mask_logic,
+            )
+        else:
+            self.encoder = SpectralTokenEncoder(
+                config,
+                norm_vec_formula_elements,
+                max_dbe_val,
+                mask_logic=mask_logic,
+            )
 
         # Optional pretraining head (e.g. fingerprint predictor from Stage 1)
         self.pretraining_head = pretraining_head

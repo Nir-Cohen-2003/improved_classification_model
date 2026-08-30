@@ -3964,6 +3964,45 @@ def _split_checkpoint_provenance(dm, data_cfg) -> dict:
     return payload
 
 
+def _validate_formula_cls_mlp_training_contract(
+    model_cfg: FinetuneModelConfig,
+    training_cfg: FinetuneTrainingConfig,
+) -> None:
+    """Reject training inputs that would make the formula ablation non-standalone."""
+    if model_cfg.model_kind != "formula_cls_mlp":
+        return
+
+    incompatible = {
+        "training.load_mode": training_cfg.load_mode,
+        "training.checkpoint_path": training_cfg.checkpoint_path,
+        "training.checkpoint_sha256": training_cfg.checkpoint_sha256,
+        "training.encoder_checkpoint": training_cfg.encoder_checkpoint,
+        "training.head_checkpoint": training_cfg.head_checkpoint,
+        "training.freeze_encoder": training_cfg.freeze_encoder,
+        "training.precomputed_embeddings_path": training_cfg.precomputed_embeddings_path,
+        "training.embedding_loss": training_cfg.embedding_loss,
+        "training.embedding_loss_fraction": training_cfg.embedding_loss_fraction,
+        "training.embedding_target": training_cfg.embedding_target,
+        "training.use_formula_to_mask_loss": training_cfg.use_formula_to_mask_loss,
+        "EXPERIMENT_UPSTREAM_CHECKPOINT": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT"),
+        "EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256"),
+    }
+    active = {
+        name: value for name, value in incompatible.items()
+        if value is not None
+        and value is not False
+        and value != "none"
+        and value != 0.0
+        and not (name == "training.load_mode" and value == "from_scratch")
+        and not (name == "training.embedding_target" and value == "fingerprint")
+    }
+    if active:
+        raise ValueError(
+            "model_kind='formula_cls_mlp' requires a standalone from-scratch run; "
+            f"incompatible training/upstream settings={active!r}."
+        )
+
+
 def train_from_configs(
     data_cfg: EncoderPretrainDataConfig
     | HeadPretrainDataConfig
@@ -4113,6 +4152,11 @@ def train_from_configs(
                 f"stage='finetune' requires FinetuneTrainingConfig, "
                 f"got {type(training_cfg).__name__}"
             )
+
+        # This ablation is deliberately standalone.  Validate its execution
+        # contract before split/checkpoint/upstream resolution so a formula-only
+        # run cannot accidentally acquire pretrained or coupled-transfer state.
+        _validate_formula_cls_mlp_training_contract(model_cfg, training_cfg)
 
         requested_split_dir = resolve_requested_split_dir(
             Path(lmdb_dir), data_cfg, spectral_library
@@ -4637,7 +4681,8 @@ def train_from_configs(
                     f"Stage 2 supports: {valid_stage2_modes}."
                 )
 
-        model.encoder = _compile_encoder(model.encoder)
+        if model_cfg.model_kind != "formula_cls_mlp":
+            model.encoder = _compile_encoder(model.encoder)
 
         # ------------------------------------------------------------------
         # Branch: non-MLP backends (XGBoost, RF, TabPFN, TabICL)

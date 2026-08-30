@@ -1181,6 +1181,10 @@ class FinetuneDataConfig:
 class FinetuneModelConfig:
     """Model configuration for finetuning (Stage 3)."""
 
+    # ``spectral_token`` is the transformer path. ``formula_cls_mlp`` is a
+    # standalone ablation consuming only precursor/CLS inputs.
+    model_kind: Literal["spectral_token", "formula_cls_mlp"] = "spectral_token"
+
     # Checkpoint-backed runs resolve this from checkpoint metadata. from_scratch
     # validation requires it explicitly.
     encoder_architecture: Optional[EncoderArchitectureConfig] = None
@@ -1212,6 +1216,39 @@ class FinetuneModelConfig:
     #   "when_available" — 5-D: keep all, including the has_energy flag bit.
 
     def __post_init__(self):
+        valid_model_kinds = ("spectral_token", "formula_cls_mlp")
+        if self.model_kind not in valid_model_kinds:
+            raise ValueError(
+                "FinetuneModelConfig.model_kind must be one of "
+                f"{valid_model_kinds!r}, got {self.model_kind!r}."
+            )
+        if self.model_kind == "formula_cls_mlp":
+            if self.classifier.classifier_type != "mlp":
+                raise ValueError(
+                    "model_kind='formula_cls_mlp' requires classifier_type='mlp'; "
+                    f"got classifier_type={self.classifier.classifier_type!r}."
+                )
+            if self.classifier.embedding_source != "encoder":
+                raise ValueError(
+                    "model_kind='formula_cls_mlp' requires embedding_source='encoder'; "
+                    f"got embedding_source={self.classifier.embedding_source!r}."
+                )
+            incompatible = {
+                "embedding_head": self.embedding_head,
+                "encoder_checkpoint_dir": self.encoder_checkpoint_dir,
+                "head_checkpoint_dir": self.head_checkpoint_dir,
+                "classifier.local_checkpoint": self.classifier.local_checkpoint,
+                "classifier.ablation_ground_truth_embedding_fraction": (
+                    self.classifier.ablation_ground_truth_embedding_fraction
+                ),
+            }
+            active = {name: value for name, value in incompatible.items() if value is not None}
+            if active:
+                raise ValueError(
+                    "model_kind='formula_cls_mlp' cannot use embedding, checkpoint, "
+                    f"or fidelity settings; incompatible={active!r}."
+                )
+
         # Backward compat: coerce legacy bool values to the new Literal.
         if isinstance(self.use_collision_energy, bool):
             coerced = "always" if self.use_collision_energy else "never"

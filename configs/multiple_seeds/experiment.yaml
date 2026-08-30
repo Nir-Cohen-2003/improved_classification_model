@@ -27,6 +27,23 @@ phases:
   training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
   dependencies: []
   artifact_profile: mlp
+- name: formula_cls_mlp_no_mask
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_formula_cls_mlp.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
+  dependencies: []
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      use_formula_to_mask_loss: false
+- name: formula_cls_mlp_with_mask
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_formula_cls_mlp.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
+  dependencies: []
+  artifact_profile: mlp
 - name: mlp_from_scratch_no_formula_loss_mask
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml

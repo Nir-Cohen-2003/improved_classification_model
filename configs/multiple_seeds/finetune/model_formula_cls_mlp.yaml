@@ -1,0 +1,24 @@
+# Standalone precursor-formula + CLS metadata ablation.
+model_config:
+  model_kind: formula_cls_mlp
+  mask_logic: none
+  use_collision_energy: when_available
+  encoder_architecture:
+    formula_featurizer_type: learned
+    hidden_dim: 256
+    # Retained as architecture metadata; formula_cls_mlp constructs no transformer.
+    depth: 0
+    pooling: cls
+    dropout: 0.1
+    heads: 8
+    flex_attention_backend: TRITON
+    flex_attention_compile: true
+    cls_layer_concat: false
+
+  classifier:
+    classifier_type: mlp
+    embedding_source: encoder
+    mlp_head:
+      hidden_layers_sizes: [160, 50]
+      use_layer_norm: true
+      dropout: 0.1
