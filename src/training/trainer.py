@@ -3968,7 +3968,11 @@ def _validate_formula_cls_mlp_training_contract(
     model_cfg: FinetuneModelConfig,
     training_cfg: FinetuneTrainingConfig,
 ) -> None:
-    """Reject training inputs that would make the formula ablation non-standalone."""
+    """Reject checkpoint/upstream inputs that would make the formula ablation non-standalone.
+
+    Formula-based loss masking only restricts valid target elements; it does not
+    introduce an upstream model or otherwise change the standalone contract.
+    """
     if model_cfg.model_kind != "formula_cls_mlp":
         return
 
@@ -3983,7 +3987,6 @@ def _validate_formula_cls_mlp_training_contract(
         "training.embedding_loss": training_cfg.embedding_loss,
         "training.embedding_loss_fraction": training_cfg.embedding_loss_fraction,
         "training.embedding_target": training_cfg.embedding_target,
-        "training.use_formula_to_mask_loss": training_cfg.use_formula_to_mask_loss,
         "EXPERIMENT_UPSTREAM_CHECKPOINT": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT"),
         "EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256": os.environ.get("EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256"),
     }

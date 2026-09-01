@@ -702,8 +702,16 @@ def _build_parser() -> argparse.ArgumentParser:
         )
     )
     parser.add_argument("--dispersion", type=Path, default=Path("reports/class_dispersion.csv"))
-    parser.add_argument("--model-summary", type=Path, default=Path("logs/analysis/analysis/summary/per_class_summary.parquet"))
-    parser.add_argument("--output-dir", type=Path, default=Path("logs/analysis/analysis/summary/dispersion_correlations"))
+    parser.add_argument(
+        "--model-summary",
+        type=Path,
+        default=Path("logs/multiple_seeds_analysis/analysis/summary/per_class_summary.parquet"),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("logs/multiple_seeds_analysis/analysis/summary/dispersion_correlations"),
+    )
     parser.add_argument("--representation", help="Exactly one representation, e.g. morgan or chemberta-v3")
     parser.add_argument("--dispersion-metric", action="append", help="Numeric dispersion field; repeat in --interactive mode")
     parser.add_argument("--model", action="append", help="Exact model method; repeat to select multiple")
