@@ -7,6 +7,8 @@ This document outlines the strict protocols for AI agents and contributors worki
 * **No Suppression:** Do not use broad `try/except` blocks to suppress errors unless strictly necessary for control flow. Never catch an exception just to print "something went wrong" and continue.
 * **Clean After Yourself:** If a change you made cuases soem code to be unreachable or unused, remove the unused code. if it causes some later check to not be neede. For example- a step you added ensured a column is never null, then remove the later null checks.
 * **No Overly Defensive Programming:** Don't insert checks againt eveything. Ensure things are correct where they should be checked, e.g. when loading data, check the data for all later taits we need (non nullity, adherence to certain valeus etc) and docuemnt there why we check each conditions, with short comemnts.
+* **No Invented Constraints:** Do not add validation that rejects a supported configuration unless that restriction is explicitly required by the feature’s
+ semantics or documented contract. Validation must protect a real invariant, not infer one from an implementation detail.
 ## II. Environment Management (Pixi)
 * **Strict No-Exec Policy:** **Do NOT** install pip packages, or modify the environment state directly. The user manages the environment exclusively via `pixi`. shell commands not related to package management (e.g., "py_compile" or "pyrefly check") are allowed when running via pixi- 'pixi run <command>'.
 * **Pixi Tasks:** If a new script or entry point is created, you must add a corresponding task to `pixi.toml`.
