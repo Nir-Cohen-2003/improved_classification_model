@@ -27,6 +27,8 @@ multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple
 predicted-embedding-cosine = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_cosine.py" }
 class-dispersion = { cmd = "PYTHONPATH=. python scripts/analyze_class_dispersion.py" }
 class-dispersion-correlation = { cmd = "PYTHONPATH=. python scripts/correlate_class_dispersion.py --dispersion reports/class_dispersion.csv --model-summary logs/multiple_seeds_analysis/analysis/summary/per_class_summary.parquet --output-dir logs/multiple_seeds_analysis/analysis/summary/dispersion_correlations" }
+embedding-accuracy-performance = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_accuracy_performance.py --config configs/multiple_seeds/embedding_accuracy_performance.yaml" }
+class-performance-predictors = { cmd = "PYTHONPATH=. python scripts/analyze_class_performance_predictors.py --config configs/multiple_seeds/class_performance_predictors.yaml" }
 
 data = {   cmd = "python -m src.data.main"}
 train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
