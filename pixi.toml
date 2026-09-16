@@ -4,6 +4,7 @@ channels = [
   "https://prefix.dev/pixi-build-backends",
   "http://prefix.dev/conda-forge",
   "https://prefix.dev/nir-cohen",
+  "file:///data/nirc/dev/local_channel"
 ]
 name = "multidrug_classification"
 platforms = [{platform="linux-64", cuda="13.0"}]
@@ -222,8 +223,8 @@ lightning = "*"
 nvmolkit = ">=0.4.0"
 chemprop= ">=2.2.0"
 hrms_utils = "==0.9.0"
-mol-embed-service = {path = "../mol_embed_service"}
-parallel_rdkit= {path="../parallel_rdkit"}
+mol-embed-service = "*"
+parallel_rdkit= "*"
 token_loader = { path = "rust/token_loader" }
 
 

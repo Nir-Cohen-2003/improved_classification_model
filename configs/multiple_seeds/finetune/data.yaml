@@ -11,15 +11,15 @@ data_config:
 
   # Per-class elemental bounds and precursor-m/z limits
   per_class_max_mass:
-    aminoindane: 300
-    cathines: 400
+    # aminoindane: 300
+    # cathines: 400
     cathinone: 400
     piprazine_phenyl: 300
     piprazine_benzyl: 300
     benzodiazepine_thein: 500
-    "benzodiazepine_1,4": 400
-    amphetamine: 400
-    phencyclidine: 400
+    # "benzodiazepine_1,4": 400
+    amphetamine: 300
+    # phencyclidine: 400
     phenethylamine: 300
     tryptamine: 300
 

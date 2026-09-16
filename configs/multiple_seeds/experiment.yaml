@@ -134,7 +134,7 @@ phases:
 - name: tabpfn_v30_pooled
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn_v30.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn_pooled_v30.yaml
   training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
   dependencies:
   - chemberta_v3_pretrain
