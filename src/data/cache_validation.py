@@ -10,8 +10,33 @@ from parallel_rdkit.fingerprint import FingerprintParams
 from .logging_utils import log_call, log_function
 from .mol_annotation import FLAT_CLASSES, annotation_column_name
 from .schemas import get_split_schema, validate_schema
+from .cv_split_manifest import ALLOCATION_POLICY, CVNativePublication, validate_cv_native_publication
 
 logger = logging.getLogger(__name__)
+
+
+def validate_cv_base_cache(
+    split_dir: Path,
+    *,
+    expected_folds: int | None = None,
+    expected_seed: int | None = None,
+    expected_source_digest: str | None = None,
+    expected_exclusion_keys_digest: str | None = None,
+    expected_allocation_policy: str = ALLOCATION_POLICY,
+    expected_allocation_version: str = "numpy.PCG64.array_split-v1",
+    digest_batch_size: int = 8192,
+) -> CVNativePublication:
+    """Compatibility wrapper around the single comprehensive CV validator."""
+    return validate_cv_native_publication(
+        split_dir,
+        expected_folds=expected_folds,
+        expected_seed=expected_seed,
+        expected_source_digest=expected_source_digest,
+        expected_exclusion_keys_digest=expected_exclusion_keys_digest,
+        expected_allocation_policy=expected_allocation_policy,
+        expected_allocation_version=expected_allocation_version,
+        digest_batch_size=digest_batch_size,
+    )
 
 
 def _count_token_lmdb_entries(lmdb_path: Path) -> int:
@@ -76,6 +101,8 @@ def validate_existing_token_data(
     full_tokens_path: Path,
     data_config,
     train_annotation: str,
+    *,
+    base_split_dir: Path | None = None,
 ) -> dict:
     """
     Validate existing token data files for consistency and schema correctness.
@@ -116,7 +143,7 @@ def validate_existing_token_data(
     }
 
     # --- base-aware per-split validation: base parquet, target parquet, LMDB, meta ---
-    split_dir = lmdb_dir.parent
+    split_dir = base_split_dir if base_split_dir is not None else lmdb_dir.parent
     validation_result["logical_empty_splits"] = []
     split_states = {}
     for split in ["train", "val", "test"]:
@@ -133,15 +160,15 @@ def validate_existing_token_data(
             ]
         else:
             try:
-                base_frame = pl.read_parquet(base_path)
+                base_schema = pl.scan_parquet(str(base_path)).collect_schema()
                 required_base_columns = {"mol_label", "spectrum_id", "base_inchikey", "precursor_mz"}
-                missing_base_columns = sorted(required_base_columns - set(base_frame.columns))
+                missing_base_columns = sorted(required_base_columns - set(base_schema.names()))
                 if missing_base_columns:
                     raise ValueError(
                         f"base parquet is missing identity/schema columns {missing_base_columns}; "
-                        f"available={base_frame.columns}"
+                        f"available={base_schema.names()}"
                     )
-                base_count = base_frame.height
+                base_count = pl.scan_parquet(str(base_path)).select(pl.len()).collect().item()
                 if split == "train" and base_count == 0:
                     base_valid = False
                     validation_result["invalid_reasons"][str(base_path)] = [
@@ -177,15 +204,19 @@ def validate_existing_token_data(
         # Non-empty (or invalid) splits retain normal downstream validation.
         if parquet_path.exists():
             try:
-                frame = pl.read_parquet(parquet_path)
+                lazy_frame = pl.scan_parquet(str(parquet_path))
+                actual_schema = lazy_frame.collect_schema()
                 expected_schema = get_split_schema(train_annotation, **schema_kwargs)
-                errors = validate_schema(frame, expected_schema, str(parquet_path))
+                # Schema validation needs only names and dtypes; never collect
+                # the full target parquet merely to decide cache validity.
+                schema_frame = pl.DataFrame(schema=dict(actual_schema))
+                errors = validate_schema(schema_frame, expected_schema, str(parquet_path))
                 if errors:
                     validation_result["valid"][f"{split}_parquet"] = False
                     validation_result["invalid_reasons"][str(parquet_path)] = errors
                 else:
                     validation_result["valid"][f"{split}_parquet"] = True
-                    validation_result["row_counts"][split] = len(frame)
+                    validation_result["row_counts"][split] = lazy_frame.select(pl.len()).collect().item()
             except Exception as exc:
                 validation_result["valid"][f"{split}_parquet"] = False
                 validation_result["invalid_reasons"][str(parquet_path)] = [f"Failed to read: {exc}"]

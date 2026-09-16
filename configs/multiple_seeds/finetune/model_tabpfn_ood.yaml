@@ -10,8 +10,7 @@ model_config:
     predict_train_split: false
     embedding_source: head
     tabpfn_params: {}
-    # local_checkpoint: models/tabpfn-v3-classifier-v3_default.ckpt
-    local_checkpoint: models/tabpfn-v3-classifier-v3_20260506_ood.ckpt
+    local_checkpoint: models/tabpfn-v3.5-20260909.safetensors
     # Molecule-level pooling: aggregate spectra of the same molecule into one
     # embedding before the classifier. One of: mean, median, density, robust,
     # cluster. Omit / null for per-spectrum (current behavior). For MLP, this

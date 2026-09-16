@@ -56,6 +56,28 @@ from src.training.trainer import load_weights
 logger = logging.getLogger(__name__)
 
 
+def _build_tabpfn_constructor_kwargs(
+    device: str,
+    checkpoint_path: Optional[str],
+    tabpfn_kwargs: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Build native TabPFN kwargs with config device precedence.
+
+    ``device`` from ``tabpfn_kwargs`` is the classifier config's explicit
+    choice; the function argument remains the trainer/runtime default. The
+    checkpoint path is always supplied from the selected local path so model
+    selection stays path-based.
+    """
+    kwargs = {
+        "device": device,
+        "ignore_pretraining_limits": True,
+        **(tabpfn_kwargs or {}),
+    }
+    if checkpoint_path is not None:
+        kwargs["model_path"] = checkpoint_path
+    return kwargs
+
+
 def _cleanup_cuda_after_runtime_error() -> None:
     """Consume deferred CUDA errors and free GPU memory after a RuntimeError.
 
@@ -1349,6 +1371,53 @@ def _validate_independent_binary_inputs(
                 raise ValueError(f"split={split}: {len(ids)} IDs for {len(X)} rows must be finite, one-dimensional, and unique; shape={ids.shape}, unique_count={len(np.unique(ids))}.")
 
 
+def fit_independent_binary_tabpfn_training_only(
+    X: np.ndarray,
+    y: np.ndarray,
+    possible_targets: np.ndarray,
+    target_names: list[str],
+    *,
+    max_context_size: int,
+    negatives_per_instance: int,
+    seed: int,
+    device: str = "cpu",
+    checkpoint_path: Optional[str] = None,
+    tabpfn_kwargs: Optional[dict[str, Any]] = None,
+    use_formula_filter_for_negatives: bool = True,
+) -> dict[str, list[Any]]:
+    """Fit independent-binary contexts on training rows only.
+
+    Unlike :func:`fit_independent_binary_tabpfn`, this primitive deliberately
+    has no threshold, validation/test inputs, prediction, or calibration.  It
+    is the only independent-binary helper used by the CV classifier path.
+    """
+    X = np.asarray(X)
+    y = np.asarray(y)
+    possible_targets = np.asarray(possible_targets)
+    if X.ndim != 2 or y.ndim != 2 or possible_targets.shape != y.shape or y.shape[1] != len(target_names):
+        raise ValueError(f"Training-only independent-binary inputs are misaligned: X={X.shape}, y={y.shape}, possible_targets={possible_targets.shape}, target_count={len(target_names)}.")
+    if not np.isfinite(X).all() or not np.isfinite(y).all() or not np.isfinite(possible_targets).all():
+        raise ValueError(f"Training-only independent-binary inputs contain non-finite values: X={X.shape}, y={y.shape}, possible_targets={possible_targets.shape}.")
+    from tabpfn import TabPFNClassifier
+    fitted: dict[str, list[Any]] = {}
+    for class_idx, class_name in enumerate(target_names):
+        contexts = build_independent_binary_contexts(
+            X, y, possible_targets, class_idx, max_context_size,
+            negatives_per_instance, seed + class_idx,
+            use_formula_filter_for_negatives=use_formula_filter_for_negatives,
+        )
+        models: list[Any] = []
+        for context in contexts:
+            kwargs = _build_tabpfn_constructor_kwargs(device, checkpoint_path, tabpfn_kwargs)
+            clf = TabPFNClassifier(**kwargs)
+            clf.fit(context["X"], context["y"])
+            models.append(clf)
+        if not models:
+            raise ValueError(f"Training-only independent-binary class={class_name!r} produced no fitted contexts.")
+        fitted[class_name] = models
+    return fitted
+
+
 def fit_independent_binary_tabpfn(
     X_by_split: dict[str, np.ndarray], y_by_split: dict[str, np.ndarray], possible_by_split: dict[str, np.ndarray],
     target_names: list[str], threshold: float, max_context_size: int, negatives_per_instance: int,
@@ -1418,10 +1487,7 @@ def fit_independent_binary_tabpfn(
         split_probs: dict[str, list[np.ndarray]] = {}
         clf = None
         for inst_idx, context in enumerate(contexts):
-            kwargs = {"device": device, "ignore_pretraining_limits": True, **(tabpfn_kwargs or {})}
-            kwargs["device"] = device
-            if checkpoint_path is not None:
-                kwargs["model_path"] = checkpoint_path
+            kwargs = _build_tabpfn_constructor_kwargs(device, checkpoint_path, tabpfn_kwargs)
             clf = TabPFNClassifier(**kwargs)
             started = time.perf_counter()
             clf.fit(context["X"], context["y"])
@@ -1600,7 +1666,9 @@ def fit_and_evaluate(
     if backend == "tabpfn":
         from tabpfn import TabPFNClassifier
 
-        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True, model_path=checkpoint_path)
+        clf = TabPFNClassifier(
+            **_build_tabpfn_constructor_kwargs(device, checkpoint_path, backend_kwargs)
+        )
         ext = "tabpfn_fit"
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
@@ -1779,7 +1847,9 @@ def fit_and_evaluate_ensemble(
     if backend == "tabpfn":
         from tabpfn import TabPFNClassifier
 
-        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True, model_path=checkpoint_path)
+        clf = TabPFNClassifier(
+            **_build_tabpfn_constructor_kwargs(device, checkpoint_path, backend_kwargs)
+        )
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
 
@@ -2182,7 +2252,9 @@ def fit_and_evaluate_hard_negative_ensemble(
     if backend == "tabpfn":
         from tabpfn import TabPFNClassifier
 
-        clf = TabPFNClassifier(device=device, ignore_pretraining_limits=True, model_path=checkpoint_path)
+        clf = TabPFNClassifier(
+            **_build_tabpfn_constructor_kwargs(device, checkpoint_path, backend_kwargs)
+        )
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
 

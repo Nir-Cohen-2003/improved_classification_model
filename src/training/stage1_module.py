@@ -1285,47 +1285,101 @@ class Stage1LitModule(L.LightningModule):
         split_name: str,
         output_dir: Path,
         device: str,
+        *,
+        export_model=None,
+        export_profile=None,
+        expected_role_population=None,
     ) -> Path:
+        """Write a bounded, per-spectrum Stage-1 cache.
+
+        The selected model is evaluated one batch at a time and immediately
+        released after an Arrow row group is written.  This deliberately uses
+        the raw encoder and heads rather than ``forward`` because forward may
+        pool repeated spectra by molecule.
         """
-        Run inference on *split_name* and write a parquet with:
-          - spectrum_id
-          - encoder_embedding  (float32 array, shape = encoder_dim)
-          - head_output        (float32 array, shape = target_dim)
-        Returns the written path.
-        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
         import numpy as np
-        import polars as pl
+        from src.training.stage1_export import (
+            build_stage1_export_profile,
+            extract_spectrum_embeddings,
+        )
 
-        self.model.eval()
-        self.model.to(device)
-
-        all_ids: list[np.ndarray] = []
-        all_enc: list[np.ndarray] = []
-        all_head: list[np.ndarray] = []
-
-        for batch in dataloader:
-            batch = batch.to(device)
-            ids = batch.spectrum_id.cpu().numpy()
-            enc = self.model.get_embedding(batch).cpu().numpy()
-            head = self.model.get_head_output(batch).cpu().numpy()
-            all_ids.append(ids)
-            all_enc.append(enc)
-            all_head.append(head)
-
-        ids = np.concatenate(all_ids)
-        enc = np.concatenate(all_enc)
-        head = np.concatenate(all_head)
-
-        df = pl.DataFrame({
-            "spectrum_id": ids.astype(np.int64),
-            "encoder_embedding": enc.tolist(),
-            "head_output": head.tolist(),
-        })
-
+        model = export_model if export_model is not None else self.model
+        profile = export_profile or build_stage1_export_profile(model, self.training_config)
+        model.eval()
+        model.to(device)
+        output_dir.mkdir(parents=True, exist_ok=True)
         out_path = output_dir / f"{split_name}_embeddings.parquet"
-        df.write_parquet(out_path)
-        print(f"[Stage1LitModule] Saved {split_name} embeddings to {out_path} "
-              f"(n={len(df)}, encoder_dim={enc.shape[1]}, head_dim={head.shape[1]})")
+        columns = ["spectrum_id", "encoder_embedding"]
+        columns.extend(name for _, name in profile.output_columns)
+        columns.extend(name for _, name in profile.hidden_columns)
+        dimensions = {"encoder_embedding": profile.encoder_dim}
+        dimensions.update(dict(profile.output_dims))
+        dimensions.update(dict(profile.hidden_dims))
+        column_dims = {"encoder_embedding": profile.encoder_dim}
+        column_dims.update({column: dict(profile.output_dims)[target] for target, column in profile.output_columns})
+        column_dims.update({column: dict(profile.hidden_dims)[target] for target, column in profile.hidden_columns})
+        arrow_schema = pa.schema(
+            [pa.field("spectrum_id", pa.int64())]
+            + [pa.field(name, pa.list_(pa.float32())) for name in columns[1:]]
+        )
+        writer = None
+        total = 0
+        emitted_ids = []
+        try:
+            writer = pq.ParquetWriter(out_path, arrow_schema)
+            for batch in dataloader:
+                batch = batch.to(device)
+                ids = batch.spectrum_id.detach().to("cpu").numpy().astype(np.int64, copy=False)
+                extracted = extract_spectrum_embeddings(model, batch, profile)
+                if len(ids) != next(iter(extracted.values())).shape[0]:
+                    raise ValueError(
+                        f"Stage-1 export row mismatch for split={split_name!r}: "
+                        f"ids={len(ids)}, vectors={next(iter(extracted.values())).shape[0]}."
+                    )
+                emitted_ids.extend(int(value) for value in ids)
+                arrays = [pa.array(ids, type=pa.int64())]
+                for name in columns[1:]:
+                    values = extracted[name].detach().to("cpu").float().numpy()
+                    expected_dim = column_dims[name]
+                    if values.ndim != 2 or values.shape[1] != expected_dim:
+                        raise ValueError(
+                            f"Stage-1 export dimension mismatch: column={name!r}, "
+                            f"expected={expected_dim}, actual_shape={values.shape}."
+                        )
+                    if not np.isfinite(values).all():
+                        raise ValueError(
+                            f"Stage-1 export produced non-finite values: split={split_name!r}, "
+                            f"column={name!r}, rows={values.shape[0]}, dimension={values.shape[1]}."
+                        )
+                    arrays.append(pa.array(values.tolist(), type=pa.list_(pa.float32())))
+                writer.write_table(pa.Table.from_arrays(arrays, schema=arrow_schema))
+                total += len(ids)
+                del batch, extracted, arrays
+        except Exception:
+            if out_path.exists():
+                out_path.unlink()
+            raise
+        finally:
+            if writer is not None:
+                writer.close()
+            model.to("cpu")
+        if expected_role_population is not None:
+            from src.training.cv_artifacts import ordered_id_digest
+            expected_count = int(expected_role_population["survivor_count"])
+            expected_digest = str(expected_role_population["survivor_ordered_id_digest"])
+            actual_digest = ordered_id_digest(emitted_ids)
+            if total != expected_count or actual_digest != expected_digest:
+                raise ValueError(
+                    f"Stage-1 export population mismatch: split={split_name!r}, "
+                    f"expected_count={expected_count}, actual_count={total}, "
+                    f"expected_digest={expected_digest!r}, actual_digest={actual_digest!r}."
+                )
+        print(
+            f"[Stage1LitModule] Saved {split_name} embeddings to {out_path} "
+            f"(n={total}, profile={profile.profile_hash})"
+        )
         return out_path
 
     def test_step(self, batch, batch_idx):

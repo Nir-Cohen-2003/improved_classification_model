@@ -1,6 +1,7 @@
 import argparse
 import glob
 import json
+import math
 import re
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -347,12 +348,57 @@ def _build_model(
     with open(featurizer_meta_path, "r") as fh:
         meta = json.load(fh)
 
-    norm_vec = meta.get("norm_vec_formula_elements")
-    max_dbe = meta.get("max_dbe_val")
-
-    if not norm_vec or max_dbe is None:
+    if not isinstance(meta, dict):
         raise ValueError(
-            f"featurizer_meta.json in {checkpoint_dir} is malformed or missing keys."
+            "featurizer_meta.json is malformed: "
+            f"path={featurizer_meta_path!r}, observed_type={type(meta).__name__!r}, "
+            "expected a JSON object containing checkpoint featurizer metadata."
+        )
+
+    required_meta_keys = ("norm_vec_formula_elements", "max_dbe_val")
+    missing_meta_keys = [key for key in required_meta_keys if key not in meta]
+    if missing_meta_keys:
+        raise ValueError(
+            "featurizer_meta.json is malformed: "
+            f"path={featurizer_meta_path!r}, keys={sorted(meta)!r}, "
+            f"missing_keys={missing_meta_keys!r}; expected metadata keys={required_meta_keys!r}."
+        )
+    norm_vec = meta["norm_vec_formula_elements"]
+    max_dbe = meta["max_dbe_val"]
+    architecture = model_cfg.encoder_architecture
+    expected_formula_width = (
+        architecture.formula_length if architecture is not None else None
+    )
+    observed_norm_length = len(norm_vec) if isinstance(norm_vec, list) else None
+    invalid_norm_values = []
+    if isinstance(norm_vec, list):
+        invalid_norm_values = [
+            value for value in norm_vec
+            if isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ]
+    max_dbe_is_valid = (
+        isinstance(max_dbe, (int, float))
+        and not isinstance(max_dbe, bool)
+        and math.isfinite(float(max_dbe))
+    )
+    if (
+        not isinstance(norm_vec, list)
+        or expected_formula_width is None
+        or observed_norm_length != expected_formula_width
+        or invalid_norm_values
+        or not max_dbe_is_valid
+    ):
+        raise ValueError(
+            "featurizer_meta.json is malformed: "
+            f"path={featurizer_meta_path!r}, "
+            f"observed_norm_type={type(norm_vec).__name__!r}, "
+            f"observed_norm_length={observed_norm_length!r}, "
+            f"expected_formula_width={expected_formula_width!r}, "
+            f"invalid_norm_values={invalid_norm_values[:10]!r}, "
+            f"observed_max_dbe_val={max_dbe!r}; expected a list of exactly "
+            "formula_width finite numeric normalization values and a finite numeric max_dbe_val."
         )
 
     max_formula_vec = torch.tensor(norm_vec, dtype=torch.float32)
@@ -407,6 +453,128 @@ def _build_model(
     return model, device
 
 
+def _predict_scores(
+    chromatogram: pl.DataFrame,
+    model: SimpleTokenClassifier,
+    device: torch.device,
+    data_cfg: FinetuneDataConfig,
+    training_cfg: FinetuneTrainingConfig,
+    target_names: list[str],
+    num_classes: int,
+    batch_size: int,
+) -> pl.DataFrame:
+    """Build tokens and return raw, full-width checkpoint probabilities.
+
+    This deliberately has no bounds or metadata behavior.  Plasma inference
+    needs to distinguish an ineligible candidate from a class whose bounds did
+    not pass, so those concerns belong to its publisher rather than this
+    shared model-scoring primitive.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size!r}.")
+    legacy_two_logit = len(target_names) == 1 and num_classes == 2
+    if len(target_names) != num_classes and not legacy_two_logit:
+        raise ValueError(
+            "Checkpoint target metadata is inconsistent before inference: "
+            f"target_names={target_names!r} (count={len(target_names)}), "
+            f"num_classes={num_classes}."
+        )
+
+    score_schema: dict[str, pl.Series] = {
+        "spectrum_id": pl.Series("spectrum_id", [], dtype=pl.UInt32)
+    }
+    for name in target_names:
+        score_schema[f"score_{name}"] = pl.Series(
+            f"score_{name}", [], dtype=pl.Float32
+        )
+    if chromatogram.height == 0:
+        return pl.DataFrame(score_schema)
+
+    num_batches = (chromatogram.height + batch_size - 1) // batch_size
+    all_ids: list[int] = []
+    all_probs: list[np.ndarray] = []
+    print(
+        f"[inference] Starting prediction loop ({chromatogram.height} spectra over {num_batches} batches)"
+    )
+    with torch.no_grad():
+        for batch_number in range(num_batches):
+            start = batch_number * batch_size
+            end = min(start + batch_size, chromatogram.height)
+            batch_df = chromatogram[start:end]
+            samples = token_loader.build_samples_from_dataframe(
+                batch_df,
+                data_cfg.formula_length,
+                model.encoder.mask_logic,
+                store_mask=False,
+                inference=True,
+            )
+            batch = pack_samples(samples, with_labels=False).to(device)
+            batch_ids = batch.spectrum_id.detach().cpu().numpy().astype(np.uint32)
+            model_output = model(batch)
+            if isinstance(model_output, dict):
+                if "class_logits" not in model_output:
+                    raise RuntimeError(
+                        "Joint inference model output is missing 'class_logits'; "
+                        f"available keys={list(model_output.keys())}, "
+                        f"spectrum_ids={batch_ids.tolist()[:20]!r}."
+                    )
+                logits = model_output["class_logits"]
+            else:
+                logits = model_output
+            if not isinstance(logits, torch.Tensor) or logits.ndim != 2:
+                raise RuntimeError(
+                    "Fine-tuned classifier returned invalid logits: "
+                    f"type={type(logits).__name__}, shape={getattr(logits, 'shape', None)!r}, "
+                    f"expected=({len(batch_ids)}, {num_classes}), "
+                    f"target_names={target_names!r}, spectrum_ids={batch_ids.tolist()[:20]!r}."
+                )
+            actual_shape = tuple(logits.shape)
+            valid_width = actual_shape[1] == num_classes or (
+                legacy_two_logit and actual_shape[1] == 2
+            )
+            if actual_shape[0] != len(batch_ids) or not valid_width:
+                raise RuntimeError(
+                    "Fine-tuned classifier logits shape does not match checkpoint metadata: "
+                    f"expected=({len(batch_ids)}, {num_classes}), actual={actual_shape}, "
+                    f"target_names={target_names!r}, spectrum_ids={batch_ids.tolist()[:20]!r}."
+                )
+
+            if actual_shape[1] == 1:
+                probs_tensor = torch.sigmoid(logits)
+            elif (
+                training_cfg.target_classes is not None
+                or "all_classes" in data_cfg.annotations_to_generate
+            ):
+                probs_tensor = torch.sigmoid(logits)
+            else:
+                probs_tensor = torch.softmax(logits, dim=1)
+            probs = probs_tensor.detach().cpu().numpy()
+            if not np.isfinite(probs).all():
+                bad = np.argwhere(~np.isfinite(probs))[:20].tolist()
+                raise RuntimeError(
+                    "Fine-tuned classifier produced non-finite probabilities: "
+                    f"target_names={target_names!r}, bad_indices={bad!r}, "
+                    f"spectrum_ids={batch_ids.tolist()[:20]!r}."
+                )
+            all_ids.extend(int(value) for value in batch_ids.tolist())
+            all_probs.append(probs)
+
+    probs_np = np.concatenate(all_probs, axis=0)
+    result = pl.DataFrame(
+        {"spectrum_id": pl.Series(all_ids, dtype=pl.UInt32)}
+    )
+    for index, name in enumerate(target_names):
+        # A historical one-target classifier has two logits; inference has
+        # always exposed its index-zero probability under the sole target.
+        source_index = 0 if legacy_two_logit and probs_np.shape[1] == 2 else index
+        result = result.with_columns(
+            pl.Series(
+                f"score_{name}", probs_np[:, source_index].astype(np.float32), dtype=pl.Float32
+            )
+        )
+    return result
+
+
 def _run_prediction(
     chromatogram: pl.DataFrame,
     chromatogram_all: pl.DataFrame,
@@ -420,69 +588,24 @@ def _run_prediction(
     num_classes: int,
     batch_size: int,
 ) -> pl.DataFrame:
-    """
-    Run model prediction on chromatogram rows and construct results DataFrames.
-    """
-    num_spectra = chromatogram.height
-    if num_spectra == 0:
-        print("[warning] Empty chromatogram. Returning empty results.")
-        res_cols = {"spectrum_id": []}
-        for cname in active_targets:
-            res_cols[f"score_{cname}"] = []
-        return pl.DataFrame(res_cols)
-
-    num_batches = (num_spectra + batch_size - 1) // batch_size
-    spectrum_ids = []
-    all_probs = []
-    print(
-        f"[inference] Starting prediction loop ({num_spectra} spectra over {num_batches} batches)"
+    """Run legacy chromatogram inference using the shared score primitive."""
+    scores = _predict_scores(
+        chromatogram=chromatogram,
+        model=model,
+        device=device,
+        data_cfg=data_cfg,
+        training_cfg=training_cfg,
+        target_names=target_names,
+        num_classes=num_classes,
+        batch_size=batch_size,
     )
-    with torch.no_grad():
-        for i in range(num_batches):
-            if (i + 1) % max(1, num_batches // 10) == 0 or (i + 1) == num_batches:
-                print(f"[inference]   Processed batch {i + 1}/{num_batches}...")
-            start = i * batch_size
-            end = min(start + batch_size, num_spectra)
-            batch_df = chromatogram[start:end]
-            samples = token_loader.build_samples_from_dataframe(
-                batch_df, data_cfg.formula_length, model.encoder.mask_logic, store_mask=False, inference=True
-            )
-            batch = pack_samples(samples, with_labels=False).to(device)
-            model_output = model(batch)
-            if isinstance(model_output, dict):
-                if "class_logits" not in model_output:
-                    raise RuntimeError(
-                        "Joint inference model output is missing 'class_logits'; "
-                        f"available keys={list(model_output.keys())}."
-                    )
-                logits = model_output["class_logits"]
-            else:
-                logits = model_output
-            if logits.shape[1] == 1:
-                probs = torch.sigmoid(logits).cpu().numpy()
-            elif (
-                training_cfg.target_classes is not None
-                or "all_classes" in data_cfg.annotations_to_generate
-            ):
-                probs = torch.sigmoid(logits).cpu().numpy()
-            else:
-                probs = torch.softmax(logits, dim=1).cpu().numpy()
+    if chromatogram.height == 0:
+        print("[warning] Empty chromatogram. Returning empty results.")
+        return scores.select(
+            ["spectrum_id"] + [f"score_{name}" for name in active_targets]
+        )
 
-            spectrum_ids.extend(batch.spectrum_id.cpu().numpy().tolist())
-            all_probs.append(probs)
-
-    probs_np = np.concatenate(all_probs, axis=0)
-
-    res_cols = {"spectrum_id": spectrum_ids}
-    for i, cname in enumerate(target_names):
-        if probs_np.shape[1] == 2 and len(target_names) == 1:
-            res_cols[f"score_{cname}"] = probs_np[:, 0].tolist()
-        else:
-            res_cols[f"score_{cname}"] = probs_np[:, i].tolist()
-
-    results = pl.DataFrame(res_cols)
-    results = results.join(other=chromatogram, on="spectrum_id", how="left")
-
+    results = scores.join(other=chromatogram, on="spectrum_id", how="left")
     for cname in target_names:
         bound_col = f"pass_bounds_{cname}"
         score_col = f"score_{cname}"
@@ -493,7 +616,6 @@ def _run_prediction(
                 .otherwise(pl.col(score_col))
                 .alias(score_col)
             )
-
     return results
 
 

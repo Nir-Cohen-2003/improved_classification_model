@@ -225,7 +225,15 @@ def run(config_path: str | Path, *, force: bool = False) -> Path:
             vals = [r["value"] for r in summary_rows if r["scope"] == scope and r["metric"] == metric and r["value"] is not None]; aggregate = _seed_summary(vals); display = "unavailable" if aggregate["mean"] is None else (f"{aggregate['mean']:.6g} ± {aggregate['sample_sd']:.6g}" if aggregate["sample_sd"] is not None else f"{aggregate['mean']:.6g} ± NA"); report_lines.append(f"| {metric} | {display} | {aggregate['n_seeds']}/{len(seeds)} |")
         report_lines.append("")
     report_lines += ["## Definitions", "", "Cosine accuracy is cosine(predicted embedding, target embedding). Centered cosine subtracts the molecule's mean cosine. Molecule Pearson R² is the square of each eligible molecule-specific Pearson correlation; within-molecule R² is a single shared-slope fixed-effect regression after molecule-centering both variables. Informative maxima and accuracy maxima use the configured absolute tie tolerance. Singleton molecules are excluded from selection and averaged-embedding comparisons but counted.", "", "Output files include per-spectrum and per-molecule rows, long-form summaries, per_seed_statistics.json, metadata.json, this report, and generated correlation plots."]
-    _frame(output / "per_spectrum.parquet", spectrum.drop(config["embedding_column"]), force); _frame(output / "per_spectrum.csv", spectrum.drop(config["embedding_column"]), force, True); _frame(output / "per_molecule.parquet", per_molecule, force); _frame(output / "per_molecule.csv", per_molecule, force, True); _frame(output / "summaries.parquet", summary, force); _frame(output / "summaries.csv", summary, force, True)
+    # Keep both embeddings in the binary per-spectrum artifact; CSV is a portable
+    # summary format and must not attempt to serialize vector columns.
+    csv_spectrum = spectrum.drop([config["embedding_column"], config["target_embedding_column"]])
+    _frame(output / "per_spectrum.parquet", spectrum, force)
+    _frame(output / "per_spectrum.csv", csv_spectrum, force, True)
+    _frame(output / "per_molecule.parquet", per_molecule, force)
+    _frame(output / "per_molecule.csv", per_molecule, force, True)
+    _frame(output / "summaries.parquet", summary, force)
+    _frame(output / "summaries.csv", summary, force, True)
     # Plot each seed independently; no raw observations from different seeds are pooled.
     for seed in seeds:
         for scope in scope_names:

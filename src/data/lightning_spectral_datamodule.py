@@ -24,6 +24,7 @@ from typing import Optional
 
 from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
 from .logging_utils import log_function
+from .cv_split_manifest import CVNativePublication
 from .token_datamodule import TokenDataEngine, TokenDataSpec
 
 
@@ -45,6 +46,9 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
         target_classes: list[str] | None = None,
         multi_target: list[str] | None = None,
         pooling_strategy: Optional[str] = None,
+        cv_heldout_fold: Optional[int] = None,
+        cv_native_root: str | Path | None = None,
+        cv_native_publication: CVNativePublication | None = None,
     ):
         super().__init__()
         self.pooling_strategy = pooling_strategy
@@ -77,41 +81,55 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
             barlow_exclusive_batches=barlow_exclusive_batches,
             pooling_strategy=pooling_strategy,
             lmdb_base_dir=Path(lmdb_dir),
+            cv_heldout_fold=cv_heldout_fold,
+            cv_native_root=Path(cv_native_root) if cv_native_root is not None else None,
+            cv_native_publication=cv_native_publication,
         )
         self.engine = TokenDataEngine(spec)
+        try:
+            # Mirror the engine's run-directory / config attributes on self for
+            # backward compatibility with existing trainer code.  The engine
+            # owns a concrete CV stage by this point, so construction failures
+            # after this assignment must dispose of that exact owner.
+            self.spectral_library_path = spec.spectral_library_path
+            self.pubchem_path = spec.pubchem_path
+            self.data_config = data_config
+            self.train_annotation = self.engine.train_annotation
+            self.mask_logic = self.engine.mask_logic
+            self.target_classes = target_classes
+            self.multi_target = self.engine.multi_target
+            self.test_fraction = test_fraction
+            self.val_fraction = val_fraction
+            self.batch_size = batch_size
+            self.barlow_exclusive_batches = barlow_exclusive_batches
+            self.graph_dir = self.engine.graph_dir
+            self.split_dir = self.engine.split_dir
+            self.lmdb_dir = self.engine.lmdb_dir
+            self.lmdb_paths = self.engine.lmdb_paths
+            self.full_tokens_path = self.engine.full_tokens_path
 
-        # Mirror the engine's run-directory / config attributes on self for
-        # backward compatibility with existing trainer code.
-        self.spectral_library_path = spec.spectral_library_path
-        self.pubchem_path = spec.pubchem_path
-        self.data_config = data_config
-        self.train_annotation = self.engine.train_annotation
-        self.mask_logic = self.engine.mask_logic
-        self.target_classes = target_classes
-        self.multi_target = self.engine.multi_target
-        self.test_fraction = test_fraction
-        self.val_fraction = val_fraction
-        self.batch_size = batch_size
-        self.barlow_exclusive_batches = barlow_exclusive_batches
-        self.graph_dir = self.engine.graph_dir
-        self.split_dir = self.engine.split_dir
-        self.lmdb_dir = self.engine.lmdb_dir
-        self.lmdb_paths = self.engine.lmdb_paths
-        self.full_tokens_path = self.engine.full_tokens_path
+            # Token-only attribute (no equivalent in the graph version).
+            self.full_graphs_path = None
 
-        # Token-only attribute (no equivalent in the graph version).
-        self.full_graphs_path = None
+            # Lazy state mirrors
+            self.datasets: dict = {}
+            self.split_meta: dict = {}
+            self.featurizer_meta: dict = {}
+            self.bounds: dict = {}
 
-        # Lazy state mirrors
-        self.datasets: dict = {}
-        self.split_meta: dict = {}
-        self.featurizer_meta: dict = {}
-        self.bounds: dict = {}
-
-        print(
-            f"[SpectralLightningDataModule] __init__ completed — fixed molecule key=base_inchikey, "
-            f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}"
-        )
+            print(
+                f"[SpectralLightningDataModule] __init__ completed — fixed molecule key=base_inchikey, "
+                f"batch_size={self.batch_size}, lmdb_dir={self.lmdb_dir}"
+            )
+        except BaseException as original_error:
+            try:
+                self.engine.teardown(stage=None)
+            except BaseException as teardown_error:
+                original_error.add_note(
+                    "SpectralLightningDataModule construction teardown also failed: "
+                    f"type={type(teardown_error).__name__}, error={teardown_error}"
+                )
+            raise
 
     # ------------------------------------------------------------------
     # LightningDataModule hooks — delegate to the engine.
@@ -168,9 +186,20 @@ class SpectralLightningDataModule(pl_lightning.LightningDataModule):
     def test_dataset(self):
         return self.engine.test_dataset
 
+    def cv_fold_view(self, heldout_fold_id: int):
+        """Return native training/heldout/excluded frames for one CV fold."""
+        return self.engine.cv_fold_view(heldout_fold_id)
+
+    def inference_view(self):
+        """Return the canonical prepared population for CV inference."""
+        return self.engine.inference_view()
+
     # ------------------------------------------------------------------
     # DataLoaders — delegate to the engine.
     # ------------------------------------------------------------------
+
+    def embedding_dataloader(self, split, batch_size=None):
+        return self.engine.embedding_dataloader(split, batch_size=batch_size)
 
     def train_dataloader(self, batch_size=None):
         return self.engine.train_dataloader(batch_size=batch_size)

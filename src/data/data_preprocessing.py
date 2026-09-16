@@ -30,8 +30,17 @@ def prepare_spectral_library(
     spectral_library: pl.DataFrame,
     filter_ion_mode: Optional[str] = None,
     filter_collision_energy: bool = True,
+    *,
+    allow_empty_batch: bool = False,
 ) -> pl.DataFrame:
-    """formats the spectral_library data for training purposes, fitting to amphetamines, so for pfas or other classes, this function should be adjusted- mostly the formula reduction function or the combination of halogens"""
+    """Prepare one spectral batch for training.
+
+    ``allow_empty_batch`` is reserved for bounded source iteration: a batch
+    may legitimately contain no rows after filtering while later batches still
+    contain usable spectra.  The bounded caller remains responsible for the
+    global all-batches-empty failure; ordinary whole-source preparation keeps
+    its fail-fast behavior.
+    """
 
     REQUIRED_INPUT_COLUMNS = [
         "precursor_mz",
@@ -62,6 +71,8 @@ def prepare_spectral_library(
     )
     print(f"after filtering {spectral_library.height=} rows")
     if spectral_library.height == 0:
+        if allow_empty_batch:
+            return spectral_library
         raise ValueError(
             "spectral_library was filtered down to 0 rows. "
             "Check that the input parquet's columns (ion_mode, precursor_type, "

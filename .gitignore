@@ -52,3 +52,5 @@ src/analysis/*
 !src/analysis/*_data.py
 !src/analysis/multiple_seed_embedding_accuracy.py
 !src/analysis/class_performance_predictors.py
+reports/
+configs/multiple_seeds/finetune/model_hyperparameter_tables.tex

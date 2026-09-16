@@ -17,6 +17,15 @@ import bblean
 
 from .mol_annotation import FLAT_CLASSES
 from .split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, assignment_digest, class_order_digest, publish as publish_split_manifest
+from .cv_split_manifest import (
+    CVExclusionAudit,
+    CVSplitManifest,
+    CVSplitResult,
+    load_cv_exclusion_keys,
+    split_by_list_exclude_cv,
+    validate_cv_split_manifest,
+    write_cv_split_manifest,
+)
 
 
 MOLECULE_KEY = "base_inchikey"

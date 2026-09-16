@@ -646,14 +646,23 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
                 f"Got y shape {y.shape}. Please fit one backend per class."
             )
         y_flat = y.ravel().astype(np.int64)
-        tabpfn_kwargs = {"ignore_pretraining_limits": True, **self.tabpfn_kwargs}
+        tabpfn_kwargs = {
+            "ignore_pretraining_limits": True,
+            **self.tabpfn_kwargs,
+            # ``device`` is resolved by the factory from tabpfn_params, so it
+            # is never passed both explicitly and through **kwargs.
+            "device": self.device,
+        }
         if self._checkpoint_path is not None:
+            # The local checkpoint path is authoritative for model selection.
             tabpfn_kwargs["model_path"] = self._checkpoint_path
-        self.model = TabPFNClassifier(
-            device=self.device, **tabpfn_kwargs
-        )
+        self.model = TabPFNClassifier(**tabpfn_kwargs)
         assert self.model is not None
         self.model.fit(X, y_flat, **kwargs)
+
+    def fit_training_only(self, X: np.ndarray, y: np.ndarray) -> None:
+        """Fit without evaluation, thresholding, or calibration side effects."""
+        self.fit(X, y)
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         if self.model is None:
@@ -717,6 +726,7 @@ class TabPFNClassifierBackend(EnsembleClassifierBackend):
             eval_splits=(eval_splits if eval_splits is not None else ["train", "val", "test"]),
             predict_batch_size=predict_batch_size,
             ensemble_predictions_dir=ensemble_predictions_dir,
+            backend_kwargs=self.tabpfn_kwargs,
             checkpoint_path=self._checkpoint_path,
         )
         return predictions, result
@@ -976,6 +986,9 @@ class TabFMClassifierBackend(EnsembleClassifierBackend):
                 f"Supported variants: 'pytorch', 'jax'."
             )
         base_model = tabfm_backend.load(checkpoint_path=checkpoint_path, model_type=model_type)
+        if hasattr(base_model, "to"):
+            base_model = base_model.to(self.device)
+        self.model = base_model
 
     @staticmethod
     def _ensure_bin_checkpoint(checkpoint_dir: str, model_type: str) -> None:
@@ -1011,9 +1024,6 @@ class TabFMClassifierBackend(EnsembleClassifierBackend):
                 return
         # Neither .bin nor .safetensors found — let tabfm.load() give the
         # original FileNotFoundError with its own message.
-        if hasattr(base_model, "to"):
-            base_model = base_model.to(self.device)
-        self.model = base_model
 
     def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> None:
         from tabfm import TabFMClassifier
@@ -1192,6 +1202,9 @@ def create_classifier_backend(
         tabicl_params: Optional dict forwarded to ``TabICLClassifier``.
         tabfm_params: Optional dict forwarded to ``TabFMClassifier``.
         device: CUDA/CPU device for GPU-backed backends.
+        local_checkpoint: Optional local model path. A ``.ckpt`` file is
+            accepted by TabPFN and TabICL, a ``.safetensors`` file by TabPFN,
+            and a directory by TabFM. When omitted, backend defaults apply.
 
     Returns:
         Instantiated ``ClassifierBackend``.
@@ -1201,36 +1214,40 @@ def create_classifier_backend(
     """
     if local_checkpoint is not None:
         local_checkpoint = os.path.expanduser(local_checkpoint)
+        is_file = os.path.isfile(local_checkpoint)
+        is_dir = os.path.isdir(local_checkpoint)
         if not os.path.exists(local_checkpoint):
             raise ValueError(
-                f"local_checkpoint path does not exist: {local_checkpoint!r}. "
-                f"Provide a '.ckpt' file path for TabPFN/TabICL or a directory "
-                f"containing model weights for TabFM."
+                f"local_checkpoint path does not exist: {local_checkpoint!r}; "
+                f"exists=False, is_file={is_file}, is_dir={is_dir}. Expected an "
+                f"existing '.ckpt' or '.safetensors' file, or a directory."
             )
-        is_ckpt = local_checkpoint.endswith(".ckpt") and os.path.isfile(local_checkpoint)
-        is_dir = os.path.isdir(local_checkpoint)
-        if is_ckpt:
-            detected_format = "tabpfn"   # .ckpt format
+
+        suffix = Path(local_checkpoint).suffix.lower()
+        if is_file and suffix == ".ckpt":
+            detected_format = ".ckpt file"
+            compatible_set = {"tabpfn", "tabicl"}
+        elif is_file and suffix == ".safetensors":
+            detected_format = ".safetensors file"
+            compatible_set = {"tabpfn"}
         elif is_dir:
-            detected_format = "tabfm"    # directory format
+            detected_format = "directory"
+            compatible_set = {"tabfm"}
         else:
             raise ValueError(
                 f"Cannot auto-detect checkpoint format from path "
-                f"{local_checkpoint!r}. Expected a '.ckpt' file (for "
-                f"TabPFN/TabICL) or a directory (for TabFM). Got: "
-                f"is_file={os.path.isfile(local_checkpoint)}, "
-                f"is_dir={os.path.isdir(local_checkpoint)}."
+                f"{local_checkpoint!r}; exists=True, is_file={is_file}, "
+                f"is_dir={is_dir}, suffix={suffix!r}. Expected a '.ckpt' file "
+                f"for TabPFN/TabICL, a '.safetensors' file for TabPFN, or a "
+                f"directory for TabFM."
             )
-        # .ckpt format is compatible with tabpfn and tabicl (both use .ckpt files).
-        # directory format is compatible with tabfm (uses a directory with weights).
-        ckpt_compatible = {"tabpfn", "tabicl"}
-        dir_compatible = {"tabfm"}
-        compatible_set = ckpt_compatible if detected_format == "tabpfn" else dir_compatible
+
         if classifier_type.lower() not in compatible_set:
             raise ValueError(
                 f"local_checkpoint format {detected_format!r} (from path "
-                f"{local_checkpoint!r}) is incompatible with classifier_type "
-                f"{classifier_type!r}. Expected classifier_type in {compatible_set}."
+                f"{local_checkpoint!r}; is_file={is_file}, is_dir={is_dir}) is "
+                f"incompatible with classifier_type {classifier_type!r}. "
+                f"Compatible classifier types: {sorted(compatible_set)}."
             )
 
     ctype = classifier_type.lower()
@@ -1262,8 +1279,13 @@ def create_classifier_backend(
         return RandomForestClassifierBackend(params=random_forest_params)
 
     if ctype == "tabpfn":
+        # A classifier-specific device takes precedence over the trainer's
+        # runtime default. Remove it before expanding kwargs to avoid passing
+        # duplicate ``device`` arguments to the backend constructor.
+        tabpfn_kwargs = dict(tabpfn_params or {})
+        backend_device = tabpfn_kwargs.pop("device", device)
         return TabPFNClassifierBackend(
-            device=device, checkpoint_path=local_checkpoint, **(tabpfn_params or {})
+            device=backend_device, checkpoint_path=local_checkpoint, **tabpfn_kwargs
         )
 
     if ctype == "tabicl":

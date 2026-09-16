@@ -239,8 +239,9 @@ class ClassifierConfig:
     tabfm_params: Dict[str, Any] = field(default_factory=dict)
 
     # Optional path to a local model checkpoint. Auto-detected from suffix:
-    #   ".ckpt" file  -> TabPFN / TabICL (passed as model_path)
-    #   directory     -> TabFM (passed as checkpoint_path to tabfm.load)
+    #   ".safetensors" file -> TabPFN (passed as model_path)
+    #   ".ckpt" file        -> TabPFN / TabICL (passed as model_path)
+    #   directory            -> TabFM (passed as checkpoint_path to tabfm.load)
     # When None, the backend downloads from HuggingFace (default behavior).
     # Fails fast if the path format is incompatible with classifier_type.
     local_checkpoint: Optional[str] = None
@@ -251,6 +252,11 @@ class ClassifierConfig:
     # "last_hidden_layer"  = activation after the last hidden layer of the
     #                        pretraining head (before the target projection)
     embedding_source: Literal["encoder", "head", "last_hidden_layer"] = "encoder"
+
+    # CV-only target selector for named multi-target Stage-1 export columns.
+    # ``None`` resolves only for a single-target profile; multi-target profiles
+    # must name the exact trained target. It has no effect on ordinary runs.
+    cv_embedding_target: Optional[str] = None
 
     # Molecule-level embedding pooling strategy. When set, all spectra sharing the
     # same mol_label are aggregated into a single embedding before the classifier.
@@ -288,10 +294,19 @@ class ClassifierConfig:
     # rows allowed by the per-class formula feasibility mask. Prediction
     # validity always uses that mask regardless of this setting.
     use_formula_filter_for_negatives: bool = True
+    # CV-only feature mixing weight. It is validated here and activated only
+    # by the explicit list_exclude_cv training contract.
+    cv_encoder_mix_weight: float = 0.0
     # Evaluation/publication policy only; does not affect fitting or model identity.
     predict_train_split: bool = True
 
     def __post_init__(self):
+        weight = self.cv_encoder_mix_weight
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(float(weight)) or not 0.0 <= float(weight) <= 1.0:
+            raise ValueError(
+                "classifier.cv_encoder_mix_weight must be a finite non-boolean number in [0, 1]; "
+                f"received {weight!r}."
+            )
         if self.classifier_type == "xgboost":
             self.validate_xgboost_config()
         fraction = self.ablation_ground_truth_embedding_fraction
@@ -302,7 +317,6 @@ class ClassifierConfig:
                 "classifier.ablation_ground_truth_embedding_fraction must be a finite number in [0, 1]; "
                 f"received {fraction!r}."
             )
-        import math
         if not math.isfinite(float(fraction)) or not 0.0 <= float(fraction) <= 1.0:
             raise ValueError(
                 "classifier.ablation_ground_truth_embedding_fraction must be finite and in [0, 1]; "
@@ -476,10 +490,12 @@ class EncoderPretrainDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood"] = "bitbirch_stratified"
+    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood", "list_exclude_cv"] = "bitbirch_stratified"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
+    exclusion_list_csv: Optional[str] = None
+    cv_folds: int = 5
 
     # Number of spectra to process per in-memory batch during LMDB data preparation.
     dataprep_batch_size: int = 500_000
@@ -517,6 +533,10 @@ class EncoderPretrainDataConfig:
     per_class_elemental_bounds: Optional[Dict[str, Dict[str, Any]]] = None
     per_class_max_mass: Optional[Dict[str, float]] = None
 
+    # Scalar class target selected when train_annotation is "class".
+    # None remains valid for fingerprint, embedding, and all-class targets.
+    target_class: Optional[str] = None
+
     # Required: Path to spectral library (no default)
     spectral_library_path: Optional[str] = None
 
@@ -539,14 +559,22 @@ class EncoderPretrainDataConfig:
                 "EncoderPretrainDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
             )
-        allowed_methods = ("bitbirch_stratified", "bitbirch_ood")
+        allowed_methods = ("bitbirch_stratified", "bitbirch_ood", "list_exclude_cv")
         if self.splitting_method not in allowed_methods:
             raise ValueError(
                 f"{type(self).__name__}.splitting_method received "
                 f"{self.splitting_method!r}; allowed values are {allowed_methods}. "
                 "Legacy ordinary split methods require configuration migration."
             )
-        if self.splitting_method == "bitbirch_ood":
+        if self.splitting_method == "list_exclude_cv":
+            if not self.exclusion_list_csv:
+                raise ValueError("exclusion_list_csv is required when splitting_method='list_exclude_cv'; got None.")
+            exclusion_path = Path(self.exclusion_list_csv)
+            if not exclusion_path.is_file():
+                raise ValueError(f"list_exclude_cv exclusion_list_csv must be a readable file; path={str(exclusion_path)!r}.")
+            if isinstance(self.cv_folds, bool) or not isinstance(self.cv_folds, int) or self.cv_folds < 2:
+                raise ValueError(f"cv_folds must be a non-boolean integer >= 2; got {self.cv_folds!r} (type={type(self.cv_folds).__name__}).")
+        elif self.splitting_method == "bitbirch_ood":
             if not self.ood_class_pairs:
                 raise ValueError(
                     f"ood_class_pairs is required when splitting_method='bitbirch_ood', "
@@ -716,6 +744,8 @@ class PretrainEncoderTrainingConfig:
     aug_prob: float = 0.5
     aug_noise_std: float = 0.05
 
+    # Optional ordered slice of the all-class Stage-1 target vector.
+    # None trains the complete all-class vector; this is ignored for scalar targets.
     target_classes: Optional[List[str]] = None
     checkpoint_dir: Optional[str] = None
     checkpoint_path: Optional[str] = None
@@ -1081,10 +1111,12 @@ class FinetuneDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood"] = "bitbirch_stratified"
+    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood", "list_exclude_cv"] = "bitbirch_stratified"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
+    exclusion_list_csv: Optional[str] = None
+    cv_folds: int = 5
 
     # Number of spectra to process per in-memory batch during LMDB data preparation.
     dataprep_batch_size: int = 500_000
@@ -1142,14 +1174,22 @@ class FinetuneDataConfig:
                 "FinetuneDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
             )
-        allowed_methods = ("bitbirch_stratified", "bitbirch_ood")
+        allowed_methods = ("bitbirch_stratified", "bitbirch_ood", "list_exclude_cv")
         if self.splitting_method not in allowed_methods:
             raise ValueError(
                 f"{type(self).__name__}.splitting_method received "
                 f"{self.splitting_method!r}; allowed values are {allowed_methods}. "
                 "Legacy ordinary split methods require configuration migration."
             )
-        if self.splitting_method == "bitbirch_ood":
+        if self.splitting_method == "list_exclude_cv":
+            if not self.exclusion_list_csv:
+                raise ValueError("exclusion_list_csv is required when splitting_method='list_exclude_cv'; got None.")
+            exclusion_path = Path(self.exclusion_list_csv)
+            if not exclusion_path.is_file():
+                raise ValueError(f"list_exclude_cv exclusion_list_csv must be a readable file; path={str(exclusion_path)!r}.")
+            if isinstance(self.cv_folds, bool) or not isinstance(self.cv_folds, int) or self.cv_folds < 2:
+                raise ValueError(f"cv_folds must be a non-boolean integer >= 2; got {self.cv_folds!r} (type={type(self.cv_folds).__name__}).")
+        elif self.splitting_method == "bitbirch_ood":
             if not self.ood_class_pairs:
                 raise ValueError(
                     f"ood_class_pairs is required when splitting_method='bitbirch_ood', "
@@ -1313,7 +1353,7 @@ class FinetuneTrainingConfig:
     false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
     # Used only for final artifact calibration; positive_threshold remains an
     # epoch/checkpoint monitoring threshold.
-    threshold_strategy: Literal["validation_fbeta"] = "validation_fbeta"
+    threshold_strategy: Literal["validation_fbeta", "fixed"] = "validation_fbeta"
     positive_threshold: float = 0.5
 
     # F-beta score parameter; the project objective is macro-F1.
@@ -1346,6 +1386,10 @@ class FinetuneTrainingConfig:
     checkpoint_path: Optional[str] = None
     # Digest binding for experiment-runner checkpoint provenance.
     checkpoint_sha256: Optional[str] = None
+    # CV finetuning requires the complete, manifest-backed fold checkpoint set;
+    # a single checkpoint_path is never used as an implicit fallback.
+    cv_checkpoint_manifest: Optional[str] = None
+    cv_checkpoint_manifest_sha256: Optional[str] = None
     encoder_checkpoint: Optional[str] = None
     head_checkpoint: Optional[str] = None
 
@@ -1361,9 +1405,15 @@ class FinetuneTrainingConfig:
     def __post_init__(self):
         if float(self.fbeta_beta) != 1.0:
             raise ValueError(f"Finetune training is F1-only (fbeta_beta=1.0), got {self.fbeta_beta!r}.")
-        if self.threshold_strategy != "validation_fbeta":
+        if self.threshold_strategy not in ("validation_fbeta", "fixed"):
             raise ValueError(
-                f"FinetuneTrainingConfig.threshold_strategy must be 'validation_fbeta', got {self.threshold_strategy!r}."
+                "FinetuneTrainingConfig.threshold_strategy must be 'validation_fbeta' or 'fixed'; "
+                f"got {self.threshold_strategy!r}."
+            )
+        if isinstance(self.positive_threshold, bool) or not isinstance(self.positive_threshold, (int, float)) or not math.isfinite(float(self.positive_threshold)) or not 0.0 <= float(self.positive_threshold) <= 1.0:
+            raise ValueError(
+                "FinetuneTrainingConfig.positive_threshold must be finite and in [0, 1]; "
+                f"got {self.positive_threshold!r}."
             )
         valid_load_modes = (
             "from_scratch",

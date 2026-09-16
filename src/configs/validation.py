@@ -2,10 +2,16 @@
 
 from pathlib import Path
 from typing import Any, Mapping
+import math
 
 from ..model.checkpoint_metadata import CheckpointSource
 
-from .definitions import FinetuneDataConfig
+from .definitions import (
+    EncoderPretrainDataConfig,
+    FinetuneDataConfig,
+    PretrainEncoderTrainingConfig,
+)
+from ..data.mol_annotation import FLAT_CLASSES
 from ..data.run_dir_manager import is_complete_base_split
 from ..data.split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, read_and_validate as validate_split_manifest
 
@@ -190,6 +196,163 @@ def validate_finetune_data_config_against_checkpoint(
         )
 
 
+def validate_list_exclude_cv_training_contract(
+    data_config: FinetuneDataConfig,
+    model_config: Any,
+    training_config: Any,
+    *,
+    checkpoint_manifest_path: Path | str | None = None,
+) -> None:
+    """Validate the CV-only classifier boundary before model/datamodule setup.
+
+    CV has no classifier validation population, so accepting an ordinary
+    backend or validation-calibrated threshold here would silently leak the
+    excluded population into fitting/report policy.
+    """
+    if data_config.splitting_method != "list_exclude_cv":
+        return
+    classifier = model_config.classifier
+    actual_type = classifier.classifier_type
+    if actual_type != "tabpfn":
+        raise ValueError(
+            "list_exclude_cv finetuning supports only classifier_type='tabpfn'; "
+            f"actual={actual_type!r}. MLP/end-to-end and other frozen backends are unsupported."
+        )
+    if model_config.model_kind != "spectral_token":
+        raise ValueError(
+            "list_exclude_cv requires model_kind='spectral_token' with a frozen encoder feature path; "
+            f"actual={model_config.model_kind!r}."
+        )
+    if training_config.threshold_strategy != "fixed":
+        raise ValueError(
+            "list_exclude_cv has no classifier validation/calibration population; "
+            "expected threshold_strategy='fixed', "
+            f"actual={training_config.threshold_strategy!r}."
+        )
+    manifest = checkpoint_manifest_path or training_config.cv_checkpoint_manifest
+    if not manifest:
+        raise ValueError(
+            "list_exclude_cv finetuning requires cv_checkpoint_manifest identifying the complete fold set; "
+            "a single checkpoint_path is not a valid fallback."
+        )
+    manifest_path = Path(manifest)
+    if not manifest_path.is_file():
+        raise ValueError(f"list_exclude_cv cv_checkpoint_manifest is not a readable file: path={str(manifest_path)!r}.")
+    from ..training.cv_artifacts import validate_cv_checkpoint_set
+    checkpoint_set = validate_cv_checkpoint_set(
+        manifest_path,
+        expected_folds=data_config.cv_folds,
+        expected_manifest_sha256=training_config.cv_checkpoint_manifest_sha256,
+    )
+    from ..training.cv_embedding_cache import validate_cv_embedding_cache
+    from ..training.stage1_export import resolve_cv_feature_selection
+    profiles = []
+    for member in checkpoint_set.members:
+        cache_path = member.cache_manifest_path
+        if cache_path is None:
+            raise ValueError(f"CV checkpoint fold={member.fold_id} has no v2 cache manifest during config validation.")
+        cache_payload = validate_cv_embedding_cache(cache_path, expected_checkpoint_sha256=member.checkpoint_sha256, expected_metadata_sha256=member.metadata_sha256)
+        profiles.append(cache_payload["profile"])
+    resolve_cv_feature_selection(profiles, classifier.embedding_source, classifier.cv_embedding_target)
+    if training_config.checkpoint_path is not None:
+        raise ValueError(
+            "list_exclude_cv cannot combine cv_checkpoint_manifest with checkpoint_path; "
+            f"checkpoint_path={training_config.checkpoint_path!r}."
+        )
+    if classifier.output_mode not in {"categorical", "independent_binary"}:
+        raise ValueError(
+            "list_exclude_cv supports TabPFN output_mode='categorical' or 'independent_binary'; "
+            f"actual={classifier.output_mode!r}."
+        )
+    if classifier.cv_embedding_target is not None and (
+        not isinstance(classifier.cv_embedding_target, str)
+        or not classifier.cv_embedding_target.strip()
+    ):
+        raise ValueError(
+            "list_exclude_cv cv_embedding_target must be None or a non-empty target name; "
+            f"actual={classifier.cv_embedding_target!r}."
+        )
+    if model_config.classifier.embedding_source in {"head", "last_hidden_layer"} and training_config.load_mode not in {"encoder_and_representation_head", "strict", "finetuned_full", "resume"}:
+        raise ValueError(
+            "list_exclude_cv head-derived embeddings require a source-appropriate coupled/restored load mode; "
+            f"embedding_source={model_config.classifier.embedding_source!r}, load_mode={training_config.load_mode!r}."
+        )
+    if isinstance(classifier.cv_encoder_mix_weight, bool) or not math.isfinite(float(classifier.cv_encoder_mix_weight)) or not 0 <= float(classifier.cv_encoder_mix_weight) <= 1:
+        raise ValueError(
+            "list_exclude_cv cv_encoder_mix_weight must be finite and in [0,1]; "
+            f"actual={classifier.cv_encoder_mix_weight!r}."
+        )
+
+
+def validate_stage1_target_contract(
+    data_config: EncoderPretrainDataConfig,
+    training_config: PretrainEncoderTrainingConfig,
+) -> None:
+    """Validate the Stage-1 data target and optional all-class slice together.
+
+    ``target_class`` belongs to the data configuration because it controls the
+    generated class annotation and its target policy.  ``target_classes`` is a
+    training-time, ordered projection of an ``all_classes`` vector.
+    """
+    annotation = training_config.train_annotation
+    expected = tuple(FLAT_CLASSES)
+    if annotation == "class":
+        target_class = data_config.target_class
+        if (
+            not isinstance(target_class, str)
+            or not target_class.strip()
+            or target_class not in expected
+        ):
+            raise ValueError(
+                "Stage-1 scalar class target is invalid: "
+                f"target_class={target_class!r}, train_annotation={annotation!r}; "
+                f"expected a non-empty known class name from FLAT_CLASSES={list(expected)!r}."
+            )
+        return
+
+    if annotation != "all_classes":
+        return
+
+    target_classes = training_config.target_classes
+    if target_classes is None:
+        return
+    if not isinstance(target_classes, list):
+        raise ValueError(
+            "Stage-1 all_classes target slice must be a list or None: "
+            f"target_classes={target_classes!r}, train_annotation={annotation!r}; "
+            f"expected an ordered list of names from FLAT_CLASSES={list(expected)!r}."
+        )
+    if not target_classes:
+        raise ValueError(
+            "Stage-1 all_classes target slice must be non-empty: "
+            f"target_classes={target_classes!r}, train_annotation={annotation!r}; "
+            f"expected one or more names from FLAT_CLASSES={list(expected)!r}."
+        )
+
+    empty_values = [
+        value
+        for value in target_classes
+        if not isinstance(value, str) or not value.strip()
+    ]
+    duplicates = []
+    for index, value in enumerate(target_classes):
+        if any(value == prior for prior in target_classes[:index]) and value not in duplicates:
+            duplicates.append(value)
+    unknown_values = [
+        value
+        for value in target_classes
+        if isinstance(value, str) and value.strip() and value not in expected
+    ]
+    if empty_values or duplicates or unknown_values:
+        raise ValueError(
+            "Stage-1 all_classes target slice is invalid: "
+            f"target_classes={target_classes!r}, train_annotation={annotation!r}; "
+            f"empty_or_non_string={empty_values!r}, duplicates={duplicates!r}, "
+            f"unknown={unknown_values!r}, expected ordered names from "
+            f"FLAT_CLASSES={list(expected)!r}."
+        )
+
+
 def validate_config_compatibility(data_config, model_config) -> None:
     """
     Cross-config validation for collision energy flags.
@@ -199,6 +362,16 @@ def validate_config_compatibility(data_config, model_config) -> None:
     Uses direct attribute access — a stale config object without the new fields
     will raise AttributeError (fail-fast), which is the intended behavior.
     """
+    if hasattr(model_config, "classifier"):
+        weight = model_config.classifier.cv_encoder_mix_weight
+        if data_config.splitting_method != "list_exclude_cv" and float(weight) != 0.0:
+            raise ValueError(
+                "cv_encoder_mix_weight is only meaningful for splitting_method='list_exclude_cv'; "
+                f"actual splitting_method={data_config.splitting_method!r}, weight={weight!r}."
+            )
+        if not math.isfinite(float(weight)):
+            raise ValueError(f"cv_encoder_mix_weight must be finite; actual={weight!r}.")
+
     mode = model_config.use_collision_energy
     if mode == "always" and not data_config.filter_collision_energy:
         raise ValueError(

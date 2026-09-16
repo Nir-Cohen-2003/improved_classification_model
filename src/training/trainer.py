@@ -1,5 +1,6 @@
 import argparse
 import copy
+import hashlib
 import logging
 import os
 import pickle
@@ -80,9 +81,12 @@ from ..configs.validation import (
     FINETUNE_ENCODER_LOADING_MODES,
     validate_config_compatibility,
     validate_finetune_data_config_against_checkpoint,
+    validate_list_exclude_cv_training_contract,
+    validate_stage1_target_contract,
 )
 from ..data.run_dir_manager import resolve_requested_split_dir
 from ..data.split_manifest import read_and_validate as validate_split_manifest
+from .cv_artifacts import sha256_file
 from .head_pretrain_module import HeadPretrainLitModule
 from .losses import AsymmetricLoss
 from .stage1_module import (
@@ -2057,6 +2061,30 @@ def _normalize_checkpoint_state_dict_keys(
     return normalize_state_dict(state_dict)
 
 
+def _load_stage1_export_model(lit: Any, checkpoint_path: str | Path, *, norm_vec_formula_elements: Any, max_dbe_val: Any) -> nn.Module:
+    """Rebuild an uncompiled Stage-1 model and strictly restore the selected checkpoint."""
+    from ..model.stage1_model import SpectralTokenRegressor
+    if not hasattr(lit, "model") or not hasattr(lit, "model_config"):
+        raise ValueError(f"Cannot restore Stage-1 export model from object={type(lit).__name__}; missing model/model_config.")
+    live = lit.model
+    if bool(getattr(live, "is_multi_target", False)):
+        target_dim = {str(name): int(head.output_dim) for name, head in live.target_heads.items()}
+    else:
+        target_dim = int(live.fingerprint_head.output_dim)
+    restored = SpectralTokenRegressor(
+        config=lit.model_config,
+        norm_vec_formula_elements=norm_vec_formula_elements,
+        max_dbe_val=max_dbe_val,
+        mask_logic=lit.model_config.mask_logic,
+        target_dim=target_dim,
+        projection_dim=lit.model_config.projection_dim,
+        use_projection_head=live.projection_head is not None,
+    )
+    load_weights(restored, checkpoint_path, mode="strict")
+    restored.eval()
+    return restored
+
+
 def load_weights(model: nn.Module, checkpoint_path: str | Any, mode: str):
     """
     Load weights into the model based on the mode.
@@ -3944,6 +3972,22 @@ def _dataclass_to_dict(obj):
 def _split_checkpoint_provenance(dm, data_cfg) -> dict:
     """Persist exact split identity for encoder-producing checkpoints."""
     payload = {"resolved_split_dir": str(Path(dm.split_dir).resolve())}
+    if data_cfg.splitting_method == "list_exclude_cv":
+        publication = getattr(getattr(dm, "engine", None), "cv_native_publication", None)
+        if publication is None:
+            raise ValueError("CV checkpoint provenance requires the validated native publication descriptor.")
+        from ..data.cv_split_manifest import cv_split_semantic_identity
+        payload.update({
+            "split_manifest_schema": publication.manifest.schema,
+            "split_manifest_id": cv_split_semantic_identity(publication.manifest),
+            "split_publication_id": publication.manifest.publication_id,
+            "split_assignment_digest": publication.manifest.assignment_digest,
+            "split_exclusion_keys_digest": publication.manifest.exclusion["key_set_digest"],
+            "split_source_digest": publication.manifest.source_digest,
+            "split_native_schema": "cv-native-v2",
+            "split_cv_folds": publication.manifest.cv_folds,
+            "split_seed": publication.manifest.seed,
+        })
     if data_cfg.splitting_method == "bitbirch_stratified":
         manifest = validate_split_manifest(Path(dm.split_dir), expected_config={
             "seed": int(data_cfg.splitting_seed),
@@ -4006,7 +4050,38 @@ def _validate_formula_cls_mlp_training_contract(
         )
 
 
-def train_from_configs(
+class _CVFoldLifecycle:
+    """Own a concrete CV fold until ``train_from_configs`` returns it."""
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self.datamodule: Any | None = None
+        self.transferred = False
+        self.cleaned = False
+
+    def register(self, datamodule: Any) -> None:
+        if self.enabled:
+            self.datamodule = datamodule
+
+    def transfer(self) -> None:
+        self.transferred = True
+
+    def cleanup_after_failure(self, original: BaseException) -> None:
+        if not self.enabled or self.transferred or self.cleaned or self.datamodule is None:
+            return
+        self.cleaned = True
+        try:
+            self.datamodule.teardown()
+        except BaseException as cleanup_error:
+            # Never replace the training/construction exception with cleanup
+            # noise, but retain both failures for diagnosis and retry repair.
+            original.add_note(
+                "CV fold teardown also failed: "
+                f"type={type(cleanup_error).__name__}, error={cleanup_error}"
+            )
+
+
+def _train_from_configs_impl(
     data_cfg: EncoderPretrainDataConfig
     | HeadPretrainDataConfig
     | FinetuneDataConfig,
@@ -4020,6 +4095,10 @@ def train_from_configs(
     lmdb_dir: Optional[str] = None,
     generate_data_only: bool = False,
     reverse_config=None,  # ReverseAblationConfig, for stage="reverse_ablation"
+    _cv_heldout_fold: int | None = None,
+    _cv_native_root: Optional[Path] = None,
+    _cv_native_publication: Any | None = None,
+    _cv_cleanup: _CVFoldLifecycle | None = None,
 ) -> Tuple[
     Optional[ptl.Trainer],
     Optional[ptl.LightningModule],
@@ -4046,6 +4125,57 @@ def train_from_configs(
         ptl.seed_everything(random_seed, workers=True)
         run_reverse_ablation(reverse_config)
         return None, None, None
+
+    if stage == "pretrain":
+        if not isinstance(data_cfg, EncoderPretrainDataConfig):
+            raise TypeError(
+                f"stage='pretrain' requires EncoderPretrainDataConfig, "
+                f"got {type(data_cfg).__name__}"
+            )
+        if not isinstance(model_cfg, PretrainEncoderConfig):
+            raise TypeError(
+                f"stage='pretrain' requires PretrainEncoderConfig, "
+                f"got {type(model_cfg).__name__}"
+            )
+        if not isinstance(training_cfg, PretrainEncoderTrainingConfig):
+            raise TypeError(
+                f"stage='pretrain' requires PretrainEncoderTrainingConfig, "
+                f"got {type(training_cfg).__name__}"
+            )
+        validate_stage1_target_contract(data_cfg, training_cfg)
+
+    # Reject unsupported CV classifier paths before resolving splits,
+    # constructing datamodules, or constructing models.  CV has a distinct
+    # lifecycle (complete checkpoint set, no classifier validation role), so it
+    # must not fall through to the ordinary three-way trainer below.
+    if _cv_heldout_fold is None and stage == "finetune" and isinstance(data_cfg, FinetuneDataConfig) and isinstance(model_cfg, FinetuneModelConfig) and isinstance(training_cfg, FinetuneTrainingConfig) and data_cfg.splitting_method == "list_exclude_cv":
+        validate_list_exclude_cv_training_contract(data_cfg, model_cfg, training_cfg)
+        validate_config_compatibility(data_cfg, model_cfg)
+        from .cv_training import train_cv_finetune
+        return train_cv_finetune(
+            data_config=data_cfg,
+            model_config=model_cfg,
+            training_config=training_cfg,
+            spectral_library=spectral_library,
+            pubchem=pubchem,
+            lmdb_dir=lmdb_dir,
+            generate_data_only=generate_data_only,
+        )
+
+    # CV pretraining is coordinated separately as well.  Keeping this dispatch
+    # before split/model construction prevents an ordinary train/val/test cache
+    # from being mistaken for a fold-native publication.
+    if _cv_heldout_fold is None and stage == "pretrain" and isinstance(data_cfg, EncoderPretrainDataConfig) and data_cfg.splitting_method == "list_exclude_cv":
+        from .cv_training import train_cv_pretraining_from_configs
+        return train_cv_pretraining_from_configs(
+            data_config=data_cfg,
+            model_config=model_cfg,
+            training_config=training_cfg,
+            spectral_library=spectral_library,
+            pubchem=pubchem,
+            lmdb_dir=lmdb_dir,
+            generate_data_only=generate_data_only,
+        )
 
     # Seed before resolving splits, constructing datamodules, or constructing models.
     # Experiment runs always provide this field explicitly; legacy checkpoint
@@ -4099,21 +4229,6 @@ def train_from_configs(
     # Each branch copies data fields into the appropriate architecture config and
     # decides whether molecule-exclusive batches are needed.
     if stage == "pretrain":
-        if not isinstance(data_cfg, EncoderPretrainDataConfig):
-            raise TypeError(
-                f"stage='pretrain' requires EncoderPretrainDataConfig, "
-                f"got {type(data_cfg).__name__}"
-            )
-        if not isinstance(model_cfg, PretrainEncoderConfig):
-            raise TypeError(
-                f"stage='pretrain' requires PretrainEncoderConfig, "
-                f"got {type(model_cfg).__name__}"
-            )
-        if not isinstance(training_cfg, PretrainEncoderTrainingConfig):
-            raise TypeError(
-                f"stage='pretrain' requires PretrainEncoderTrainingConfig, "
-                f"got {type(training_cfg).__name__}"
-            )
         requested_split_dir = resolve_requested_split_dir(
             Path(lmdb_dir), data_cfg, spectral_library
         )
@@ -4398,10 +4513,18 @@ def train_from_configs(
         target_classes=training_cfg.target_classes,
         multi_target=multi_target,
         pooling_strategy=pooling_strategy,
+        cv_heldout_fold=_cv_heldout_fold,
+        cv_native_root=_cv_native_root,
+        cv_native_publication=_cv_native_publication,
     )
     assert requested_split_dir is not None
+    # Register ownership immediately after concrete datamodule construction;
+    # every subsequent model/logger/callback/Trainer phase is covered by the
+    # public wrapper's single failure boundary.
+    if _cv_cleanup is not None:
+        _cv_cleanup.register(dm)
     actual_split_dir = Path(dm.split_dir).resolve()
-    if actual_split_dir != requested_split_dir:
+    if _cv_heldout_fold is None and actual_split_dir != requested_split_dir:
         raise AssertionError(
             "Datamodule resolved a different split directory than the preflight "
             f"path: requested={requested_split_dir}, actual={actual_split_dir}."
@@ -4464,10 +4587,22 @@ def train_from_configs(
                 )
             target_dim = pretrain_data_cfg.fingerprint_params.fpSize
             print(f"[train_from_configs] Fingerprint target: dim={target_dim}")
+        elif train_annotation == "class":
+            target_dim = 2
+            print(f"[train_from_configs] Class target: dim={target_dim}")
+        elif train_annotation == "all_classes":
+            target_dim = (
+                len(FLAT_CLASSES)
+                if pretrain_training_cfg.target_classes is None
+                else len(pretrain_training_cfg.target_classes)
+            )
+            print(f"[train_from_configs] All-class target: dim={target_dim}")
         else:
-            # class / all_classes (not typical for Stage 1, but supported)
-            target_dim = 2  # placeholder, actual dims handled by head architecture if needed
-            print(f"[train_from_configs] Non-fingerprint target: {train_annotation}, dim={target_dim}")
+            raise ValueError(
+                "Unsupported Stage 1 train_annotation for target dimension: "
+                f"{train_annotation!r}; expected 'class', 'all_classes', "
+                "'fingerprint', or a known embedding target."
+            )
 
         model = SpectralTokenRegressor(
             config=pretrain_model_cfg,
@@ -4512,12 +4647,26 @@ def train_from_configs(
             model=model,
         )
 
+        val_record = getattr(getattr(dm, "engine", None), "prepared_role_populations", {}).get("val")
+        val_is_attested_empty = (
+            _cv_heldout_fold is not None
+            and val_record is not None
+            and int(val_record.survivor_count) == 0
+            and getattr(val_record, "status", None) in {"empty_native_role", "empty_after_canonical_filter"}
+        )
+        if _cv_heldout_fold is not None and "val" not in dm.datasets and not val_is_attested_empty:
+            raise ValueError("CV validation dataset is missing without an attested zero-survivor role population: fold=%s, records=%r." % (_cv_heldout_fold, getattr(getattr(dm, "engine", None), "prepared_role_populations", {})))
         if pretrain_training_cfg.multi_target:
-            monitor_metric = "val/loss"
+            monitor_metric = "train/loss" if val_is_attested_empty else "val/loss"
             monitor_mode = "min"
         else:
-            monitor_metric = "val/loss_fp"
+            monitor_metric = "train/loss_fp" if val_is_attested_empty else "val/loss_fp"
             monitor_mode = "min"
+        if val_is_attested_empty:
+            print(
+                f"[train_from_configs] CV fold={_cv_heldout_fold} has an explicitly "
+                f"empty validation survivor role; monitoring {monitor_metric} instead."
+            )
 
     elif stage == "head_pretrain":
         # Stage 2: Head pretraining on embeddings
@@ -4873,9 +5022,65 @@ def train_from_configs(
         cfg_payload["artifact_metadata"] = _stage3_artifact_metadata(
             model_cfg, training_cfg, resolved_checkpoint
         )
+    if stage == "pretrain" and _cv_heldout_fold is not None:
+        cfg_payload["cv_role_populations"] = {
+            role: (record.as_dict() if hasattr(record, "as_dict") else dict(record))
+            for role, record in getattr(dm.engine, "prepared_role_populations", {}).items()
+        }
+        cfg_payload["selection_monitor"] = {
+            "metric": monitor_metric,
+            "mode": monitor_mode,
+            "reason": "empty validation survivor role" if "val" not in dm.datasets else "nonempty validation survivor role",
+        }
+        publication = getattr(dm.engine, "cv_native_publication", None)
+        if publication is None:
+            raise ValueError(f"CV fold={_cv_heldout_fold} lacks native publication while finalizing metadata.")
+        from ..data.cv_split_manifest import cv_split_semantic_identity
+        heldout_path = publication.fold_path(_cv_heldout_fold)
+        heldout_keys = pl.scan_parquet(heldout_path).select("base_inchikey").unique().collect()["base_inchikey"].to_list()
+        assignment = pl.scan_parquet(publication.assignment_path).select(["base_inchikey", "heldout_fold_id"])
+        complement_keys = assignment.filter(pl.col("heldout_fold_id") != _cv_heldout_fold).select("base_inchikey").unique().collect()["base_inchikey"].to_list()
+        key_digest = lambda values: hashlib.sha256(json.dumps(sorted(str(value) for value in values), separators=(",", ":")).encode()).hexdigest()
+        cfg_payload.update({
+            "fold_id": _cv_heldout_fold,
+            "cv_schema": publication.manifest.schema,
+            "native_schema": "cv-native-v2",
+            "cv_folds": publication.manifest.cv_folds,
+            "split_manifest_id": cv_split_semantic_identity(publication.manifest),
+            "assignment_digest": publication.manifest.assignment_digest,
+            "exclusion_keys_digest": publication.manifest.exclusion["key_set_digest"],
+            "source_digest": publication.manifest.source_digest,
+            "splitting_seed": publication.manifest.seed,
+            "heldout_key_digest": key_digest(heldout_keys),
+            "complement_key_digest": key_digest(complement_keys),
+        })
+        cfg_payload["cv_context"] = {
+            "fold_id": _cv_heldout_fold,
+            "native_schema": "cv-native-v2",
+            "split_dir": str(Path(dm.split_dir).resolve()),
+        }
+        cfg_payload["native_identity"] = {
+            **_split_checkpoint_provenance(dm, data_cfg),
+            "native_schema": "cv-native-v2",
+        }
+        cfg_payload["cache_manifest_path"] = str((ckpt_dir / "precomputed_embeddings" / "cache_manifest.json").resolve())
     if not configs_path.exists():
-        with open(configs_path, "w") as fh:
-            json.dump(cfg_payload, fh, indent=2)
+        if stage == "pretrain" and _cv_heldout_fold is not None:
+            temporary = configs_path.with_name(f".{configs_path.name}.{os.getpid()}.tmp")
+            with temporary.open("w") as fh:
+                json.dump(cfg_payload, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temporary, configs_path)
+            parent_fd = os.open(configs_path.parent, os.O_RDONLY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        else:
+            with open(configs_path, "w") as fh:
+                json.dump(cfg_payload, fh, indent=2)
 
     # Callbacks: save best model as best_model.ckpt next to metrics.csv
     ckpt_cb = ModelCheckpoint(
@@ -4953,151 +5158,236 @@ def train_from_configs(
         # starts fitting before cleanup has completed.
         _clean_mlp_artifacts_before_fit(trainer, Path(logger.log_dir))
 
-    trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path, weights_only=False)
+    try:
+        trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path, weights_only=False)
 
-    # CHANGED: run test using the best saved checkpoint
-    if ckpt_cb.best_model_path:
-        best_path = ckpt_cb.best_model_path
-        if stage == "pretrain":
-            pretrain_lit = cast(Stage1LitModule, lit)
-            print(
-                f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
-            )
-            pretrain_lit.eval_prefix = "train"
-            trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
-            train_metrics = {
-                k.replace("train/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                for k, v in trainer.callback_metrics.items()
-                if k.startswith("train/")
-            }
-
-            pretrain_lit.eval_prefix = "val"
-            trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
-            val_metrics = {
-                k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                for k, v in trainer.callback_metrics.items()
-                if k.startswith("val/")
-            }
-
-            pretrain_lit.eval_prefix = "test"
-            trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
-            test_metrics = {
-                k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                for k, v in trainer.callback_metrics.items()
-                if k.startswith("test/")
-            }
-
-            payload = {
-                "train": train_metrics,
-                "val": val_metrics,
-                "test": test_metrics,
-                "epoch": pretrain_lit.current_epoch,
-                "hparams": dict(pretrain_lit.training_config.__dict__),
-            }
-            out_path = Path(logger.log_dir) / "final_metrics.json"
-            out_path.write_text(json.dumps(payload, indent=2))
-            print(
-                f"[train_from_configs] Saved combined best-model metrics to {out_path}"
-            )
-
-            # --- Save frozen-encoder reusable embeddings ---
-            embeddings_dir = ckpt_dir / "precomputed_embeddings"
-            embeddings_dir.mkdir(parents=True, exist_ok=True)
-            for split_name, dl in [
-                ("train", dm.train_dataloader()),
-                ("val", dm.val_dataloader()),
-                ("test", dm.test_dataloader()),
-            ]:
-                pretrain_lit.save_split_embeddings(
-                    dataloader=dl,
-                    split_name=split_name,
-                    output_dir=embeddings_dir,
-                    device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
+        # CHANGED: run test using the best saved checkpoint
+        if ckpt_cb.best_model_path:
+            best_path = ckpt_cb.best_model_path
+            if stage == "pretrain":
+                pretrain_lit = cast(Stage1LitModule, lit)
+                print(
+                    f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
                 )
-            from ..model.checkpoint_metadata import resolve_checkpoint_source
-            cache_source = resolve_checkpoint_source(best_path)
-            example = pl.read_parquet(embeddings_dir / "train_embeddings.parquet")
-            embedding_column = "encoder_embedding"
-            output_dim = len(example[embedding_column][0]) if len(example) else None
-            if output_dim is None:
-                raise ValueError(
-                    "Stage-1 embedding publication produced no train embeddings; "
-                    f"path={embeddings_dir / 'train_embeddings.parquet'!r}."
+                pretrain_lit.eval_prefix = "train"
+                trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
+                train_metrics = {
+                    k.replace("train/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                    for k, v in trainer.callback_metrics.items()
+                    if k.startswith("train/")
+                }
+
+                pretrain_lit.eval_prefix = "val"
+                trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
+                val_metrics = {
+                    k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                    for k, v in trainer.callback_metrics.items()
+                    if k.startswith("val/")
+                }
+
+                pretrain_lit.eval_prefix = "test"
+                trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
+                test_metrics = {
+                    k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                    for k, v in trainer.callback_metrics.items()
+                    if k.startswith("test/")
+                }
+
+                payload = {
+                    "train": train_metrics,
+                    "val": val_metrics,
+                    "test": test_metrics,
+                    "epoch": pretrain_lit.current_epoch,
+                    "hparams": dict(pretrain_lit.training_config.__dict__),
+                }
+                out_path = Path(logger.log_dir) / "final_metrics.json"
+                out_path.write_text(json.dumps(payload, indent=2))
+                print(
+                    f"[train_from_configs] Saved combined best-model metrics to {out_path}"
                 )
-            cache_manifest = {
-                "schema_version": 1,
-                "checkpoint_path": str(cache_source.checkpoint_path),
-                "checkpoint_sha256": cache_source.checkpoint_sha256,
-                "metadata_path": str(cache_source.metadata_path),
-                "metadata_sha256": cache_source.metadata_sha256,
-                "embedding_source": "encoder",
-                "output_dim": int(output_dim),
-                "split_dir": str(Path(dm.split_dir).resolve()),
-                **_split_checkpoint_provenance(dm, data_cfg),
-            }
-            manifest_tmp = embeddings_dir / "manifest.json.tmp"
-            manifest_tmp.write_text(json.dumps(cache_manifest, indent=2) + "\n")
-            manifest_tmp.replace(embeddings_dir / "manifest.json")
-            print(f"[train_from_configs] Saved precomputed embeddings and manifest to {embeddings_dir}")
-        else:
-            finetune_lit = cast(GNNLitModule, lit)
-            print(
-                f"[train_from_configs] Saving train predictions with best model at {best_path}"
-            )
-            finetune_lit.prediction_prefix = "train"
-            finetune_lit._skip_prediction_metrics = True
-            trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
 
-            print(
-                f"[train_from_configs] Saving val predictions with best model at {best_path}"
-            )
-            finetune_lit.prediction_prefix = "val"
-            finetune_lit._skip_prediction_metrics = True
-            trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
-            finetune_lit.prediction_prefix = "test"
-            finetune_lit._skip_prediction_metrics = False
-
-            print(
-                f"[train_from_configs] Testing with best model at {best_path}"
-            )
-            # All ranks have completed the three test calls above; only
-            # global zero owns the canonical filesystem publication.
-            trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
-            _publish_calibrated_mlp_artifacts(
-                trainer,
-                ckpt_dir,
-                float(finetune_lit.training_config.fbeta_beta),
-                annotation_dir=dm.lmdb_dir,
-                outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
-                prediction_threshold=float(finetune_lit.training_config.positive_threshold),
-            )
-    else:
-        print(
-            "[train_from_configs] No best checkpoint recorded; testing with current weights."
-        )
-        if stage == "finetune":
-            finetune_lit = cast(GNNLitModule, lit)
-            for prefix, dataloader in (
-                ("train", dm.train_dataloader()),
-                ("val", dm.val_dataloader()),
-            ):
-                finetune_lit.prediction_prefix = prefix
+                # --- Save frozen-encoder reusable embeddings ---
+                # Always write into a private directory first.  A partially
+                # written train/val/test set must never look adoptable after a
+                # worker interruption.
+                final_embeddings_dir = ckpt_dir / "precomputed_embeddings"
+                from ..utils.cv_artifact_lifecycle import OwnedCVStage
+                cache_stage = OwnedCVStage.create(
+                    ckpt_dir,
+                    artifact_kind="embedding-cache",
+                    owner=f"{os.getpid()}:{ckpt_dir.resolve()}",
+                )
+                cache_stage.__enter__()
+                embeddings_dir = cache_stage.path
+                from .stage1_export import build_stage1_export_profile
+                export_model = _load_stage1_export_model(
+                    pretrain_lit, best_path,
+                    norm_vec_formula_elements=norm_vec,
+                    max_dbe_val=max_dbe,
+                )
+                export_profile = build_stage1_export_profile(export_model, pretrain_lit.training_config)
+                try:
+                    for split_name in ("train", "val", "test"):
+                        if hasattr(dm, "embedding_dataloader"):
+                            dl = dm.embedding_dataloader(split_name)
+                        else:
+                            dl = dm.engine.embedding_dataloader(split_name)
+                        pretrain_lit.save_split_embeddings(
+                            dataloader=dl,
+                            split_name=split_name,
+                            output_dir=embeddings_dir,
+                            device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
+                            export_model=export_model,
+                            export_profile=export_profile,
+                            expected_role_population=(
+                                getattr(dm.engine, "prepared_role_populations", {}).get(split_name).as_dict()
+                                if getattr(dm.engine, "prepared_role_populations", {}).get(split_name) is not None
+                                else None
+                            ),
+                        )
+                finally:
+                    del export_model
+                cache_source = type("CheckpointSource", (), {
+                    "checkpoint_path": Path(best_path).resolve(),
+                    "checkpoint_sha256": sha256_file(best_path),
+                    "metadata_path": configs_path.resolve(),
+                    "metadata_sha256": sha256_file(configs_path),
+                })()
+                from .cv_embedding_cache import publish_cv_embedding_cache
+                profile_payload = export_profile.as_dict()
+                profile_payload["required_columns"] = [
+                    name for _, name in export_profile.output_columns
+                ] + [name for _, name in export_profile.hidden_columns]
+                cache_manifest = {
+                    "schema_version": 2,
+                    "checkpoint_path": str(cache_source.checkpoint_path),
+                    "checkpoint_sha256": cache_source.checkpoint_sha256,
+                    "metadata_path": str(cache_source.metadata_path),
+                    "metadata_sha256": cache_source.metadata_sha256,
+                    "embedding_source": "encoder",
+                    "split_dir": str(Path(dm.split_dir).resolve()),
+                    **_split_checkpoint_provenance(dm, data_cfg),
+                }
+                if _cv_heldout_fold is not None:
+                    manifest_path = publish_cv_embedding_cache(
+                        embeddings_dir,
+                        final_embeddings_dir,
+                        checkpoint_sha256=cache_source.checkpoint_sha256,
+                        metadata_sha256=cache_source.metadata_sha256,
+                        checkpoint_path=cache_source.checkpoint_path,
+                        metadata_path=cache_source.metadata_path,
+                        profile=profile_payload,
+                        native_identity={**_split_checkpoint_provenance(dm, data_cfg), "native_schema": "cv-native-v2"},
+                        role_populations={
+                            role: record.as_dict() if hasattr(record, "as_dict") else dict(record)
+                            for role, record in getattr(dm.engine, "prepared_role_populations", {}).items()
+                        },
+                    )
+                    cache_stage.release_after_transfer()
+                    embeddings_dir = final_embeddings_dir
+                else:
+                    final_embeddings_dir.mkdir(parents=True, exist_ok=True)
+                    for path in embeddings_dir.iterdir():
+                        os.replace(path, final_embeddings_dir / path.name)
+                    cache_stage.release_after_transfer()
+                    manifest_path = final_embeddings_dir / "manifest.json"
+                    manifest_path.write_text(json.dumps(cache_manifest, indent=2) + "\n")
+                print(f"[train_from_configs] Saved precomputed embeddings and manifest to {embeddings_dir}")
+            else:
+                finetune_lit = cast(GNNLitModule, lit)
+                print(
+                    f"[train_from_configs] Saving train predictions with best model at {best_path}"
+                )
+                finetune_lit.prediction_prefix = "train"
                 finetune_lit._skip_prediction_metrics = True
-                trainer.test(finetune_lit, dataloaders=dataloader, weights_only=False)
-            finetune_lit.prediction_prefix = "test"
-            finetune_lit._skip_prediction_metrics = False
-            # All ranks have completed the three test calls above; only
-            # global zero owns the canonical filesystem publication.
-            trainer.test(finetune_lit, datamodule=dm, weights_only=False)
-            _publish_calibrated_mlp_artifacts(
-                trainer,
-                ckpt_dir,
-                float(finetune_lit.training_config.fbeta_beta),
-                annotation_dir=dm.lmdb_dir,
-                outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
-                prediction_threshold=float(finetune_lit.training_config.positive_threshold),
-            )
+                trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
+
+                print(
+                    f"[train_from_configs] Saving val predictions with best model at {best_path}"
+                )
+                finetune_lit.prediction_prefix = "val"
+                finetune_lit._skip_prediction_metrics = True
+                trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
+                finetune_lit.prediction_prefix = "test"
+                finetune_lit._skip_prediction_metrics = False
+
+                print(
+                    f"[train_from_configs] Testing with best model at {best_path}"
+                )
+                # All ranks have completed the three test calls above; only
+                # global zero owns the canonical filesystem publication.
+                trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
+                _publish_calibrated_mlp_artifacts(
+                    trainer,
+                    ckpt_dir,
+                    float(finetune_lit.training_config.fbeta_beta),
+                    annotation_dir=dm.lmdb_dir,
+                    outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                    prediction_threshold=float(finetune_lit.training_config.positive_threshold),
+                )
         else:
-            trainer.test(lit, datamodule=dm)
+            print(
+                "[train_from_configs] No best checkpoint recorded; testing with current weights."
+            )
+            if stage == "finetune":
+                finetune_lit = cast(GNNLitModule, lit)
+                for prefix, dataloader in (
+                    ("train", dm.train_dataloader()),
+                    ("val", dm.val_dataloader()),
+                ):
+                    finetune_lit.prediction_prefix = prefix
+                    finetune_lit._skip_prediction_metrics = True
+                    trainer.test(finetune_lit, dataloaders=dataloader, weights_only=False)
+                finetune_lit.prediction_prefix = "test"
+                finetune_lit._skip_prediction_metrics = False
+                # All ranks have completed the three test calls above; only
+                # global zero owns the canonical filesystem publication.
+                trainer.test(finetune_lit, datamodule=dm, weights_only=False)
+                _publish_calibrated_mlp_artifacts(
+                    trainer,
+                    ckpt_dir,
+                    float(finetune_lit.training_config.fbeta_beta),
+                    annotation_dir=dm.lmdb_dir,
+                    outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                    prediction_threshold=float(finetune_lit.training_config.positive_threshold),
+                )
+            else:
+                trainer.test(lit, datamodule=dm)
+
+    except BaseException as original:
+        cache_stage = locals().get("cache_stage")
+        if cache_stage is not None and not cache_stage._transferred:
+            import sys
+            try:
+                cache_stage.__exit__(*sys.exc_info())
+            except BaseException as cleanup_error:
+                original.add_note(
+                    "Embedding-cache staging cleanup also failed: "
+                    f"type={type(cleanup_error).__name__}, error={cleanup_error}"
+                )
+        raise
 
     return trainer, lit, dm
+
+
+def train_from_configs(*args: Any, **kwargs: Any) -> Tuple[
+    Optional[ptl.Trainer],
+    Optional[ptl.LightningModule],
+    Optional[SpectralLightningDataModule],
+]:
+    """Run one training lifecycle with terminal cleanup for owned CV folds."""
+    # The concrete CV coordinator passes this private control argument by
+    # keyword, but retain the positional index for older programmatic callers
+    # that used the original public signature.
+    fold = kwargs.get("_cv_heldout_fold")
+    if fold is None and len(args) > 9:
+        fold = args[9]
+    lifecycle = _CVFoldLifecycle(enabled=fold is not None)
+    kwargs["_cv_cleanup"] = lifecycle
+    try:
+        result = _train_from_configs_impl(*args, **kwargs)
+    except BaseException as original:
+        lifecycle.cleanup_after_failure(original)
+        raise
+    lifecycle.transfer()
+    return result

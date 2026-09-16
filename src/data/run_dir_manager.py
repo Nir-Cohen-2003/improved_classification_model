@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+import uuid
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from .logging_utils import log_function
 from .mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
 from .split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, read_and_validate as validate_split_manifest
 from .ood_split_metadata import validate_ood_cache
+from .cv_split_manifest import load_cv_exclusion_keys, SCHEMA as CV_SPLIT_SCHEMA
 
 
 _BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "primary-class-bitbirch-molecule-allocation-v2"
@@ -66,6 +69,13 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     """Compute the splitting subdirectory name (named, not hashed)."""
     method = data_config.splitting_method
     seed = data_config.splitting_seed
+    if method == "list_exclude_cv":
+        if not data_config.exclusion_list_csv:
+            raise ValueError("list_exclude_cv split naming requires exclusion_list_csv; got None.")
+        _keys, audit = load_cv_exclusion_keys(data_config.exclusion_list_csv)
+        if isinstance(data_config.cv_folds, bool) or not isinstance(data_config.cv_folds, int) or data_config.cv_folds < 2:
+            raise ValueError(f"list_exclude_cv split naming requires cv_folds >= 2; got {data_config.cv_folds!r}.")
+        return f"{method}_k{data_config.cv_folds}_seed{seed}_{CV_SPLIT_SCHEMA}_{audit.key_set_digest[:12]}"
     base = f"{method}_{test_fraction}_{val_fraction}_{seed}"
     bitbirch_payload = {
         "negative_contract": "primary-class-v2",
@@ -382,8 +392,18 @@ def select_or_create_run_dir(
 
     # 1. Token Hash — only stuff that impacts token creation
     graph_dir = _token_graph_dir(base_lmdb_dir, data_config, spectral_library_path)
+    if graph_dir.is_symlink():
+        raise ValueError(
+            f"Refusing to use symlinked token graph directory: path={graph_dir}, "
+            f"target={os.readlink(graph_dir)!r}."
+        )
     graph_dir.mkdir(parents=True, exist_ok=True)
     policy_manifest = graph_dir / "universal_class_policy.json"
+    if policy_manifest.is_symlink():
+        raise ValueError(
+            f"Refusing to inspect or replace symlinked graph policy marker: path={policy_manifest}, "
+            f"target={os.readlink(policy_manifest)!r}."
+        )
     manifest_payload = {
         "schema": CANONICAL_MASS_POLICY_VERSION,
         "mass_source": "minimum_precursor_mz_per_molecule",
@@ -392,23 +412,55 @@ def select_or_create_run_dir(
         ),
         "class_names": list(FLAT_CLASSES),
     }
+    repair_policy_marker = not policy_manifest.exists()
+    existing_manifest = None
     if policy_manifest.exists():
-        with policy_manifest.open("r") as handle:
-            existing_manifest = json.load(handle)
-        if existing_manifest.get("schema") != manifest_payload["schema"]:
-            raise ValueError(
-                f"Graph policy marker {policy_manifest} has incompatible canonical mass "
-                f"schema={existing_manifest.get('schema')!r}; expected {manifest_payload['schema']!r}. "
-                "Stale cache must be regenerated."
+        try:
+            with policy_manifest.open("r") as handle:
+                existing_manifest = json.load(handle)
+            required_marker_fields = {"schema", "mass_source", "fingerprint", "class_names"}
+            repair_policy_marker = (
+                not isinstance(existing_manifest, dict)
+                or not required_marker_fields.issubset(existing_manifest)
             )
-        if existing_manifest.get("fingerprint") != manifest_payload["fingerprint"]:
-            raise ValueError(
-                f"Graph policy marker {policy_manifest} does not match active universal "
-                f"fingerprint={manifest_payload['fingerprint']!r}; stale cache must be regenerated."
-            )
-    else:
-        with policy_manifest.open("w") as handle:
-            json.dump(manifest_payload, handle, indent=2, sort_keys=True)
+        except (OSError, json.JSONDecodeError, TypeError):
+            # This marker is reconstructible from the active config. Preserve
+            # the malformed evidence until the replacement is durable.
+            repair_policy_marker = True
+        if not repair_policy_marker:
+            if existing_manifest != manifest_payload:
+                raise ValueError(
+                    f"Graph policy marker {policy_manifest} is incompatible with the active policy: "
+                    f"expected={manifest_payload!r}, actual={existing_manifest!r}."
+                )
+            if existing_manifest["schema"] != manifest_payload["schema"]:
+                raise ValueError(
+                    f"Graph policy marker {policy_manifest} has incompatible canonical mass "
+                    f"schema={existing_manifest['schema']!r}; expected {manifest_payload['schema']!r}. "
+                    "Stale cache must be regenerated."
+                )
+            if existing_manifest["fingerprint"] != manifest_payload["fingerprint"]:
+                raise ValueError(
+                    f"Graph policy marker {policy_manifest} does not match active universal "
+                    f"fingerprint={manifest_payload['fingerprint']!r}; stale cache must be regenerated."
+                )
+    if repair_policy_marker:
+        temporary = policy_manifest.with_name(f".{policy_manifest.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temporary.open("w") as handle:
+                json.dump(manifest_payload, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, policy_manifest)
+            directory_fd = os.open(policy_manifest.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
 
     # 2. Splitting subdir — named, not hashed
     split_dir = resolve_requested_split_dir(

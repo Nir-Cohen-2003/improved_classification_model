@@ -24,6 +24,7 @@ multiple-seeds-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_s
 multiple-seeds-embedding-accuracy = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_embedding_accuracy.py --config configs/multiple_seeds/predicted_embedding_class_accuracy.yaml" }
 embedding-fidelity-report = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_fidelity.py --config configs/multiple_seeds/embedding_fidelity_analysis.yaml" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple_seed_experiment.py" }
+plot-per-class-precision-recall = { cmd = "PYTHONPATH=. python scripts/plot_per_class_precision_recall.py" }
 predicted-embedding-cosine = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_cosine.py" }
 class-dispersion = { cmd = "PYTHONPATH=. python scripts/analyze_class_dispersion.py" }
 class-dispersion-correlation = { cmd = "PYTHONPATH=. python scripts/correlate_class_dispersion.py --dispersion reports/class_dispersion.csv --model-summary logs/multiple_seeds_analysis/analysis/summary/per_class_summary.parquet --output-dir logs/multiple_seeds_analysis/analysis/summary/dispersion_correlations" }
@@ -144,6 +145,34 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 [tasks.infer]
 cmd = "python -m src.inference.main --output inference_results"
 
+[tasks.infer-plasma-annotations]
+cmd = "python -m src.inference.plasma_annotation"
+
+# list_exclude_cv tasks read the spectral-library source from data_config and
+# use the normal configured/default LMDB resolution.
+[tasks.pretrain-encoder-cv]
+cmd = "python -m src.training.main --stage pretrain --data-config {{ data_config }} --model-config {{ model_config }} --training-config {{ training_config }}"
+args = [
+  { "arg" = "data_config" },
+  { "arg" = "model_config" },
+  { "arg" = "training_config" },
+]
+
+[tasks.finetune-tabpfn-cv]
+cmd = "python -m src.training.main --stage finetune --data-config {{ data_config }} --model-config {{ model_config }} --training-config {{ training_config }}"
+args = [
+  { "arg" = "data_config" },
+  { "arg" = "model_config" },
+  { "arg" = "training_config" },
+]
+
+[tasks.report-cv]
+cmd = "python -m src.training.cv_reporting --run-dir {{ run_dir }} --threshold {{ threshold }}"
+args = [
+  { "arg" = "run_dir" },
+  { "arg" = "threshold" },
+]
+
 
 # =============================================================================
 # Ensemble: Finetuned GNN + Pre-computed TabICL/TabPFN Predictions
@@ -215,7 +244,6 @@ scikit-learn = ">=1.7.2,<2"
 python-lmdb = "*"
 tensorboard = ">=2.20.0,<3"
 umap-learn = "*"
-tabpfn = ">=8.0.0,<9"
 
 altair = ">=6.0.0,<7"
 marimo = ">=0.23.1,<0.24"
@@ -230,3 +258,4 @@ gmpy2 = "*"
 tabicl = {extras = ["finetune"]}
 smirk   = "*"
 bblean = ">=0.10.3, <0.11"
+tabpfn = ">=9.0.0,<10"

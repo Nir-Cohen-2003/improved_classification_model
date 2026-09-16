@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import logging
 import shutil
+import sys
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Optional
+from typing import Any, Optional
 
 import polars as pl
 from torch.utils.data import DataLoader
@@ -54,6 +57,8 @@ from .canonical_mass import (
 )
 from .class_mass_policy import universal_policy_fingerprint
 from .split_manifest import read_and_validate as validate_split_manifest
+from .cv_split_manifest import CVNativePublication, cv_source_digest, load_cv_exclusion_keys, publish_cv_native
+from ..training.cv_artifacts import CVRolePopulation, ordered_id_digest
 from .ood_split_metadata import build_metadata as build_ood_metadata, validate_ood_cache
 
 from .mol_annotation import (
@@ -65,6 +70,7 @@ from .mol_annotation import (
     is_all_classes_mass_aware_polars,
 )
 from .run_dir_manager import select_or_create_run_dir
+from ..utils.cv_artifact_lifecycle import OwnedCVStage, recover_owned_cv_stages
 from .schemas import validate_precursor_mz
 from .target_generation import (
     _compute_canonical_molecule_table,
@@ -78,9 +84,123 @@ from .token_dataloader import AnnotatedLMDBTokenDataset, LMDBTokenDataset
 logger = logging.getLogger(__name__)
 
 
+_CV_BASE_CACHE_IDENTITY = "cv_base_cache_identity.json"
+_CV_BASE_PREPARATION_SCHEMA = "token-base-preparation-v1"
+_CV_REQUIRED_SOURCE_COLUMNS = (
+    "precursor_formula_array",
+    "precursor_mz",
+    "cleaned_normalized_intensity",
+    "cleaned_fragment_formulas",
+    "collision_energy_NCE",
+    "ion_mode",
+    "instrument_type",
+    "precursor_type",
+    "base_inchikey",
+    "smiles",
+)
+
+
+def _cv_base_preparation_contract(data_config, mask_logic: str) -> dict:
+    """Describe every configured contract that can change CV base artifacts."""
+    return {
+        "schema": _CV_BASE_PREPARATION_SCHEMA,
+        "required_source_columns": list(_CV_REQUIRED_SOURCE_COLUMNS),
+        "filter_ion_mode": data_config.filter_ion_mode,
+        "filter_collision_energy": bool(data_config.filter_collision_energy),
+        "canonical_mass_policy": "minimum-precursor-mz-v1",
+        "universal_label_policy": universal_policy_fingerprint(
+            data_config, FLAT_CLASSES, CLASS_TO_TOPLEVEL
+        ),
+        "formula_length": int(data_config.formula_length),
+        "store_mask": bool(data_config.store_mask),
+        "mask_build_device": data_config.mask_build_device,
+        "token_feature_spec": data_config.token_feature_spec,
+        "mask_logic": mask_logic,
+    }
+
+
+def _cv_base_cache_identity(source_path: Path, data_config, mask_logic: str) -> dict:
+    """Return a digest binding source bytes and base-token preparation semantics."""
+    if not source_path.is_file():
+        raise FileNotFoundError(
+            f"Configured spectral-library source is missing: path={source_path}."
+        )
+    source_hash = hashlib.sha256()
+    with source_path.open("rb") as source_file:
+        for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+            source_hash.update(chunk)
+    source_digest = source_hash.hexdigest()
+    contract = _cv_base_preparation_contract(data_config, mask_logic)
+    # Normalize values such as tuple-valued feature settings exactly as they
+    # will be persisted, so read-back comparison is an exact identity check.
+    contract = json.loads(
+        json.dumps(contract, sort_keys=True, separators=(",", ":"), default=str)
+    )
+    payload = {
+        "schema": _CV_BASE_PREPARATION_SCHEMA,
+        "source_bytes_sha256": source_digest,
+        "preparation_contract": contract,
+    }
+    payload["identity_sha256"] = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return payload
+
+
+def _write_cv_base_cache_identity(graph_dir: Path, identity: dict) -> None:
+    """Publish the source/preparation binding after base artifacts succeed."""
+    path = graph_dir / _CV_BASE_CACHE_IDENTITY
+    path.write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n")
+
+
+def _read_cv_base_cache_identity(graph_dir: Path) -> dict | None:
+    """Read a cache binding, treating a malformed binding as a cache miss."""
+    path = graph_dir / _CV_BASE_CACHE_IDENTITY
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def _cv_native_candidate_roots(root: Path) -> list[Path]:
+    """Return canonical and versioned CV roots in deterministic order.
+
+    A source-byte rebuild may publish beside an older canonical root.  The
+    manifest source digest is authoritative; callers validate each candidate
+    before adopting it, so a stale sibling can never be silently reused.
+    """
+    candidates = [root]
+    if root.parent.exists():
+        candidates.extend(
+            candidate
+            for candidate in sorted(root.parent.glob(f"{root.name}-*"))
+            if candidate.is_dir()
+        )
+    return list(dict.fromkeys(candidates))
+
+
 # ---------------------------------------------------------------------------
 # TokenDataSpec
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CVFoldView:
+    """Native molecule-disjoint CV view; no ordinary validation role exists."""
+    included: pl.DataFrame
+    heldout: pl.DataFrame
+    excluded_test: pl.DataFrame
+    heldout_fold_id: int
+
+    @property
+    def training(self) -> pl.DataFrame:
+        heldout_keys = set(self.heldout.get_column("base_inchikey").to_list())
+        return self.included.filter(~pl.col("base_inchikey").is_in(heldout_keys))
 
 
 @dataclass
@@ -105,6 +225,10 @@ class TokenDataSpec:
     barlow_exclusive_batches: bool = False
     pooling_strategy: Optional[str] = None
     lmdb_base_dir: Path = Path("data/lmdb_splits")
+    # Concrete folds must be given the immutable canonical publication root
+    # and, when coordinated, the already validated publication descriptor.
+    cv_native_root: Optional[Path] = None
+    cv_native_publication: Any = None
 
     # populated by the engine
     graph_dir: Optional[Path] = field(init=False, default=None)
@@ -112,6 +236,7 @@ class TokenDataSpec:
     lmdb_dir: Optional[Path] = field(init=False, default=None)
     lmdb_paths: dict[str, Path] = field(init=False, default_factory=dict)
     full_tokens_path: Optional[Path] = field(init=False, default=None)
+    cv_heldout_fold: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +367,117 @@ def _mass_mask_universal_classes(df: pl.DataFrame, data_config) -> pl.DataFrame:
     )
     return df.drop("universal_all_classes").with_columns(labels.alias("universal_all_classes")) \
         if "universal_all_classes" in df.columns else df.with_columns(labels.alias("universal_all_classes"))
+
+
+def _prepare_cv_source_bounded(
+    source_path: Path,
+    output_path: Path,
+    data_config,
+    mask_logic: str,
+) -> None:
+    """Prepare a cold CV source with bounded eager batches.
+
+    CV cache creation is a data-publication boundary, so reading the complete
+    raw spectral library into one DataFrame is not acceptable.  Filtering and
+    formula reduction remain the existing trusted operations, but they run on
+    bounded batches.  Molecule labels and canonical masses are resolved from
+    narrow relations between passes, then the masked batches are streamed into
+    the final parquet.
+    """
+    source = pl.scan_parquet(str(source_path))
+    schema = source.collect_schema().names()
+    missing = [column for column in _CV_REQUIRED_SOURCE_COLUMNS if column not in schema]
+    if missing:
+        raise ValueError(
+            f"Input dataframe missing required columns: {missing}. Present columns: {schema}."
+        )
+    if "spectrum_id" not in schema:
+        source = source.with_row_index("spectrum_id")
+    if "num_clean_peaks" not in schema:
+        source = source.with_columns(
+            pl.col("cleaned_normalized_intensity").list.len().alias("num_clean_peaks")
+        )
+
+    batch_size = int(data_config.dataprep_batch_size)
+    if batch_size <= 0:
+        raise ValueError(
+            f"CV bounded preparation requires positive dataprep_batch_size; actual={batch_size}."
+        )
+    keys = (
+        source.select("base_inchikey")
+        .unique(maintain_order=True)
+        .with_row_index("mol_label")
+        .collect()
+    )
+    stage_root = Path(tempfile.mkdtemp(prefix=f".{output_path.stem}-cv-stage-", dir=output_path.parent))
+    raw_parts = stage_root / "raw"
+    masked_parts = stage_root / "masked"
+    try:
+        raw_parts.mkdir()
+        masked_parts.mkdir()
+        raw_index = 0
+        for batch_index, batch in enumerate(source.collect_batches(chunk_size=batch_size)):
+            precursor_errors = validate_precursor_mz(
+                batch,
+                file_path=f"{source_path} [batch={batch_index}]",
+            )
+            if precursor_errors:
+                raise ValueError(
+                    "CV bounded source contains invalid precursor_mz values: "
+                    + " ".join(precursor_errors)
+                )
+            prepared = prepare_spectral_library(
+                batch,
+                filter_ion_mode=data_config.filter_ion_mode,
+                filter_collision_energy=data_config.filter_collision_energy,
+                allow_empty_batch=True,
+            )
+            if prepared.height == 0:
+                del batch, prepared
+                continue
+            prepared = prepared.drop("mol_label").join(keys, on="base_inchikey", how="left")
+            if prepared.get_column("mol_label").null_count():
+                raise ValueError(
+                    f"CV bounded preparation produced null molecule labels in batch={raw_index}; "
+                    f"source={source_path}, rows={prepared.height}."
+                )
+            prepared.write_parquet(raw_parts / f"part-{raw_index:06d}.parquet")
+            raw_index += 1
+            del batch, prepared
+        if raw_index == 0:
+            raise ValueError(f"CV source became empty after preprocessing: source={source_path}.")
+
+        # This relation is narrow (one row per molecule), unlike the source
+        # spectra, and is the only cross-batch state retained in memory.
+        masses = (
+            pl.scan_parquet(str(raw_parts / "part-*.parquet"))
+            .select(["mol_label", "precursor_mz"])
+            .with_columns(pl.col("precursor_mz").cast(pl.Float64))
+            .group_by("mol_label")
+            .agg(pl.col("precursor_mz").min().alias("canonical_mass"))
+            .collect()
+        )
+        surviving_labels = (
+            pl.scan_parquet(str(raw_parts / "part-*.parquet"))
+            .select("mol_label")
+            .unique()
+            .select(pl.len())
+            .collect()
+            .item()
+        )
+        if masses.height != int(surviving_labels):
+            raise ValueError(
+                f"CV canonical mass coverage mismatch: surviving_labels={surviving_labels}, "
+                f"masses={masses.height}, source={source_path}."
+            )
+        for raw_path in sorted(raw_parts.glob("part-*.parquet")):
+            batch = pl.read_parquet(raw_path).join(masses, on="mol_label", how="left")
+            batch = _mass_mask_universal_classes(batch, data_config)
+            batch.write_parquet(masked_parts / raw_path.name)
+            del batch
+        pl.scan_parquet(str(masked_parts / "part-*.parquet")).sink_parquet(output_path)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -541,13 +777,19 @@ def _validate_join_result(
     null_count = joined_lf.select(pl.col(ann_col).null_count()).collect().item()
     # For an m:1 left join on mol_label where every checkpoint mol_label
     # has a right-side entry, nulls are unexpected.
-    if null_count == joined_n:
-        # All nulls — warn or raise?  This is suspicious for non-empty joins.
+    if null_count:
+        sample_ids = (
+            joined_lf.filter(pl.col(ann_col).is_null())
+            .select("spectrum_id")
+            .head(10)
+            .collect()
+            .get_column("spectrum_id")
+            .to_list()
+        )
         raise ValueError(
-            f"Annotation column '{ann_col}' is entirely NULL after join "
-            f"({joined_n} rows). If the join key did not match any right-side "
-            f"entries, the annotation computation is disconnected from the "
-            f"checkpoint. Path: {joined_path}"
+            f"Annotation column '{ann_col}' contains null values after join: "
+            f"null_count={null_count}, rows={joined_n}, sample_spectrum_ids={sample_ids!r}, "
+            f"path={joined_path}."
         )
 
     # ---- m:1 cardinality ----
@@ -849,6 +1091,25 @@ class TokenDataEngine:
         self.batch_size = spec.batch_size
         self.barlow_exclusive_batches = spec.barlow_exclusive_batches
         self.pooling_strategy = spec.pooling_strategy
+        self.cv_heldout_fold = spec.cv_heldout_fold
+        self.cv_native_root = Path(spec.cv_native_root) if spec.cv_native_root is not None else None
+        self.cv_native_publication: CVNativePublication | None = None
+        if spec.cv_native_publication is not None:
+            if not isinstance(spec.cv_native_publication, CVNativePublication):
+                raise TypeError(
+                    f"cv_native_publication must be CVNativePublication, observed={type(spec.cv_native_publication).__name__}."
+                )
+            if self.cv_native_root is not None and self.cv_native_root.resolve() != spec.cv_native_publication.root.resolve():
+                raise ValueError(
+                    f"CV publication/root mismatch: root={self.cv_native_root}, "
+                    f"publication_root={spec.cv_native_publication.root}."
+                )
+            # Revalidate the descriptor's immutable files and manifest before
+            # any fold scan; do not trust a mutable path discovered later.
+            self.cv_native_publication = CVNativePublication.from_root(
+                spec.cv_native_publication.root, spec.cv_native_publication.manifest
+            )
+            self.cv_native_root = self.cv_native_publication.root
 
         # Choose or create run directory (uuid'd) based on args fingerprint.
         with log_call(
@@ -870,6 +1131,57 @@ class TokenDataEngine:
         self.graph_dir = spec.graph_dir
         self.split_dir = spec.split_dir
         self.lmdb_dir = spec.lmdb_dir
+        self._native_cv_split_dir = self.cv_native_root or self.split_dir
+        self._cv_work_dir = None
+        self._cv_stage: OwnedCVStage | None = None
+        if self.cv_heldout_fold is not None:
+            if self.data_config.splitting_method != "list_exclude_cv":
+                raise ValueError(f"cv_heldout_fold requires splitting_method='list_exclude_cv'; actual={self.data_config.splitting_method!r}.")
+            if self.cv_native_root is None:
+                # The run-directory resolver already selected the canonical
+                # split path before the disposable role namespace is created.
+                # This is a path-backed lookup, never permission to recompute.
+                self.cv_native_root = self.split_dir
+                self._native_cv_split_dir = self.cv_native_root
+            if self.cv_native_publication is None:
+                self.cv_native_publication = CVNativePublication.from_root(self.cv_native_root)
+            if self.cv_native_publication.manifest.cv_folds != self.data_config.cv_folds:
+                raise ValueError(f"CV native publication fold mismatch: root={self.cv_native_root}, expected={self.data_config.cv_folds}, actual={self.cv_native_publication.manifest.cv_folds}.")
+            if self.cv_native_publication.manifest.seed != self.data_config.splitting_seed:
+                raise ValueError(f"CV native publication seed mismatch: root={self.cv_native_root}, expected={self.data_config.splitting_seed}, actual={self.cv_native_publication.manifest.seed}.")
+            if isinstance(self.cv_heldout_fold, bool) or not isinstance(self.cv_heldout_fold, int) or not 0 <= self.cv_heldout_fold < self.data_config.cv_folds:
+                raise ValueError(f"cv_heldout_fold must be an integer in [0,{self.data_config.cv_folds}); actual={self.cv_heldout_fold!r}.")
+            # Recover only stale stages for this exact project/native identity;
+            # another run's disposable stage is never a cleanup candidate.
+            stage_owner = f"{self.cv_native_publication.manifest.source_digest}:{self.cv_native_publication.manifest.manifest_id}:fold-{self.cv_heldout_fold}"
+            recover_owned_cv_stages(Path(tempfile.gettempdir()), artifact_kind="fold-view", owner=stage_owner)
+            try:
+                self._cv_stage = OwnedCVStage.create(
+                    Path(tempfile.gettempdir()), artifact_kind="fold-view", owner=stage_owner
+                )
+                self._cv_stage.__enter__()
+                self._cv_work_dir = self._cv_stage.path
+                # The existing annotation/LMDB machinery is reused in an isolated
+                # disposable directory; published CV roots never gain ordinary
+                # role artifacts.
+                self.split_dir = self._cv_work_dir / "split"
+                self.lmdb_dir = self._cv_work_dir / "lmdb"
+                self.split_dir.mkdir(parents=True, exist_ok=True)
+                self.lmdb_dir.mkdir(parents=True, exist_ok=True)
+            except BaseException as original:
+                # Construction can fail after the owned stage has been entered
+                # (for example, while creating a role directory).  Dispose it
+                # here because no datamodule exists for the trainer boundary to
+                # register yet; preserve the original error if cleanup fails.
+                if self._cv_stage is not None:
+                    try:
+                        self._cv_stage.__exit__(*sys.exc_info())
+                    except BaseException as cleanup_error:
+                        original.add_note(
+                            "CV fold construction cleanup also failed: "
+                            f"type={type(cleanup_error).__name__}, error={cleanup_error}"
+                        )
+                raise
         self.ood_meta = None
 
         self.lmdb_paths = {
@@ -891,6 +1203,9 @@ class TokenDataEngine:
         self._bounds: dict = {}
         self._associations: dict[str, SplitSpectrumAssociation] = {}
         self._prepare_data_done = False
+        self.cv_split_result = None
+        self.prepared_role_populations: dict[str, Any] = {}
+        self.cv_view: CVFoldView | None = None
 
         targets_str = self.multi_target if self.multi_target else self.train_annotation
         print(
@@ -906,6 +1221,7 @@ class TokenDataEngine:
     def _load_base_splits_for_canonical(
         self, split_names: list[str],
         required: Optional[list[str]] = None,
+        columns: Optional[list[str]] = None,
     ) -> list[pl.DataFrame]:
         """Load base splits and validate ``mol_label <-> base_inchikey`` mappings.
 
@@ -944,7 +1260,10 @@ class TokenDataEngine:
                         f"{base_path}, skipping."
                     )
                 continue
-            base_df = pl.read_parquet(str(base_path))
+            read_columns = columns
+            if read_columns is not None:
+                read_columns = list(dict.fromkeys([*read_columns, "mol_label", "base_inchikey"]))
+            base_df = pl.read_parquet(str(base_path), columns=read_columns)
             # Validate per-split mapping — each split must be internally
             # consistent before we combine across splits.
             _validate_mol_label_identities(base_df)
@@ -997,7 +1316,86 @@ class TokenDataEngine:
 
         t0 = perf_counter()
         print("[TokenDataEngine] prepare_data: START")
-        self.lmdb_dir.mkdir(exist_ok=True, parents=True)
+        # Native CV publishes directly into ``split_dir``; creating the
+        # ordinary target child first would make an otherwise empty native
+        # root look occupied after an interrupted run.  Ordinary runs still
+        # create their target namespace before validation.
+        if not (
+            self.data_config.splitting_method == "list_exclude_cv"
+            and self.cv_heldout_fold is None
+        ):
+            self.lmdb_dir.mkdir(exist_ok=True, parents=True)
+
+        # A complete native CV publication is reusable as-is.  The ordinary
+        # validator expects train/val/test LMDBs and must never inspect or
+        # replace this namespace.
+        if self.data_config.splitting_method == "list_exclude_cv" and self.cv_heldout_fold is None:
+            from .cache_validation import validate_cv_base_cache
+            native = None
+            native_validation_failed = False
+            native_root = self._native_cv_split_dir
+            current_identity = _cv_base_cache_identity(
+                Path(self.spec.spectral_library_path), self.data_config, self.mask_logic
+            )
+            cached_identity = _read_cv_base_cache_identity(self.graph_dir)
+            if cached_identity != current_identity:
+                print(
+                    "[TokenDataEngine] prepare_data: CV base cache identity mismatch; "
+                    f"regenerating graph/base artifacts. expected={current_identity!r}, "
+                    f"actual={cached_identity!r}."
+                )
+            else:
+                source_path = self.graph_dir / "base_dataset.parquet"
+                if not source_path.is_file():
+                    raise ValueError(f"Native CV cache exists but its canonical source is missing: path={source_path}.")
+                if not self.data_config.exclusion_list_csv:
+                    raise ValueError("Native CV cache reuse requires the current exclusion_list_csv; got None.")
+                _keys, exclusion_audit = load_cv_exclusion_keys(self.data_config.exclusion_list_csv)
+                expected_source_digest = cv_source_digest(source_path)
+                candidates = _cv_native_candidate_roots(native_root)
+                candidate_errors: list[str] = []
+                for candidate in candidates:
+                    if not (candidate / "cv_manifest.json").is_file():
+                        continue
+                    try:
+                        native = validate_cv_base_cache(
+                            candidate,
+                            expected_folds=self.data_config.cv_folds,
+                            expected_seed=int(self.data_config.splitting_seed),
+                            expected_source_digest=expected_source_digest,
+                            expected_exclusion_keys_digest=exclusion_audit.key_set_digest,
+                            expected_allocation_policy="molecule_shuffle_v1",
+                            expected_allocation_version="numpy.PCG64.array_split-v1",
+                        )
+                    except ValueError as exc:
+                        diagnostic = f"{candidate}: {exc}"
+                        candidate_errors.append(diagnostic)
+                        if candidate.resolve() == native_root.resolve():
+                            native_validation_failed = True
+                        print(
+                            "[TokenDataEngine] prepare_data: Native CV publication failed "
+                            f"comprehensive validation; will rebuild safely: {diagnostic}"
+                        )
+                        continue
+                    self._native_cv_split_dir = candidate
+                    break
+                if native is None and native_validation_failed:
+                    # A failed canonical validation is recoverable publication
+                    # corruption/staleness.  Keep the exact diagnostic visible,
+                    # but let the staged publisher quarantine it and rebuild.
+                    print(
+                        "[TokenDataEngine] prepare_data: Canonical native CV root is "
+                        "comprehensively invalid; proceeding with staged rebuild. "
+                        f"diagnostics={candidate_errors!r}"
+                    )
+            if native is not None:
+                self.cv_native_publication = native
+                # Compatibility metadata only; never retain partition frames.
+                from types import SimpleNamespace
+                self.cv_split_result = SimpleNamespace(manifest=native.manifest)
+                self._prepare_data_done = True
+                print(f"[TokenDataEngine] prepare_data: Reusing complete native CV publication at {native.root}; partitions remain path-backed")
+                return
 
         bounds_path = self.lmdb_dir / "bounds_meta.json"
         featurizer_meta_path = self.graph_dir / "featurizer_meta.json"
@@ -1014,8 +1412,12 @@ class TokenDataEngine:
                 self.full_tokens_path,
                 self.data_config,
                 validation_annotation,
+                base_split_dir=self.split_dir,
             )
         all_valid = all(validation["valid"].values())
+        if self.data_config.splitting_method == "list_exclude_cv":
+            # Ordinary role completeness cannot satisfy a CV request.
+            all_valid = False
 
         # For multi-target, additionally verify that all annotation columns exist.
         if all_valid and self.multi_target:
@@ -1120,16 +1522,13 @@ class TokenDataEngine:
                         "[TokenDataEngine] prepare_data: Regenerating featurizer metadata..."
                     )
                     base_dataset_path = self.graph_dir / "base_dataset.parquet"
-                    with log_call("pl.read_parquet", path=str(base_dataset_path)):
-                        df = pl.read_parquet(base_dataset_path)
                     featurizer_meta = compute_featurizer_meta_tokens(
-                        df,
+                        base_dataset_path,
                         self.data_config.formula_length,
                         self.data_config.token_feature_spec,
                     )
                     with open(featurizer_meta_path, "w") as fh:
                         json.dump(featurizer_meta, fh)
-                    del df
                     print(
                         f"[TokenDataEngine] prepare_data: Wrote featurizer metadata to {featurizer_meta_path}"
                     )
@@ -1201,7 +1600,7 @@ class TokenDataEngine:
         # Compute & cache per-class spectra/molecule stats (idempotent). New
         # path-backed BitBirch generation computes this before releasing the
         # eager source; all other splitters return their required frame here.
-        if df is not None:
+        if df is not None and self.data_config.splitting_method != "list_exclude_cv":
             compute_class_stats(
                 df,
                 self.graph_dir,
@@ -1210,6 +1609,13 @@ class TokenDataEngine:
                 ),
             )
             del df
+
+        # CV native partitions are consumed by the dedicated CV training
+        # coordinator.  Do not continue into the ordinary three-role
+        # annotation/LMDB path, which would fabricate train/val/test views.
+        if self.data_config.splitting_method == "list_exclude_cv" and self.cv_heldout_fold is None:
+            self._prepare_data_done = True
+            return
 
         # ---- Validate configuration before mutating the annotation list ----
         if not hasattr(self.data_config, "embedding_batch_size"):
@@ -1262,10 +1668,46 @@ class TokenDataEngine:
         # Under the private-only checkpoint model (approved-plan.md),
         # ``{split}_annotated.parquet`` is never written or loaded.
         print("[TokenDataEngine] prepare_data: Loading splits...")
+        concrete_cv = self.cv_heldout_fold is not None
         splits: dict[str, Optional[pl.DataFrame]] = {}
         for split_name in ["train", "val", "test"]:
             target_path = self.lmdb_dir / f"{split_name}.parquet"
             base_path = self.split_dir / f"{split_name}_base.parquet"
+
+            if concrete_cv:
+                # Concrete CV roles are path-backed.  Never retain a full-width
+                # train/val/test frame while annotations are computed: the
+                # checkpoint sink below streams each role independently.  This
+                # narrow label relation is only used to derive molecule keys.
+                if not base_path.exists():
+                    splits[split_name] = None
+                    continue
+                role_schema = pl.scan_parquet(str(base_path)).collect_schema().names()
+                if "mol_label" not in role_schema:
+                    raise ValueError(
+                        f"CV role source is missing mol_label: split={split_name}, "
+                        f"path={base_path}, columns={role_schema}."
+                    )
+                role_labels = (
+                    pl.scan_parquet(str(base_path))
+                    .select(["spectrum_id", "mol_label"])
+                    .collect()
+                )
+                if role_labels.height == 0 and split_name in ("val", "test"):
+                    splits[split_name] = None
+                    del role_labels
+                    continue
+                if role_labels.height == 0 and split_name == "train":
+                    raise ValueError(
+                        f"[TokenDataEngine] prepare_data: train base split is empty "
+                        f"(row_count=0, path={base_path})."
+                    )
+                splits[split_name] = role_labels
+                print(
+                    f"[TokenDataEngine] prepare_data: Registered CV role {split_name} "
+                    f"from lazy source ({role_labels.height} rows; labels only)."
+                )
+                continue
 
             if target_path.exists():
                 # Target parquet may be missing smiles (dropped for space), which we need
@@ -1328,11 +1770,13 @@ class TokenDataEngine:
         # same label.
         base_splits = self._load_base_splits_for_canonical(
             ["train", "val", "test"], required=["train"],
+            columns=["mol_label", "base_inchikey", "smiles", "precursor_mz"],
         )
-        all_base_rows = pl.concat(base_splits)
-        canonical_mol_table = _compute_canonical_molecule_table(
-            _canonical_table_projection(all_base_rows)
+        all_base_rows = pl.concat(
+            [_canonical_table_projection(frame) for frame in base_splits],
+            how="vertical_relaxed",
         )
+        canonical_mol_table = _compute_canonical_molecule_table(all_base_rows)
         del base_splits, all_base_rows
 
         # Filter each split to only retain spectra whose mol_labels survived
@@ -1345,7 +1789,7 @@ class TokenDataEngine:
             if split_df is not None:
                 before = split_df.height
                 splits[split_name] = split_df.join(
-                    surviving_labels, on="mol_label", how="inner"
+                    surviving_labels, on="mol_label", how="inner", maintain_order="left"
                 )
                 after = splits[split_name].height
                 if after < before:
@@ -1354,6 +1798,45 @@ class TokenDataEngine:
                         f"Filtered {before - after} spectra from {split_name} "
                         f"(mol_labels dropped by canonical table)."
                     )
+                if concrete_cv and split_name in ("val", "test") and splits[split_name].height == 0:
+                    # Optional roles are represented by absence of target,
+                    # metadata, and LMDB artifacts; never expose a stale role
+                    # from an earlier failed attempt.
+                    for stale in (
+                        self.lmdb_paths[split_name],
+                        self.lmdb_dir / f"{split_name}.parquet",
+                        self.lmdb_dir / f"{split_name}_meta.json",
+                    ):
+                        if stale.exists():
+                            if stale.is_dir():
+                                shutil.rmtree(stale)
+                            else:
+                                stale.unlink()
+                    splits[split_name] = None
+
+        if concrete_cv:
+            # Persist an independent survivor attestation before targets/LMDBs
+            # are published.  These narrow IDs are the only authority for
+            # optional empty roles; missing files are never treated as empty.
+            self.prepared_role_populations = {}
+            for role in ("train", "val", "test"):
+                base_path = self.split_dir / f"{role}_base.parquet"
+                if not base_path.is_file():
+                    raise ValueError(f"CV role source is missing: role={role!r}, path={base_path}.")
+                source_ids = pl.scan_parquet(base_path).select("spectrum_id").collect()["spectrum_id"].to_list()
+                survivor_frame = splits.get(role)
+                survivor_ids = [] if survivor_frame is None else survivor_frame["spectrum_id"].to_list()
+                status = "present" if survivor_ids else ("empty_native_role" if not source_ids else "empty_after_canonical_filter")
+                self.prepared_role_populations[role] = CVRolePopulation(
+                    role=role, original_count=len(source_ids), survivor_count=len(survivor_ids),
+                    source_ordered_id_digest=ordered_id_digest(source_ids), survivor_ordered_id_digest=ordered_id_digest(survivor_ids),
+                    status=status, reason="canonical mass/DBE survivor relation is empty" if not survivor_ids else None,
+                )
+        if concrete_cv and splits["train"] is not None and splits["train"].height == 0:
+            raise ValueError(
+                f"[TokenDataEngine] prepare_data: canonical filtering emptied train: "
+                f"fold={self.cv_heldout_fold}, path={self.split_dir / 'train_base.parquet'}."
+            )
 
         # Derive per-split unique molecules from the canonical table.
         unique_mols: dict[str, Optional[pl.DataFrame]] = {}
@@ -1361,17 +1844,20 @@ class TokenDataEngine:
             if split_df is None:
                 unique_mols[split_name] = None
                 continue
-            missing = [c for c in ("mol_label", "smiles") if c not in split_df.columns]
-            if missing:
-                raise ValueError(
-                    f"[TokenDataEngine] prepare_data: Cannot deduplicate {split_name} "
-                    f"split for annotation — required column(s) {missing} missing. "
-                    f"Available columns: {split_df.columns}. mol_label is assigned in "
-                    f"_prepare_base_tokens (_make_mol_label_from_base_inchikey) and "
-                    f"smiles is sanitized in prepare_spectral_library (step 8); both "
-                    f"must be present before the annotation loop."
-                )
-            # Get labels present in this split, then fetch canonical rows.
+            if not concrete_cv:
+                missing = [c for c in ("mol_label", "smiles") if c not in split_df.columns]
+                if missing:
+                    raise ValueError(
+                        f"[TokenDataEngine] prepare_data: Cannot deduplicate {split_name} "
+                        f"split for annotation — required column(s) {missing} missing. "
+                        f"Available columns: {split_df.columns}. mol_label is assigned in "
+                        f"_prepare_base_tokens (_make_mol_label_from_base_inchikey) and "
+                        f"smiles is sanitized in prepare_spectral_library (step 8); both "
+                        f"must be present before the annotation loop."
+                    )
+            # Get labels present in this split, then fetch canonical rows.  In a
+            # concrete CV fold split_df contains labels only; all annotation
+            # inputs come from the canonical narrow relation.
             split_labels = split_df.select("mol_label").unique()
             split_canonical = canonical_mol_table.join(
                 split_labels, on="mol_label", how="inner"
@@ -1399,13 +1885,25 @@ class TokenDataEngine:
             f"[TokenDataEngine] prepare_data: Private run root: {private_root}"
         )
 
-        # Write initial private checkpoints from the loaded splits.
+        # Write initial private checkpoints.  Concrete CV roles are streamed
+        # one at a time from their path-backed sources; ordinary callers retain
+        # the historical eager compatibility path.
         checkpoint_paths: dict[str, Path] = {}
         for split_name in ["train", "val", "test"]:
             split_df = splits[split_name]
             if split_df is not None:
                 ckpt = private_root / f"{split_name}_checkpoint.parquet"
-                split_df.write_parquet(str(ckpt))
+                if concrete_cv:
+                    source_path = self.split_dir / f"{split_name}_base.parquet"
+                    survivor_ids = splits[split_name].select("spectrum_id")
+                    (
+                        pl.scan_parquet(str(source_path))
+                        .join(survivor_ids.lazy(), on="spectrum_id", how="semi", maintain_order="left")
+                        .sink_parquet(ckpt)
+                    )
+                    del survivor_ids
+                else:
+                    split_df.write_parquet(str(ckpt))
                 checkpoint_paths[split_name] = ckpt
                 print(
                     f"[TokenDataEngine] prepare_data: Wrote initial private "
@@ -1716,9 +2214,21 @@ class TokenDataEngine:
         for ann in required_annotations:
             final_cols.append(annotation_column_name(ann))
 
+        concrete_sid_to_idx: Optional[dict[int, int]] = None
         for split_name in ["train", "val", "test"]:
             ckpt_path = checkpoint_paths.get(split_name)
             if ckpt_path is None or not ckpt_path.exists():
+                if concrete_cv and split_name in ("val", "test"):
+                    for stale in (
+                        self.lmdb_paths[split_name],
+                        self.lmdb_dir / f"{split_name}.parquet",
+                        self.lmdb_dir / f"{split_name}_meta.json",
+                    ):
+                        if stale.exists():
+                            if stale.is_dir():
+                                shutil.rmtree(stale)
+                            else:
+                                stale.unlink()
                 continue
 
             # Verify all required columns exist before sinking.
@@ -1803,48 +2313,57 @@ class TokenDataEngine:
             with open(meta_staging, "w") as fh:
                 json.dump(meta, fh)
 
-            # ---- Commit protocol: parquet then metadata ----
-            # Both use atomic os.replace (no pre-delete).  If metadata commit
-            # fails after parquet succeeds, we attempt to restore old metadata
-            # from a .bak copy.  This ensures best-effort coherence.
+            # Concrete CV targets are the authoritative survivor relation.  Build
+            # the role LMDB from only their narrow ID column, in a fresh private
+            # path, before making any target visible to setup().
             split_path = self.lmdb_dir / f"{split_name}.parquet"
             meta_path = self.lmdb_dir / f"{split_name}_meta.json"
-
-            # Backup existing metadata (if any) for potential rollback.
-            meta_bak: Path | None = None
-            if meta_path.exists():
-                meta_bak = private_root / f"{split_name}_meta.bak.json"
-                shutil.copy2(str(meta_path), str(meta_bak))
-
-            # 1. Publish parquet.
-            split_staging.rename(split_path)
+            role_lmdb_path = self.lmdb_paths[split_name]
+            staged_lmdb_path = private_root / f"{split_name}.lmdb"
+            target_ids = pl.scan_parquet(str(split_staging)).select("spectrum_id").collect()
             try:
-                # 2. Publish metadata.
-                meta_staging.rename(meta_path)
-            except Exception:
-                # Metadata commit failed.  Restore old metadata from backup
-                # (if available) so the public file pair is coherent.
-                print(
-                    f"[TokenDataEngine] prepare_data: ERROR: metadata publication "
-                    f"failed for {split_name}. Parquet already committed. "
-                    f"Attempting metadata rollback..."
-                )
-                if meta_bak is not None and meta_bak.exists():
-                    shutil.copy2(str(meta_bak), str(meta_path))
-                    meta_bak.unlink()
-                    print(
-                        f"[TokenDataEngine] prepare_data: Rolled back metadata for "
-                        f"{split_name} from backup."
+                if concrete_cv:
+                    concrete_sid_to_idx = split_tokens_to_lmdb(
+                        split_name,
+                        target_ids,
+                        self.full_tokens_path,
+                        staged_lmdb_path,
+                        self.primary_annotation,
+                        private_root,
+                        save_meta=False,
+                        sid_to_idx=concrete_sid_to_idx,
+                        require_complete_spectrum_ids=True,
                     )
-                raise
-
-            # Clean up metadata backup on success.
-            if meta_bak is not None and meta_bak.exists():
-                meta_bak.unlink()
+                # Commit token data and metadata before the target parquet.  A
+                # target is setup-eligible only after its exact token relation
+                # and metadata are present.
+                if concrete_cv:
+                    role_lmdb_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(staged_lmdb_path, role_lmdb_path)
+                os.replace(meta_staging, meta_path)
+                os.replace(split_staging, split_path)
+            except Exception as exc:
+                # The concrete root is disposable.  Remove only this role's
+                # potentially partial public files; native artifacts are never
+                # destinations of this commit.
+                for path in (role_lmdb_path if concrete_cv else None, meta_path, split_path):
+                    if path is not None and path.exists():
+                        if path.is_dir():
+                            shutil.rmtree(path)
+                        else:
+                            path.unlink()
+                raise RuntimeError(
+                    f"Failed committing prepared role={split_name!r}; "
+                    f"target_staging={split_staging}, metadata_staging={meta_staging}, "
+                    f"lmdb_staging={staged_lmdb_path}."
+                ) from exc
+            finally:
+                del target_ids
 
             print(
                 f"[TokenDataEngine] prepare_data: Wrote final {split_path} "
-                f"({actual_n} rows, {len(final_cols)} columns) and metadata."
+                f"({actual_n} rows, {len(final_cols)} columns), metadata, and "
+                f"exact role LMDB={role_lmdb_path}."
             )
 
             # ---- Cleanup private artifacts for this split ----
@@ -1870,6 +2389,49 @@ class TokenDataEngine:
     # _prepare_base_tokens
     # ---------------------------------------------------------------------
 
+    def _prepare_cv_fold_roles(self) -> None:
+        """Materialize one isolated fold's role files from native scans.
+
+        The canonical publication is immutable and path-backed.  Only the
+        selected role files are created in the disposable fold namespace; no
+        source reread, relabelling, or repartitioning is performed here.
+        """
+        publication = self.cv_native_publication
+        if publication is None or self.cv_heldout_fold is None:
+            raise ValueError("CV fold role preparation requires a validated native publication and heldout fold.")
+        from types import SimpleNamespace
+        self.cv_split_result = SimpleNamespace(manifest=publication.manifest)
+        train_paths = [path for index, path in enumerate(publication.fold_paths) if index != self.cv_heldout_fold]
+        if not train_paths:
+            raise ValueError(f"CV fold={self.cv_heldout_fold} has no complementary fold paths: root={publication.root}.")
+        # Fold files are individually source-ordered, but concatenating them by
+        # fold number changes the canonical spectrum order.  Use the published
+        # source-order index while retaining lazy scans and bounded sinks.
+        order = pl.scan_parquet(publication.spectrum_order_path)
+        train_lazy = pl.concat([pl.scan_parquet(path) for path in train_paths], how="vertical").join(
+            order, on="spectrum_id", how="left"
+        )
+        val_lazy = pl.scan_parquet(publication.fold_path(self.cv_heldout_fold)).join(
+            order, on="spectrum_id", how="left"
+        )
+        test_lazy = pl.scan_parquet(publication.excluded_path).join(
+            order, on="spectrum_id", how="left"
+        )
+        for name, lazy in (("train", train_lazy), ("val", val_lazy), ("test", test_lazy)):
+            order_stats = lazy.select(
+                [pl.col("__source_order").null_count().alias("nulls"), pl.len().alias("rows")]
+            ).collect().row(0, named=True)
+            if int(order_stats["nulls"]):
+                raise ValueError(
+                    f"CV role source-order join left unmatched rows: role={name}, "
+                    f"fold={self.cv_heldout_fold}, null_order_rows={order_stats['nulls']}, "
+                    f"total_rows={order_stats['rows']}, root={publication.root}."
+                )
+            destination = self.split_dir / f"{name}_base.parquet"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            lazy.sort("__source_order").drop("__source_order").sink_parquet(destination)
+        print(f"[TokenDataEngine] CV fold={self.cv_heldout_fold}: role files sourced from canonical publication root={publication.root}")
+
     def _prepare_base_tokens(self, t0: float) -> pl.DataFrame | None:
         """Build the base token LMDB and per-split base parquets.
 
@@ -1878,6 +2440,9 @@ class TokenDataEngine:
         """
         base_parquet_path = self.graph_dir / "base_dataset.parquet"
         featurizer_meta_path = self.graph_dir / "featurizer_meta.json"
+        if self.data_config.splitting_method == "list_exclude_cv" and self.cv_heldout_fold is not None:
+            self._prepare_cv_fold_roles()
+            return None
         train_base_path = self.split_dir / "train_base.parquet"
         val_base_path = self.split_dir / "val_base.parquet"
         test_base_path = self.split_dir / "test_base.parquet"
@@ -1891,6 +2456,43 @@ class TokenDataEngine:
         splits_exist = all(
             path.exists() for path in (train_base_path, val_base_path, test_base_path)
         )
+
+        if base_tokens_exist and self.data_config.splitting_method == "list_exclude_cv":
+            current_identity = _cv_base_cache_identity(
+                Path(self.spec.spectral_library_path), self.data_config, self.mask_logic
+            )
+            cached_identity = _read_cv_base_cache_identity(self.graph_dir)
+            if cached_identity != current_identity:
+                print(
+                    "[TokenDataEngine] _prepare_base_tokens: CV base cache identity mismatch; "
+                    f"rebuilding from configured source. expected={current_identity!r}, "
+                    f"actual={cached_identity!r}."
+                )
+                base_tokens_exist = False
+
+        if base_tokens_exist and self.data_config.splitting_method == "list_exclude_cv" and not splits_exist:
+            # A valid token/base cache is already the canonical source.  Publish
+            # native CV partitions from it instead of rereading and relabelling
+            # the raw spectral library.
+            if not self.data_config.exclusion_list_csv:
+                raise ValueError("list_exclude_cv requires exclusion_list_csv before publishing cached base data; got None.")
+            publication = publish_cv_native(
+                base_parquet_path,
+                self.data_config.exclusion_list_csv,
+                splitting_seed=int(self.data_config.splitting_seed),
+                cv_folds=int(self.data_config.cv_folds),
+                output_dir=self._native_cv_split_dir,
+                batch_size=int(self.data_config.dataprep_batch_size),
+                owned_empty_paths=(
+                    (self.lmdb_dir,)
+                    if self.lmdb_dir.parent.resolve() == self._native_cv_split_dir.resolve()
+                    else ()
+                ),
+            )
+            self.cv_native_publication = publication
+            from types import SimpleNamespace
+            self.cv_split_result = SimpleNamespace(manifest=publication.manifest)
+            return None
 
         if base_tokens_exist and splits_exist:
             if self.data_config.splitting_method == "bitbirch_stratified":
@@ -1931,7 +2533,7 @@ class TokenDataEngine:
 
         t_prep = perf_counter()
 
-        if base_tokens_exist and not splits_exist:
+        if base_tokens_exist and not splits_exist and self.data_config.splitting_method != "list_exclude_cv":
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Base tokens exist but base splits are missing. Computing splits..."
             )
@@ -1951,6 +2553,59 @@ class TokenDataEngine:
             print(
                 "[TokenDataEngine] _prepare_base_tokens: Building base tokens and dataset..."
             )
+
+            if self.data_config.splitting_method == "list_exclude_cv":
+                # Cold CV preparation must remain bounded as well.  The
+                # path-backed preparer performs filtering in batches, then
+                # resolves global labels/masses from narrow relations.
+                _prepare_cv_source_bounded(
+                    Path(self.spec.spectral_library_path),
+                    base_parquet_path,
+                    self.data_config,
+                    self.mask_logic,
+                )
+                featurizer_meta = compute_featurizer_meta_tokens(
+                    base_parquet_path,
+                    self.data_config.formula_length,
+                    self.data_config.token_feature_spec,
+                )
+                with open(featurizer_meta_path, "w") as fh:
+                    json.dump(featurizer_meta, fh)
+                build_full_tokens_from_parquet(
+                    base_parquet_path,
+                    self.data_config,
+                    self.full_tokens_path,
+                    mask_logic=self.mask_logic,
+                    dataprep_batch_size=self.data_config.dataprep_batch_size,
+                )
+                _write_cv_base_cache_identity(
+                    self.graph_dir,
+                    _cv_base_cache_identity(
+                        Path(self.spec.spectral_library_path),
+                        self.data_config,
+                        self.mask_logic,
+                    ),
+                )
+                if not self.data_config.exclusion_list_csv:
+                    raise ValueError(
+                        "list_exclude_cv requires exclusion_list_csv before publishing the native split; got None."
+                    )
+                self.cv_native_publication = publish_cv_native(
+                    base_parquet_path,
+                    self.data_config.exclusion_list_csv,
+                    splitting_seed=int(self.data_config.splitting_seed),
+                    cv_folds=int(self.data_config.cv_folds),
+                    output_dir=self._native_cv_split_dir,
+                    batch_size=int(self.data_config.dataprep_batch_size),
+                    owned_empty_paths=(
+                        (self.lmdb_dir,)
+                        if self.lmdb_dir.parent.resolve() == self._native_cv_split_dir.resolve()
+                        else ()
+                    ),
+                )
+                from types import SimpleNamespace
+                self.cv_split_result = SimpleNamespace(manifest=self.cv_native_publication.manifest)
+                return None
 
             with log_call("pl.read_parquet", path=str(self.spec.spectral_library_path)):
                 df = pl.read_parquet(self.spec.spectral_library_path)
@@ -2033,7 +2688,7 @@ class TokenDataEngine:
                 "[TokenDataEngine] _prepare_base_tokens: Computing featurizer metadata..."
             )
             featurizer_meta = compute_featurizer_meta_tokens(
-                df,
+                base_parquet_path,
                 self.data_config.formula_length,
                 self.data_config.token_feature_spec,
             )
@@ -2070,6 +2725,15 @@ class TokenDataEngine:
                     self.full_tokens_path,
                     mask_logic=self.mask_logic,
                     dataprep_batch_size=self.data_config.dataprep_batch_size,
+                )
+            if self.data_config.splitting_method == "list_exclude_cv":
+                _write_cv_base_cache_identity(
+                    self.graph_dir,
+                    _cv_base_cache_identity(
+                        Path(self.spec.spectral_library_path),
+                        self.data_config,
+                        self.mask_logic,
+                    ),
                 )
 
         print("[TokenDataEngine] _prepare_base_tokens: Splitting dataset...")
@@ -2108,6 +2772,29 @@ class TokenDataEngine:
                 bitbirch_tolerance=self.data_config.bitbirch_tolerance,
                 ood_class_pairs=self.data_config.ood_class_pairs,
             )
+        elif self.data_config.splitting_method == "list_exclude_cv":
+            if not self.data_config.exclusion_list_csv:
+                raise ValueError("list_exclude_cv requires exclusion_list_csv before split publication; got None.")
+            publication = publish_cv_native(
+                base_parquet_path,
+                self.data_config.exclusion_list_csv,
+                splitting_seed=self.data_config.splitting_seed,
+                cv_folds=self.data_config.cv_folds,
+                output_dir=self._native_cv_split_dir,
+                batch_size=self.data_config.dataprep_batch_size,
+                owned_empty_paths=(
+                    (self.lmdb_dir,)
+                    if self.lmdb_dir.parent.resolve() == self._native_cv_split_dir.resolve()
+                    else ()
+                ),
+            )
+            self.cv_native_publication = publication
+            # Legacy callers may inspect the manifest, but production must not
+            # retain included/excluded/fold DataFrames here.
+            from types import SimpleNamespace
+            self.cv_split_result = SimpleNamespace(manifest=publication.manifest)
+            # Native CV has no ordinary role files in its canonical root.
+            return None
         else:
             raise ValueError(
                 f"Unsupported ordinary splitting_method={self.data_config.splitting_method!r}; "
@@ -2434,6 +3121,16 @@ class TokenDataEngine:
         t0 = perf_counter()
         print(f"[TokenDataEngine] setup: START (stage={stage})")
 
+        # Native CV publications are path-backed and have no ordinary
+        # train/val/test LMDB namespace.  Explicit fold/inference view methods
+        # may load rows on demand; setup itself must not do so.
+        if self.data_config.splitting_method == "list_exclude_cv" and self.cv_heldout_fold is None:
+            if self.cv_native_publication is None:
+                raise FileNotFoundError(f"CV setup requires a validated native publication: root={self._native_cv_split_dir}.")
+            self.datasets.clear()
+            print(f"[TokenDataEngine] setup: native CV publication ready at {self.cv_native_publication.root}; no partition frames loaded")
+            return
+
         # Load featurizer metadata
         meta_path = self.graph_dir / "featurizer_meta.json"
         with open(meta_path, "r") as fh:
@@ -2455,9 +3152,16 @@ class TokenDataEngine:
                         f"not found: {split_parquet_path}. "
                         "Run prepare_data() first."
                     )
+                record = self.prepared_role_populations.get(split)
+                concrete_cv = self.data_config.splitting_method == "list_exclude_cv" and self.cv_heldout_fold is not None
+                if concrete_cv and not self._role_is_attested_empty(split):
+                    raise FileNotFoundError(
+                        f"[TokenDataEngine] setup: CV optional split '{split}' is missing without an attested zero-survivor role: "
+                        f"path={split_parquet_path}, record={record!r}."
+                    )
                 print(
                     f"[TokenDataEngine] setup: Split '{split}' has no parquet "
-                    f"at {split_parquet_path}, skipping."
+                    f"at {split_parquet_path}, skipping because its role attestation is empty."
                 )
                 continue
 
@@ -2669,6 +3373,15 @@ class TokenDataEngine:
     def teardown(self, stage: Optional[str] = None) -> None:
         print(f"[TokenDataEngine] teardown: START (stage={stage})")
         self._close_datasets()
+        # Lightning invokes teardown once per stage.  Those callbacks only
+        # release dataset references; deleting the owned fold here would make
+        # post-fit test/export impossible.  The explicit stage=None call is
+        # terminal ownership disposal used by the trainer/coordinator.
+        cv_stage = getattr(self, "_cv_stage", None)
+        if stage is None and cv_stage is not None:
+            cv_stage.__exit__(None, None, None)
+            self._cv_stage = None
+            self._cv_work_dir = None
         print("[TokenDataEngine] teardown: END")
 
     # ---------------------------------------------------------------------
@@ -2715,6 +3428,40 @@ class TokenDataEngine:
     # dataloaders (plain torch.utils.data.DataLoader, NOT PyGDataLoader)
     # ---------------------------------------------------------------------
 
+    def cv_fold_view(self, heldout_fold_id: int) -> CVFoldView:
+        """Return training/heldout/test frames for one encoder fold."""
+        if self.data_config.splitting_method != "list_exclude_cv":
+            raise ValueError(f"cv_fold_view is only available for list_exclude_cv; actual={self.data_config.splitting_method!r}.")
+        if isinstance(heldout_fold_id, bool) or not isinstance(heldout_fold_id, int) or not 0 <= heldout_fold_id < self.data_config.cv_folds:
+            raise ValueError(f"heldout_fold_id must be an integer in [0,{self.data_config.cv_folds}); actual={heldout_fold_id!r}.")
+        publication = self.cv_native_publication
+        if publication is not None:
+            included = pl.concat([pl.read_parquet(path) for path in publication.fold_paths], how="vertical")
+            heldout = pl.read_parquet(publication.fold_path(heldout_fold_id))
+            excluded = pl.read_parquet(publication.excluded_path)
+        else:
+            self._ensure_datasets_loaded()
+            if self.cv_split_result is None or not hasattr(self.cv_split_result, "included"):
+                raise ValueError("CV fold view requires a path-backed publication or a legacy eager split result.")
+            included = self.cv_split_result.included
+            heldout = self.cv_split_result.folds[heldout_fold_id]
+            excluded = self.cv_split_result.excluded
+        view = CVFoldView(included, heldout, excluded, heldout_fold_id)
+        self.cv_view = view
+        return view
+
+    def inference_view(self) -> pl.DataFrame:
+        """Return a prepared label-free source population for inference."""
+        if self.data_config.splitting_method != "list_exclude_cv":
+            raise ValueError(f"inference_view is only available for list_exclude_cv; actual={self.data_config.splitting_method!r}.")
+        if self.cv_native_publication is not None:
+            paths = [*self.cv_native_publication.fold_paths, self.cv_native_publication.excluded_path]
+            return pl.concat([pl.read_parquet(path) for path in paths], how="vertical")
+        self._ensure_datasets_loaded()
+        if self.cv_split_result is None or not hasattr(self.cv_split_result, "included"):
+            raise ValueError("CV inference view requires a path-backed publication or a legacy eager split result.")
+        return self.cv_split_result.included.vstack(self.cv_split_result.excluded)
+
     def dataset_index_association(self, split: str) -> SplitSpectrumAssociation:
         """Return the canonical LMDB-order association for a prepared split."""
         if split in self._associations:
@@ -2742,6 +3489,37 @@ class TokenDataEngine:
                 "[TokenDataEngine] Datasets not loaded; calling setup()"
             )
             self.setup()
+
+    def embedding_dataloader(self, split: str, batch_size: Optional[int] = None) -> DataLoader:
+        """Return the complete canonical spectrum-order loader for export.
+
+        Unlike training loaders this intentionally never uses shuffling, drop-last,
+        molecule grouping, or a sampler: every survivor must be emitted exactly
+        once in LMDB order, including repeated spectra from one molecule.
+        """
+        self._ensure_datasets_loaded()
+        if split not in self.datasets:
+            if split in {"val", "test"} and self._role_is_attested_empty(split):
+                return DataLoader([], batch_size=batch_size or self.batch_size, shuffle=False)
+            raise ValueError(
+                f"Cannot create embedding loader for missing nonempty role: split={split!r}, "
+                f"available={sorted(self.datasets)!r}, lmdb_dir={self.lmdb_dir}."
+            )
+        dataset = self.datasets[split]
+        return DataLoader(
+            dataset,
+            batch_size=batch_size or self.batch_size,
+            shuffle=False,
+            drop_last=False,
+            collate_fn=dataset.collate,
+            num_workers=0,
+            pin_memory=False,
+        )
+
+    def _role_is_attested_empty(self, split: str) -> bool:
+        records = getattr(self, "prepared_role_populations", {})
+        record = records.get(split) if isinstance(records, dict) else None
+        return bool(record is not None and getattr(record, "survivor_count", -1) == 0 and getattr(record, "status", "") in {"empty_native_role", "empty_after_canonical_filter"})
 
     @log_function
     def train_dataloader(self, batch_size: Optional[int] = None) -> DataLoader:
@@ -2831,6 +3609,12 @@ class TokenDataEngine:
         print(
             f"[TokenDataEngine] val_dataloader: requested batch_size={effective_batch_size}"
         )
+        # An optional canonical-filtered validation role is explicitly empty;
+        # do not index a missing dataset or silently reuse stale metrics.
+        if "val" not in self.datasets:
+            if getattr(self, "data_config", None) is not None and self.data_config.splitting_method == "list_exclude_cv" and getattr(self, "cv_heldout_fold", None) is not None and not self._role_is_attested_empty("val"):
+                raise ValueError(f"CV val loader requested without a validated empty-role attestation: fold={self.cv_heldout_fold}, records={self.prepared_role_populations!r}.")
+            return DataLoader([], batch_size=effective_batch_size, shuffle=False)
         if self.pooling_strategy is not None:
             association = self.dataset_index_association("val")
             mol_labels = list(association.mol_label)
@@ -2870,6 +3654,13 @@ class TokenDataEngine:
         print(
             f"[TokenDataEngine] test_dataloader: requested batch_size={effective_batch_size}"
         )
+        # An optional excluded CV population is logically empty when the
+        # annotation/LMDB role is omitted.  Return a real empty loader so
+        # Lightning evaluation and embedding publication remain schemaful.
+        if "test" not in self.datasets:
+            if getattr(self, "data_config", None) is not None and self.data_config.splitting_method == "list_exclude_cv" and getattr(self, "cv_heldout_fold", None) is not None and not self._role_is_attested_empty("test"):
+                raise ValueError(f"CV test loader requested without a validated empty-role attestation: fold={self.cv_heldout_fold}, records={self.prepared_role_populations!r}.")
+            return DataLoader([], batch_size=effective_batch_size, shuffle=False)
         if self.pooling_strategy is not None:
             association = self.dataset_index_association("test")
             mol_labels = list(association.mol_label)

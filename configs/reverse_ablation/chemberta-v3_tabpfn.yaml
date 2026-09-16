@@ -19,7 +19,7 @@ reverse_ablation_config:
     classifier_type: tabpfn
     embedding_source: encoder
     output_mode: independent_binary
-    local_checkpoint: models/tabpfn-v3-classifier-v3_default.ckpt
+    local_checkpoint: models/tabpfn-v3.5-20260909.safetensors
     pooling_strategy: mean
     # Ensemble parameters (specific to tabpfn / tabicl)
     max_context_size: 500000

@@ -429,6 +429,8 @@ def split_tokens_to_lmdb(
     lmdb_dir: Path,
     save_meta: bool = True,
     sid_to_idx: dict[int, int] | None = None,
+    *,
+    require_complete_spectrum_ids: bool = False,
 ) -> dict[int, int]:
     """Project the full token LMDB to a per-split LMDB in ``split_df`` order.
 
@@ -460,6 +462,9 @@ def split_tokens_to_lmdb(
         sid_to_idx: optional pre-built ``{spectrum_id: full_index}`` map
             (avoids re-scanning the full LMDB when called repeatedly for
             the train/val/test split).
+        require_complete_spectrum_ids: when true, every requested spectrum ID
+            must exist in ``full_tokens_path``. Concrete CV uses this to keep
+            annotation and token identities aligned.
 
     Returns:
         The (possibly newly built) ``sid_to_idx`` mapping.
@@ -517,6 +522,15 @@ def split_tokens_to_lmdb(
                 f"rows={len(split_sids)}, unique={len(set(int(sid) for sid in split_sids))}."
             )
         valid_sids: list[int] = [int(sid) for sid in split_sids if int(sid) in sid_to_idx]
+        if require_complete_spectrum_ids and len(valid_sids) != len(split_sids):
+            missing = [int(sid) for sid in split_sids if int(sid) not in sid_to_idx]
+            raise ValueError(
+                f"Strict split projection rejected missing spectrum IDs: "
+                f"split={split_name!r}, expected_count={len(split_sids)}, "
+                f"found_count={len(valid_sids)}, missing_count={len(missing)}, "
+                f"missing_ids_sample={missing[:10]!r}, full_tokens_path={full_tokens_path}, "
+                f"destination_path={lmdb_path}."
+            )
 
         # Reuse only when the complete keyed order matches, never by count.
         if lmdb_path.exists():
@@ -592,6 +606,19 @@ def split_tokens_to_lmdb(
                     valid_sids=valid_sids,
                     lmdb_path=temporary_path,
                 )
+                # Verify the private file before publication. A failed
+                # readback must never leave a corrupt destination visible.
+                with lmdb.open(
+                    str(temporary_path), map_size=2**40, subdir=False,
+                    readonly=True, lock=False,
+                ) as verified_env:
+                    verified_order = scan_ordered_spectrum_ids(verified_env)
+                if verified_order != valid_sids:
+                    raise ValueError(
+                        f"New split LMDB verification failed for {split_name!r}: "
+                        f"expected_count={len(valid_sids)}, actual_count={len(verified_order)}, "
+                        f"destination_path={temporary_path}, expected_first_ids={valid_sids[:5]!r}, actual_first_ids={verified_order[:5]!r}."
+                    )
                 os.replace(temporary_path, lmdb_path)
             finally:
                 if temporary_path.exists():
@@ -605,8 +632,9 @@ def split_tokens_to_lmdb(
         f"with {total} tokens written to {path_str}"
     )
 
-    # If any sids were dropped, rewrite the split parquet to match valid_sids.
-    if total < num_rows:
+    # Ordinary callers retain historical repair behavior. Strict CV callers
+    # reject gaps above and must never rewrite annotation-owned targets.
+    if total < num_rows and not require_complete_spectrum_ids:
         print(
             f"[lmdb_token_ops] split_tokens_to_lmdb: split='{split_name}' "
             f"dropped {num_rows - total} tokens (sids not present in full "
@@ -714,7 +742,7 @@ def _write_split_records(
 
 @log_function
 def compute_featurizer_meta_tokens(
-    df: pl.DataFrame,
+    df: pl.DataFrame | str | Path,
     formula_length: int,
     token_feature_spec: dict,
 ) -> dict[str, Any]:
@@ -755,40 +783,60 @@ def compute_featurizer_meta_tokens(
         "spectrum_DBE",
         "cleaned_normalized_intensity",
     ]
-    missing = [c for c in required_cols if c not in df.columns]
+    if isinstance(df, (str, Path)):
+        lazy = pl.scan_parquet(df)
+        available = list(lazy.collect_schema())
+    else:
+        available = df.columns
+    missing = [c for c in required_cols if c not in available]
     if missing:
+        kind = "parquet" if isinstance(df, (str, Path)) else "dataframe"
         raise ValueError(
-            f"compute_featurizer_meta_tokens: dataframe is missing required "
-            f"columns {missing}. Present columns: {df.columns}. "
-            f"(Did you call prepare_spectral_library() on the input?)"
+            f"compute_featurizer_meta_tokens: {kind} is missing required columns "
+            f"{missing}. Present columns: {available}."
         )
+    if isinstance(df, (str, Path)):
+        batches = pl.scan_parquet(df).select(required_cols).collect_batches(chunk_size=8192)
+    else:
+        batches = iter((df.select(required_cols),))
 
-    # --- norm_vec_formula_elements: max per element of precursor_formula_array ---
-    formula_lists = df["precursor_formula_array"].to_list()
-    formula_arr = np.asarray(formula_lists, dtype=np.int64)
-    if formula_arr.ndim != 2 or formula_arr.shape[1] != formula_length:
-        raise ValueError(
-            f"compute_featurizer_meta_tokens: precursor_formula_array shape "
-            f"mismatch. Expected (N, {formula_length}) but got "
-            f"{formula_arr.shape}. The reduction step in "
-            f"prepare_spectral_library() must produce formula_length={formula_length} "
-            f"elements per row."
-        )
-    norm_vec = [float(x) for x in formula_arr.max(axis=0)]
-
-    # --- max_dbe_val: global max over spectrum_DBE (list column) ---
-    dbe_lists = df["spectrum_DBE"].to_list()
-    dbe_arr = np.concatenate(
-        [np.asarray(x, dtype=np.float32).ravel() for x in dbe_lists]
-    ) if dbe_lists else np.array([], dtype=np.float32)
-    max_dbe_val = float(dbe_arr.max()) if dbe_arr.size > 0 else 0.0
-
-    # --- max_intensity: global max over cleaned_normalized_intensity ---
-    intensity_lists = df["cleaned_normalized_intensity"].to_list()
-    intensity_arr = np.concatenate(
-        [np.asarray(x, dtype=np.float32).ravel() for x in intensity_lists]
-    ) if intensity_lists else np.array([], dtype=np.float32)
-    max_intensity = float(intensity_arr.max()) if intensity_arr.size > 0 else 0.0
+    # Reduce each bounded batch directly.  In particular, do not create a
+    # Python list or NumPy array containing every fragment in the dataset.
+    norm_max = np.full(formula_length, -np.inf, dtype=np.float64)
+    max_dbe_val = -np.inf
+    max_intensity = 0.0
+    dbe_nan = False
+    intensity_nan = False
+    saw_formula = False
+    saw_dbe = False
+    for batch in batches:
+        for formula, dbes, intensities in batch.iter_rows():
+            formula_values = np.asarray(formula, dtype=np.int64).reshape(-1)
+            if formula_values.size != formula_length:
+                raise ValueError(
+                    f"compute_featurizer_meta_tokens: precursor formula width mismatch; "
+                    f"expected={formula_length}, actual={formula_values.size}."
+                )
+            norm_max = np.maximum(norm_max, formula_values)
+            saw_formula = True
+            if dbes:
+                dbe_values = np.asarray(dbes, dtype=np.float32)
+                saw_dbe = True
+                dbe_nan = dbe_nan or bool(np.isnan(dbe_values).any())
+                if not dbe_nan:
+                    max_dbe_val = max(max_dbe_val, float(dbe_values.max()))
+            if intensities:
+                intensity_values = np.asarray(intensities, dtype=np.float32)
+                intensity_nan = intensity_nan or bool(np.isnan(intensity_values).any())
+                if not intensity_nan:
+                    max_intensity = max(max_intensity, float(intensity_values.max()))
+    if dbe_nan:
+        max_dbe_val = float("nan")
+    elif not saw_dbe:
+        max_dbe_val = 0.0
+    if intensity_nan:
+        max_intensity = float("nan")
+    norm_vec = [float(value) for value in (norm_max if saw_formula else np.zeros(formula_length))]
 
     return {
         "formula_length": int(formula_length),

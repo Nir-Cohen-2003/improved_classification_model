@@ -758,9 +758,13 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
 
 def test_generic_tabpfn_ensemble_can_skip_train_predictions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     predict_calls: list[int] = []
+    constructor_calls: list[dict] = []
+    checkpoint = tmp_path / "tabpfn-v3.5-20260909.safetensors"
+    checkpoint.touch()
 
     class FakeClassifier:
         def __init__(self, **kwargs):
+            constructor_calls.append(kwargs)
             self.classes_ = np.array([0, 1])
 
         def fit(self, X, y):
@@ -786,10 +790,12 @@ def test_generic_tabpfn_ensemble_can_skip_train_predictions(monkeypatch: pytest.
         class_idx=0, class_name="target", threshold=0.5, save_dir=None,
         max_context_size=4, negatives_per_instance=1, balance_ratio=1.0,
         seed=3, device="cpu", eval_splits=["val", "test"], predict_batch_size=1,
-        ensemble_predictions_dir=tmp_path / "ensemble",
+        ensemble_predictions_dir=tmp_path / "ensemble", checkpoint_path=str(checkpoint),
     )
 
     assert len(predict_calls) == 4
+    assert constructor_calls
+    assert all(call["model_path"] == str(checkpoint) for call in constructor_calls)
     assert set(predictions) == {"val", "test"}
     assert set(metrics) == {"val", "test", "context_size", "context_pos", "context_neg", "n_instances", "insufficient_data"}
     assert not list((tmp_path / "ensemble").glob("**/*train.npy"))
@@ -857,9 +863,13 @@ def test_independent_fit_publishes_complete_manifest(monkeypatch: pytest.MonkeyP
 def test_independent_tabpfn_can_skip_train_predictions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     predict_calls: list[int] = []
+    constructor_calls: list[dict] = []
+    checkpoint = tmp_path / "tabpfn-v3.5-20260909.safetensors"
+    checkpoint.touch()
 
     class FakeClassifier:
         def __init__(self, **kwargs):
+            constructor_calls.append(kwargs)
             self.classes_ = np.array([0, 1])
 
         def fit(self, X, y):
@@ -883,7 +893,7 @@ def test_independent_tabpfn_can_skip_train_predictions(monkeypatch: pytest.Monke
         {split: X for split in ("train", "val", "test")},
         {split: y for split in ("train", "val", "test")},
         {split: possible for split in ("train", "val", "test")},
-        ["target"], 0.5, 4, 1, 3, "cpu", None, 1, Path("fitted_classifier"),
+        ["target"], 0.5, 4, 1, 3, "cpu", str(checkpoint), 1, Path("fitted_classifier"),
         ids_by_split={split: np.arange(3, dtype=np.int64) for split in ("train", "val", "test")},
         eval_splits=["val", "test"],
     )
@@ -891,6 +901,8 @@ def test_independent_tabpfn_can_skip_train_predictions(monkeypatch: pytest.Monke
     # Two eligible rows on each evaluated split, with batch_size=1; train would
     # add two more calls if it were evaluated.
     assert len(predict_calls) == 4
+    assert constructor_calls
+    assert all(call["model_path"] == str(checkpoint) for call in constructor_calls)
     assert set(predictions["target"]) == {"val", "test"}
     assert set(aggregate["macro"]) == {"val", "test"}
     assert set(pl.read_parquet(tmp_path / "predictions.parquet")["split"].unique()) == {"val", "test"}

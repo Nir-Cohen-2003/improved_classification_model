@@ -27,6 +27,7 @@ import yaml
 _ALLOWED_ROOT = {"schema_version", "output_root", "seeds", "split", "phases", "normalization", "metadata"}
 _ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "reverse_config", "dependencies", "overrides", "artifact_profile", "command"}
 _ALLOWED_SPLIT = {"method"}
+_ALLOWED_SPLIT_METHODS = {"bitbirch_stratified", "list_exclude_cv"}
 _ALLOWED_NORMALIZATION = {"threshold", "threshold_scope", "molecule_pooling", "threshold_strategy", "fbeta_beta"}
 # Profiles whose prediction schemas are normalized by the independent
 # analysis pipeline. ``default`` is retained as the generic canonical schema
@@ -308,8 +309,8 @@ class ExperimentSpec:
         if "seed" in split:
             _fail("split.seed", split["seed"], "omitted; use each requested experiment seed as splitting_seed")
         _keys(split, _ALLOWED_SPLIT, "split")
-        if split.get("method") != "bitbirch_stratified":
-            _fail("split.method", split.get("method"), "'bitbirch_stratified'")
+        if split.get("method") not in _ALLOWED_SPLIT_METHODS:
+            _fail("split.method", split.get("method"), ", ".join(sorted(_ALLOWED_SPLIT_METHODS)))
         phases_raw = raw["phases"]
         if not isinstance(phases_raw, list) or not phases_raw:
             _fail("phases", phases_raw, "a non-empty list")
@@ -519,7 +520,13 @@ def _materialize_configs(spec: ExperimentSpec, phase: PhaseSpec, seed: int, bind
             if key == "training_config":
                 payload["random_seed"] = seed
                 if binding:
-                    payload["checkpoint_path"] = binding["checkpoint_path"]; payload["checkpoint_sha256"] = binding["checkpoint_sha256"]
+                    if "checkpoint_manifest" in binding:
+                        payload["cv_checkpoint_manifest"] = binding["checkpoint_manifest"]
+                        payload["cv_checkpoint_manifest_sha256"] = binding["checkpoint_manifest_sha256"]
+                        payload.pop("checkpoint_path", None)
+                        payload.pop("checkpoint_sha256", None)
+                    else:
+                        payload["checkpoint_path"] = binding["checkpoint_path"]; payload["checkpoint_sha256"] = binding["checkpoint_sha256"]
                 classifier_payload = None; model_document = yaml.safe_load(Path(phase.model_config).read_text()); model_payload = model_document.get("model_config", model_document) if isinstance(model_document, Mapping) else None
                 if isinstance(model_payload, Mapping) and isinstance(model_payload.get("classifier"), Mapping): classifier_payload = model_payload["classifier"]
                 embedding_source = classifier_payload.get("embedding_source", "encoder") if classifier_payload else "encoder"
@@ -642,10 +649,32 @@ def _identity_for_reuse_comparison(identity: Mapping[str, Any]) -> tuple[dict[st
 # Model identities are projections, not exclusions. Backend-specific options
 # belong only to the backend that consumes them.
 _CLASSIFIER_COMMON_IDENTITY_FIELDS = (
-    "classifier_type", "output_mode", "embedding_source", "local_checkpoint",
-    "pooling_strategy", "max_context_size", "negatives_per_instance",
+    "classifier_type", "output_mode", "embedding_source", "cv_embedding_target", "local_checkpoint",
+    "pooling_strategy", "ablation_ground_truth_embedding_fraction", "max_context_size", "negatives_per_instance",
     "ensemble_seed", "predict_batch_size", "use_formula_filter_for_negatives",
 )
+# Positive CV projections.  Report-only threshold/fraction fields are omitted
+# from fit identity instead of being maintained in a broad exclusion list.
+_CV_SPLIT_MODEL_IDENTITY_FIELDS = (
+    "splitting_method", "splitting_seed", "cv_folds", "native_schema", "exclusion_keys_digest",
+    "key_column", "key_contract_version", "allocation_policy", "allocation_version",
+)
+_CV_DATA_MODEL_IDENTITY_FIELDS = (
+    "formula_length", "store_mask", "mask_build_device", "token_feature_spec",
+    "fingerprint_params", "filter_ion_mode", "filter_collision_energy",
+    "per_class_elemental_bounds", "per_class_max_mass", "spectral_library_path",
+    "target_class", "annotations_to_generate",
+)
+_CV_TRAINING_MODEL_IDENTITY_FIELDS = (
+    "random_seed", "epochs", "lr", "optimizer", "momentum", "weight_decay", "scheduler",
+    "batch_size", "precision", "early_stop_patience", "min_delta", "train_annotation",
+    "ssl_method", "ssl_weight", "ssl_start_epoch", "use_ssl", "temperature", "positive_mode",
+    "fingerprint_loss_type", "embedding_loss_type", "gradient_clip_val", "target_classes",
+    "multi_target", "multi_target_weights", "normalize_losses", "prediction_clip",
+    "aug_prob", "aug_noise_std", "asl_gamma_neg", "asl_gamma_pos", "asl_clip", "asl_pos_penalty",
+    "cv_checkpoint_manifest", "cv_checkpoint_manifest_sha256",
+)
+_CV_REPORT_ONLY_FIELDS = {"positive_threshold", "threshold_strategy", "fbeta_beta", "predict_train_split", "checkpoint_dir"}
 _CLASSIFIER_BACKEND_IDENTITY_FIELDS = {
     "mlp": ("mlp_head",),
     "xgboost": ("xgboost_params", "xgboost_num_boost_round", "xgboost_external_memory"),
@@ -655,27 +684,64 @@ _CLASSIFIER_BACKEND_IDENTITY_FIELDS = {
     "random_forest": ("random_forest_params",),
 }
 
-def _project_classifier_identity(value: Any) -> Any:
+def _project_classifier_identity(value: Any, *, include_cv: bool = False) -> Any:
     if not isinstance(value, Mapping):
         return value
     backend = value.get("classifier_type")
     if not isinstance(backend, str):
         raise ValueError(f"Classifier identity projection requires classifier_type, observed={backend!r}.")
     allowed = set(_CLASSIFIER_COMMON_IDENTITY_FIELDS) | set(_CLASSIFIER_BACKEND_IDENTITY_FIELDS.get(backend, ()))
-    return {key: _canonical(value[key]) for key in sorted(allowed) if key in value}
+    if include_cv:
+        allowed.add("cv_encoder_mix_weight")
+        allowed.add("cv_embedding_cache_schema")
+    result = {key: _canonical(value[key]) for key in sorted(allowed) if key in value}
+    if include_cv:
+        result.setdefault("cv_embedding_cache_schema", "list-exclude-cv-embedding-cache-v2")
+    return result
 
-def _project_model_identity(value: Any) -> Any:
+def _project_model_identity(value: Any, *, include_cv: bool = False) -> Any:
     if not isinstance(value, Mapping):
         return value
     result = {key: _canonical(item) for key, item in value.items() if key != "classifier"}
     if "classifier" in value:
-        result["classifier"] = _project_classifier_identity(value["classifier"])
+        result["classifier"] = _project_classifier_identity(value["classifier"], include_cv=include_cv)
     return result
 
 def _project_identity_configs(configs: Mapping[str, Any]) -> dict[str, Any]:
     projected = dict(configs)
+    data = projected.get("data_config")
+    data_map: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
+    include_cv = data_map.get("splitting_method") == "list_exclude_cv"
+    if include_cv:
+        # Canonical exclusion content, not its locator/order/duplicates, is the
+        # semantic split dependency.  Ordinary fractions and BitBirch knobs are
+        # deliberately absent from this CV projection.
+        projected["data_config"] = {
+            key: _canonical(data_map[key]) for key in _CV_DATA_MODEL_IDENTITY_FIELDS + _CV_SPLIT_MODEL_IDENTITY_FIELDS
+            if key in data_map
+        }
+        exclusion_path = data_map.get("exclusion_list_csv")
+        if not exclusion_path:
+            raise ValueError("list_exclude_cv identity requires exclusion_list_csv before reuse comparison.")
+        from ..data.cv_split_manifest import load_cv_exclusion_keys
+        _keys, exclusion_audit = load_cv_exclusion_keys(exclusion_path)
+        projected["data_config"]["exclusion_keys_digest"] = exclusion_audit.key_set_digest
+        projected["data_config"]["key_column"] = "base_inchikey"
+        projected["data_config"]["key_contract_version"] = "uppercase_base_inchikey_v1"
+        projected["data_config"]["allocation_policy"] = "molecule_shuffle_v1"
+        projected["data_config"]["allocation_version"] = "numpy.PCG64.array_split-v1"
+        # This is an implementation identity boundary, not a runtime config
+        # field.  Explicitly injecting it prevents historical v1 CV records
+        # from being reused merely because their user-facing configs match.
+        projected["data_config"]["native_schema"] = "list-exclude-cv-v2"
+        training = projected.get("training_config")
+        if isinstance(training, Mapping):
+            projected["training_config"] = {
+                key: _canonical(training[key]) for key in _CV_TRAINING_MODEL_IDENTITY_FIELDS
+                if key in training and key not in _CV_REPORT_ONLY_FIELDS
+            }
     if "model_config" in projected:
-        projected["model_config"] = _project_model_identity(projected["model_config"])
+        projected["model_config"] = _project_model_identity(projected["model_config"], include_cv=include_cv)
     return projected
 
 def _semantic_identity(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None, materialized: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
@@ -694,6 +760,21 @@ def _manifest(root: Path) -> dict[str, Any]:
     raw = json.loads(path.read_text())
     if not isinstance(raw, dict) or not isinstance(raw.get("attempts"), dict): raise ValueError(f"Malformed manifest {path}: expected object with attempts mapping, got {raw!r}.")
     return raw
+
+
+def _ensure_cv_publication(version: Path, training_config: Mapping[str, Any]) -> bool:
+    """Refresh a CV threshold report without refitting or rewriting fit artifacts."""
+    probabilities = version / "evaluation" / "probabilities.parquet"
+    if not probabilities.is_file():
+        return False
+    threshold = training_config.get("positive_threshold")
+    if threshold is None:
+        raise ValueError(f"CV report refresh requires positive_threshold in materialized training config: version={version}.")
+    from ..training.cv_reporting import publish_cv_report
+    target_names = training_config.get("target_classes") or None
+    report_dir = version / "reports" / f"threshold_{float(threshold):g}"
+    publish_cv_report(probabilities_path=probabilities, output_dir=report_dir, threshold=float(threshold), target_names=list(target_names) if target_names else None)
+    return True
 
 
 def validate_attempt(record: Mapping[str, Any]) -> bool:
@@ -731,8 +812,9 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
             generated_path = Path(str(config_record["path"]))
             if not generated_path.is_file() or sha256(generated_path) != config_record["sha256"]:
                 return False
+    profile = record.get("artifact_profile", record.get("phase"))
     binding = record.get("binding")
-    if binding:
+    if binding and "checkpoint_manifest" not in binding:
         checkpoint = Path(str(binding["checkpoint_path"]))
         if not checkpoint.is_file(): return False
         try:
@@ -747,8 +829,26 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
     # New versioned training records attest the bytes of their published
     # checkpoint.  Legacy records omit this field and remain reusable under
     # their historical artifact checks.
+    if profile == "pretraining_cv":
+        manifest = version / "cv" / "cv_checkpoints.json"
+        if not manifest.is_file():
+            return False
+        from ..training.cv_artifacts import validate_cv_checkpoint_set
+        try:
+            validate_cv_checkpoint_set(manifest)
+        except ValueError:
+            # A corrupt/partial owned CV publication is a rejected reuse
+            # candidate.  The caller allocates a fresh immutable attempt;
+            # configuration and programming errors remain visible elsewhere.
+            return False
+    if profile == "tabpfn_cv":
+        model_manifest = version / "cv_model_manifest.json"
+        if not model_manifest.is_file():
+            return False
+        if not (version / "cv_inference_manifest.json").is_file():
+            return False
     expected_checkpoint_sha256 = record.get("checkpoint_sha256")
-    if expected_checkpoint_sha256 is not None:
+    if expected_checkpoint_sha256 is not None and profile != "pretraining_cv":
         checkpoint = version / "best_model.ckpt"
         if not checkpoint.is_file():
             return False
@@ -762,7 +862,6 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
                 f"expected_sha256={expected_checkpoint_sha256!r}, "
                 f"actual_sha256={actual_checkpoint_sha256!r}, path={checkpoint}."
             )
-    profile = record.get("artifact_profile", record.get("phase"))
     if profile in {"pretraining", "mlp"} and not (version / "best_model.ckpt").is_file(): return False
     if profile in {"tabpfn", "xgboost"} and not any(version.glob("*predictions*")):
         return False
@@ -940,9 +1039,10 @@ def _legacy_command_semantics(
     if load_mode != expected_load_mode:
         raise _legacy_evidence_error("marker_binding_command_mismatch", field="load_mode", expected=expected_load_mode, observed=load_mode)
     has_checkpoint = "--checkpoint-path" in command
-    if has_checkpoint != (binding is not None):
-        raise _legacy_evidence_error("marker_binding_command_mismatch", field="checkpoint_flag", expected=binding is not None, observed=has_checkpoint)
-    if binding is not None and command[command.index("--checkpoint-path") + 1] != binding["checkpoint_path"]:
+    expects_checkpoint_flag = binding is not None and "checkpoint_manifest" not in binding
+    if has_checkpoint != expects_checkpoint_flag:
+        raise _legacy_evidence_error("marker_binding_command_mismatch", field="checkpoint_flag", expected=expects_checkpoint_flag, observed=has_checkpoint)
+    if binding is not None and "checkpoint_manifest" not in binding and command[command.index("--checkpoint-path") + 1] != binding["checkpoint_path"]:
         raise _legacy_evidence_error("marker_binding_command_mismatch", field="checkpoint_path", expected=binding["checkpoint_path"], observed=command)
     # Reverse CLI commands always execute from scratch, but reverse configs do
     # not expose the normal training ``load_mode`` field in the semantic
@@ -985,8 +1085,8 @@ def _legacy_semantic_identity(record: Mapping[str, Any], spec: ExperimentSpec, p
         if marker.get(field) != record.get(field):
             raise _legacy_evidence_error("marker_binding_command_mismatch", field=field, expected=record.get(field), observed=marker.get(field), path=marker_path)
     _legacy_marker_seed(marker, record_seed=record.get("seed"), current_seed=seed, marker_path=marker_path)
-    marker_binding = {"attempt_id": marker.get("upstream_checkpoint", None), "checkpoint_sha256": marker.get("upstream_checkpoint_sha256", None)} if binding else None
-    if binding and (marker.get("upstream_checkpoint") != binding["checkpoint_path"] or marker.get("upstream_checkpoint_sha256") != binding["checkpoint_sha256"]):
+    marker_binding = {"attempt_id": marker.get("upstream_checkpoint", None), "checkpoint_sha256": marker.get("upstream_checkpoint_sha256", None)} if binding and "checkpoint_manifest" not in binding else None
+    if binding and "checkpoint_manifest" not in binding and (marker.get("upstream_checkpoint") != binding["checkpoint_path"] or marker.get("upstream_checkpoint_sha256") != binding["checkpoint_sha256"]):
         raise _legacy_evidence_error("marker_binding_command_mismatch", field="upstream_checkpoint", expected=binding, observed=marker, path=marker_path)
     command_document = snapshots["reverse_config"] if phase.stage == "reverse_ablation" else snapshots["model_config"]
     command_semantics = _legacy_command_semantics(record, phase, binding, command_document)
@@ -1252,12 +1352,15 @@ def _validate_generated_invariants(data: Mapping[str, Any], key: str, spec: Expe
         raise ValueError(f"Phase {phase.name!r} override changed managed data_config.splitting_seed to {payload.get('splitting_seed')!r}; expected experiment seed {seed!r}.")
     if key == "training_config" and payload.get("random_seed") != seed:
         raise ValueError(f"Phase {phase.name!r} override changed managed training_config.random_seed to {payload.get('random_seed')!r}; expected seed {seed!r}.")
-    if key == "training_config" and binding and payload.get("checkpoint_path") != binding["checkpoint_path"]:
+    if key == "training_config" and binding and "checkpoint_manifest" in binding and payload.get("cv_checkpoint_manifest") != binding["checkpoint_manifest"]:
+        raise ValueError(f"Phase {phase.name!r} override changed managed training_config.cv_checkpoint_manifest to {payload.get('cv_checkpoint_manifest')!r}; expected {binding['checkpoint_manifest']!r}.")
+    if key == "training_config" and binding and "checkpoint_manifest" not in binding and payload.get("checkpoint_path") != binding["checkpoint_path"]:
         raise ValueError(f"Phase {phase.name!r} override changed managed training_config.checkpoint_path to {payload.get('checkpoint_path')!r}; expected {binding['checkpoint_path']!r}.")
 
 
 def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path], binding: Mapping[str, Any] | None, *, model_document: Mapping[str, Any] | None = None) -> list[str]:
-    replacements = {"{data_config}": str(configs.get("data_config", "")), "{model_config}": str(configs.get("model_config", "")), "{training_config}": str(configs.get("training_config", "")), "{reverse_config}": str(configs.get("reverse_config", "")), "{checkpoint_path}": str(binding["checkpoint_path"]) if binding else ""}
+    checkpoint_path = str(binding["checkpoint_path"]) if binding and "checkpoint_path" in binding else ""
+    replacements = {"{data_config}": str(configs.get("data_config", "")), "{model_config}": str(configs.get("model_config", "")), "{training_config}": str(configs.get("training_config", "")), "{reverse_config}": str(configs.get("reverse_config", "")), "{checkpoint_path}": checkpoint_path}
     if phase.command:
         return [
             value.replace("{data_config}", replacements["{data_config}"])
@@ -1270,7 +1373,7 @@ def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path]
     if phase.stage == "reverse_ablation":
         return [sys.executable, "-m", "src.training.main", "--stage", "reverse_ablation", "--config", str(configs["reverse_config"])]
     command = [sys.executable, "-m", "src.training.main", "--stage", phase.stage, "--data-config", str(configs["data_config"]), "--model-config", str(configs["model_config"]), "--training-config", str(configs["training_config"])]
-    if binding:
+    if binding and "checkpoint_manifest" not in binding:
         if model_document is None:
             model_document = yaml.safe_load(Path(configs["model_config"]).read_text())
         mode = _load_mode_for_model_document(model_document, binding=binding)
@@ -1335,8 +1438,15 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
                         pending_event["command"] = pending_command
                     journal.event(**pending_event)
                     continue
-                checkpoint = Path(parent["version_path"]) / "best_model.ckpt"
-                binding = {"attempt_id": parent["attempt_id"], "checkpoint_path": str(checkpoint), "checkpoint_sha256": sha256(checkpoint)}
+                parent_profile = parent.get("artifact_profile", parent.get("phase"))
+                if parent_profile == "pretraining_cv":
+                    checkpoint_manifest = Path(parent["version_path"]) / "cv" / "cv_checkpoints.json"
+                    if not checkpoint_manifest.is_file():
+                        raise RuntimeError(f"Completed CV pretraining dependency lacks complete checkpoint manifest: path={checkpoint_manifest}.")
+                    binding = {"attempt_id": parent["attempt_id"], "checkpoint_manifest": str(checkpoint_manifest), "checkpoint_manifest_sha256": sha256(checkpoint_manifest)}
+                else:
+                    checkpoint = Path(parent["version_path"]) / "best_model.ckpt"
+                    binding = {"attempt_id": parent["attempt_id"], "checkpoint_path": str(checkpoint), "checkpoint_sha256": sha256(checkpoint)}
             else: binding = None
             materialized = _materialize_configs(spec, phase, seed, binding)
             pdigest = _phase_digest(spec, phase, seed, binding)
@@ -1377,8 +1487,17 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
             elif old and phase.name in force_requested:
                 journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason="force", details={"phase": phase.name})
             if reusable:
-                journal.event(event="phase_skip", seed=seed, phase=phase.name, phase_digest=pdigest, semantic_identity=semantic_identity["sha256"], attempt_id=old["attempt_id"], status="completed", reuse=reuse_detail)
-                continue
+                if phase.name == "tabpfn_cv":
+                    training_document = materialized.get("training_config", {})
+                    if not isinstance(training_document, Mapping) or not _ensure_cv_publication(Path(old["version_path"]), training_document):
+                        journal.event(event="phase_reuse_rejected", seed=seed, phase=phase.name, status="planned", reason="missing_cv_probability_publication")
+                        reusable = False
+                    else:
+                        journal.event(event="phase_skip", seed=seed, phase=phase.name, phase_digest=pdigest, semantic_identity=semantic_identity["sha256"], attempt_id=old["attempt_id"], status="completed", reuse=reuse_detail, report_refreshed=True)
+                        continue
+                else:
+                    journal.event(event="phase_skip", seed=seed, phase=phase.name, phase_digest=pdigest, semantic_identity=semantic_identity["sha256"], attempt_id=old["attempt_id"], status="completed", reuse=reuse_detail)
+                    continue
             if dry_run:
                 configs = _dry_run_config_paths(root, phase, seed, pdigest)
                 planned_command = _command(spec, phase, configs, binding, model_document=materialized.get("model_config"))
@@ -1392,7 +1511,7 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
             # Lightning owns version_N allocation.  The marker is written by
             # trainer.py once CSVLogger has allocated the immutable directory.
             env = os.environ.copy(); env.update({"CUSTOM_LOG_DIR": str(root), "CUSTOM_LOG_NAME": f"seed_{seed}_{phase.name}", "EXPERIMENT_ATTEMPT_ID": attempt_id, "EXPERIMENT_PHASE": phase.name, "EXPERIMENT_PHASE_DIGEST": pdigest, "EXPERIMENT_SEMANTIC_IDENTITY": semantic_identity["sha256"]})
-            if binding:
+            if binding and "checkpoint_manifest" not in binding:
                 env.update({"EXPERIMENT_UPSTREAM_CHECKPOINT": binding["checkpoint_path"], "EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256": binding["checkpoint_sha256"]})
             command = _command(spec, phase, configs, binding)
             record = {"attempt_id": attempt_id, "seed": seed, "phase": phase.name, "phase_digest": pdigest, "semantic_identity": semantic_identity, "artifact_profile": phase.artifact_profile, "status": "running", "binding": binding, "command": command, "generated_configs": {k: {"path": str(v), "sha256": sha256(v)} for k, v in configs.items()}}
