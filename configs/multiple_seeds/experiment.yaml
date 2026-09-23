@@ -127,31 +127,31 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_tabpfn_unpooled.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: tabpfn
-- name: tabpfn_v30_pooled
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn_pooled_v30.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-  dependencies:
-  - chemberta_v3_pretrain
-  artifact_profile: tabpfn
-- name: tabpfn_v30_unpooled
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn_unpooled_v30.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-  dependencies:
-  - chemberta_v3_pretrain
-  artifact_profile: tabpfn
+# - name: tabpfn_v30_pooled
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_tabpfn_pooled_v30.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+#   dependencies:
+#   - chemberta_v3_pretrain
+#   artifact_profile: tabpfn
+# - name: tabpfn_v30_unpooled
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_tabpfn_unpooled_v30.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+#   dependencies:
+#   - chemberta_v3_pretrain
+#   artifact_profile: tabpfn
 - name: fidelity_tabpfn_fraction_000
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: tabpfn
@@ -162,7 +162,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: tabpfn
@@ -173,7 +173,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: tabpfn
@@ -184,7 +184,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: xgboost
@@ -195,7 +195,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: xgboost
@@ -206,7 +206,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: xgboost
@@ -217,7 +217,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: xgboost
@@ -228,7 +228,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: tabpfn
@@ -252,7 +252,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: xgboost
@@ -263,7 +263,7 @@ phases:
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
   dependencies:
   - chemberta_v3_pretrain
   artifact_profile: tabpfn

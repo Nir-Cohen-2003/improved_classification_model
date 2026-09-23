@@ -15,7 +15,11 @@ import numpy as np
 import polars as pl
 from rdkit import Chem
 
-from src.data.mol_annotation import FLAT_CLASSES, is_all_classes_mass_aware_polars
+from src.data.mol_annotation import (
+    FLAT_CLASSES,
+    is_all_classes_mass_aware_polars,
+    is_all_classes_polars,
+)
 from src.configs.definitions import FinetuneDataConfig, load_yaml_to_dataclass
 from src.data.data_preprocessing import filter_spectral_data
 
@@ -299,6 +303,11 @@ def main():
         help="Finetune data YAML containing per-class mass bounds.",
     )
     parser.add_argument(
+        "--basic",
+        action="store_true",
+        help="Write raw, unbounded, mass-sorted per-class CSVs only; skip all other reports.",
+    )
+    parser.add_argument(
         "--ion-mode",
         type=str,
         default=None,
@@ -326,22 +335,46 @@ def main():
     df, name_col, smiles_col = _build_unique_mol_df(df_raw, data_config)
     raw_counts = _count_per_class(df)
 
+    # Class CSVs define the mass bounds, so annotate their membership without
+    # applying those bounds. Keep the mass-aware dataframe above for summaries,
+    # overlap outputs, and filtering reports.
+    raw_class_annotations = is_all_classes_polars(df["smiles"])
+    df_for_class_lists = df.with_columns(
+        raw_class_annotations.alias("raw_classes")
+    )
+    df_for_class_lists = df_for_class_lists.with_columns(
+        [
+            pl.col("raw_classes").arr.get(i).alias(class_name)
+            for i, class_name in enumerate(FLAT_CLASSES)
+        ]
+    ).drop("raw_classes")
+
+    print("Writing individual class CSVs...")
+    for class_name in FLAT_CLASSES:
+        df_class_list = (
+            df_for_class_lists.filter(pl.col(class_name) == 1.0)
+            .select(["name", "smiles", "mass"])
+            .sort("mass")
+        )
+        out_csv = outdir / f"{class_name}.csv"
+        df_class_list.write_csv(out_csv)
+        print(f"  - Wrote {len(df_class_list)} molecules to {out_csv}")
+
+    if args.basic:
+        print("--basic requested; wrote raw class CSVs and skipped all other reports.")
+        return
+
     # --- mass histogram ---
     mass_dist_path = outdir / "mass_distributions.txt"
     with open(mass_dist_path, "w") as f_mass:
         print_text_histogram(df, "Total Library (mass-masked labels)", file=f_mass)
-
-        print("Writing individual class CSVs...")
         for class_name in FLAT_CLASSES:
-            df_class = (
+            df_class_report = (
                 df.filter(pl.col(class_name) == 1.0)
                 .select(["name", "smiles", "mass"])
                 .sort("mass")
             )
-            out_csv = outdir / f"{class_name}.csv"
-            df_class.write_csv(out_csv)
-            print(f"  - Wrote {len(df_class)} molecules to {out_csv}")
-            print_text_histogram(df_class, class_name, file=f_mass)
+            print_text_histogram(df_class_report, class_name, file=f_mass)
 
     print(f"Mass distributions written to {mass_dist_path}")
 

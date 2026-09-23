@@ -58,6 +58,9 @@ NESTED_PATTERNS = {
     "phenethylamine": {
         "general": "[$([NH;!$(N-C(=O));!$(N-S)]),$([NH2;!$(N-C(=O));!$(N-S)])][CH2;R0][CH2;R0]c1ccccc1",
     },
+    "2CNB":{
+        "general":"[$([c]1[c]([O;R0][CH3])[c]([O;R0][CH3])[c][c][c]1),$([c]1[c]([O;R0][CH3])[c][c]([O;R0][CH3])[c][c]1),$([c]1[c]([O;R0][CH3])[c][c][c]([O;R0][CH3])[c]1),$([c]1[c]([O;R0][CH3])[c][c][c][c]([O;R0][CH3])1),$([c]1[c][c]([O;R0][CH3])[c]([O;R0][CH3])[c][c]1),$([c]1[c][c]([O;R0][CH3])[c][c]([O;R0][CH3])[c]1)][CH2;R0][CH2;R0][NH;!$(N-C(=O));!$(N-S)][CH2;R0]c1ccccc1"
+    },
     "lysergamide": {
         "general": "CN(C)C(=O)[CH]1[CH2]N([CH]2[CH2]c3c[n]c4c3c(ccc4)C2=C1)[CH2,CH3]",
     },

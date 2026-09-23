@@ -9,11 +9,11 @@ data_config:
     cathinone: 400
     piprazine_phenyl: 300
     piprazine_benzyl: 300
-    benzodiazepine_thein: 500
+    # benzodiazepine_thein: 500
     # "benzodiazepine_1,4": 400
     amphetamine: 300
     # phencyclidine: 400
-    phenethylamine: 300
+    # phenethylamine: 300
     tryptamine: 300
 
   # Data loading settings

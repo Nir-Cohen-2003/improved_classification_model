@@ -34,7 +34,7 @@ training_config:
     - cathinone
     # - cathines
     - tryptamine
-    - phenethylamine
+    # - phenethylamine
     # - lysergamide
     # - phenmetrazine_common
     # - phenmetrazine_phenmetrazol_like
@@ -65,30 +65,11 @@ training_config:
   train_annotation: all_classes
   embedding_loss: none
   embedding_loss_fraction: 0.0
-
-  # Class imbalance handling
   false_negative_penalty_factor: 1
   threshold_strategy: validation_fbeta
   positive_threshold: 0.5
-
-  # F-beta score parameter
   fbeta_beta: 1.0
-
-  # Use formula to mask loss
   use_formula_to_mask_loss: true
-
-  # Focal loss
   use_focal_loss: false
-
-
-  # Checkpoint loading (encoder_only = load encoder, train new head)
   load_mode: encoder_and_representation_head
-  # checkpoint_path: logs/gnn_pretrain/version_33/best_model.ckpt
-  # encoder_checkpoint: null
-  # head_checkpoint: null
-
-  # Whether to freeze encoder weights
   freeze_encoder: false
-
-  # Checkpoint saving
-  # checkpoint_dir: logs/gnn_finetune
