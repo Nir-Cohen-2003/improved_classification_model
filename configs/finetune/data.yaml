@@ -8,6 +8,16 @@ data_config:
   annotations_to_generate:
     - all_classes
 
+  # Heavy-atom counts exclude H; optional min/max endpoints are inclusive.
+  # Elemental-bound entries support min_heavy_atoms/max_heavy_atoms. Exact class
+  # endpoints override top-level aliases independently; single-class mode uses
+  # global then target class. Bounds affect labels/masks; inference counts the
+  # precursor formula while training counts the selected sanitized canonical
+  # SMILES. Counts describe the pipeline representation after upstream removal.
+  # per_class_elemental_bounds:
+  #   cathinone:
+  #     min_heavy_atoms: 8
+  #     max_heavy_atoms: 25
   # Per-class elemental bounds and precursor-m/z limits
   per_class_max_mass:
     aminoindane: 300

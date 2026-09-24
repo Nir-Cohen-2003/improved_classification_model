@@ -13,7 +13,14 @@ import polars as pl
 
 from .mol_annotation import FLAT_CLASSES
 
-SCHEMA = "primary-class-bitbirch-molecule-allocation-v2"
+SCHEMA = "primary-class-bitbirch-molecule-allocation-v3"
+FALLBACK_CONTRACT = "positive strata only; fallback when any enabled fold relative error is strictly greater than 0.50; equality retains clusters; quota seats bind; negative clusters remain whole"
+ORDERING_CONTRACT = (
+    "primary-class-v3: clusters >3% of each molecule stratum are processed first "
+    "in descending size with stable cluster-ID tiebreak; clusters <=3% are "
+    "seed-permuted; whole clusters; global molecule-label overflow normalized by "
+    "label totals, then primary-stratum deficit, train/validation/test tie order"
+)
 MANIFEST_FILENAME = "split_manifest.json"
 _CONFIG_FIELDS = (
     "seed", "test_fraction", "validate_fraction", "bitbirch_threshold",
@@ -139,14 +146,9 @@ def read_and_validate(split_dir: Path, *, expected_config: Mapping[str, Any] | N
         _fail(path, f"class_order_digest={payload['class_order_digest']!r} does not match FLAT_CLASSES")
     if payload["primary_class_rule"] != "OR spectra vectors per molecule; lowest positive FLAT_CLASSES index":
         _fail(path, f"primary_class_rule is unsupported: {payload['primary_class_rule']!r}")
-    if not isinstance(payload["fallback_contract"], str) or "positive strata only" not in payload["fallback_contract"] or "negative clusters remain whole" not in payload["fallback_contract"]:
+    if payload["fallback_contract"] != FALLBACK_CONTRACT:
         _fail(path, f"fallback_contract does not describe the active contract: {payload['fallback_contract']!r}")
-    expected_ordering = (
-        "primary-class-v2: clusters >3% of each molecule stratum are processed first "
-        "in descending size with stable cluster-ID tiebreak; clusters <=3% are "
-        "seed-permuted; greedy largest-deficit allocation; whole clusters"
-    )
-    if payload["ordering_contract"] != expected_ordering:
+    if payload["ordering_contract"] != ORDERING_CONTRACT:
         _fail(path, f"ordering_contract is unsupported: {payload['ordering_contract']!r}")
     width = _require_int(payload["annotation_width"], "annotation_width", path)
     if width != len(FLAT_CLASSES):
@@ -187,7 +189,7 @@ def read_and_validate(split_dir: Path, *, expected_config: Mapping[str, Any] | N
         }
         if set(outcome) != outcome_fields:
             _fail(path, f"subset outcome {name!r} has missing/extra fields: expected={sorted(outcome_fields)}, actual={sorted(outcome)}")
-        if outcome["outcome"] not in {"bitbirch", "random_fallback_gt_50_percent"}:
+        if outcome["outcome"] not in {"bitbirch", "label_aware_fallback_gt_50_percent"}:
             _fail(path, f"subset outcome {name!r} uses unsupported outcome={outcome['outcome']!r}; only BitBirch or the active positive >50% fallback are permitted")
         if name == "negative" and outcome["outcome"] != "bitbirch":
             _fail(path, "negative strata cannot use the positive molecule-quota fallback")

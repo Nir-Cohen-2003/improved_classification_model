@@ -70,6 +70,93 @@ def test_positive_fallback_uses_disabled_fold_aware_quota_helper():
     assert 2 not in assignment
 
 
+def test_multilabel_cluster_allocator_avoids_secondary_overflow_and_keeps_clusters():
+    # At a 10% test target of 10, test already has 20 positives; the
+    # three-positive cluster should go to a fold with no added overflow.
+    labels = np.zeros((6, 2), dtype=bool)
+    labels[:3, 0] = True
+    labels[3:, 1] = True
+    cluster_ids = np.array([0, 0, 0, 1, 2, 3])
+    totals = np.array([100, 6])
+    committed = np.zeros((3, 2), dtype=np.int64)
+    committed[2, 0] = 20
+    result = splitting._assign_multilabel_clusters_to_splits(
+        cluster_ids, labels, np.array([.8, .1, .1]), committed, totals, 7,
+    )
+    assert len(set(result[:3])) == 1
+    assert result[0] != 2
+    assert set(result.tolist()) <= {0, 1, 2}
+
+
+def test_multilabel_balancing_improves_secondary_label_deviation_when_feasible():
+    labels = np.zeros((20, 1), dtype=bool)
+    labels[:6, 0] = True
+    cluster_ids = np.arange(20)
+    fractions = np.array([.6, .2, .2])
+    totals = labels.sum(axis=0)
+    size_only = splitting._assign_clusters_to_splits(
+        cluster_ids, np.ones(20, dtype=np.int64), .2, .2, random_seed=0,
+    )
+    balanced = splitting._assign_multilabel_clusters_to_splits(
+        cluster_ids, labels, fractions, np.zeros((3, 1), dtype=np.int64), totals, 0,
+    )
+    target = fractions * totals[0]
+    old_counts = np.bincount(size_only[labels[:, 0]], minlength=3)
+    new_counts = np.bincount(balanced[labels[:, 0]], minlength=3)
+    assert np.abs(new_counts - target).sum() < np.abs(old_counts - target).sum()
+
+
+def test_multilabel_overflow_cost_uses_full_cluster_histogram():
+    committed = np.zeros((3, 3), dtype=np.int64)
+    targets = np.array([[8., 8., 8.], [1., 1., 1.], [1., 1., 1.]])
+    totals = np.array([10, 10, 10])
+    hist = np.array([2, 1, 0])
+    assert splitting._multilabel_overflow_cost(0, hist, committed, totals, targets) == 0
+    committed[2] = [1, 1, 0]
+    assert splitting._multilabel_overflow_cost(2, hist, committed, totals, targets) == pytest.approx(.3)
+
+def test_later_positive_stratum_balances_secondary_labels_against_prior_stratum(monkeypatch):
+    labels = np.zeros((14, len(FLAT_CLASSES)), dtype=bool)
+    labels[:6, :2] = True  # primary class 0, with secondary label 1
+    labels[6:, 1] = True   # primary class 1
+    controls = pl.DataFrame({
+        "base_inchikey": [f"K{i}" for i in range(14)],
+        "representative_smiles": ["CC"] * 14,
+        "primary_class": [0] * 6 + [1] * 8,
+    })
+    _mock_clusters(monkeypatch, lambda n: [[index] for index in range(n)])
+
+    assignments, outcomes = splitting._primary_class_bitbirch_assignment(
+        controls, labels, test_fraction=.2, validate_fraction=.2, random_seed=42,
+        bitbirch_threshold=.3, bitbirch_fp_kind="ecfp4", bitbirch_fp_size=8,
+        bitbirch_branching_factor=50, bitbirch_tolerance=.8,
+    )
+
+    prior_secondary_counts = np.bincount(assignments[:6], minlength=3)
+    later_secondary_counts = np.bincount(assignments[6:], minlength=3)
+    assert outcomes["0"]["outcome"] == outcomes["1"]["outcome"] == "bitbirch"
+    assert prior_secondary_counts.tolist() == [4, 1, 1]
+    # The later class-1 stratum fills the globally short validation/test folds.
+    assert later_secondary_counts.tolist() == [4, 2, 2]
+
+    # Resetting global counts for class 1 would instead place its labels as
+    # [5, 2, 1], so this is explicitly sensitive to the earlier commitment.
+    reset_assignment = splitting._assign_multilabel_clusters_to_splits(
+        np.arange(8), labels[6:], np.array([.6, .2, .2]),
+        np.zeros((3, len(FLAT_CLASSES)), dtype=np.int64), labels.sum(axis=0),
+        splitting._stable_subset_seed(42, "class:1"),
+    )
+    assert np.bincount(reset_assignment, minlength=3).tolist() == [5, 2, 1]
+
+
+def test_multilabel_fallback_honors_integer_quotas_and_disabled_folds():
+    labels = np.array([[1, 0]] * 8, dtype=bool)
+    committed = np.zeros((3, 2), dtype=np.int64)
+    assignment = splitting._assign_multilabel_fallback(
+        labels, 0., .5, committed, labels.sum(axis=0), 11,
+    )
+    assert np.bincount(assignment, minlength=3).tolist() == [4, 4, 0]
+
 def test_primary_strata_and_manifest_are_molecule_based(tmp_path, monkeypatch):
     source = tmp_path / "source.parquet"
     rows = [
@@ -94,10 +181,10 @@ def test_primary_strata_and_manifest_are_molecule_based(tmp_path, monkeypatch):
         "bitbirch_fp_size": 8, "bitbirch_branching_factor": 50,
         "bitbirch_tolerance": 0.8,
     })
-    assert manifest["schema"] == "primary-class-bitbirch-molecule-allocation-v2"
+    assert manifest["schema"] == "primary-class-bitbirch-molecule-allocation-v3"
     assert manifest["flat_classes"] == list(FLAT_CLASSES)
     assert manifest["annotation_width"] == len(FLAT_CLASSES)
-    assert manifest["subset_outcomes"]["0"]["outcome"].startswith("random_fallback")
+    assert manifest["subset_outcomes"]["0"]["outcome"] == "label_aware_fallback_gt_50_percent"
     assigned = {
         key: fold
         for fold, name in enumerate(("train", "val", "test"))

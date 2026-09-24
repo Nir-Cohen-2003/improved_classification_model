@@ -13,7 +13,7 @@ from .canonical_mass import (
     canonical_mass_map,
     validate_canonical_mass_column,
 )
-from .class_mass_policy import resolve_all_class_max_mass, resolve_single_class_max_mass
+from .class_mass_policy import (resolve_all_class_max_mass, resolve_single_class_max_mass, resolve_all_class_heavy_atom_bounds, resolve_single_class_heavy_atom_bounds)
 from .logging_utils import log_function
 from .mol_annotation import (
     CLASS_TO_TOPLEVEL,
@@ -62,7 +62,8 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
             raise ValueError("class annotation requires data_config.target_class")
         df = df.with_columns(
             is_class_mass_aware_polars(
-                df["smiles"], class_name, df["canonical_mass"], data_config
+                df["smiles"], class_name, df["canonical_mass"], data_config,
+                heavy_atom_counts=df["canonical_heavy_atoms"] if "canonical_heavy_atoms" in df.columns else None,
             ).alias(ann_col)
         )
         print(
@@ -72,7 +73,8 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
     elif annotation_type == "all_classes":
         df = df.with_columns(
             is_all_classes_mass_aware_polars(
-                df["smiles"], df["canonical_mass"], data_config
+                df["smiles"], df["canonical_mass"], data_config,
+                heavy_atom_counts=df["canonical_heavy_atoms"] if "canonical_heavy_atoms" in df.columns else None,
             ).alias(ann_col)
         )
         print(
@@ -127,7 +129,8 @@ def add_annotation(df: pl.DataFrame, annotation_type: str, data_config) -> pl.Da
             # use class logic with amphetamine
             df = df.with_columns(
                 is_class_mass_aware_polars(
-                    df["smiles"], "amphetamine", df["canonical_mass"], data_config
+                    df["smiles"], "amphetamine", df["canonical_mass"], data_config,
+                    heavy_atom_counts=df["canonical_heavy_atoms"] if "canonical_heavy_atoms" in df.columns else None,
                 ).alias(ann_col)
             )
             print(
@@ -304,6 +307,11 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
             is_elementwise=True,
         ).alias("_formula_7"),
         pl.col("_f12").map_batches(
+            lambda ser: pl.Series([sum(row[1:]) for row in ser.to_list()], dtype=pl.Int64),
+            return_dtype=pl.Int64,
+            is_elementwise=True,
+        ).alias("_heavy_atoms"),
+        pl.col("_f12").map_batches(
             _compute_dbe,
             return_dtype=pl.Float64,
             is_elementwise=True,
@@ -394,15 +402,17 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
     )
 
     # Join back to get formula/DBE for the canonical SMILES.
+    # Final annotations and their heavy-atom counts use this selected canonical
+    # SMILES. Pre-split universal labels intentionally remain row-SMILES based.
     canonical_props = (
         canonical_smiles.join(
-            tmp.select("mol_label", "smiles", "_formula_7", "_dbe"),
+            tmp.select("mol_label", "smiles", "_formula_7", "_dbe", "_heavy_atoms"),
             left_on=["mol_label", "canonical_smiles"],
             right_on=["mol_label", "smiles"],
             how="inner",
         )
         .rename({"_formula_7": "canonical_formula_array",
-                 "_dbe": "canonical_dbe"})
+                 "_dbe": "canonical_dbe", "_heavy_atoms": "canonical_heavy_atoms"})
     )
 
     # ------------------------------------------------------------------
@@ -425,6 +435,7 @@ def _compute_canonical_molecule_table(df: pl.DataFrame) -> pl.DataFrame:
         "canonical_formula_array",
         "canonical_dbe",
         "canonical_mass",
+        "canonical_heavy_atoms",
     )
 
     # Validate no nulls in output.
@@ -465,6 +476,14 @@ def calculate_and_save_bounds(
         if target_class is None:
             raise ValueError("class bounds require data_config.target_class")
         max_mass = resolve_single_class_max_mass(data_config, target_class)
+        min_heavy, max_heavy = resolve_single_class_heavy_atom_bounds(data_config, target_class)
+        if min_heavy is not None or max_heavy is not None:
+            if "canonical_heavy_atoms" not in pos_class.columns:
+                raise ValueError(f"Heavy-atom bounds for {target_class!r} require canonical_heavy_atoms; available columns={pos_class.columns}.")
+            if min_heavy is not None:
+                pos_class = pos_class.filter(pl.col("canonical_heavy_atoms") >= min_heavy)
+            if max_heavy is not None:
+                pos_class = pos_class.filter(pl.col("canonical_heavy_atoms") <= max_heavy)
 
         if max_mass is not None:
             pos_class = pos_class.filter(pl.col("canonical_mass") <= max_mass)
@@ -508,6 +527,12 @@ def calculate_and_save_bounds(
             max_mass = resolve_all_class_max_mass(
                 data_config, class_name, CLASS_TO_TOPLEVEL
             )
+            min_heavy, max_heavy = resolve_all_class_heavy_atom_bounds(data_config, class_name, CLASS_TO_TOPLEVEL)
+            if min_heavy is not None or max_heavy is not None:
+                if min_heavy is not None:
+                    pos_class = pos_class.filter(pl.col("canonical_heavy_atoms") >= min_heavy)
+                if max_heavy is not None:
+                    pos_class = pos_class.filter(pl.col("canonical_heavy_atoms") <= max_heavy)
             if max_mass is not None:
                 pos_class = pos_class.filter(pl.col("canonical_mass") <= max_mass)
 
@@ -564,6 +589,27 @@ def calculate_and_save_bounds(
                     f"[target_generation] Adding custom bounds for '{class_name}'."
                 )
                 bounds[class_name] = custom_bounds.copy()
+
+    # Persist resolved count endpoints per actual class, after custom-entry merges.
+    if train_annotation == "class":
+        target_class = data_config.target_class
+        min_heavy, max_heavy = resolve_single_class_heavy_atom_bounds(data_config, target_class)
+        if min_heavy is not None or max_heavy is not None:
+            for key in ("global", target_class):
+                bounds.setdefault(key, {})
+                if min_heavy is not None:
+                    bounds[key]["min_heavy_atoms"] = min_heavy
+                if max_heavy is not None:
+                    bounds[key]["max_heavy_atoms"] = max_heavy
+    elif train_annotation == "all_classes":
+        for class_name in FLAT_CLASSES:
+            min_heavy, max_heavy = resolve_all_class_heavy_atom_bounds(data_config, class_name, CLASS_TO_TOPLEVEL)
+            if min_heavy is not None or max_heavy is not None:
+                bounds.setdefault(class_name, {})
+                if min_heavy is not None:
+                    bounds[class_name]["min_heavy_atoms"] = min_heavy
+                if max_heavy is not None:
+                    bounds[class_name]["max_heavy_atoms"] = max_heavy
 
     # Add per-class max_mass to bounds
     # per_class_max_mass has already been applied for filtering, but we need to ensure it's saved in the output.
@@ -641,6 +687,9 @@ def restrict_negatives_to_positive_bounds(
         min_dbe = glob_bounds.get("min_dbe")
         max_dbe = glob_bounds.get("max_dbe")
         max_mass = glob_bounds.get("max_mass")
+        min_heavy, max_heavy = glob_bounds.get("min_heavy_atoms"), glob_bounds.get("max_heavy_atoms")
+        if (min_heavy is not None or max_heavy is not None) and "canonical_heavy_atoms" not in canonical_df.columns:
+            raise ValueError(f"Heavy-atom bounds require canonical_heavy_atoms; available columns={canonical_df.columns}.")
 
         if not glob_bounds:
             result = canonical_df.select(
@@ -668,6 +717,10 @@ def restrict_negatives_to_positive_bounds(
 
         if max_mass is not None:
             is_in_bounds = is_in_bounds & (pl.col("canonical_mass") <= max_mass)
+        if min_heavy is not None:
+            is_in_bounds = is_in_bounds & (pl.col("canonical_heavy_atoms") >= min_heavy)
+        if max_heavy is not None:
+            is_in_bounds = is_in_bounds & (pl.col("canonical_heavy_atoms") <= max_heavy)
 
         result = canonical_df.select(
             "mol_label",
@@ -686,7 +739,7 @@ def restrict_negatives_to_positive_bounds(
 
     elif train_annotation == "all_classes":
 
-        def get_possible_targets(arr, dbe, mass):
+        def get_possible_targets(arr, dbe, mass, heavy_atoms):
             pt = [0.0] * len(FLAT_CLASSES)
             for i, class_name in enumerate(FLAT_CLASSES):
                 cbounds = bounds.get(class_name, {})
@@ -703,6 +756,12 @@ def restrict_negatives_to_positive_bounds(
                     min_d = cbounds.get("min_dbe")
                     max_d = cbounds.get("max_dbe")
                     max_m = cbounds.get("max_mass")
+                    # Count endpoints resolve independently (exact then top-level).
+                    top_bounds = bounds.get(CLASS_TO_TOPLEVEL[class_name], {})
+                    min_h = cbounds.get("min_heavy_atoms", top_bounds.get("min_heavy_atoms"))
+                    max_h = cbounds.get("max_heavy_atoms", top_bounds.get("max_heavy_atoms"))
+                    if (min_h is not None or max_h is not None) and "canonical_heavy_atoms" not in canonical_df.columns:
+                        raise ValueError(f"Heavy-atom bounds for {class_name!r} require canonical_heavy_atoms; available columns={canonical_df.columns}.")
 
                     in_formula_bounds = True
                     if min_f is not None and max_f is not None:
@@ -718,13 +777,15 @@ def restrict_negatives_to_positive_bounds(
                     if max_m is not None:
                         in_mass_bounds = mass <= max_m
 
-                    if in_formula_bounds and in_dbe_bounds and in_mass_bounds:
+                    in_heavy_bounds = (min_h is None or heavy_atoms >= min_h) and (max_h is None or heavy_atoms <= max_h)
+
+                    if in_formula_bounds and in_dbe_bounds and in_mass_bounds and in_heavy_bounds:
                         pt[i] = 1.0
             return pt
 
         result = canonical_df.select(
             "mol_label",
-            pl.struct(["canonical_formula_array", "canonical_dbe", "canonical_mass"])
+            pl.struct(["canonical_formula_array", "canonical_dbe", "canonical_mass", "canonical_heavy_atoms"] if "canonical_heavy_atoms" in canonical_df.columns else ["canonical_formula_array", "canonical_dbe", "canonical_mass"])
             .map_batches(
                 lambda x: pl.Series(
                     [
@@ -732,6 +793,7 @@ def restrict_negatives_to_positive_bounds(
                             row["canonical_formula_array"],
                             row["canonical_dbe"],
                             row["canonical_mass"],
+                            row["canonical_heavy_atoms"] if "canonical_heavy_atoms" in row else None,
                         )
                         for row in x
                     ],

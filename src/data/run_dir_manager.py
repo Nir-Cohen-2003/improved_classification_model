@@ -20,9 +20,6 @@ from .ood_split_metadata import validate_ood_cache
 from .cv_split_manifest import load_cv_exclusion_keys, SCHEMA as CV_SPLIT_SCHEMA
 
 
-_BITBIRCH_STRATIFIED_SPLIT_SCHEMA = "primary-class-bitbirch-molecule-allocation-v2"
-
-
 def get_target_dir_name(train_annotation: str, data_config) -> str:
     """Compute target identity separately from reusable graph/split identity."""
     validate_configured_mass_values(data_config)
@@ -89,7 +86,7 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
         json.dumps(bitbirch_payload, sort_keys=True).encode()
     ).hexdigest()[:8]
     if method == "bitbirch_stratified":
-        return f"{base}_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}_{bitbirch_hash}"
+        return f"{base}_{BITBIRCH_SPLIT_SCHEMA}_{bitbirch_hash}"
     if method == "bitbirch_ood" and data_config.ood_class_pairs:
         # Preserve direction, outer order, and duplicate pair occurrences.
         pairs_key = json.dumps(
@@ -275,7 +272,7 @@ def get_complete_bitbirch_split_cache_candidates(
         return (split_dir,)
     if data_config.get("splitting_method") != "bitbirch_stratified":
         return ()
-    if not split_dir.name.endswith(f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"):
+    if not split_dir.name.endswith(f"_{BITBIRCH_SPLIT_SCHEMA}"):
         return ()
     if not _complete_base_dir(split_dir) or not (split_dir / "split_manifest.json").is_file():
         return ()
@@ -332,11 +329,11 @@ def resolve_split_dir_from_saved_configs(
     if data_config.get("splitting_method") == "bitbirch_ood":
         validate_ood_cache(split_dir, data_config)
     elif data_config.get("splitting_method") == "bitbirch_stratified":
-        schema_marker = f"_{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA}"
+        schema_marker = f"_{BITBIRCH_SPLIT_SCHEMA}"
         if schema_marker not in split_dir.name:
             raise ValueError(
                 f"Saved BitBirch provenance names {split_dir}, but only schema "
-                f"{_BITBIRCH_STRATIFIED_SPLIT_SCHEMA!r} is supported; old or unsuffixed caches cannot be selected."
+                f"{BITBIRCH_SPLIT_SCHEMA!r} is supported; old or unsuffixed caches cannot be selected."
             )
         if not (split_dir / "split_manifest.json").is_file():
             raise FileNotFoundError(f"Saved BitBirch split {split_dir} has no split_manifest.json; unmanifested caches cannot be selected.")

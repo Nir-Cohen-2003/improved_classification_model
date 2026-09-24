@@ -16,7 +16,10 @@ from rdkit import Chem
 import bblean
 
 from .mol_annotation import FLAT_CLASSES
-from .split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, assignment_digest, class_order_digest, publish as publish_split_manifest
+from .split_manifest import (
+    SCHEMA as BITBIRCH_SPLIT_SCHEMA, FALLBACK_CONTRACT, ORDERING_CONTRACT,
+    assignment_digest, class_order_digest, publish as publish_split_manifest,
+)
 from .cv_split_manifest import (
     CVExclusionAudit,
     CVSplitManifest,
@@ -65,6 +68,16 @@ def _group_primary_class(annotations) -> Optional[int]:
     return int(positive_indices[0])
 
 
+def _ordered_cluster_indices(cluster_inverse: np.ndarray, cluster_weights: np.ndarray, total_weight: int, random_seed: int) -> list[int]:
+    """Return the shared primary-class-v2 large-first, seeded-small order."""
+    large = [ci for ci, weight in enumerate(cluster_weights) if 100 * int(weight) > 3 * total_weight]
+    small = [ci for ci, weight in enumerate(cluster_weights) if 100 * int(weight) <= 3 * total_weight]
+    large.sort(key=lambda ci: (-int(cluster_weights[ci]), ci))
+    rng = np.random.default_rng(random_seed % (2**64))
+    small = rng.permutation(np.asarray(small, dtype=np.int64)).tolist() if small else []
+    return large + small
+
+
 def _assign_clusters_to_splits(
     cluster_ids: np.ndarray,
     item_weights: np.ndarray,
@@ -91,21 +104,9 @@ def _assign_clusters_to_splits(
     has_val = validate_fraction > 0
     _, cluster_inverse = np.unique(cluster_ids, return_inverse=True)
     cluster_weights = np.bincount(cluster_inverse, weights=item_weights)
-    # Use integer arithmetic for the boundary: a cluster is large iff
-    # 100 * size > 3 * stratum_size. Thus exactly 3% is small, as required.
+    # Exactly 3% remains in the seeded-small group.
     total_weight = int(item_weights.sum())
-    large = [
-        ci for ci, weight in enumerate(cluster_weights)
-        if 100 * int(weight) > 3 * total_weight
-    ]
-    small = [
-        ci for ci, weight in enumerate(cluster_weights)
-        if 100 * int(weight) <= 3 * total_weight
-    ]
-    large.sort(key=lambda ci: (-int(cluster_weights[ci]), ci))
-    rng = np.random.default_rng(random_seed % (2**64))
-    small = rng.permutation(np.asarray(small, dtype=np.int64)).tolist() if small else []
-    sorted_order = np.asarray(large + small, dtype=np.int64)
+    sorted_order = _ordered_cluster_indices(cluster_inverse, cluster_weights, total_weight, random_seed)
     total_weight = item_weights.sum()
     targets = np.array([
         total_weight * (1.0 - test_fraction - validate_fraction),
@@ -123,6 +124,52 @@ def _assign_clusters_to_splits(
         best = int(np.argmax(deficits))
         assignment[item_mask] = best
         counts[best] += cluster_size
+    return assignment
+
+
+def _multilabel_overflow_cost(
+    sid: int, label_histogram: np.ndarray, committed: np.ndarray,
+    label_totals: np.ndarray, label_targets: np.ndarray,
+) -> float:
+    positive = label_histogram > 0
+    if not positive.any():
+        return 0.0
+    before = np.maximum(0.0, committed[sid, positive] - label_targets[sid, positive])
+    after = np.maximum(0.0, committed[sid, positive] + label_histogram[positive] - label_targets[sid, positive])
+    return float(np.sum((after - before) / label_totals[positive]))
+
+
+def _assign_multilabel_clusters_to_splits(
+    cluster_ids: np.ndarray, labels: np.ndarray, fractions: np.ndarray,
+    committed: np.ndarray, label_totals: np.ndarray, random_seed: int,
+) -> np.ndarray:
+    """Greedily place whole clusters by global normalized label overflow."""
+    count = len(cluster_ids)
+    if labels.ndim != 2 or labels.shape[0] != count:
+        raise ValueError(f"Expected one multilabel row per cluster item; ids={cluster_ids.shape}, labels={labels.shape}.")
+    active = [sid for sid, fraction in enumerate(fractions) if fraction > 0]
+    if not active:
+        raise ValueError(f"No enabled split for fractions={fractions.tolist()}.")
+    inverse = np.unique(cluster_ids, return_inverse=True)[1]
+    cluster_sizes = np.bincount(inverse)
+    order = _ordered_cluster_indices(inverse, cluster_sizes, count, random_seed)
+    targets = fractions[:, None] * label_totals[None, :]
+    local_counts = np.zeros(3, dtype=np.int64)
+    stratum_targets = count * fractions
+    assignment = np.empty(count, dtype=np.int32)
+    trial = committed.copy()
+    for cluster_index in order:
+        mask = inverse == cluster_index
+        members = np.flatnonzero(mask)
+        size = len(members)
+        histogram = labels[members].sum(axis=0, dtype=np.int64)
+        best = min(active, key=lambda sid: (
+            _multilabel_overflow_cost(sid, histogram, trial, label_totals, targets),
+            -(stratum_targets[sid] - local_counts[sid]), sid,
+        ))
+        assignment[mask] = best
+        local_counts[best] += size
+        trial[best] += histogram
     return assignment
 
 
@@ -216,6 +263,50 @@ def _validate_split_fractions(
     return train_fraction
 
 
+def _positive_group_quotas(M: int, test_fraction: float, validate_fraction: float) -> np.ndarray:
+    train_fraction = _validate_split_fractions(test_fraction, validate_fraction)
+    if M < 0:
+        raise ValueError(f"Positive stratum group count must be non-negative, got {M}.")
+    fractions = np.array([train_fraction, float(validate_fraction), float(test_fraction)], dtype=float)
+    active = [sid for sid, fraction in enumerate(fractions) if fraction > 0]
+    quotas = np.zeros(3, dtype=np.int64)
+    priority = (2, 0, 1)
+    for sid in priority:
+        if sid in active and int(quotas.sum()) < M:
+            quotas[sid] += 1
+    target_counts = M * fractions
+    priority_rank = {sid: rank for rank, sid in enumerate(priority)}
+    while int(quotas.sum()) < M:
+        best_sid = max(active, key=lambda sid: (target_counts[sid] - quotas[sid], -priority_rank[sid]))
+        quotas[best_sid] += 1
+    return quotas
+
+
+def _assign_multilabel_fallback(
+    labels: np.ndarray, test_fraction: float, validate_fraction: float,
+    committed: np.ndarray, label_totals: np.ndarray, random_seed: int,
+) -> np.ndarray:
+    """Assign molecules in seeded order while honoring reserved integer quotas."""
+    count = len(labels)
+    quotas = _positive_group_quotas(count, test_fraction, validate_fraction)
+    fractions = np.array([1.0-test_fraction-validate_fraction, validate_fraction, test_fraction])
+    targets = fractions[:, None] * label_totals[None, :]
+    trial = committed.copy()
+    remaining = quotas.copy()
+    assignment = np.empty(count, dtype=np.int32)
+    order = np.random.default_rng(random_seed % (2**64)).permutation(count)
+    for molecule in order:
+        eligible = np.flatnonzero(remaining > 0).tolist()
+        sid = min(eligible, key=lambda fold: (
+            _multilabel_overflow_cost(fold, labels[molecule].astype(np.int64), trial, label_totals, targets),
+            -remaining[fold], fold,
+        ))
+        assignment[molecule] = sid
+        remaining[sid] -= 1
+        trial[sid] += labels[molecule]
+    return assignment
+
+
 def _allocate_positive_groups(
     M: int,
     test_fraction: float,
@@ -229,36 +320,7 @@ def _allocate_positive_groups(
     The resulting split labels are shuffled across groups with the supplied
     class-specific RNG, preserving both deterministic randomness and quotas.
     """
-    train_fraction = _validate_split_fractions(test_fraction, validate_fraction)
-    if M < 0:
-        raise ValueError(f"Positive stratum group count must be non-negative, got {M}.")
-
-    fractions = np.array(
-        [train_fraction, float(validate_fraction), float(test_fraction)], dtype=float
-    )
-    active = [sid for sid, fraction in enumerate(fractions) if fraction > 0]
-    quotas = np.zeros(3, dtype=np.int64)
-
-    # Reserve scarce groups in the user-approved priority order. Disabled
-    # splits are excluded, so zero-fraction partitions never receive groups.
-    priority = (2, 0, 1)  # test, train, validation
-    for sid in priority:
-        if sid in active and int(quotas.sum()) < M:
-            quotas[sid] += 1
-
-    # Allocate remaining groups to the largest target deficit. The priority
-    # order is also the explicit deterministic tie-break rule.
-    target_counts = M * fractions
-    priority_rank = {sid: rank for rank, sid in enumerate(priority)}
-    while int(quotas.sum()) < M:
-        best_sid = max(
-            active,
-            key=lambda sid: (
-                target_counts[sid] - quotas[sid],
-                -priority_rank[sid],
-            ),
-        )
-        quotas[best_sid] += 1
+    quotas = _positive_group_quotas(M, test_fraction, validate_fraction)
 
     split_labels = [sid for sid, quota in enumerate(quotas) for _ in range(int(quota))]
     rnd.shuffle(split_labels)
@@ -433,6 +495,9 @@ def _bitbirch_subset_assignment(
     tolerance: float,
     *,
     positive: bool,
+    labels: Optional[np.ndarray] = None,
+    committed: Optional[np.ndarray] = None,
+    label_totals: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Cluster one stratum by molecule and apply the positive-only quality gate."""
     molecule_count = len(keys)
@@ -452,10 +517,17 @@ def _bitbirch_subset_assignment(
     for cid, indices in enumerate(clusters):
         cluster_ids[indices] = cid
     molecule_weights = np.ones(molecule_count, dtype=np.int64)
-    assignment = _assign_clusters_to_splits(
-        cluster_ids, molecule_weights, test_fraction, validate_fraction,
-        random_seed=local_seed, ordering_contract="primary-class-v2",
-    )
+    fractions = np.array([1.0-test_fraction-validate_fraction, validate_fraction, test_fraction])
+    if labels is None:
+        # OOD uses the unchanged primary-class-v2 size-only negative allocator.
+        assignment = _assign_clusters_to_splits(
+            cluster_ids, molecule_weights, test_fraction, validate_fraction,
+            random_seed=local_seed, ordering_contract="primary-class-v2",
+        )
+    else:
+        assignment = _assign_multilabel_clusters_to_splits(
+            cluster_ids, labels, fractions, committed, label_totals, local_seed,
+        )
     fractions = np.array([1.0 - test_fraction - validate_fraction, validate_fraction, test_fraction])
     actual = np.bincount(assignment, minlength=3).astype(int)
     errors = {}
@@ -466,8 +538,14 @@ def _bitbirch_subset_assignment(
     bitbirch_counts = actual.tolist()
     fallback = bool(positive and any(error > 0.50 for error in errors.values()))
     if fallback:
-        assignment = _allocate_positive_groups(molecule_count, test_fraction, validate_fraction, random.Random(local_seed))
-        outcome = "random_fallback_gt_50_percent"
+        if labels is None:
+            assignment = _allocate_positive_groups(molecule_count, test_fraction, validate_fraction, random.Random(local_seed))
+            outcome = "random_fallback_gt_50_percent"
+        else:
+            assignment = _assign_multilabel_fallback(
+                labels, test_fraction, validate_fraction, committed, label_totals, local_seed,
+            )
+            outcome = "label_aware_fallback_gt_50_percent"
     else:
         outcome = "bitbirch"
     final_counts = np.bincount(assignment, minlength=3).astype(int).tolist()
@@ -489,13 +567,15 @@ def _bitbirch_subset_assignment(
 
 
 def _primary_class_bitbirch_assignment(
-    controls: pl.DataFrame, test_fraction: float, validate_fraction: float, random_seed: int,
+    controls: pl.DataFrame, labels: np.ndarray, test_fraction: float, validate_fraction: float, random_seed: int,
     bitbirch_threshold: float, bitbirch_fp_kind: str, bitbirch_fp_size: int,
     bitbirch_branching_factor: int, bitbirch_tolerance: float,
 ) -> tuple[np.ndarray, dict[str, object]]:
     """Split each primary-positive class and the negative stratum independently."""
     assignments = np.empty(controls.height, dtype=np.int32)
     outcomes: dict[str, object] = {}
+    label_totals = labels.sum(axis=0, dtype=np.int64)
+    committed = np.zeros((3, labels.shape[1]), dtype=np.int64)
     for subset in sorted(controls["primary_class"].unique().to_list(), key=lambda value: (-1 if value is None else int(value))):
         mask = controls["primary_class"].is_null() if subset is None else (controls["primary_class"] == subset)
         indices = np.flatnonzero(mask.to_numpy())
@@ -505,8 +585,11 @@ def _primary_class_bitbirch_assignment(
             keys, smiles, random_seed, "negative" if subset is None else f"class:{int(subset)}",
             test_fraction, validate_fraction, bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
             bitbirch_branching_factor, bitbirch_tolerance, positive=subset is not None,
+            labels=labels[indices], committed=committed.copy(), label_totals=label_totals,
         )
         assignments[indices] = result
+        for sid in range(3):
+            committed[sid] += labels[indices[result == sid]].sum(axis=0, dtype=np.int64)
         outcomes["negative" if subset is None else str(int(subset))] = outcome
     return assignments, outcomes
 
@@ -633,8 +716,9 @@ def split_by_bitbirch_stratified(
             )
     controls = controls.with_columns(pl.Series("primary_class", primary))
 
+    molecule_labels = bit_values > 0.5
     assignments, subset_outcomes = _primary_class_bitbirch_assignment(
-        controls, test_fraction, validate_fraction, random_seed,
+        controls, molecule_labels, test_fraction, validate_fraction, random_seed,
         bitbirch_threshold, bitbirch_fp_kind, bitbirch_fp_size,
         bitbirch_branching_factor, bitbirch_tolerance,
     )
@@ -775,12 +859,8 @@ def split_by_bitbirch_stratified(
         "class_order_digest": class_order_digest(list(FLAT_CLASSES)),
         "annotation_width": len(FLAT_CLASSES),
         "primary_class_rule": "OR spectra vectors per molecule; lowest positive FLAT_CLASSES index",
-        "fallback_contract": "positive strata only; fallback when any enabled fold relative error is strictly greater than 0.50; equality retains BitBirch; negative clusters remain whole",
-        "ordering_contract": (
-            "primary-class-v2: clusters >3% of each molecule stratum are processed first "
-            "in descending size with stable cluster-ID tiebreak; clusters <=3% are "
-            "seed-permuted; greedy largest-deficit allocation; whole clusters"
-        ),
+        "fallback_contract": FALLBACK_CONTRACT,
+        "ordering_contract": ORDERING_CONTRACT,
         "subset_outcomes": subset_outcomes,
         "subset_counts": subset_counts,
         "totals": {

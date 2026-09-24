@@ -15,7 +15,10 @@ from rdkit import Chem, RDLogger
 from .class_mass_policy import (
     resolve_all_class_bounds,
     resolve_single_class_max_mass,
+    resolve_all_class_heavy_atom_bounds,
+    resolve_single_class_heavy_atom_bounds,
 )
+from .heavy_atom_counts import heavy_atom_counts_from_smiles
 from .logging_utils import log_call, log_function
 
 RDLogger.DisableLog("rdApp.*")
@@ -41,6 +44,7 @@ EMBEDDING_MODELS = list(EMBEDDING_DIMS.keys())
 NESTED_PATTERNS = {
     "amphetamine": {
         "common": "[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccccc1",
+        "extended": "[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccccc1",
         "MDA":"[H,C;!H0;!$([C]=O)][NH,NH2][CH1;R0]([CH3;R0,CH2CH3])[CH2;R0]c1ccc2c(c1)OCO2",
     },
     "aminoindane": {
@@ -327,6 +331,8 @@ def is_all_classes_mass_aware_polars(
     data_config,
     class_names: Optional[List[str]] = None,
     class_to_toplevel: Optional[dict[str, str]] = None,
+    *,
+    heavy_atom_counts: pl.Series | None = None,
 ) -> pl.Series:
     """Compute SMARTS labels and apply configured precursor-m/z bounds.
 
@@ -346,16 +352,30 @@ def is_all_classes_mass_aware_polars(
         )
 
     mass = _canonical_mass_series(canonical_mass, len(raw))
+    heavy_bounds = [resolve_all_class_heavy_atom_bounds(data_config, name, tops) for name in names]
+    needs_heavy = any(lo is not None or hi is not None for lo, hi in heavy_bounds)
+    counts = heavy_atom_counts
+    if needs_heavy and counts is None:
+        counts = heavy_atom_counts_from_smiles(smiles_series)
+    if counts is not None:
+        if len(counts) != len(raw) or counts.null_count() or counts.dtype not in (pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64):
+            raise ValueError(f"Heavy-atom count alignment/type invalid: expected {len(raw)} non-null integer counts, got len={len(counts)}, dtype={counts.dtype}, nulls={counts.null_count()}.")
     frame = pl.DataFrame({"_raw": raw, "_canonical_mass": mass})
+    if needs_heavy:
+        frame = frame.with_columns(counts.rename("_heavy_atoms"))
     constraint = pl.concat_list(
         [
             pl.when(
-                pl.lit(bound is None)
-                | (pl.col("_canonical_mass") <= pl.lit(bound))
+                (pl.lit(bound is None) | (pl.col("_canonical_mass") <= pl.lit(bound)))
+                & (
+                    ((pl.col("_heavy_atoms") >= pl.lit(lo)) if lo is not None else pl.lit(True))
+                    & ((pl.col("_heavy_atoms") <= pl.lit(hi)) if hi is not None else pl.lit(True))
+                    if lo is not None or hi is not None else pl.lit(True)
+                )
             )
             .then(pl.lit(1.0, dtype=pl.Float32))
             .otherwise(pl.lit(0.0, dtype=pl.Float32))
-            for bound in bounds
+            for bound, (lo, hi) in zip(bounds, heavy_bounds)
         ]
     ).cast(pl.Array(pl.Float32, shape=(len(names),)))
     masked = pl.concat_list(
@@ -381,18 +401,33 @@ def is_class_mass_aware_polars(
     class_name: str,
     canonical_mass: pl.Series | np.ndarray | List[float] | float,
     data_config,
+    *,
+    heavy_atom_counts: pl.Series | None = None,
 ) -> pl.Series:
     """Compute one SMARTS class and apply the configured single-class bound."""
     raw = is_class_polars(smiles_series, class_name)
     mass = _canonical_mass_series(canonical_mass, len(raw))
     bound = resolve_single_class_max_mass(data_config, class_name)
-    if bound is None:
+    min_heavy, max_heavy = resolve_single_class_heavy_atom_bounds(data_config, class_name)
+    needs_heavy = min_heavy is not None or max_heavy is not None
+    counts = heavy_atom_counts
+    if needs_heavy and counts is None:
+        counts = heavy_atom_counts_from_smiles(smiles_series)
+    if needs_heavy and (counts is None or len(counts) != len(raw) or counts.null_count() or counts.dtype not in (pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64)):
+        raise ValueError(f"Heavy-atom count alignment/type invalid: expected {len(raw)} non-null integer counts.")
+    if bound is None and not needs_heavy:
         return raw.rename("")
 
     frame = pl.DataFrame({"_raw": raw, "_canonical_mass": mass})
-    out_of_bound_positive = (pl.col("_canonical_mass") > pl.lit(bound)) & (
-        pl.col("_raw").arr.get(0) > pl.lit(0.0)
-    )
+    if needs_heavy:
+        frame = frame.with_columns(counts.rename("_heavy_atoms"))
+    out_of_bound_positive = (pl.lit(bound is not None) & (pl.col("_canonical_mass") > pl.lit(bound if bound is not None else 0)))
+    if needs_heavy:
+        if min_heavy is not None:
+            out_of_bound_positive = out_of_bound_positive | (pl.col("_heavy_atoms") < pl.lit(min_heavy))
+        if max_heavy is not None:
+            out_of_bound_positive = out_of_bound_positive | (pl.col("_heavy_atoms") > pl.lit(max_heavy))
+    out_of_bound_positive = out_of_bound_positive & (pl.col("_raw").arr.get(0) > pl.lit(0.0))
     masked = pl.concat_list(
         [
             pl.when(out_of_bound_positive)

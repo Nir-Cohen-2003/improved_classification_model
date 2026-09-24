@@ -662,6 +662,7 @@ _CV_SPLIT_MODEL_IDENTITY_FIELDS = (
 _CV_DATA_MODEL_IDENTITY_FIELDS = (
     "formula_length", "store_mask", "mask_build_device", "token_feature_spec",
     "fingerprint_params", "filter_ion_mode", "filter_collision_energy",
+    # Nested min_heavy_atoms/max_heavy_atoms in per_class_elemental_bounds are model-affecting.
     "per_class_elemental_bounds", "per_class_max_mass", "spectral_library_path",
     "target_class", "annotations_to_generate",
 )

@@ -3,17 +3,16 @@
 
 data_config:
   formula_length: 7
+  per_class_elemental_bounds:
+    amphetamine_common:
+      max_heavy_atoms: 20
+
+  # Per-class elemental bounds and precursor-m/z limits
   per_class_max_mass:
-    # aminoindane: 300
-    # cathines: 400
     cathinone: 400
     piprazine_phenyl: 300
     piprazine_benzyl: 300
-    # benzodiazepine_thein: 500
-    # "benzodiazepine_1,4": 400
-    amphetamine: 300
-    # phencyclidine: 400
-    # phenethylamine: 300
+    "benzodiazepine_1,4": 400
     tryptamine: 300
 
   # Data loading settings

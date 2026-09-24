@@ -181,7 +181,15 @@ def apply_bounds_filter(df: pl.DataFrame, bounds: dict) -> pl.DataFrame:
         min_d, max_d = cbounds.get("min_dbe"), cbounds.get("max_dbe")
         max_m = cbounds.get("max_mass")
 
+        min_heavy, max_heavy = cbounds.get("min_heavy_atoms"), cbounds.get("max_heavy_atoms")
+        if min_heavy is not None or max_heavy is not None:
+            if "precursor_heavy_atoms" not in df.columns:
+                raise ValueError(f"Heavy-atom bounds for {class_name!r} require precursor_heavy_atoms; available columns={df.columns}.")
         cond = pl.lit(True)
+        if min_heavy is not None:
+            cond = cond & (pl.col("precursor_heavy_atoms") >= min_heavy)
+        if max_heavy is not None:
+            cond = cond & (pl.col("precursor_heavy_atoms") <= max_heavy)
         if min_f is not None and max_f is not None:
             cond = cond & pl.col("precursor_formula_array").map_batches(
                 lambda arr: is_in_bounds(arr, min_f, max_f), return_dtype=pl.Boolean
@@ -343,6 +351,7 @@ def reduce_formula_and_combine_halogens(
     # Reduce precursor precursor_formula_array: gather and combine halogens, keep main elements
     # H(0), C(1), N(2), O(3), P(6), S(7) are the non-halogens we want to keep
     spectral_library = spectral_library.with_columns(
+        (pl.col("precursor_formula_array").arr.to_list().list.sum() - pl.col("precursor_formula_array").arr.get(0)).cast(pl.Int64).alias("precursor_heavy_atoms"),
         # Combine halogens: F(4), Cl(8), Br(10), I(11)
         # Sum directly over the gathered list instead of materialising a 4-element
         # array; this avoids Polars' ``arr.sum()`` limitation on ``array[null, 4]``.

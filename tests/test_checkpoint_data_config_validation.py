@@ -55,8 +55,8 @@ def _write_canonical_split(split_dir, seed=17):
         "class_order_digest": class_order_digest(list(FLAT_CLASSES)),
         "annotation_width": len(FLAT_CLASSES),
         "primary_class_rule": "OR spectra vectors per molecule; lowest positive FLAT_CLASSES index",
-        "fallback_contract": "positive strata only; negative clusters remain whole",
-        "ordering_contract": "primary-class-v2: clusters >3% of each molecule stratum are processed first in descending size with stable cluster-ID tiebreak; clusters <=3% are seed-permuted; greedy largest-deficit allocation; whole clusters",
+        "fallback_contract": dataset_splitting.FALLBACK_CONTRACT,
+        "ordering_contract": dataset_splitting.ORDERING_CONTRACT,
         "splitting_config": {
             "seed": seed, "test_fraction": 0.1, "validate_fraction": 0.1,
             "bitbirch_threshold": 0.3, "bitbirch_fp_kind": "ecfp4", "bitbirch_fp_size": 2048,

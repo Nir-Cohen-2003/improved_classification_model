@@ -10,6 +10,7 @@ from typing import Any
 
 UNIVERSAL_MASK_POLICY_VERSION = "canonical-precursor-mz-v1"
 TARGET_MASK_POLICY_VERSION = "class-annotation-mass-mask-v1"
+HEAVY_ATOM_POLICY_VERSION = "heavy-atom-count-v1"
 
 
 def _value(config: object | Mapping[str, Any], name: str) -> Any:
@@ -68,8 +69,69 @@ def validate_configured_mass_values(config: object | Mapping[str, Any]) -> None:
             _validate_bound_key("per_class_elemental_bounds", name, bounds, supported)
             if not isinstance(bounds, Mapping):
                 raise ValueError(f"per_class_elemental_bounds[{name!r}] must be a mapping, got {type(bounds).__name__}: {bounds!r}")
+            # Bound dictionaries also carry caller-defined metadata. Reject only
+            # the known singular near-misses of the supported endpoint names;
+            # unrelated custom keys (including other heavy_atom-prefixed keys)
+            # remain compatible.
+            malformed_endpoints = [
+                endpoint for endpoint in bounds
+                if endpoint in {"min_heavy_atom", "max_heavy_atom"}
+            ]
+            if malformed_endpoints:
+                raise ValueError(
+                    f"Malformed heavy-atom endpoint(s) for {name!r}: {malformed_endpoints!r}; "
+                    "expected 'min_heavy_atoms' and/or 'max_heavy_atoms'."
+                )
             if "max_mass" in bounds and bounds["max_mass"] is not None:
                 _mass_value(bounds["max_mass"], f"per_class_elemental_bounds[{name!r}]['max_mass']")
+            minimum = _heavy_atom_value(bounds.get("min_heavy_atoms"), f"per_class_elemental_bounds[{name!r}]['min_heavy_atoms']")
+            maximum = _heavy_atom_value(bounds.get("max_heavy_atoms"), f"per_class_elemental_bounds[{name!r}]['max_heavy_atoms']")
+            _validate_heavy_interval(name, minimum, maximum)
+
+
+def _heavy_atom_value(value: Any, source: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"Configured heavy-atom bound {source}={value!r} is invalid; expected a nonnegative integer or null.")
+    return value
+
+
+def _validate_heavy_interval(name: str, minimum: int | None, maximum: int | None) -> None:
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise ValueError(f"Invalid heavy-atom interval for {name!r}: min_heavy_atoms={minimum!r}, max_heavy_atoms={maximum!r}; expected min_heavy_atoms <= max_heavy_atoms.")
+
+
+def _heavy_bounds(elemental: Mapping[str, Any], key: str) -> tuple[int | None, int | None]:
+    item = elemental.get(key)
+    if item is None:
+        return None, None
+    return (
+        _heavy_atom_value(item.get("min_heavy_atoms"), f"per_class_elemental_bounds[{key!r}]['min_heavy_atoms']"),
+        _heavy_atom_value(item.get("max_heavy_atoms"), f"per_class_elemental_bounds[{key!r}]['max_heavy_atoms']"),
+    )
+
+
+def _resolve_heavy(config: object | Mapping[str, Any], first: str, second: str | None) -> tuple[int | None, int | None]:
+    _maxes, elemental = _maps(config)
+    first_bounds = _heavy_bounds(elemental, first)
+    second_bounds = (None, None) if second is None else _heavy_bounds(elemental, second)
+    result = tuple(a if a is not None else b for a, b in zip(first_bounds, second_bounds))
+    _validate_heavy_interval(first, result[0], result[1])
+    return result
+
+
+def resolve_all_class_heavy_atom_bounds(config: object | Mapping[str, Any], class_name: str, class_to_toplevel: Mapping[str, str]) -> tuple[int | None, int | None]:
+    if class_name not in class_to_toplevel:
+        raise ValueError(f"Unknown class {class_name!r}; available class aliases={sorted(class_to_toplevel)!r}.")
+    return _resolve_heavy(config, class_name, class_to_toplevel[class_name])
+
+
+def resolve_single_class_heavy_atom_bounds(config: object | Mapping[str, Any], target_class: str) -> tuple[int | None, int | None]:
+    # global and target endpoints independently override one another.
+    if target_class not in _supported_bound_keys() or target_class == "global":
+        raise ValueError(f"Unsupported target class {target_class!r}; supported classes/aliases={sorted(_supported_bound_keys() - {'global'})!r}.")
+    return _resolve_heavy(config, "global", target_class)
 
 
 def _maps(config: object | Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
@@ -152,7 +214,12 @@ def policy_fingerprint(payload: Mapping[str, Any]) -> str:
 
 def universal_policy_payload(config: object | Mapping[str, Any], class_names: Sequence[str], class_to_toplevel: Mapping[str, str]) -> dict[str, Any]:
     bounds = resolve_all_class_bounds(config, class_names, class_to_toplevel)
-    return {"schema": UNIVERSAL_MASK_POLICY_VERSION, "class_names": list(class_names), "effective_max_mass": bounds}
+    payload = {"schema": UNIVERSAL_MASK_POLICY_VERSION, "class_names": list(class_names), "effective_max_mass": bounds}
+    heavy = [resolve_all_class_heavy_atom_bounds(config, name, class_to_toplevel) for name in class_names]
+    if any(minimum is not None or maximum is not None for minimum, maximum in heavy):
+        payload["heavy_atom_policy_schema"] = HEAVY_ATOM_POLICY_VERSION
+        payload["effective_heavy_atom_bounds"] = heavy
+    return payload
 
 
 def universal_policy_fingerprint(config: object | Mapping[str, Any], class_names: Sequence[str], class_to_toplevel: Mapping[str, str]) -> str:
@@ -163,7 +230,12 @@ def target_policy_payload(config: object | Mapping[str, Any], annotation_type: s
     if annotation_type == "class":
         if target_class is None:
             raise ValueError("Class annotation policy requires target_class.")
-        return {"schema": TARGET_MASK_POLICY_VERSION, "annotation_type": "class", "target_class": target_class, "effective_max_mass": resolve_single_class_max_mass(config, target_class), "vector_shape": [2]}
+        payload = {"schema": TARGET_MASK_POLICY_VERSION, "annotation_type": "class", "target_class": target_class, "effective_max_mass": resolve_single_class_max_mass(config, target_class), "vector_shape": [2]}
+        heavy = resolve_single_class_heavy_atom_bounds(config, target_class)
+        if any(value is not None for value in heavy):
+            payload["heavy_atom_policy_schema"] = HEAVY_ATOM_POLICY_VERSION
+            payload["effective_heavy_atom_bounds"] = list(heavy)
+        return payload
     if annotation_type == "all_classes":
         return {"schema": TARGET_MASK_POLICY_VERSION, "annotation_type": "all_classes", "universal_policy": universal_policy_payload(config, class_names, class_to_toplevel), "vector_shape": [len(class_names)]}
     return {"schema": TARGET_MASK_POLICY_VERSION, "annotation_type": annotation_type}

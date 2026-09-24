@@ -64,9 +64,9 @@ def test_primary_strata_and_manifest_are_molecule_based(tmp_path, monkeypatch):
         "bitbirch_branching_factor": 50,
         "bitbirch_tolerance": 0.8,
     })
-    assert manifest["schema"] == "primary-class-bitbirch-molecule-allocation-v2"
-    assert manifest["subset_outcomes"]["0"]["outcome"].startswith("random_fallback")
-    assert manifest["subset_outcomes"]["1"]["outcome"].startswith("random_fallback")
+    assert manifest["schema"] == "primary-class-bitbirch-molecule-allocation-v3"
+    assert manifest["subset_outcomes"]["0"]["outcome"] == "label_aware_fallback_gt_50_percent"
+    assert manifest["subset_outcomes"]["1"]["outcome"] == "label_aware_fallback_gt_50_percent"
     assigned = {
         key: fold
         for fold, name in enumerate(("train", "val", "test"))
