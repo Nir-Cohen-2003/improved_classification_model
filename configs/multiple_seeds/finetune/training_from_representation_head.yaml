@@ -29,12 +29,13 @@ training_config:
   asl_clip: 0.05
   target_classes:
     - amphetamine_common
+    - amphetamine_extended
     # - amphetamine_MDA
     # - aminoindane
     - cathinone
     # - cathines
     - tryptamine
-    # - phenethylamine
+    - phenethylamine
     # - lysergamide
     # - phenmetrazine_common
     # - phenmetrazine_phenmetrazol_like

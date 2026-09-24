@@ -14,6 +14,7 @@ data_config:
     piprazine_benzyl: 300
     "benzodiazepine_1,4": 400
     tryptamine: 300
+    phenethylamine: 300
   # What annotations to generate during data preparation
   annotations_to_generate:
     - all_classes
