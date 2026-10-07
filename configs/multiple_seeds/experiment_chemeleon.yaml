@@ -123,30 +123,6 @@ phases:
       freeze_encoder: true
     model_config:
       classifier.ablation_ground_truth_embedding_fraction: 1.0
-- name: tabpfn_v35_unpooled
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn_unpooled.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
-  dependencies:
-  - chemeleon_pretrain
-  artifact_profile: tabpfn
-# - name: tabpfn_v30_pooled
-#   stage: finetune
-#   data_config: configs/multiple_seeds/finetune/data.yaml
-#   model_config: configs/multiple_seeds/finetune/model_tabpfn_pooled_v30.yaml
-#   training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-#   dependencies:
-#   - chemeleon_pretrain
-#   artifact_profile: tabpfn
-# - name: tabpfn_v30_unpooled
-#   stage: finetune
-#   data_config: configs/multiple_seeds/finetune/data.yaml
-#   model_config: configs/multiple_seeds/finetune/model_tabpfn_unpooled_v30.yaml
-#   training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
-#   dependencies:
-#   - chemeleon_pretrain
-#   artifact_profile: tabpfn
 - name: fidelity_tabpfn_fraction_000
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
