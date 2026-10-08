@@ -730,7 +730,7 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
     monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
     import src.common_tabpfn as common
 
-    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    monkeypatch.setattr(common, "save_classifier", lambda *args, **kwargs: pytest.fail("ordinary foundation helper must not serialize fitted estimators"))
     X = np.arange(24, dtype=np.float32).reshape(6, 4)
     y = np.array([[1, 1], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], dtype=np.float32)
     possible = np.ones_like(y)
@@ -780,14 +780,14 @@ def test_generic_tabpfn_ensemble_can_skip_train_predictions(monkeypatch: pytest.
     monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
     import src.common_tabpfn as common
 
-    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    monkeypatch.setattr(common, "save_classifier", lambda *args, **kwargs: pytest.fail("ordinary foundation helper must not serialize fitted estimators"))
     y = np.array([1, 0, 0])
     possible = np.array([1, 1, 0])
     X = np.arange(12, dtype=np.float32).reshape(3, 4)
     metrics, predictions = common.fit_and_evaluate_ensemble(
         backend="tabpfn", X_train=X, y_train=y, pt_train=possible,
         X_val=X, y_val=y, pt_val=possible, X_test=X, y_test=y, pt_test=possible,
-        class_idx=0, class_name="target", threshold=0.5, save_dir=None,
+        class_idx=0, class_name="target", threshold=0.5, save_dir=tmp_path / "fitted",
         max_context_size=4, negatives_per_instance=1, balance_ratio=1.0,
         seed=3, device="cpu", eval_splits=["val", "test"], predict_batch_size=1,
         ensemble_predictions_dir=tmp_path / "ensemble", checkpoint_path=str(checkpoint),
@@ -799,6 +799,9 @@ def test_generic_tabpfn_ensemble_can_skip_train_predictions(monkeypatch: pytest.
     assert set(predictions) == {"val", "test"}
     assert set(metrics) == {"val", "test", "context_size", "context_pos", "context_neg", "n_instances", "insufficient_data"}
     assert not list((tmp_path / "ensemble").glob("**/*train.npy"))
+    assert not (tmp_path / "fitted").exists()
+    assert not list(tmp_path.rglob("*.tabpfn_fit"))
+    assert not list(tmp_path.rglob("*.pkl"))
 
 
 def test_classifier_config_has_no_resume_flag() -> None:
@@ -827,7 +830,7 @@ def test_independent_fit_publishes_complete_manifest(monkeypatch: pytest.MonkeyP
     monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
     import src.common_tabpfn as common
 
-    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    monkeypatch.setattr(common, "save_classifier", lambda *args, **kwargs: pytest.fail("ordinary foundation helper must not serialize fitted estimators"))
     y = np.array([[1], [0], [0]])
     possible = np.array([[1], [1], [0]])
     X = np.arange(12, dtype=np.float32).reshape(3, 4)
@@ -853,7 +856,11 @@ def test_independent_fit_publishes_complete_manifest(monkeypatch: pytest.MonkeyP
     assert "digests" not in manifest
     assert manifest["mode"] == "independent_binary"
     assert manifest["schema"] == "tabpfn_independent_binary"
-    assert manifest["run_dir"].startswith(".tabpfn-run-")
+    assert "run_dir" not in manifest
+    assert all("instances" not in item for item in manifest["classes"])
+    assert manifest["classes"][0]["n_instances"] == 1
+    assert not list(tmp_path.glob("**/*.tabpfn_fit"))
+    assert not list(tmp_path.glob("**/*.pkl"))
     assert not Path(manifest["predictions_path"]).is_absolute()
     assert "Preflight: classes total=1" in caplog.text
     assert "Class complete 1/1" in caplog.text
@@ -885,7 +892,7 @@ def test_independent_tabpfn_can_skip_train_predictions(monkeypatch: pytest.Monke
     monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
     import src.common_tabpfn as common
 
-    monkeypatch.setattr(common, "save_classifier", lambda clf, path, backend: Path(path).write_bytes(b"fake"))
+    monkeypatch.setattr(common, "save_classifier", lambda *args, **kwargs: pytest.fail("ordinary foundation helper must not serialize fitted estimators"))
     y = np.array([[1], [0], [0]])
     possible = np.array([[1], [1], [0]])
     X = np.arange(12, dtype=np.float32).reshape(3, 4)

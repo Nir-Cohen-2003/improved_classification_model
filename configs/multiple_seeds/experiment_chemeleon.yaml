@@ -20,40 +20,6 @@ phases:
   training_config: configs/multiple_seeds/pretrain_encoder_chemeleon/training.yaml
   dependencies: []
   artifact_profile: pretraining
-- name: mlp_from_scratch
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_mlp_from_scratch.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
-  dependencies: []
-  artifact_profile: mlp
-- name: formula_cls_mlp_no_mask
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_formula_cls_mlp.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
-  dependencies: []
-  artifact_profile: mlp
-  overrides:
-    training_config:
-      use_formula_to_mask_loss: false
-- name: formula_cls_mlp_with_mask
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_formula_cls_mlp.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
-  dependencies: []
-  artifact_profile: mlp
-- name: mlp_from_scratch_no_formula_loss_mask
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_mlp_from_scratch.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_scratch.yaml
-  dependencies: []
-  artifact_profile: mlp
-  overrides:
-    training_config:
-      use_formula_to_mask_loss: false
 - name: mlp_finetune_encoder
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
@@ -84,6 +50,39 @@ phases:
   overrides:
     training_config:
       freeze_encoder: true
+- name: fidelity_tabpfn_fraction_000
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemeleon_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.0
+- name: fidelity_tabpfn_fraction_050
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemeleon_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.5
+- name: fidelity_tabpfn_fraction_100
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemeleon_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 1.0
 - name: fidelity_mlp_fraction_000
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
@@ -121,39 +120,6 @@ phases:
   overrides:
     training_config:
       freeze_encoder: true
-    model_config:
-      classifier.ablation_ground_truth_embedding_fraction: 1.0
-- name: fidelity_tabpfn_fraction_000
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
-  dependencies:
-  - chemeleon_pretrain
-  artifact_profile: tabpfn
-  overrides:
-    model_config:
-      classifier.ablation_ground_truth_embedding_fraction: 0.0
-- name: fidelity_tabpfn_fraction_050
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
-  dependencies:
-  - chemeleon_pretrain
-  artifact_profile: tabpfn
-  overrides:
-    model_config:
-      classifier.ablation_ground_truth_embedding_fraction: 0.5
-- name: fidelity_tabpfn_fraction_100
-  stage: finetune
-  data_config: configs/multiple_seeds/finetune/data.yaml
-  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
-  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
-  dependencies:
-  - chemeleon_pretrain
-  artifact_profile: tabpfn
-  overrides:
     model_config:
       classifier.ablation_ground_truth_embedding_fraction: 1.0
 - name: fidelity_xgboost_fraction_000

@@ -3111,8 +3111,10 @@ def _train_non_mlp_classifier(
     all_predictions: Dict[str, Dict[str, dict]] = {}
     fitted_paths: Dict[str, Path] = {}
 
+    foundation_backend = ctype in {"tabpfn", "tabicl", "tabfm"}
     fitted_dir = ckpt_dir / "fitted_classifiers"
-    fitted_dir.mkdir(parents=True, exist_ok=True)
+    if not foundation_backend:
+        fitted_dir.mkdir(parents=True, exist_ok=True)
 
     threshold = float(training_cfg.positive_threshold)
     beta = float(training_cfg.fbeta_beta)
@@ -3235,7 +3237,7 @@ def _train_non_mlp_classifier(
                     negatives_per_instance=classifier_cfg.negatives_per_instance,
                     seed=classifier_cfg.ensemble_seed,
                     predict_batch_size=classifier_cfg.predict_batch_size,
-                    save_dir=fitted_dir,
+                    save_dir=None if foundation_backend else fitted_dir,
                     ensemble_predictions_dir=ensemble_preds_dir,
                     eval_splits=list(eval_splits),
                 )
@@ -3262,8 +3264,9 @@ def _train_non_mlp_classifier(
                     }
                 continue
 
-            # Save ensemble metadata (individual classifiers already saved by
-            # fit_and_evaluate_ensemble inside fitted_dir)
+            # Preserve lightweight ensemble configuration metadata; fitted
+            # foundation estimators are intentionally not persisted.
+            fitted_dir.mkdir(parents=True, exist_ok=True)
             safe_name = class_name.replace("/", "_").replace(" ", "_").replace(":", "_")
             meta_path = fitted_dir / f"class_{safe_name}_ensemble_meta.json"
             ensemble_meta = {
@@ -3277,7 +3280,6 @@ def _train_non_mlp_classifier(
             }
             with open(meta_path, "w") as fh:
                 json.dump(ensemble_meta, fh, indent=2)
-            fitted_paths[class_name] = meta_path
             logger.info(f"[{class_name}] Saved ensemble metadata to {meta_path}")
 
             per_class_metrics[class_name] = {
@@ -3409,21 +3411,15 @@ def _train_non_mlp_classifier(
                     f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
                 )
 
-        # Save backend
-        safe_name = class_name.replace("/", "_").replace(" ", "_").replace(":", "_")
-        if ctype == "tabpfn":
-            ext = "tabpfn_fit"
-        elif ctype == "tabicl":
-            ext = "pkl"
-        elif ctype == "tabfm":
-            ext = "pkl"
+        if foundation_backend:
+            logger.info(f"[{class_name}] Fitted {ctype} estimator persistence is disabled")
         else:
-            # xgboost / random_forest: use .ubj to avoid collision with .json meta file
-            ext = "ubj"
-        clf_path = fitted_dir / f"class_{safe_name}.{ext}"
-        backend.save(clf_path)
-        fitted_paths[class_name] = clf_path
-        logger.info(f"[{class_name}] Saved fitted {ctype} to {clf_path}")
+            safe_name = class_name.replace("/", "_").replace(" ", "_").replace(":", "_")
+            # xgboost / random_forest use .ubj to avoid collision with .json metadata.
+            clf_path = fitted_dir / f"class_{safe_name}.ubj"
+            backend.save(clf_path)
+            fitted_paths[class_name] = clf_path
+            logger.info(f"[{class_name}] Saved fitted {ctype} to {clf_path}")
 
         per_class_metrics[class_name] = {
             **metrics,

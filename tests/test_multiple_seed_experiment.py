@@ -1,4 +1,5 @@
 import json
+import hashlib
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -846,3 +847,120 @@ def test_schema_rejects_multi_level_dependencies(tmp_path):
     path = tmp_path / "multi_level.yaml"; path.write_text(yaml.safe_dump(value))
     with pytest.raises(ValueError, match="multi-level graphs are unsupported"):
         load_experiment(path)
+
+
+def test_tabpfn_cv_prediction_only_publication_is_reusable_and_attested(tmp_path):
+    version = tmp_path / "version_0"
+    evaluation = version / "evaluation"
+    evaluation.mkdir(parents=True)
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    probability_path = evaluation / "probabilities.parquet"
+    probability_path.write_bytes(b"small prediction payload")
+    fit = {
+        "schema": "list-exclude-cv-tabpfn-fit-v1",
+        "output_mode": "categorical",
+        "target_names": ["a"],
+        "fit_config": {},
+        "provenance": {},
+        "model_persistence": "disabled",
+    }
+    fit["fit_identity"] = hashlib.sha256(json.dumps(fit, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    (version / "cv_fit_manifest.json").write_text(json.dumps(fit))
+    publication = {
+        "schema": "list-exclude-cv-predictions-v2",
+        "complete": True,
+        "fit_manifest": "../cv_fit_manifest.json",
+        "fit_identity": fit["fit_identity"],
+        "aggregation_policy": "all_encoder_spectrum_mean_v1",
+        "probabilities": "probabilities.parquet",
+        "probabilities_sha256": hashlib.sha256(probability_path.read_bytes()).hexdigest(),
+        "target_names": ["a"],
+        "labels": True,
+        "feasibility": "possible_*",
+    }
+    (evaluation / "predictions.manifest.json").write_text(json.dumps(publication))
+    record = {"status": "completed", "version_path": str(version), "attempt_id": "attempt", "phase_digest": "digest", "artifact_profile": "tabpfn_cv"}
+    assert validate_attempt(record)
+    probability_path.write_bytes(b"tampered")
+    assert not validate_attempt(record)
+
+
+def test_tabpfn_cv_prediction_only_publication_accepts_relative_root(tmp_path, monkeypatch):
+    root = tmp_path / "relative-root"
+    version = root / "version_0"
+    evaluation = version / "evaluation"
+    evaluation.mkdir(parents=True)
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    probability_path = evaluation / "probabilities.parquet"
+    probability_path.write_bytes(b"small prediction payload")
+    fit = {
+        "schema": "list-exclude-cv-tabpfn-fit-v1", "output_mode": "categorical",
+        "target_names": ["a"], "fit_config": {}, "provenance": {},
+        "model_persistence": "disabled",
+    }
+    fit["fit_identity"] = hashlib.sha256(json.dumps(fit, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+    (version / "cv_fit_manifest.json").write_text(json.dumps(fit))
+    (evaluation / "predictions.manifest.json").write_text(json.dumps({
+        "schema": "list-exclude-cv-predictions-v2", "complete": True,
+        "fit_manifest": "../cv_fit_manifest.json", "fit_identity": fit["fit_identity"],
+        "aggregation_policy": "all_encoder_spectrum_mean_v1", "probabilities": "probabilities.parquet",
+        "probabilities_sha256": hashlib.sha256(probability_path.read_bytes()).hexdigest(),
+        "target_names": ["a"], "labels": True, "feasibility": "possible_*",
+    }))
+    monkeypatch.chdir(tmp_path)
+    record = {"status": "completed", "version_path": "relative-root/version_0", "attempt_id": "attempt", "phase_digest": "digest", "artifact_profile": "tabpfn_cv"}
+    assert validate_attempt(record)
+
+
+@pytest.mark.parametrize("manifest_value", [[], None])
+def test_tabpfn_cv_rejects_non_mapping_publication_manifest(tmp_path, monkeypatch, manifest_value):
+    version = tmp_path / "version_0"
+    evaluation = version / "evaluation"
+    evaluation.mkdir(parents=True)
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    (evaluation / "probabilities.parquet").write_bytes(b"probabilities")
+    (evaluation / "predictions.manifest.json").write_text(json.dumps(manifest_value))
+    record = {"status": "completed", "version_path": str(version), "attempt_id": "attempt", "phase_digest": "digest", "artifact_profile": "tabpfn_cv"}
+    assert not validate_attempt(record)
+
+
+@pytest.mark.parametrize("fit_value", [[], None])
+def test_tabpfn_cv_rejects_non_mapping_fit_manifest(tmp_path, fit_value):
+    version = tmp_path / "version_0"
+    evaluation = version / "evaluation"
+    evaluation.mkdir(parents=True)
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    probability_path = evaluation / "probabilities.parquet"
+    probability_path.write_bytes(b"probabilities")
+    (version / "cv_fit_manifest.json").write_text(json.dumps(fit_value))
+    publication = {
+        "schema": "list-exclude-cv-predictions-v2", "complete": True,
+        "fit_manifest": "../cv_fit_manifest.json", "fit_identity": "unused",
+        "aggregation_policy": "all_encoder_spectrum_mean_v1", "probabilities": "probabilities.parquet",
+        "probabilities_sha256": hashlib.sha256(probability_path.read_bytes()).hexdigest(),
+        "target_names": ["a"], "labels": True, "feasibility": "possible_*",
+    }
+    (evaluation / "predictions.manifest.json").write_text(json.dumps(publication))
+    record = {"status": "completed", "version_path": str(version), "attempt_id": "attempt", "phase_digest": "digest", "artifact_profile": "tabpfn_cv"}
+    assert not validate_attempt(record)
+
+
+def test_tabpfn_cv_legacy_predictions_reusable_without_model_files(tmp_path):
+    version = tmp_path / "version_0"
+    evaluation = version / "evaluation"
+    evaluation.mkdir(parents=True)
+    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
+    (evaluation / "probabilities.parquet").write_bytes(b"legacy probabilities")
+    (evaluation / "predictions.manifest.json").write_text(json.dumps({
+        "schema": "list-exclude-cv-predictions-v1",
+        "model_manifest": "../cv_model_manifest.json",
+        "aggregation_policy": "all_encoder_spectrum_mean_v1",
+        "probabilities": "probabilities.parquet",
+        "target_names": ["a"], "labels": True, "feasibility": "possible_*",
+    }))
+    record = {"status": "completed", "version_path": str(version), "attempt_id": "attempt", "phase_digest": "digest", "artifact_profile": "tabpfn_cv"}
+    assert validate_attempt(record)
+    (evaluation / "predictions.manifest.json").unlink()
+    (version / "cv_model_manifest.json").write_text("{}")
+    (version / "cv_inference_manifest.json").write_text("{}")
+    assert not validate_attempt(record)

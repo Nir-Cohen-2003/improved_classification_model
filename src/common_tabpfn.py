@@ -1441,7 +1441,6 @@ def fit_independent_binary_tabpfn(
     root = Path(output_dir).resolve().parent
     root.mkdir(parents=True, exist_ok=True)
     output_dir = Path(output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = root / "tabpfn_manifest.json"
     # A previous complete manifest must not remain consumable if this attempt fails.
     if manifest_path.exists():
@@ -1462,8 +1461,6 @@ def fit_independent_binary_tabpfn(
     _validate_independent_binary_inputs(X_by_split, y_by_split, possible_by_split, ids_by_split, target_names)
 
     run_dir = Path(tempfile.mkdtemp(prefix=".tabpfn-run-", dir=root))
-    instance_dir = run_dir / "instances"
-    instance_dir.mkdir(parents=True, exist_ok=True)
     from tabpfn import TabPFNClassifier
 
     per_class: dict[str, dict] = {}
@@ -1482,8 +1479,6 @@ def fit_independent_binary_tabpfn(
             max_context_size, negatives_per_instance, seed + class_idx,
             use_formula_filter_for_negatives=use_formula_filter_for_negatives,
         )
-        class_safe = _get_safe_cname(class_name)
-        paths: list[str] = []
         split_probs: dict[str, list[np.ndarray]] = {}
         clf = None
         for inst_idx, context in enumerate(contexts):
@@ -1493,11 +1488,6 @@ def fit_independent_binary_tabpfn(
             clf.fit(context["X"], context["y"])
             if set(np.asarray(clf.classes_).tolist()) != {0, 1}:
                 raise ValueError(f"class={class_name}, instance={inst_idx}: native classes_ must contain exactly {{0,1}}, got {np.asarray(clf.classes_).tolist()}.")
-            path = instance_dir / f"class_{class_safe}_instance_{inst_idx:04d}.tabpfn_fit"
-            save_classifier(clf, path, "tabpfn")
-            sidecar = path.with_suffix(".json")
-            sidecar.write_text(json.dumps({"backend": "tabpfn", "class_name": class_name, "class_idx": class_idx, "instance_idx": inst_idx, "classes": [int(v) for v in clf.classes_]}, indent=2))
-            paths.append(str(path.relative_to(root)))
             for split in split_order:
                 Xs = X_by_split[split]
                 eligible = possible_by_split[split][:, class_idx].astype(bool)
@@ -1544,8 +1534,8 @@ def fit_independent_binary_tabpfn(
         manifest_classes.append({
             "class_name": class_name,
             "class_idx": class_idx,
-            "instances": paths,
             "classes": [int(v) for v in np.asarray(clf.classes_).tolist()],
+            "n_instances": len(contexts),
             "context_sizes": [{"positive": c["n_positive"], "negative": c["n_negative"]} for c in contexts],
         })
         logger.info(
@@ -1615,7 +1605,6 @@ def fit_independent_binary_tabpfn(
         "mask_policy": "possible_targets_false_excluded_zero_prob_pred_valid_false",
         "use_formula_filter_for_negatives": use_formula_filter_for_negatives,
         "negative_selection_policy": "possible_targets_true_and_y_zero" if use_formula_filter_for_negatives else "all_y_zero",
-        "run_dir": str(run_dir.relative_to(root)),
         "predictions_path": "predictions.parquet",
         "classes": manifest_classes,
     }
@@ -1625,6 +1614,7 @@ def fit_independent_binary_tabpfn(
     os.replace(aggregate_tmp, root / "aggregate_metrics.json")
     os.replace(run_dir / "threshold_calibration.json", root / "threshold_calibration.json")
     _atomic_json(manifest_path, manifest)
+    run_dir.rmdir()
     logger.info(
         "[TabPFN independent_binary] Complete: classes=%d, instances=%d, prediction_batches=%d",
         len(target_names), observed_instances, observed_prediction_batches,
@@ -1656,6 +1646,11 @@ def fit_and_evaluate(
     backend_kwargs: Optional[Dict[str, Any]] = None,
     checkpoint_path: Optional[str] = None,
 ) -> Tuple[dict, dict]:
+    """Fit and evaluate one class without persisting its fitted estimator.
+
+    ``save_dir`` is retained as a caller-compatibility argument; predictions
+    and evaluation metrics are returned to the caller as before.
+    """
     try:
         X_ctx, y_ctx, ctx_pos, ctx_neg = build_balanced_context(
             X_train, y_train, pt_train, class_idx, max_context_size, balance_ratio, seed
@@ -1669,12 +1664,10 @@ def fit_and_evaluate(
         clf = TabPFNClassifier(
             **_build_tabpfn_constructor_kwargs(device, checkpoint_path, backend_kwargs)
         )
-        ext = "tabpfn_fit"
     elif backend == "tabicl":
         from tabicl import TabICLClassifier
 
         clf = TabICLClassifier(kv_cache=True, device=device, model_path=checkpoint_path)
-        ext = "pkl"
     elif backend == "tabfm":
         from tabfm import TabFMClassifier
         from tabfm import tabfm_v1_0_0_pytorch as tabfm_backend
@@ -1684,7 +1677,6 @@ def fit_and_evaluate(
             model = model.to(device)
         bk = backend_kwargs or {}
         clf = _TabFMWrapper(TabFMClassifier(model=model, **bk))
-        ext = "pkl"
     else:
         raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn', 'tabicl', or 'tabfm'.")
 
@@ -1736,11 +1728,6 @@ def fit_and_evaluate(
                 f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
             )
 
-    if save_dir is not None:
-        safe_name = _get_safe_cname(class_name)
-        clf_path = save_dir / f"class_{safe_name}.{ext}"
-        save_classifier(clf, clf_path, backend)
-
     result = {
         **metrics,
         "context_size": len(X_ctx),
@@ -1788,8 +1775,8 @@ def fit_and_evaluate_ensemble(
             but inferring only on predicted fingerprints).
 
     NOTE: ``save_dir`` and ``balance_ratio`` are kept for API compatibility but are
-    unused in ensemble mode (classifiers are not persisted and balancing is replaced
-    by chunking).
+    unused in ensemble mode (fitted estimators are not persisted and balancing is
+    replaced by chunking).
     """
     # Extract positives and negatives from train split
     if y_train.ndim == 1:
@@ -1946,20 +1933,6 @@ def fit_and_evaluate_ensemble(
 
         for split_name, probs in instance_probs.items():
             np.save(str(instance_dir / f"instance_{i:04d}_{split_name}.npy"), probs)
-
-        if save_dir is not None:
-            safe_name = _get_safe_cname(class_name)
-            ext = "tabpfn_fit" if backend == "tabpfn" else "pkl"
-            clf_path = save_dir / f"class_{safe_name}_instance_{i:04d}.{ext}"
-            save_classifier(clf, clf_path, backend)
-            meta_path = clf_path.with_suffix(".json")
-            meta = {
-                "backend": backend,
-                "class_name": class_name,
-                "instance_idx": i,
-            }
-            with open(meta_path, "w") as fh:
-                json.dump(meta, fh, indent=2)
 
         # Release VRAM between instances
         if torch.cuda.is_available():
@@ -2125,7 +2098,7 @@ def fit_and_evaluate_hard_negative_ensemble(
     backend_kwargs: Optional[Dict[str, Any]] = None,
     checkpoint_path: Optional[str] = None,
 ) -> Tuple[dict, dict]:
-    """Fit an ensemble with hard negative mining.
+    """Fit an ensemble with hard negative mining without persisting estimators.
 
     Each instance receives:
       - All positive samples
@@ -2344,22 +2317,6 @@ def fit_and_evaluate_hard_negative_ensemble(
         for split_name, probs in instance_probs.items():
             np.save(str(instance_dir / f"instance_{i:04d}_{split_name}.npy"), probs)
 
-        if save_dir is not None:
-            safe_name = _get_safe_cname(class_name)
-            ext = "tabpfn_fit" if backend == "tabpfn" else "pkl"
-            clf_path = save_dir / f"class_{safe_name}_instance_{i:04d}.{ext}"
-            save_classifier(clf, clf_path, backend)
-            meta_path = clf_path.with_suffix(".json")
-            meta = {
-                "backend": backend,
-                "class_name": class_name,
-                "instance_idx": i,
-                "hard_negative_mode": hard_negative_mode,
-                "n_hard_negatives": n_hard,
-            }
-            with open(meta_path, "w") as fh:
-                json.dump(meta, fh, indent=2)
-
         # Release VRAM between instances
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -2529,8 +2486,8 @@ def fit_tab_classifiers(
 
     Loads the model from ``checkpoint_path``, extracts embeddings from the
     train/val/test LMDB splits described by ``data_config_path``, and fits
-    (optionally ensemble) classifiers for each class.  Classifiers are saved
-    to ``fitted_classifiers_dir``.
+    (optionally ensemble) classifiers for each class. Fitted estimators are not
+    persisted; ``fitted_classifiers_dir`` remains a compatibility argument.
 
     Returns the list of class names that were fitted.
     """
@@ -2662,7 +2619,6 @@ def fit_tab_classifiers(
     X_val, y_val, pt_val = embeddings["val"]
     X_test, y_test, pt_test = embeddings["test"]
 
-    fitted_classifiers_dir.mkdir(parents=True, exist_ok=True)
     if ensemble_predictions_dir is None:
         ensemble_predictions_dir = fitted_classifiers_dir.parent / "ensemble_instances"
     ensemble_predictions_dir.mkdir(parents=True, exist_ok=True)

@@ -778,6 +778,71 @@ def _ensure_cv_publication(version: Path, training_config: Mapping[str, Any]) ->
     return True
 
 
+def _validate_cv_prediction_publication(version: Path) -> bool:
+    manifest_path = version / "evaluation" / "predictions.manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        if not isinstance(manifest, Mapping):
+            return False
+        schema = manifest.get("schema")
+        if schema == "list-exclude-cv-predictions-v1":
+            probability_ref = manifest["probabilities"]
+            if not isinstance(probability_ref, str) or Path(probability_ref).is_absolute():
+                return False
+            probability_path = (manifest_path.parent / probability_ref).resolve()
+            if probability_path.parent != manifest_path.parent.resolve() or not probability_path.is_file():
+                return False
+            if (
+                not isinstance(manifest.get("target_names"), list)
+                or manifest.get("aggregation_policy") != "all_encoder_spectrum_mean_v1"
+                or manifest.get("labels") is not True
+                or manifest.get("feasibility") != "possible_*"
+            ):
+                return False
+            return True
+        if schema != "list-exclude-cv-predictions-v2" or manifest.get("complete") is not True:
+            return False
+        probability_ref = manifest["probabilities"]
+        fit_ref = manifest["fit_manifest"]
+        if (
+            not isinstance(probability_ref, str)
+            or not isinstance(fit_ref, str)
+            or Path(probability_ref).is_absolute()
+            or Path(fit_ref).is_absolute()
+        ):
+            return False
+        probability_path = (manifest_path.parent / probability_ref).resolve()
+        fit_path = (manifest_path.parent / fit_ref).resolve()
+        if not probability_path.is_file() or not fit_path.is_file():
+            return False
+        if probability_path.parent != manifest_path.parent.resolve() or fit_path.parent != version.resolve():
+            return False
+        actual_probability_sha = sha256(probability_path)
+        if actual_probability_sha != manifest.get("probabilities_sha256"):
+            return False
+        fit = json.loads(fit_path.read_text())
+        if not isinstance(fit, Mapping):
+            return False
+        if fit.get("schema") != "list-exclude-cv-tabpfn-fit-v1" or fit.get("model_persistence") != "disabled":
+            return False
+        fit_identity = fit.get("fit_identity")
+        unsigned = dict(fit)
+        unsigned.pop("fit_identity", None)
+        expected_identity = hashlib.sha256(json.dumps(unsigned, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+        if fit_identity != expected_identity or manifest.get("fit_identity") != fit_identity:
+            return False
+        targets = fit.get("target_names")
+        return (
+            isinstance(targets, list)
+            and manifest.get("target_names") == targets
+            and manifest.get("aggregation_policy") == "all_encoder_spectrum_mean_v1"
+            and manifest.get("labels") is True
+            and manifest.get("feasibility") == "possible_*"
+        )
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def validate_attempt(record: Mapping[str, Any]) -> bool:
     """Validate provenance and the declared artifact profile before reuse."""
     if record.get("status") != "completed" or not record.get("version_path"):
@@ -842,12 +907,8 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
             # candidate.  The caller allocates a fresh immutable attempt;
             # configuration and programming errors remain visible elsewhere.
             return False
-    if profile == "tabpfn_cv":
-        model_manifest = version / "cv_model_manifest.json"
-        if not model_manifest.is_file():
-            return False
-        if not (version / "cv_inference_manifest.json").is_file():
-            return False
+    if profile == "tabpfn_cv" and not _validate_cv_prediction_publication(version):
+        return False
     expected_checkpoint_sha256 = record.get("checkpoint_sha256")
     if expected_checkpoint_sha256 is not None and profile != "pretraining_cv":
         checkpoint = version / "best_model.ckpt"

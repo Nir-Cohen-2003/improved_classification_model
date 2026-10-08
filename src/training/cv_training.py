@@ -122,7 +122,7 @@ class CVTabPFNBundle:
                 save_classifier(model, path, "tabpfn")
                 paths.append(path.name)
             members[class_name] = paths
-            member_hashes[class_name] = [sha256_file(path) for path in paths]
+            member_hashes[class_name] = [sha256_file(root / path) for path in paths]
         payload = {
             "schema": "list-exclude-cv-tabpfn-model-v1",
             "output_mode": self.output_mode,
@@ -910,7 +910,16 @@ def train_cv_finetune(*, data_config: Any, model_config: Any, training_config: A
         )
     else:
         excluded_outputs, excluded_metadata = {}, None
-    if output_dir is None:
+    attempt_env_present = "EXPERIMENT_ATTEMPT_ID" in os.environ
+    attempt_id = os.environ.get("EXPERIMENT_ATTEMPT_ID")
+    if attempt_env_present and not attempt_id:
+        raise ValueError("EXPERIMENT_ATTEMPT_ID is present but empty; seeded CV publication requires a non-empty attempt identifier.")
+    if attempt_id is not None and os.environ.get("CUSTOM_LOG_DIR") and os.environ.get("CUSTOM_LOG_NAME"):
+        # Seeded artifacts and the ownership marker must share the immutable
+        # version directory adopted by the multiple-seed runner.  A configured
+        # checkpoint_dir remains authoritative only for standalone CV runs.
+        output_dir = Path(os.environ["CUSTOM_LOG_DIR"]) / os.environ["CUSTOM_LOG_NAME"] / "version_0"
+    elif output_dir is None:
         if training_config.checkpoint_dir is not None:
             output_dir = training_config.checkpoint_dir
         elif os.environ.get("CUSTOM_LOG_DIR") and os.environ.get("CUSTOM_LOG_NAME"):
@@ -959,7 +968,20 @@ def train_cv_finetune(*, data_config: Any, model_config: Any, training_config: A
         "exclusion_keys_digest": checkpoint_set.exclusion_keys_digest,
         "stage1_feature_selection": fit_config.stage1_feature_selection,
     }
-    model_manifest = bundle.save(output_dir)
+    model_manifest = None
+    if attempt_id is None:
+        model_manifest = bundle.save(output_dir)
+    else:
+        fit_payload = {
+            "schema": "list-exclude-cv-tabpfn-fit-v1",
+            "output_mode": fit_config.output_mode,
+            "target_names": list(target_names),
+            "fit_config": fit_config.as_dict(),
+            "provenance": dict(bundle.provenance or {}),
+            "model_persistence": "disabled",
+        }
+        fit_payload["fit_identity"] = _digest(fit_payload)
+        _atomic_json(Path(output_dir) / "cv_fit_manifest.json", fit_payload)
     from ..data.mol_annotation import annotation_column_name
     ablation_col = annotation_column_name("chemberta-v3") if model_config.classifier.ablation_ground_truth_embedding_fraction is not None else None
     if excluded_outputs and excluded_metadata is not None:
@@ -1019,17 +1041,30 @@ def train_cv_finetune(*, data_config: Any, model_config: Any, training_config: A
         probability_frame = probability_frame.drop([column for column in (ann_col, "possible_targets") if column in probability_frame.columns])
         probability_path = evaluation / "probabilities.parquet"
         probability_frame.write_parquet(probability_path)
-        _atomic_json(evaluation / "predictions.manifest.json", {"schema": "list-exclude-cv-predictions-v1", "model_manifest": str(model_manifest), "aggregation_policy": "all_encoder_spectrum_mean_v1", "probabilities": "probabilities.parquet", "target_names": target_names, "labels": True, "feasibility": "possible_*"})
         from .cv_reporting import publish_cv_report
         publish_cv_report(probabilities_path=probability_path, output_dir=Path(output_dir) / "reports" / f"threshold_{float(training_config.positive_threshold):g}", threshold=float(training_config.positive_threshold), target_names=target_names)
-    # Multiple-seed adoption requires the marker inside the version directory
-    # allocated for this phase, not in the shared model publication root.
-    if os.environ.get("EXPERIMENT_ATTEMPT_ID"):
-        marker_root = Path(os.environ["CUSTOM_LOG_DIR"]) / os.environ["CUSTOM_LOG_NAME"] if os.environ.get("CUSTOM_LOG_DIR") and os.environ.get("CUSTOM_LOG_NAME") else Path(output_dir)
-        version_dir = marker_root if marker_root.name.startswith("version_") else marker_root / "version_0"
+        if attempt_id is None:
+            prediction_manifest = {"schema": "list-exclude-cv-predictions-v1", "model_manifest": str(model_manifest), "aggregation_policy": "all_encoder_spectrum_mean_v1", "probabilities": "probabilities.parquet", "target_names": target_names, "labels": True, "feasibility": "possible_*"}
+        else:
+            prediction_manifest = {
+                "schema": "list-exclude-cv-predictions-v2",
+                "complete": True,
+                "fit_manifest": "../cv_fit_manifest.json",
+                "fit_identity": fit_payload["fit_identity"],
+                "aggregation_policy": "all_encoder_spectrum_mean_v1",
+                "probabilities": "probabilities.parquet",
+                "probabilities_sha256": sha256_file(probability_path),
+                "target_names": list(target_names),
+                "labels": True,
+                "feasibility": "possible_*",
+            }
+        _atomic_json(evaluation / "predictions.manifest.json", prediction_manifest)
+    # Artifacts above and this ownership marker belong to one immutable version.
+    if attempt_id is not None:
+        version_dir = Path(output_dir)
         version_dir.mkdir(parents=True, exist_ok=True)
         marker = {
-            "attempt_id": os.environ["EXPERIMENT_ATTEMPT_ID"],
+            "attempt_id": attempt_id,
             "phase": os.environ.get("EXPERIMENT_PHASE"),
             "phase_digest": os.environ.get("EXPERIMENT_PHASE_DIGEST"),
             "semantic_identity": os.environ.get("EXPERIMENT_SEMANTIC_IDENTITY"),
