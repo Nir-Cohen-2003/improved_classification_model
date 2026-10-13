@@ -27,7 +27,7 @@ import yaml
 _ALLOWED_ROOT = {"schema_version", "output_root", "seeds", "split", "phases", "normalization", "metadata"}
 _ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "reverse_config", "dependencies", "overrides", "artifact_profile", "command"}
 _ALLOWED_SPLIT = {"method"}
-_ALLOWED_SPLIT_METHODS = {"bitbirch_stratified", "list_exclude_cv"}
+_ALLOWED_SPLIT_METHODS = {"bitbirch_stratified", "list_exclude_cv", "list_exclusion"}
 _ALLOWED_NORMALIZATION = {"threshold", "threshold_scope", "molecule_pooling", "threshold_strategy", "fbeta_beta"}
 # Profiles whose prediction schemas are normalized by the independent
 # analysis pipeline. ``default`` is retained as the generic canonical schema
@@ -184,8 +184,6 @@ class PhaseSpec:
                    tuple(deps), dict(overrides), artifact_profile, tuple(command), reverse_config)
 
 
-_FIDELITY_CLASSIFIERS = ("mlp", "tabpfn", "xgboost")
-_FIDELITY_FRACTIONS = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
 def _effective_model_payload(phase: Any) -> Mapping[str, Any]:
@@ -223,58 +221,6 @@ def _effective_model_payload(phase: Any) -> Mapping[str, Any]:
 
     assign(payload, overrides, f"phase {phase.name}.overrides.model_config")
     return payload
-
-
-def _validate_embedding_fidelity_metadata(phases: tuple[Any, ...], metadata: Mapping[str, Any]) -> None:
-    fidelity = metadata.get("embedding_fidelity")
-    if fidelity is None:
-        return
-    if not isinstance(fidelity, Mapping):
-        _fail("metadata.embedding_fidelity", fidelity, "a mapping")
-    entries = fidelity.get("phases")
-    if not isinstance(entries, list) or len(entries) != 15:
-        _fail("metadata.embedding_fidelity.phases", entries, "exactly 15 conditions (3 classifiers x 5 fractions)")
-    by_name = {phase.name: phase for phase in phases}
-    seen_names: set[str] = set()
-    observed: set[tuple[str, float]] = set()
-    for index, entry in enumerate(entries):
-        path = f"metadata.embedding_fidelity.phases[{index}]"
-        if not isinstance(entry, Mapping):
-            _fail(path, entry, "a mapping with phase, classifier, and fraction")
-        if set(entry) != {"phase", "classifier", "fraction"}:
-            _fail(path, entry, "exactly phase, classifier, and fraction keys")
-        name = entry["phase"]
-        classifier = entry["classifier"]
-        fraction = entry["fraction"]
-        if not isinstance(name, str) or not name or name in seen_names:
-            _fail(f"{path}.phase", name, "a unique configured phase name")
-        if classifier not in _FIDELITY_CLASSIFIERS:
-            _fail(f"{path}.classifier", classifier, f"one of {_FIDELITY_CLASSIFIERS!r}")
-        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not math.isfinite(float(fraction)) or float(fraction) not in _FIDELITY_FRACTIONS:
-            _fail(f"{path}.fraction", fraction, f"one of {_FIDELITY_FRACTIONS!r}")
-        if name not in by_name:
-            _fail(f"{path}.phase", name, f"a configured phase; configured={sorted(by_name)!r}")
-        pair = (str(classifier), float(fraction))
-        if pair in observed:
-            _fail(path, entry, f"a unique classifier/fraction condition; duplicate={pair!r}")
-        observed.add(pair)
-        seen_names.add(name)
-        phase = by_name[name]
-        if phase.artifact_profile != classifier:
-            _fail(f"{path}.classifier", classifier, f"phase {name!r} artifact_profile={phase.artifact_profile!r}")
-        payload = _effective_model_payload(phase)
-        classifier_payload = payload.get("classifier")
-        if not isinstance(classifier_payload, Mapping):
-            _fail(f"{path}.phase", name, f"model config with classifier mapping; payload={payload!r}")
-        actual_type = classifier_payload.get("classifier_type")
-        if actual_type != classifier:
-            _fail(f"{path}.classifier", classifier, f"model config classifier_type={actual_type!r} for phase {name!r}")
-        actual_fraction = classifier_payload.get("ablation_ground_truth_embedding_fraction")
-        if isinstance(actual_fraction, bool) or not isinstance(actual_fraction, (int, float)) or float(actual_fraction) != float(fraction):
-            _fail(f"{path}.fraction", fraction, f"phase {name!r} model config fraction={actual_fraction!r}")
-    expected = {(classifier, fraction) for classifier in _FIDELITY_CLASSIFIERS for fraction in _FIDELITY_FRACTIONS}
-    if observed != expected:
-        _fail("metadata.embedding_fidelity.phases", entries, f"exact condition matrix={sorted(expected)!r}; observed={sorted(observed)!r}")
 
 
 @dataclass(frozen=True)
@@ -355,7 +301,7 @@ class ExperimentSpec:
         # existing training CLI contract.
         output = Path(str(raw["output_root"]))
         metadata = dict(raw.get("metadata", {}))
-        _validate_embedding_fidelity_metadata(phases, metadata)
+        metadata.pop("embedding_fidelity", None)
         return cls(version, output, seed_tuple, dict(split), phases, dict(normalization), metadata)
 
 
@@ -536,6 +482,102 @@ def _materialize_configs(spec: ExperimentSpec, phase: PhaseSpec, seed: int, bind
             generated[key] = _apply_overrides(document, phase.overrides, config_name=key, phase_name=phase.name, expected_seed=seed) if phase.overrides else document
     for key, document in generated.items():
         _validate_generated_invariants(document, key, spec, phase, seed, binding)
+    model_document = generated.get("model_config", {})
+    model_payload = model_document.get("model_config", model_document) if isinstance(model_document, Mapping) else {}
+    classifier = model_payload.get("classifier", {}) if isinstance(model_payload, Mapping) else {}
+    fraction = classifier.get("ablation_ground_truth_embedding_fraction") if isinstance(classifier, Mapping) else None
+    if fraction is not None:
+        classifier_type = classifier.get("classifier_type")
+        data_document = generated.get("data_config", {})
+        data_payload = data_document.get("data_config", data_document) if isinstance(data_document, Mapping) else {}
+        training_document = generated.get("training_config", {})
+        training_payload = training_document.get("training_config", training_document) if isinstance(training_document, Mapping) else {}
+        configured_cv_manifest = training_payload.get("cv_checkpoint_manifest")
+        is_cv = bool(
+            (isinstance(binding, Mapping) and binding.get("checkpoint_manifest"))
+            or configured_cv_manifest
+            or phase.artifact_profile == "tabpfn_cv"
+            or any(
+                candidate.name in phase.dependencies and candidate.artifact_profile == "pretraining_cv"
+                for candidate in spec.phases
+            )
+        )
+        expected_profile = (
+            "tabpfn_cv" if is_cv and classifier_type == "tabpfn"
+            else {"mlp": "mlp", "tabpfn": "tabpfn", "xgboost": "xgboost"}.get(classifier_type)
+            if isinstance(classifier_type, str) else None
+        )
+        if expected_profile is None or phase.artifact_profile != expected_profile:
+            raise ValueError(
+                f"Active fidelity classifier disagrees with effective artifact profile: phase={phase.name!r}, "
+                f"classifier_type={classifier_type!r}, is_cv={is_cv}, artifact_profile={phase.artifact_profile!r}."
+            )
+        if classifier.get("classifier_type") == "mlp":
+            if training_payload.get("load_mode") != "encoder_and_representation_head" or training_payload.get("freeze_encoder") is not True:
+                raise ValueError(
+                    f"Fidelity MLP phase {phase.name!r} requires effective load_mode='encoder_and_representation_head' "
+                    f"and freeze_encoder=true; training_config={training_payload!r}."
+                )
+            if training_payload.get("embedding_loss_fraction", 0.0) != 0.0 or training_payload.get("embedding_loss", "none") != "none":
+                raise ValueError(f"Fidelity MLP phase {phase.name!r} cannot enable joint embedding loss; training_config={training_payload!r}.")
+        cv_manifest = binding.get("checkpoint_manifest") if isinstance(binding, Mapping) and binding.get("checkpoint_manifest") else configured_cv_manifest
+        cv_manifest_sha = binding.get("checkpoint_manifest_sha256") if isinstance(binding, Mapping) and binding.get("checkpoint_manifest") else training_payload.get("cv_checkpoint_manifest_sha256")
+        if cv_manifest:
+            from ..training.cv_artifacts import validate_cv_checkpoint_set
+            from ..training.cv_embedding_cache import validate_cv_embedding_cache
+            from ..training.stage1_export import resolve_cv_feature_selection
+            checkpoint_set = validate_cv_checkpoint_set(cv_manifest, expected_manifest_sha256=cv_manifest_sha)
+            profiles = [validate_cv_embedding_cache(member.cache_manifest_path, expected_checkpoint_sha256=member.checkpoint_sha256, expected_metadata_sha256=member.metadata_sha256)["profile"] for member in checkpoint_set.members if member.cache_manifest_path is not None]
+            selection = resolve_cv_feature_selection(profiles, classifier["embedding_source"], classifier.get("cv_embedding_target"))
+            from ..training.embedding_ablation import resolve_fidelity_target
+            fidelity_target = resolve_fidelity_target(selection["effective_target"], selection["dimension"])
+        else:
+            checkpoint_path = binding.get("checkpoint_path") if isinstance(binding, Mapping) else training_payload.get("checkpoint_path")
+            if checkpoint_path:
+                from ..model.checkpoint_metadata import resolve_checkpoint_source
+                source = resolve_checkpoint_source(checkpoint_path, expected_checkpoint_sha256=(binding.get("checkpoint_sha256") if isinstance(binding, Mapping) else training_payload.get("checkpoint_sha256")))
+                from ..training.embedding_ablation import validate_fidelity_head_provenance
+                fidelity_target = validate_fidelity_head_provenance(source.head_provenance)
+            elif phase.dependencies:
+                parent_phase = next(candidate for candidate in spec.phases if candidate.name == phase.dependencies[0])
+                parent_documents = _materialize_configs(spec, parent_phase, seed, None)
+                parent_model_document = parent_documents.get("model_config", {})
+                parent_model = parent_model_document.get("model_config", parent_model_document) if isinstance(parent_model_document, Mapping) else {}
+                parent_training_document = parent_documents.get("training_config", {})
+                parent_training = parent_training_document.get("training_config", parent_training_document) if isinstance(parent_training_document, Mapping) else {}
+                if not isinstance(parent_training, Mapping):
+                    raise ValueError(f"Pending fidelity phase {phase.name!r} cannot resolve parent training config: {parent_training!r}.")
+                requested_target = classifier.get("cv_embedding_target")
+                from ..training.embedding_ablation import resolve_fidelity_target
+                from ..training.stage1_export import resolve_stage1_embedding_target
+                selection = resolve_stage1_embedding_target(parent_training, requested_target)
+                fidelity_target = resolve_fidelity_target(selection["target_name"], selection["output_dim"])
+            else:
+                raise ValueError(f"Active fidelity phase {phase.name!r} has no resolvable checkpoint source; binding={binding!r}.")
+        if phase.dependencies:
+            parent_phase = next(candidate for candidate in spec.phases if candidate.name == phase.dependencies[0])
+            parent_documents = _materialize_configs(spec, parent_phase, seed, None)
+            parent_model_document = parent_documents.get("model_config", {})
+            parent_model = parent_model_document.get("model_config", parent_model_document) if isinstance(parent_model_document, Mapping) else {}
+            parent_training_document = parent_documents.get("training_config", {})
+            parent_training = parent_training_document.get("training_config", parent_training_document) if isinstance(parent_training_document, Mapping) else {}
+            if not isinstance(parent_training, Mapping):
+                raise ValueError(f"Fidelity phase {phase.name!r} cannot resolve parent training config: {parent_training!r}.")
+            requested_target = classifier.get("cv_embedding_target")
+            from ..training.embedding_ablation import resolve_fidelity_target
+            from ..training.stage1_export import resolve_stage1_embedding_target
+            parent_selection = resolve_stage1_embedding_target(parent_training, requested_target)
+            parent_target_contract = resolve_fidelity_target(parent_selection["target_name"], parent_selection["output_dim"])
+            if fidelity_target != parent_target_contract:
+                raise ValueError(
+                    f"Fidelity phase {phase.name!r} bound checkpoint head disagrees with its parent's effective model/training config: "
+                    f"bound={fidelity_target!r}, parent={parent_target_contract!r}."
+                )
+        required_annotations = {training_payload["train_annotation"], fidelity_target.target_name}
+        annotations = data_payload.get("annotations_to_generate")
+        missing_annotations = required_annotations.difference(annotations if isinstance(annotations, list) else [])
+        if missing_annotations:
+            raise ValueError(f"Active fidelity phase {phase.name!r} is missing selected annotations: required={sorted(required_annotations)!r}, missing={sorted(missing_annotations)!r}, annotations_to_generate={annotations!r}.")
     return generated
 
 
@@ -646,6 +688,22 @@ def _identity_for_reuse_comparison(identity: Mapping[str, Any]) -> tuple[dict[st
     return _reuse_identity(compatible), True
 
 
+def _current_identity_for_historical_comparison(
+    historical: Mapping[str, Any], current: Mapping[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    """Ignore only the new fidelity contract when it is absent historically."""
+    historical_body = historical["body"]
+    current_body = current["body"]
+    if "fidelity_contract" in historical_body or "fidelity_contract" not in current_body:
+        return dict(current), False
+
+    comparable = copy.deepcopy(dict(current))
+    comparable_body = copy.deepcopy(dict(current_body))
+    comparable_body.pop("fidelity_contract")
+    comparable["body"] = comparable_body
+    return _reuse_identity(comparable), True
+
+
 # Model identities are projections, not exclusions. Backend-specific options
 # belong only to the backend that consumes them.
 _CLASSIFIER_COMMON_IDENTITY_FIELDS = (
@@ -676,6 +734,53 @@ _CV_TRAINING_MODEL_IDENTITY_FIELDS = (
     "cv_checkpoint_manifest", "cv_checkpoint_manifest_sha256",
 )
 _CV_REPORT_ONLY_FIELDS = {"positive_threshold", "threshold_strategy", "fbeta_beta", "predict_train_split", "checkpoint_dir"}
+
+# Gate E's one-shot runner contract uses independent positive projections.
+# These names are runtime dataclass fields, not YAML locator conventions.
+_LIST_EXCLUSION_SPLIT_FIELDS = (
+    "splitting_method", "native_schema", "key_column", "key_contract_version",
+    "membership_policy", "exclusion_keys_digest", "source_bytes_sha256",
+    "preparation_contract_identity",
+)
+_LIST_EXCLUSION_DATA_FIELDS = (
+    "formula_length", "store_mask", "mask_build_device", "token_feature_spec",
+    "fingerprint_params", "filter_ion_mode", "filter_collision_energy",
+    "per_class_elemental_bounds", "per_class_max_mass", "spectral_library_path",
+    "target_class", "annotations_to_generate",
+)
+_LIST_EXCLUSION_PRETRAIN_MODEL_FIELDS = (
+    "architecture", "mask_logic", "projection_dim", "projection_head",
+    "fingerprint_dim", "fingerprint_head", "pooling_strategy", "use_collision_energy",
+)
+_LIST_EXCLUSION_FINETUNE_MODEL_FIELDS = (
+    "model_kind", "encoder_architecture", "mask_logic", "head", "embedding_head",
+    "use_collision_energy",
+)
+_LIST_EXCLUSION_PRETRAIN_TRAINING_FIELDS = (
+    "random_seed", "epochs", "optimizer", "lr", "momentum", "weight_decay", "scheduler",
+    "batch_size", "precision", "train_annotation", "target_classes", "multi_target",
+    "multi_target_weights", "normalize_losses", "ssl_method", "ssl_weight",
+    "ssl_start_epoch", "use_ssl", "temperature", "positive_mode", "fingerprint_loss_type",
+    "embedding_loss_type", "gradient_clip_val", "prediction_clip", "aug_prob",
+    "aug_noise_std", "asl_gamma_neg", "asl_gamma_pos", "asl_clip", "asl_pos_penalty",
+    "load_mode",
+)
+_LIST_EXCLUSION_FINETUNE_TRAINING_FIELDS = (
+    "random_seed", "epochs", "lr", "optimizer", "momentum", "weight_decay", "scheduler",
+    "batch_size", "precision", "muon_nesterov", "muon_ns_steps", "muon_adamw_betas",
+    "muon_adamw_eps", "train_annotation", "target_classes", "embedding_loss",
+    "embedding_loss_fraction", "embedding_target", "false_negative_penalty_factor",
+    "use_formula_to_mask_loss", "use_focal_loss", "start_focal_loss", "focal_gamma",
+    "use_asl", "asl_gamma_neg", "asl_gamma_pos", "asl_clip", "freeze_encoder", "load_mode",
+)
+_LIST_EXCLUSION_PUBLICATION_FIELDS = (
+    "threshold_strategy", "positive_threshold", "fbeta_beta",
+    "tanimoto_threshold",
+)
+_LIST_EXCLUSION_SCHEMA = "list-exclusion-v1"
+_LIST_EXCLUSION_KEY_CONTRACT = "uppercase_base_inchikey_v1"
+_LIST_EXCLUSION_MEMBERSHIP_POLICY = "excluded_keys_test_only_v1"
+_LIST_EXCLUSION_CHECKPOINT_POLICY = "final_epoch"
 _CLASSIFIER_BACKEND_IDENTITY_FIELDS = {
     "mlp": ("mlp_head",),
     "xgboost": ("xgboost_params", "xgboost_num_boost_round", "xgboost_external_memory"),
@@ -708,11 +813,122 @@ def _project_model_identity(value: Any, *, include_cv: bool = False) -> Any:
         result["classifier"] = _project_classifier_identity(value["classifier"], include_cv=include_cv)
     return result
 
+def _hash_file_streaming(path: str | Path) -> str:
+    digest_value = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest_value.update(chunk)
+    return digest_value.hexdigest()
+
+
+def _list_exclusion_projection(configs: Mapping[str, Any], *, phase: PhaseSpec) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build explicit fit and publication identities for one-shot runs."""
+    data = configs.get("data_config")
+    if not isinstance(data, Mapping):
+        raise ValueError(f"list_exclusion identity requires materialized data_config mapping; phase={phase.name!r}.")
+    exclusion_path = data.get("exclusion_list_csv")
+    source_path = data.get("spectral_library_path")
+    if not exclusion_path or not source_path:
+        raise ValueError(
+            "list_exclusion identity requires exclusion_list_csv and spectral_library_path; "
+            f"phase={phase.name!r}, exclusion_list_csv={exclusion_path!r}, spectral_library_path={source_path!r}."
+        )
+    from ..data.exclusion_list import load_exclusion_keys
+    _keys, audit = load_exclusion_keys(exclusion_path, method="list_exclusion")
+    source_sha = _hash_file_streaming(source_path)
+    split_contract = {
+        "splitting_method": "list_exclusion",
+        "native_schema": _LIST_EXCLUSION_SCHEMA,
+        "key_column": "base_inchikey",
+        "key_contract_version": _LIST_EXCLUSION_KEY_CONTRACT,
+        "membership_policy": _LIST_EXCLUSION_MEMBERSHIP_POLICY,
+        "exclusion_keys_digest": audit.key_set_digest,
+        "source_bytes_sha256": source_sha,
+        "preparation_contract_identity": {
+            "schema": "canonical-source-preparation-v1",
+            "fields": {name: _canonical(data[name]) for name in _LIST_EXCLUSION_DATA_FIELDS if name in data},
+        },
+    }
+    projected_data = {name: _canonical(data[name]) for name in _LIST_EXCLUSION_DATA_FIELDS if name in data}
+    projected_data.update(split_contract)
+
+    model = configs.get("model_config", {})
+    if not isinstance(model, Mapping):
+        model = {}
+    model_fields = _LIST_EXCLUSION_PRETRAIN_MODEL_FIELDS if phase.stage == "pretrain" else _LIST_EXCLUSION_FINETUNE_MODEL_FIELDS
+    projected_model = {name: _canonical(model[name]) for name in model_fields if name in model}
+    classifier = model.get("classifier")
+    if isinstance(classifier, Mapping):
+        backend = classifier.get("classifier_type")
+        if not isinstance(backend, str):
+            raise ValueError(f"list_exclusion classifier identity requires classifier_type; phase={phase.name!r}, classifier={classifier!r}.")
+        common = {
+            "classifier_type", "output_mode", "embedding_source", "cv_embedding_target", "local_checkpoint",
+            "pooling_strategy", "max_context_size", "negatives_per_instance", "ensemble_seed",
+            "predict_batch_size", "use_formula_filter_for_negatives", "feature_selection",
+            "ablation_ground_truth_embedding_fraction",
+        }
+        backend_field = {
+            "xgboost": ("xgboost_params", "xgboost_num_boost_round", "xgboost_external_memory"),
+            "random_forest": ("random_forest_params",),
+            "tabpfn": ("tabpfn_params",), "tabicl": ("tabicl_params",), "tabfm": ("tabfm_params",),
+            "mlp": ("mlp_head",),
+        }.get(backend, ())
+        projected_model["classifier"] = {
+            name: _canonical(classifier[name]) for name in sorted(common | set(backend_field)) if name in classifier
+        }
+
+    training = configs.get("training_config", {})
+    if not isinstance(training, Mapping):
+        training = {}
+    if phase.stage == "pretrain":
+        training_fields = _LIST_EXCLUSION_PRETRAIN_TRAINING_FIELDS
+    elif phase.artifact_profile == "mlp":
+        training_fields = _LIST_EXCLUSION_FINETUNE_TRAINING_FIELDS
+    else:
+        # Frozen estimator labels and output columns depend on these ordered
+        # training targets; epoch/loss settings do not affect one-fit backends.
+        training_fields = (
+            "random_seed", "load_mode", "freeze_encoder", "train_annotation", "target_classes",
+        )
+    projected_training = {name: _canonical(training[name]) for name in training_fields if name in training}
+    source_sha_bound = None
+    upstream_path = training.get("checkpoint_path")
+    if upstream_path:
+        source_sha_bound = training.get("checkpoint_sha256") or _hash_file_streaming(upstream_path)
+    if source_sha_bound is not None:
+        projected_training["upstream_checkpoint_sha256"] = source_sha_bound
+
+    publication = {name: _canonical(training[name]) for name in _LIST_EXCLUSION_PUBLICATION_FIELDS if name in training}
+    if isinstance(classifier, Mapping) and "predict_train_split" in classifier:
+        publication["predict_train_split"] = _canonical(classifier["predict_train_split"])
+    if phase.stage == "pretrain" and "tanimoto_threshold" in training:
+        publication["tanimoto_threshold"] = _canonical(training["tanimoto_threshold"])
+    if phase.stage == "finetune" and training.get("threshold_strategy") != "fixed":
+        raise ValueError(
+            "list_exclusion finetune semantic identity requires threshold_strategy='fixed'; "
+            f"phase={phase.name!r}, observed={training.get('threshold_strategy')!r}."
+        )
+    publication.update({
+        "artifact_schema": _LIST_EXCLUSION_SCHEMA,
+        "checkpoint_selection_policy": _LIST_EXCLUSION_CHECKPOINT_POLICY,
+    })
+    return {
+        "data_config": projected_data,
+        "model_config": projected_model,
+        "training_config": projected_training,
+    }, publication
+
+
 def _project_identity_configs(configs: Mapping[str, Any]) -> dict[str, Any]:
     projected = dict(configs)
     data = projected.get("data_config")
     data_map: Mapping[str, Any] = data if isinstance(data, Mapping) else {}
     include_cv = data_map.get("splitting_method") == "list_exclude_cv"
+    if data_map.get("splitting_method") == "list_exclusion":
+        # This helper is retained for legacy reconstruction; active one-shot
+        # identities use _list_exclusion_projection with the phase contract.
+        raise ValueError("list_exclusion projection requires phase context; call _semantic_identity.")
     if include_cv:
         # Canonical exclusion content, not its locator/order/duplicates, is the
         # semantic split dependency.  Ordinary fractions and BitBirch knobs are
@@ -746,12 +962,64 @@ def _project_identity_configs(configs: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 def _semantic_identity(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None, materialized: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    configs = _project_identity_configs({key: _runtime_dataclass_identity(document, key, phase) for key, document in materialized.items()})
+    runtime_configs = {key: _runtime_dataclass_identity(document, key, phase) for key, document in materialized.items()}
+    runtime_data = runtime_configs.get("data_config", {})
+    if isinstance(runtime_data, Mapping) and runtime_data.get("splitting_method") == "list_exclusion":
+        configs, publication_identity = _list_exclusion_projection(runtime_configs, phase=phase)
+    else:
+        configs = _project_identity_configs(runtime_configs)
+        publication_identity = None
     load_mode = configs.get("training_config", {}).get("load_mode") if isinstance(configs.get("training_config"), Mapping) else None
     # ``configs`` are already the final materialized execution documents.
     # Including the raw override spelling here would make equivalent nested
     # and dotted overrides unnecessarily distinct.
-    body = {"version": _IDENTITY_VERSION, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": configs, "command": {"custom": list(phase.command), "stage": phase.stage, "load_mode": load_mode, "uses_checkpoint": binding is not None}, "binding": _canonical(binding)}
+    if publication_identity is not None and isinstance(binding, Mapping) and "checkpoint_sha256" in binding:
+        # Keep the execution locator in the attempt record/command, but learned
+        # identity follows upstream checkpoint bytes rather than a version path
+        # or attempt UUID.
+        identity_binding = {"checkpoint_sha256": binding["checkpoint_sha256"]}
+    else:
+        identity_binding = _canonical(binding)
+    body = {"version": _IDENTITY_VERSION, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": configs, "command": {"custom": list(phase.command), "stage": phase.stage, "load_mode": load_mode, "uses_checkpoint": binding is not None}, "binding": identity_binding}
+    if publication_identity is not None:
+        body["publication"] = publication_identity
+    classifier = configs.get("model_config", {}).get("classifier", {}) if isinstance(configs.get("model_config"), Mapping) else {}
+    fraction = classifier.get("ablation_ground_truth_embedding_fraction") if isinstance(classifier, Mapping) else None
+    if fraction is not None:
+        from ..training.embedding_ablation import resolve_fidelity_target, validate_fidelity_head_provenance
+        training = configs.get("training_config", {})
+        cv_manifest = binding.get("checkpoint_manifest") if isinstance(binding, Mapping) and binding.get("checkpoint_manifest") else training.get("cv_checkpoint_manifest") if isinstance(training, Mapping) else None
+        cv_manifest_sha = binding.get("checkpoint_manifest_sha256") if isinstance(binding, Mapping) and binding.get("checkpoint_manifest") else training.get("cv_checkpoint_manifest_sha256") if isinstance(training, Mapping) else None
+        if cv_manifest:
+            from ..training.cv_artifacts import validate_cv_checkpoint_set
+            from ..training.cv_embedding_cache import validate_cv_embedding_cache
+            from ..training.stage1_export import resolve_cv_feature_selection
+            checkpoint_set = validate_cv_checkpoint_set(
+                cv_manifest,
+                expected_manifest_sha256=cv_manifest_sha,
+            )
+            profiles = [
+                validate_cv_embedding_cache(
+                    member.cache_manifest_path,
+                    expected_checkpoint_sha256=member.checkpoint_sha256,
+                    expected_metadata_sha256=member.metadata_sha256,
+                )["profile"]
+                for member in checkpoint_set.members if member.cache_manifest_path is not None
+            ]
+            requested = classifier.get("cv_embedding_target")
+            selection = resolve_cv_feature_selection(profiles, classifier["embedding_source"], requested)
+            target = resolve_fidelity_target(selection["effective_target"], selection["dimension"])
+        else:
+            checkpoint_path = binding.get("checkpoint_path") if isinstance(binding, Mapping) else training.get("checkpoint_path") if isinstance(training, Mapping) else None
+            if not checkpoint_path:
+                raise ValueError(f"Active fidelity identity requires a resolved checkpoint source: phase={phase.name!r}, binding={binding!r}, training_config={training!r}.")
+            from ..model.checkpoint_metadata import resolve_checkpoint_source
+            source = resolve_checkpoint_source(
+                checkpoint_path,
+                expected_checkpoint_sha256=binding.get("checkpoint_sha256") if isinstance(binding, Mapping) else (training.get("checkpoint_sha256") if isinstance(training, Mapping) else None),
+            )
+            target = validate_fidelity_head_provenance(source.head_provenance)
+        body["fidelity_contract"] = {"target_name": target.target_name, "output_dim": target.output_dim}
     return _reuse_identity({"version": _IDENTITY_VERSION, "sha256": digest(body), "body": body})
 
 
@@ -843,6 +1111,209 @@ def _validate_cv_prediction_publication(version: Path) -> bool:
         return False
 
 
+def _validate_role_artifact_attestations(
+    directory: Path, manifest: Mapping[str, Any], *, expected_roles: tuple[str, ...],
+    artifact_suffix: str, id_columns: tuple[str, ...], shared_file: bool = False,
+) -> bool:
+    """Check role Parquet bytes, schema, ordered IDs, and declared row populations."""
+    import polars as pl
+
+    artifacts = manifest.get("role_artifacts")
+    if not isinstance(artifacts, Mapping) or set(artifacts) != set(expected_roles):
+        return False
+    for role in expected_roles:
+        attestation = artifacts.get(role)
+        if not isinstance(attestation, Mapping):
+            return False
+        filename = attestation.get("file")
+        expected_filename = "predictions.parquet" if shared_file else f"{role}{artifact_suffix}"
+        if filename != expected_filename:
+            return False
+        path = directory / filename
+        if not path.is_file() or sha256(path) != attestation.get("sha256"):
+            return False
+        try:
+            frame = pl.read_parquet(path)
+        except (OSError, pl.exceptions.PolarsError):
+            return False
+        schema = {name: str(dtype) for name, dtype in frame.schema.items()}
+        if schema != attestation.get("schema"):
+            return False
+        role_frame = frame.filter(pl.col("split") == role) if shared_file and "split" in frame.columns else frame
+        if role_frame.height != attestation.get("row_count"):
+            return False
+        id_column = attestation.get("id_column")
+        if id_column not in id_columns or id_column not in role_frame.columns:
+            return False
+        ids = role_frame.get_column(id_column).to_list()
+        if len(set(ids)) != len(ids):
+            return False
+        digest = hashlib.sha256()
+        for value in ids:
+            digest.update(int(value).to_bytes(8, "little", signed=True))
+        ordered_digest = digest.hexdigest()
+        if ordered_digest != attestation.get("ordered_id_digest"):
+            return False
+        population = attestation.get("population")
+        if not isinstance(population, Mapping) or population.get("survivor_count") != role_frame.height:
+            return False
+        if population.get("survivor_ordered_id_digest") != ordered_digest:
+            return False
+        if role_frame.height == 0 and population.get("status") not in {"attested_empty", "empty_native_role", "empty_after_canonical_filter"}:
+            return False
+    return True
+
+
+def _validate_list_exclusion_attempt_artifacts(version: Path, profile: str, record: Mapping[str, Any]) -> bool:
+    identity = record.get("semantic_identity")
+    body = identity.get("body") if isinstance(identity, Mapping) else None
+    configs = body.get("configs") if isinstance(body, Mapping) else None
+    data_config = configs.get("data_config") if isinstance(configs, Mapping) else None
+    if not isinstance(data_config, Mapping) or data_config.get("splitting_method") != "list_exclusion":
+        return True
+    if profile in {"pretraining", "mlp"}:
+        checkpoint = version / "best_model.ckpt"
+        metadata_path = version / "configs_used.json"
+        if not checkpoint.is_file() or not metadata_path.is_file():
+            return False
+        try:
+            metadata = json.loads(metadata_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return False
+        checkpoint_sha = sha256(checkpoint)
+        if (
+            metadata.get("checkpoint_selection_policy") != _LIST_EXCLUSION_CHECKPOINT_POLICY
+            or metadata.get("final_checkpoint_sha256") != checkpoint_sha
+            or record.get("checkpoint_sha256") != checkpoint_sha
+            or metadata.get("configured_epochs") != metadata.get("completed_epochs")
+            or metadata.get("last_trained_epoch_index") != metadata.get("completed_epochs", 0) - 1
+            or metadata.get("split_manifest_schema") != _LIST_EXCLUSION_SCHEMA
+            or metadata.get("split_source_bytes_sha256") != data_config.get("source_bytes_sha256")
+            or metadata.get("split_exclusion_keys_digest") != data_config.get("exclusion_keys_digest")
+            or metadata.get("split_validation") != "absent"
+        ):
+            return False
+    if profile == "pretraining":
+        cache = version / "precomputed_embeddings"
+        manifest_path = cache / "manifest.json"
+        if not manifest_path.is_file():
+            return False
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return False
+        if manifest.get("required_splits") != ["train", "test"] or (cache / "val_embeddings.parquet").exists():
+            return False
+        profile_payload = manifest.get("profile")
+        if not isinstance(profile_payload, Mapping):
+            return False
+        required_columns = profile_payload.get("required_columns")
+        if (
+            not isinstance(required_columns, list) or not required_columns
+            or not isinstance(profile_payload.get("output_columns"), Mapping)
+            or not isinstance(profile_payload.get("output_dims"), Mapping)
+            or not profile_payload.get("output_columns")
+            or not profile_payload.get("output_dims")
+        ):
+            return False
+        if not _validate_role_artifact_attestations(
+            cache, manifest, expected_roles=("train", "test"),
+            artifact_suffix="_embeddings.parquet", id_columns=("spectrum_id",),
+        ):
+            return False
+        try:
+            import polars as pl
+            output_columns = profile_payload.get("output_columns")
+            output_dims = profile_payload.get("output_dims")
+            hidden_columns = profile_payload.get("hidden_columns")
+            hidden_dims = profile_payload.get("hidden_dims")
+            expected_dimensions = {}
+            if isinstance(output_columns, Mapping) and isinstance(output_dims, Mapping):
+                expected_dimensions.update({output_columns[target]: dimension for target, dimension in output_dims.items() if target in output_columns})
+            if isinstance(hidden_columns, Mapping) and isinstance(hidden_dims, Mapping):
+                expected_dimensions.update({hidden_columns[target]: dimension for target, dimension in hidden_dims.items() if target in hidden_columns})
+            for role in ("train", "test"):
+                frame = pl.read_parquet(cache / f"{role}_embeddings.parquet")
+                if not set(required_columns).issubset(frame.columns):
+                    return False
+                for column, dimension in expected_dimensions.items():
+                    if column not in frame.columns:
+                        return False
+                    if frame.height and any(
+                        not isinstance(value, (list, tuple)) or len(value) != int(dimension)
+                        for value in frame.get_column(column).to_list()
+                    ):
+                        return False
+        except (OSError, pl.exceptions.PolarsError):
+            return False
+        split_metadata_fields = (
+            "split_manifest_schema", "split_manifest_id", "split_assignment_digest",
+            "split_source_bytes_sha256", "split_prepared_source_digest",
+            "split_exclusion_keys_digest", "split_preparation_digest", "split_validation",
+        )
+        if (
+            manifest.get("checkpoint_sha256") != sha256(version / "best_model.ckpt")
+            or manifest.get("metadata_sha256") != sha256(metadata_path)
+            or manifest.get("split_source_bytes_sha256") != data_config.get("source_bytes_sha256")
+            or manifest.get("split_exclusion_keys_digest") != data_config.get("exclusion_keys_digest")
+            or manifest.get("split_manifest_schema") != _LIST_EXCLUSION_SCHEMA
+            or manifest.get("split_validation") != "absent"
+            or any(manifest.get(field) != metadata.get(field) for field in split_metadata_fields)
+        ):
+            return False
+    elif profile == "mlp":
+        prediction_manifest_path = version / "predictions.manifest.json"
+        try:
+            prediction_manifest = json.loads(prediction_manifest_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return False
+        if (
+            prediction_manifest.get("checkpoint_sha256") != sha256(version / "best_model.ckpt")
+            or prediction_manifest.get("metadata_sha256") != sha256(metadata_path)
+            or not _validate_role_artifact_attestations(
+                version, prediction_manifest, expected_roles=("train", "test"),
+                artifact_suffix="_predictions.parquet", id_columns=("spectrum_id", "mol_label"),
+            )
+        ):
+            return False
+        training_metadata = metadata.get("training_config")
+        if not isinstance(training_metadata, Mapping) or training_metadata.get("threshold_strategy") != "fixed":
+            return False
+        if (version / "val_predictions.parquet").exists() or (version / "threshold_calibration.json").exists():
+            return False
+    else:
+        predictions_path = version / "predictions.parquet"
+        if not predictions_path.is_file() or (version / "threshold_calibration.json").exists():
+            return False
+        import polars as pl
+        try:
+            predictions = pl.read_parquet(predictions_path)
+        except (OSError, pl.exceptions.PolarsError):
+            return False
+        model_config = configs.get("model_config") if isinstance(configs, Mapping) else None
+        classifier_config = model_config.get("classifier") if isinstance(model_config, Mapping) else None
+        if not isinstance(classifier_config, Mapping) or not isinstance(classifier_config.get("predict_train_split"), bool):
+            return False
+        expected_roles = ("train", "test") if classifier_config["predict_train_split"] else ("test",)
+        try:
+            prediction_manifest = json.loads((version / "predictions.manifest.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return False
+        metadata_path = version / "configs_used.json"
+        if not metadata_path.is_file() or prediction_manifest.get("metadata_sha256") != sha256(metadata_path):
+            return False
+        if prediction_manifest.get("evaluated_splits") != list(expected_roles):
+            return False
+        if "split" not in predictions.columns or not set(predictions.get_column("split").unique().to_list()).issubset(set(expected_roles)):
+            return False
+        if not _validate_role_artifact_attestations(
+            version, prediction_manifest, expected_roles=expected_roles,
+            artifact_suffix=".parquet", id_columns=("spectrum_id", "mol_label"), shared_file=True,
+        ):
+            return False
+    return True
+
+
 def validate_attempt(record: Mapping[str, Any]) -> bool:
     """Validate provenance and the declared artifact profile before reuse."""
     if record.get("status") != "completed" or not record.get("version_path"):
@@ -926,6 +1397,8 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
             )
     if profile in {"pretraining", "mlp"} and not (version / "best_model.ckpt").is_file(): return False
     if profile in {"tabpfn", "xgboost"} and not any(version.glob("*predictions*")):
+        return False
+    if not _validate_list_exclusion_attempt_artifacts(version, str(profile), record):
         return False
     if profile in {"reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}:
         if not (version / "reverse_ablation_provenance.json").is_file(): return False
@@ -1180,19 +1653,27 @@ def _legacy_reuse(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseS
             comparable, normalized_model_kind = _identity_for_reuse_comparison(recorded)
         else:
             comparable, normalized_model_kind = recorded, False
-        if comparable == current_identity:
+        comparable_current, normalized_fidelity_contract = _current_identity_for_historical_comparison(
+            comparable, current_identity
+        )
+        comparison_normalizations = []
+        if normalized_model_kind:
+            comparison_normalizations.append("missing model_kind treated as spectral_token")
+        if normalized_fidelity_contract:
+            comparison_normalizations.append("historical fidelity_contract absent; compared pre-contract identity")
+        if comparable == comparable_current:
             detail = {"kind": "modern"}
-            if normalized_model_kind:
-                detail["comparison_normalization"] = "missing model_kind treated as spectral_token"
+            if comparison_normalizations:
+                detail["comparison_normalization"] = "; ".join(comparison_normalizations)
             return True, detail
         detail = {
             "kind": "modern",
             "reason": "semantic_mismatch",
-            "expected_sha256": current_identity.get("sha256"),
+            "expected_sha256": comparable_current.get("sha256"),
             "observed_sha256": comparable.get("sha256"),
         }
-        if normalized_model_kind:
-            detail["comparison_normalization"] = "missing model_kind treated as spectral_token"
+        if comparison_normalizations:
+            detail["comparison_normalization"] = "; ".join(comparison_normalizations)
         return False, detail
 
     try:
@@ -1208,8 +1689,19 @@ def _legacy_reuse(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseS
                     attested_sha256=attested["sha256"], derived_sha256=historical["sha256"],
                 )
 
-        if historical != current_identity:
-            return False, {"kind": "legacy", "reason": "semantic_mismatch", "expected": current_identity.get("sha256"), "observed": historical.get("sha256")}
+        comparable_current, normalized_fidelity_contract = _current_identity_for_historical_comparison(
+            historical, current_identity
+        )
+        if historical != comparable_current:
+            detail = {
+                "kind": "legacy",
+                "reason": "semantic_mismatch",
+                "expected": comparable_current.get("sha256"),
+                "observed": historical.get("sha256"),
+            }
+            if normalized_fidelity_contract:
+                detail["comparison_normalization"] = "historical fidelity_contract absent; compared pre-contract identity"
+            return False, detail
         proof_path = _legacy_proof_path(record)
         if proof_path.is_file():
             try:
@@ -1225,7 +1717,10 @@ def _legacy_reuse(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseS
         elif not dry_run:
             proof = {"version": 1, "semantic_identity": historical, "record_identity": {key: record.get(key) for key in ("attempt_id", "phase", "seed", "phase_digest", "binding", "generated_configs", "version_path")}}
             _atomic_json(proof_path, proof)
-        return True, {"kind": "legacy", "migration": "validated" if proof_path.is_file() else "derived"}
+        detail = {"kind": "legacy", "migration": "validated" if proof_path.is_file() else "derived"}
+        if normalized_fidelity_contract:
+            detail["comparison_normalization"] = "historical fidelity_contract absent; compared pre-contract identity"
+        return True, detail
     except ValueError as exc:
         # Legacy records have no trustworthy semantic identity of their own.
         # Invalid evidence therefore makes them non-reusable; the caller will
@@ -1373,41 +1868,23 @@ def _apply_overrides(
 
 def _validate_generated_invariants(data: Mapping[str, Any], key: str, spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> None:
     payload = data[key] if key in data and isinstance(data[key], Mapping) else data
-    fidelity_conditions = {
-        str(item["phase"]): item
-        for item in (spec.metadata.get("embedding_fidelity", {}).get("phases", []) if isinstance(spec.metadata.get("embedding_fidelity"), Mapping) else [])
-        if isinstance(item, Mapping) and "phase" in item
-    }
-    fidelity_names = set(fidelity_conditions)
-    if phase.name in fidelity_names and key == "data_config":
-        annotations = payload.get("annotations_to_generate", [])
-        if not isinstance(annotations, list) or "all_classes" not in annotations or "chemberta-v3" not in annotations:
-            raise ValueError(
-                f"Fidelity phase {phase.name!r} requires data annotations ['all_classes', 'chemberta-v3']; "
-                f"got annotations_to_generate={annotations!r}."
-            )
-    if phase.name in fidelity_names and key == "model_config":
-        condition = fidelity_conditions[phase.name]
-        classifier = payload.get("classifier", {})
-        fraction = classifier.get("ablation_ground_truth_embedding_fraction") if isinstance(classifier, Mapping) else None
-        expected_fraction = condition["fraction"]
-        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or float(fraction) != float(expected_fraction):
-            raise ValueError(
-                f"Fidelity phase {phase.name!r} model fraction mismatch: expected metadata fraction={expected_fraction!r}, "
-                f"got classifier.ablation_ground_truth_embedding_fraction={fraction!r}; model payload={payload!r}."
-            )
-        if classifier.get("classifier_type") != condition["classifier"]:
-            raise ValueError(
-                f"Fidelity phase {phase.name!r} classifier mismatch: expected metadata classifier={condition['classifier']!r}, "
-                f"got classifier_type={classifier.get('classifier_type')!r}; classifier={classifier!r}."
-            )
+    classifier = payload.get("classifier", {}) if key == "model_config" else {}
+    fraction = classifier.get("ablation_ground_truth_embedding_fraction") if isinstance(classifier, Mapping) else None
+    if key == "model_config" and fraction is not None:
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not math.isfinite(float(fraction)) or not 0.0 <= float(fraction) <= 1.0:
+            raise ValueError(f"Phase {phase.name!r} has invalid active embedding-fidelity fraction={fraction!r}; classifier={classifier!r}.")
         if classifier.get("embedding_source") != "head" or classifier.get("pooling_strategy") != "mean":
             raise ValueError(f"Fidelity phase {phase.name!r} requires head/mean classifier input; classifier={classifier!r}.")
-    if phase.name in fidelity_names and key == "training_config" and phase.artifact_profile == "mlp":
-        if payload.get("load_mode") != "encoder_and_representation_head" or payload.get("freeze_encoder") is not True:
-            raise ValueError(f"Fidelity MLP phase {phase.name!r} requires load_mode='encoder_and_representation_head' and freeze_encoder=true; training_config={payload!r}.")
-        if payload.get("embedding_loss_fraction", 0.0) != 0.0 or payload.get("embedding_loss", "none") != "none":
-            raise ValueError(f"Fidelity MLP phase {phase.name!r} cannot enable joint embedding loss; training_config={payload!r}.")
+        if phase.stage != "finetune":
+            raise ValueError(f"Embedding-fidelity is supported only for finetune phases; phase={phase.name!r}, stage={phase.stage!r}.")
+    if key == "training_config" and phase.artifact_profile == "mlp":
+        model_payload = _effective_model_payload(phase)
+        model_classifier = model_payload.get("classifier", {})
+        if isinstance(model_classifier, Mapping) and model_classifier.get("ablation_ground_truth_embedding_fraction") is not None:
+            if payload.get("load_mode") != "encoder_and_representation_head" or payload.get("freeze_encoder") is not True:
+                raise ValueError(f"Fidelity MLP phase {phase.name!r} requires load_mode='encoder_and_representation_head' and freeze_encoder=true; training_config={payload!r}.")
+            if payload.get("embedding_loss_fraction", 0.0) != 0.0 or payload.get("embedding_loss", "none") != "none":
+                raise ValueError(f"Fidelity MLP phase {phase.name!r} cannot enable joint embedding loss; training_config={payload!r}.")
     if key == "data_config" and payload.get("splitting_method") != spec.split["method"]:
         raise ValueError(f"Phase {phase.name!r} override changed managed data_config.splitting_method to {payload.get('splitting_method')!r}; expected {spec.split['method']!r}.")
     if key == "data_config" and payload.get("splitting_seed") != seed:

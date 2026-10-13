@@ -26,34 +26,13 @@ from src.embedding_cache import (
     load_embeddings_from_cache,
     writer_worker,
 )
+from mol_embed_service import EMBEDDING_SIZES, embed_smiles
 
 # ---------------------------------------------------------------------------
 # Embedding options
 # ---------------------------------------------------------------------------
-EMBEDDING_TYPES = [
-    "fingerprint",
-    "chemberta-v1",
-    "chemberta-v2",
-    "chemberta-v3",
-    "cddd",
-    "chemformer",
-    "molformer",
-    "chemeleon",
-    "mist-1.8B",
-    "mist-28M",
-]
-
-EMBEDDING_DIMS = {
-    "chemberta-v1": 768,
-    "chemberta-v2": 384,
-    "chemberta-v3": 384,
-    "cddd": 512,
-    "chemformer": 384,
-    "molformer": 768,
-    "chemeleon": 2048,
-    "mist-1.8B": 2304,
-    "mist-28M": 512,
-}
+EMBEDDING_TYPES = ["fingerprint", *EMBEDDING_SIZES]
+EMBEDDING_DIMS = EMBEDDING_SIZES
 
 # ---------------------------------------------------------------------------
 # Embedding helpers
@@ -72,14 +51,6 @@ def _compute_model_embeddings(
     batch_size: int,
     device: str,
 ) -> np.ndarray:
-    try:
-        from mol_embed_service import embed_smiles
-    except ImportError as exc:
-        raise ImportError(
-            f"mol_embed_service is required for embedding type '{model_name}'. "
-            "Ensure it is installed in the pixi environment."
-        ) from exc
-
     import tempfile
 
     with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:

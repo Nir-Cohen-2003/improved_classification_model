@@ -333,3 +333,108 @@ def test_effective_config_is_a_copy_and_scratch_is_explicit():
 
     with pytest.raises(ValueError, match="encoder_architecture"):
         build_effective_finetune_model_config(FinetuneModelConfig(), None, from_scratch=True)
+
+
+def test_stage1_modern_artifact_reconstructs_moljepa_head_at_service_width_and_rejects_corruption(tmp_path):
+    from mol_embed_service import get_embedding_size
+    from src.configs.definitions import PretrainEncoderConfig, PretrainEncoderTrainingConfig
+    from src.training.trainer import _load_pretraining_head_from_checkpoint, _stage1_artifact_metadata
+
+    width = get_embedding_size("mol-jepa")
+    model = PretrainEncoderConfig(mask_logic="none")
+    training = PretrainEncoderTrainingConfig(train_annotation="mol-jepa")
+    head_config = model.fingerprint_head
+    head = create_mlp_head(
+        input_dim=model.architecture.hidden_dim,
+        output_dim=width,
+        hidden_layers_sizes=head_config.hidden_layers_sizes,
+        dropout_rate=head_config.dropout,
+        use_layer_norm=head_config.use_layer_norm,
+    )
+    metadata_path = tmp_path / "configs_used.json"
+    artifact = _stage1_artifact_metadata(model, training, width, metadata_path)
+    payload = {
+        "model_config": {
+            "architecture": model.architecture.__dict__,
+            "mask_logic": model.mask_logic,
+            "use_collision_energy": model.use_collision_energy,
+            "fingerprint_head": head_config.__dict__,
+            "fingerprint_dim": model.fingerprint_dim,
+        },
+        "training_config": {"train_annotation": "mol-jepa"},
+        "artifact_metadata": artifact,
+    }
+    checkpoint = tmp_path / "best_model.ckpt"
+    torch.save({"state_dict": {f"model.fingerprint_head.{k}": v for k, v in head.state_dict().items()}}, checkpoint)
+    metadata_path.write_text(json.dumps(payload))
+    resolved = resolve_checkpoint_source(checkpoint)
+    assert resolved.head_provenance["output_dim"] == width
+    reconstructed = _load_pretraining_head_from_checkpoint(
+        str(checkpoint), torch.ones(7), torch.tensor(1.0), "none"
+    )
+    assert reconstructed.output_dim == width
+    assert reconstructed.target_name == "mol-jepa"
+    assert reconstructed.target_kind == "EMBEDDING"
+    assert reconstructed.single_target is True
+    payload["artifact_metadata"]["pretrained_head"]["output_dim"] += 1
+    metadata_path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="does not match its attested target"):
+        resolve_checkpoint_source(checkpoint)
+
+
+def test_stage1_nondefault_fingerprint_width_is_attested_and_reconstructed(tmp_path):
+    from src.configs.definitions import PretrainEncoderConfig, PretrainEncoderTrainingConfig
+    from src.training.trainer import _load_pretraining_head_from_checkpoint, _stage1_artifact_metadata
+
+    width = 13
+    model = PretrainEncoderConfig(mask_logic="none")
+    training = PretrainEncoderTrainingConfig(train_annotation="fingerprint")
+    head = create_mlp_head(
+        input_dim=model.architecture.hidden_dim,
+        output_dim=width,
+        hidden_layers_sizes=model.fingerprint_head.hidden_layers_sizes,
+        dropout_rate=model.fingerprint_head.dropout,
+        use_layer_norm=model.fingerprint_head.use_layer_norm,
+    )
+    checkpoint = tmp_path / "best_model.ckpt"
+    metadata_path = tmp_path / "configs_used.json"
+    torch.save({"state_dict": {f"model.fingerprint_head.{k}": v for k, v in head.state_dict().items()}}, checkpoint)
+    metadata_path.write_text(json.dumps({
+        "model_config": {
+            "architecture": model.architecture.__dict__, "mask_logic": model.mask_logic,
+            "use_collision_energy": model.use_collision_energy,
+            "fingerprint_head": model.fingerprint_head.__dict__, "fingerprint_dim": model.fingerprint_dim,
+        },
+        "training_config": {"train_annotation": "fingerprint"},
+        "artifact_metadata": _stage1_artifact_metadata(model, training, width, metadata_path),
+    }))
+    resolved = resolve_checkpoint_source(checkpoint)
+    assert resolved.head_provenance["output_dim"] == width
+    reconstructed = _load_pretraining_head_from_checkpoint(
+        str(checkpoint), torch.ones(7), torch.tensor(1.0), "none"
+    )
+    assert reconstructed.output_dim == width
+    assert reconstructed.target_kind == "FINGERPRINT"
+    assert reconstructed.single_target is True
+
+
+@pytest.mark.parametrize(
+    ("annotation", "multi_target"),
+    [("class", None), ("multi", ["mol-jepa", "chemberta-v3"])],
+)
+def test_stage1_class_and_multi_target_artifacts_do_not_attest_single_head(
+    tmp_path, annotation, multi_target
+):
+    from src.configs.definitions import PretrainEncoderConfig, PretrainEncoderTrainingConfig
+    from src.training.trainer import _stage1_artifact_metadata
+
+    model = PretrainEncoderConfig(mask_logic="none")
+    training = PretrainEncoderTrainingConfig(
+        train_annotation=annotation,
+        multi_target=multi_target,
+        multi_target_weights=None if multi_target is None else [1.0, 1.0],
+    )
+    artifact = _stage1_artifact_metadata(model, training, 8, tmp_path / "configs_used.json")
+    assert artifact["pretrained_head"] is None
+    checkpoint = _write_checkpoint(tmp_path, {"artifact_metadata": artifact})
+    assert resolve_checkpoint_source(checkpoint).head_provenance is None

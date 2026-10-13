@@ -180,6 +180,14 @@ phases:
   overrides:
     model_config:
       classifier.ablation_ground_truth_embedding_fraction: 1.0
+- name: xgboost_unpooled
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost_unpooled.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - chemberta_v3_pretrain
+  artifact_profile: xgboost
 - name: fidelity_xgboost_fraction_000
   stage: finetune
   data_config: configs/multiple_seeds/finetune/data.yaml
@@ -285,56 +293,3 @@ phases:
       classifier.ablation_ground_truth_embedding_fraction: 0.75
 metadata:
   description: Baseline three-seed bitbirch stratified comparison
-  embedding_fidelity:
-    representation: head_output
-    target: chemberta-v3
-    target_dimension: 384
-    pooling: mean
-    mix_order: molecule_mean_before_mix
-    fraction_orientation: predicted_at_0_ground_truth_at_1
-    phases:
-    - phase: fidelity_tabpfn_fraction_000
-      classifier: tabpfn
-      fraction: 0.0
-    - phase: fidelity_tabpfn_fraction_025
-      classifier: tabpfn
-      fraction: 0.25
-    - phase: fidelity_tabpfn_fraction_050
-      classifier: tabpfn
-      fraction: 0.5
-    - phase: fidelity_tabpfn_fraction_075
-      classifier: tabpfn
-      fraction: 0.75
-    - phase: fidelity_tabpfn_fraction_100
-      classifier: tabpfn
-      fraction: 1.0
-    - phase: fidelity_xgboost_fraction_000
-      classifier: xgboost
-      fraction: 0.0
-    - phase: fidelity_xgboost_fraction_025
-      classifier: xgboost
-      fraction: 0.25
-    - phase: fidelity_xgboost_fraction_050
-      classifier: xgboost
-      fraction: 0.5
-    - phase: fidelity_xgboost_fraction_075
-      classifier: xgboost
-      fraction: 0.75
-    - phase: fidelity_xgboost_fraction_100
-      classifier: xgboost
-      fraction: 1.0
-    - phase: fidelity_mlp_fraction_000
-      classifier: mlp
-      fraction: 0.0
-    - phase: fidelity_mlp_fraction_025
-      classifier: mlp
-      fraction: 0.25
-    - phase: fidelity_mlp_fraction_050
-      classifier: mlp
-      fraction: 0.5
-    - phase: fidelity_mlp_fraction_075
-      classifier: mlp
-      fraction: 0.75
-    - phase: fidelity_mlp_fraction_100
-      classifier: mlp
-      fraction: 1.0

@@ -704,12 +704,32 @@ def _derive_cv_finetune_features(*, data_config: Any, model_config: Any, trainin
         embedding_source=model_config.classifier.embedding_source,
         embedding_target=model_config.classifier.cv_embedding_target,
     )
-    profiles = [json.loads(member.cache_manifest_path.read_text())["profile"] for member in checkpoint_set.members if member.cache_manifest_path is not None]
+    profiles = [
+        validate_cv_embedding_cache(
+            member.cache_manifest_path,
+            expected_checkpoint_sha256=member.checkpoint_sha256,
+            expected_metadata_sha256=member.metadata_sha256,
+        )["profile"]
+        for member in checkpoint_set.members
+        if member.cache_manifest_path is not None
+    ]
     selection = resolve_cv_feature_selection(
         profiles,
         model_config.classifier.embedding_source,
         model_config.classifier.cv_embedding_target,
     )
+    fidelity_target = None
+    if model_config.classifier.ablation_ground_truth_embedding_fraction is not None:
+        from .embedding_ablation import resolve_fidelity_target
+        fidelity_target = resolve_fidelity_target(selection["effective_target"], selection["dimension"])
+        required_annotations = {training_config.train_annotation, fidelity_target.target_name}
+        missing_annotations = required_annotations.difference(data_config.annotations_to_generate)
+        if missing_annotations:
+            raise ValueError(
+                "CV embedding-fidelity data config lacks selected annotations: "
+                f"required={sorted(required_annotations)!r}, missing={sorted(missing_annotations)!r}, "
+                f"configured={data_config.annotations_to_generate!r}."
+            )
     # Validate and retain one immutable publication descriptor for the whole
     # operation.  Fold datamodules must consume this descriptor rather than
     # independently discovering or rebuilding a native split.
@@ -718,7 +738,8 @@ def _derive_cv_finetune_features(*, data_config: Any, model_config: Any, trainin
         test_fraction=data_config.test_fraction, val_fraction=data_config.val_fraction,
         batch_size=training_config.batch_size, lmdb_dir=lmdb_dir or "data/lmdb_splits",
         train_annotation=training_config.train_annotation,
-        target_classes=training_config.target_classes, multi_target=training_config.multi_target,
+        target_classes=training_config.target_classes,
+        multi_target=([training_config.train_annotation, fidelity_target.target_name] if fidelity_target is not None else training_config.multi_target),
         pooling_strategy=model_config.classifier.pooling_strategy,
     )
     try:
@@ -732,8 +753,9 @@ def _derive_cv_finetune_features(*, data_config: Any, model_config: Any, trainin
         del publication_dm
     label_rows: list[pl.DataFrame] = []
     excluded_labels: pl.DataFrame | None = None
+    ablation_col = annotation_column_name(fidelity_target.target_name) if fidelity_target is not None else None
     for fold in range(data_config.cv_folds):
-        dm = SpectralLightningDataModule(spectral_library, pubchem, data_config, model_config.mask_logic, test_fraction=data_config.test_fraction, val_fraction=data_config.val_fraction, batch_size=training_config.batch_size, lmdb_dir=lmdb_dir or "data/lmdb_splits", train_annotation=training_config.train_annotation, target_classes=training_config.target_classes, multi_target=training_config.multi_target, pooling_strategy=model_config.classifier.pooling_strategy, cv_heldout_fold=fold, cv_native_root=native_root, cv_native_publication=split)
+        dm = SpectralLightningDataModule(spectral_library, pubchem, data_config, model_config.mask_logic, test_fraction=data_config.test_fraction, val_fraction=data_config.val_fraction, batch_size=training_config.batch_size, lmdb_dir=lmdb_dir or "data/lmdb_splits", train_annotation=training_config.train_annotation, target_classes=training_config.target_classes, multi_target=([training_config.train_annotation, fidelity_target.target_name] if fidelity_target is not None else training_config.multi_target), pooling_strategy=model_config.classifier.pooling_strategy, cv_heldout_fold=fold, cv_native_root=native_root, cv_native_publication=split)
         try:
             dm.prepare_data()
             dm.setup()
@@ -760,8 +782,9 @@ def _derive_cv_finetune_features(*, data_config: Any, model_config: Any, trainin
             if ann_col not in annotation.columns:
                 raise ValueError(f"CV finetune fold={fold} annotations lack {ann_col!r}: columns={annotation.columns!r}.")
             needed = ["spectrum_id", ann_col]
-            ablation_col = annotation_column_name("chemberta-v3") if model_config.classifier.ablation_ground_truth_embedding_fraction is not None else None
-            if ablation_col is not None and ablation_col in annotation.columns:
+            if ablation_col is not None:
+                if ablation_col not in annotation.columns:
+                    raise ValueError(f"CV finetune fold={fold} embedding-fidelity annotations lack {ablation_col!r}: columns={annotation.columns!r}.")
                 needed.append(ablation_col)
             if "possible_targets" in annotation.columns:
                 needed.append("possible_targets")
@@ -833,6 +856,10 @@ def _derive_cv_finetune_features(*, data_config: Any, model_config: Any, trainin
     join_key = "mol_label" if model_config.classifier.pooling_strategy and "mol_label" in training_frame.columns else "spectrum_id"
     if join_key == "mol_label":
         group_columns = [pl.col(ann_col).first()]
+        if ablation_col is not None and ablation_col in labels.columns:
+            conflicts = labels.group_by("mol_label").agg(pl.col(ablation_col).n_unique().alias("target_count")).filter(pl.col("target_count") > 1)
+            if conflicts.height:
+                raise ValueError(f"CV embedding-fidelity targets conflict within molecules: target={ablation_col!r}, molecules={conflicts.head(10).to_dicts()!r}.")
         if "possible_targets" in labels.columns:
             group_columns.append(pl.col("possible_targets").first())
         if ablation_col is not None and ablation_col in labels.columns:
@@ -865,12 +892,18 @@ def _derive_cv_finetune_features(*, data_config: Any, model_config: Any, trainin
         target_values = np.asarray(target_rows, dtype=np.float32)
         if target_values.shape != feature_values.shape:
             raise ValueError(f"CV embedding ablation dimension mismatch: predicted_shape={feature_values.shape}, target_shape={target_values.shape}, fraction={model_config.classifier.ablation_ground_truth_embedding_fraction!r}.")
-        fraction = float(model_config.classifier.ablation_ground_truth_embedding_fraction)
-        feature_values = ((1.0 - fraction) * feature_values + fraction * target_values).astype(np.float32)
+        from .embedding_ablation import mix_embeddings_numpy
+        if fidelity_target is None:
+            raise ValueError("Active CV embedding-fidelity lacks a validated selected target.")
+        feature_values = mix_embeddings_numpy(
+            feature_values, target_values,
+            model_config.classifier.ablation_ground_truth_embedding_fraction,
+            expected_dim=fidelity_target.output_dim,
+        ).astype(np.float32)
     training_features = {"X": feature_values, "y": y, "possible_targets": possible, "target_names": target_names, "stage1_feature_selection": {**selection, "dimension": int(feature_values.shape[1])}, "features": {"X": feature_values, "y": y, "possible_targets": possible}}
     excluded_ids = next(iter(cache_excluded.values())).select("spectrum_id")
     native_schema = pl.scan_parquet(split.excluded_path).collect_schema().names()
-    excluded_metadata = pl.scan_parquet(split.excluded_path).select([column for column in ("spectrum_id", "mol_label") if column in native_schema]).join(excluded_ids, on="spectrum_id", how="semi")
+    excluded_metadata = pl.scan_parquet(split.excluded_path).select([column for column in ("spectrum_id", "mol_label") if column in native_schema]).join(excluded_ids.lazy(), on="spectrum_id", how="semi").collect()
     if excluded_labels is not None and "spectrum_id" in excluded_labels.columns:
         excluded_columns = [column for column in ("spectrum_id", ann_col, "possible_targets", "mol_label", ablation_col) if column is not None and column in excluded_labels.columns]
         if len(excluded_columns) > 1:
@@ -879,6 +912,19 @@ def _derive_cv_finetune_features(*, data_config: Any, model_config: Any, trainin
                 excluded_metadata = excluded_metadata.with_columns(pl.Series(ann_col, project_vectors(excluded_metadata[ann_col].to_list(), field=f"excluded {ann_col}")))
             if "possible_targets" in excluded_metadata.columns:
                 excluded_metadata = excluded_metadata.with_columns(pl.Series("possible_targets", project_vectors(excluded_metadata["possible_targets"].to_list(), field="excluded possible_targets")))
+    if fidelity_target is not None:
+        if excluded_metadata.height == 0:
+            if ablation_col not in excluded_metadata.columns:
+                excluded_metadata = excluded_metadata.with_columns(
+                    pl.Series(ablation_col, [], dtype=pl.List(pl.Float32))
+                )
+        elif ablation_col not in excluded_metadata.columns or excluded_metadata[ablation_col].null_count():
+            raise ValueError(
+                f"CV excluded embedding-fidelity truth is required for every nonempty excluded row: "
+                f"column={ablation_col!r}, rows={excluded_metadata.height}, "
+                f"available={excluded_metadata.columns!r}, "
+                f"nulls={excluded_metadata[ablation_col].null_count() if ablation_col in excluded_metadata.columns else 'missing'}."
+            )
     return training_features, cache_excluded, excluded_metadata
 
 
@@ -938,6 +984,31 @@ def train_cv_finetune(*, data_config: Any, model_config: Any, training_config: A
             raise ValueError("CV fold-native training features must declare ordered target_names before TabPFN fitting.")
         fit_config = CVFitConfig.from_config(model_config, training_config, target_names)
         features = feature_inputs
+    fidelity_target = None
+    if model_config.classifier.ablation_ground_truth_embedding_fraction is not None:
+        profiles = []
+        for member in checkpoint_set.members:
+            if member.cache_manifest_path is None:
+                raise ValueError(f"CV fidelity target selection requires a validated cache profile for fold={member.fold_id}.")
+            cache_payload = validate_cv_embedding_cache(member.cache_manifest_path, expected_checkpoint_sha256=member.checkpoint_sha256, expected_metadata_sha256=member.metadata_sha256)
+            profiles.append(cache_payload["profile"])
+        bound_selection = resolve_cv_feature_selection(profiles, model_config.classifier.embedding_source, model_config.classifier.cv_embedding_target)
+        from .embedding_ablation import resolve_fidelity_target
+        fidelity_target = resolve_fidelity_target(bound_selection["effective_target"], bound_selection["dimension"])
+        supplied_selection = fit_config.stage1_feature_selection
+        if not isinstance(supplied_selection, Mapping) or dict(supplied_selection) != bound_selection:
+            raise ValueError(
+                "CV active fidelity feature inputs must supply the complete selection bound to checkpoint profiles: "
+                f"configured={supplied_selection!r}, bound={bound_selection!r}."
+            )
+        feature_matrix = np.asarray(features["X"] if isinstance(features, Mapping) else features.X)
+        if feature_matrix.ndim != 2 or feature_matrix.shape[1] != fidelity_target.output_dim:
+            raise ValueError(
+                "CV active fidelity feature matrix width disagrees with the bound selected target: "
+                f"target={fidelity_target.target_name!r}, expected_width={fidelity_target.output_dim}, "
+                f"actual_shape={feature_matrix.shape!r}."
+            )
+        fit_config = replace(fit_config, stage1_feature_selection=bound_selection)
     # Bind the exact train-only feature content into the fitted identity.  The
     # report threshold is intentionally absent from this digest.
     feature_manifest_sha = _digest({
@@ -983,7 +1054,7 @@ def train_cv_finetune(*, data_config: Any, model_config: Any, training_config: A
         fit_payload["fit_identity"] = _digest(fit_payload)
         _atomic_json(Path(output_dir) / "cv_fit_manifest.json", fit_payload)
     from ..data.mol_annotation import annotation_column_name
-    ablation_col = annotation_column_name("chemberta-v3") if model_config.classifier.ablation_ground_truth_embedding_fraction is not None else None
+    ablation_col = annotation_column_name(fidelity_target.target_name) if fidelity_target is not None else None
     if excluded_outputs and excluded_metadata is not None:
         raw_test = {}
         for fold, frame in excluded_outputs.items():
@@ -992,7 +1063,9 @@ def train_cv_finetune(*, data_config: Any, model_config: Any, training_config: A
                 raise ValueError(f"Excluded CV feature cache must contain one resolved vector column: fold={fold}, columns={frame.columns!r}.")
             source_column = vector_columns[0]
             raw_test[fold] = frame.select(["spectrum_id", source_column]).rename({source_column: "feature"})
-        test_features = assemble_cv_inference_features(raw_test, molecule_key="mol_label" if "mol_label" in excluded_metadata.columns else None, metadata=excluded_metadata, pooling=model_config.classifier.pooling_strategy, ablation_target_column=ablation_col, ablation_fraction=model_config.classifier.ablation_ground_truth_embedding_fraction)
+        if ablation_col is not None and ablation_col not in excluded_metadata.columns:
+            raise ValueError(f"CV excluded embedding-fidelity requires truth annotation {ablation_col!r}; available={excluded_metadata.columns!r}.")
+        test_features = assemble_cv_inference_features(raw_test, molecule_key="mol_label" if "mol_label" in excluded_metadata.columns else None, metadata=excluded_metadata, pooling=model_config.classifier.pooling_strategy, ablation_target_column=ablation_col, ablation_fraction=model_config.classifier.ablation_ground_truth_embedding_fraction, ablation_expected_dim=fidelity_target.output_dim if fidelity_target is not None else None)
         test_matrix = np.asarray(test_features["feature"].to_list(), dtype=np.float32)
         test_count = len(target_names)
         test_key = "mol_label" if "mol_label" in test_features.columns else "spectrum_id"

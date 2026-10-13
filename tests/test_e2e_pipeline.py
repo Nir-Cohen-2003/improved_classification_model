@@ -658,8 +658,18 @@ def test_cached_embedding_branch_pools_repeated_molecule_labels(tmp_path: Path) 
             )
         ),
         classifier_input_dim=2,
+        fidelity_target=None,
     )
-    datamodule = types.SimpleNamespace(lmdb_dir=lmdb_dir)
+    class Association:
+        def __init__(self, spectrum_ids):
+            self.spectrum_id = np.asarray(spectrum_ids, dtype=np.int64)
+        def align_values(self, indices):
+            return [indices[int(spectrum_id)] for spectrum_id in self.spectrum_id]
+
+    datamodule = types.SimpleNamespace(
+        lmdb_dir=lmdb_dir,
+        engine=types.SimpleNamespace(dataset_index_association=lambda split: Association(split_rows[split][0])),
+    )
     training_cfg = types.SimpleNamespace(
         precomputed_embeddings_path=embeddings_dir,
         checkpoint_path=None,
@@ -671,46 +681,88 @@ def test_cached_embedding_branch_pools_repeated_molecule_labels(tmp_path: Path) 
         _extract_embeddings_for_classifier(model, datamodule, training_cfg, "cpu")
 
 
-def test_fidelity_cache_stays_raw_across_sequential_fractions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("target_name,dimension", [("chemberta-v3", 384), ("chemeleon", 2048)])
+def test_fidelity_cache_stays_raw_across_sequential_fractions(tmp_path: Path, target_name: str, dimension: int) -> None:
+    import json
+    from types import SimpleNamespace
+    from src.training.embedding_ablation import FidelityTarget
     from src.training.trainer import _extract_embeddings_for_classifier
 
     embeddings_dir = tmp_path / "precomputed_embeddings"
     lmdb_dir = tmp_path / "lmdb"
     embeddings_dir.mkdir()
     lmdb_dir.mkdir()
-    target_col = annotation_column_name("chemberta-v3")
+    target_col = annotation_column_name(target_name)
     for split in ("train", "val", "test"):
         spectrum_ids = [1, 2]
-        raw = [np.full(384, 2.0, dtype=np.float32), np.full(384, 4.0, dtype=np.float32)]
+        raw = [np.full(dimension, 2.0, dtype=np.float32), np.full(dimension, 4.0, dtype=np.float32)]
         pl.DataFrame({"spectrum_id": spectrum_ids, "head_output": raw}).write_parquet(
             embeddings_dir / f"{split}_embeddings.parquet"
         )
         pl.DataFrame({
             "spectrum_id": spectrum_ids,
             "mol_annotation_all_classes": [[1.0], [1.0]],
-            target_col: [np.full(384, 8.0, dtype=np.float32).tolist()] * 2,
+            target_col: [np.full(dimension, 8.0, dtype=np.float32).tolist()] * 2,
             "possible_targets": [[1.0], [1.0]],
             "mol_label": [10, 10],
         }).write_parquet(lmdb_dir / f"{split}.parquet")
 
-    model = types.SimpleNamespace(
-        config=types.SimpleNamespace(classifier=types.SimpleNamespace(
-            embedding_source="head", pooling_strategy="mean",
-            ablation_ground_truth_embedding_fraction=0.25,
-        )),
-        classifier_input_dim=384,
+    checkpoint = tmp_path / "encoder.ckpt"
+    metadata = tmp_path / "encoder.json"
+    checkpoint.write_bytes(b"checkpoint")
+    metadata.write_text("{}")
+    source = SimpleNamespace(
+        checkpoint_path=checkpoint, checkpoint_sha256="checkpoint-sha",
+        metadata_path=metadata, metadata_sha256="metadata-sha",
     )
-    datamodule = types.SimpleNamespace(lmdb_dir=lmdb_dir)
+    materialized = SimpleNamespace(source=source)
+    split_identity = {
+        "split_manifest_schema": "split-v1", "split_publication_id": "publication",
+        "split_manifest_id": "manifest", "split_assignment_digest": "assignments",
+    }
+    (embeddings_dir / "manifest.json").write_text(json.dumps({
+        "schema_version": 1, "checkpoint_path": str(checkpoint), "checkpoint_sha256": source.checkpoint_sha256,
+        "metadata_path": str(metadata), "metadata_sha256": source.metadata_sha256,
+        "embedding_source": "head", "output_dim": dimension, "split_dir": str((tmp_path / "splits").resolve()),
+        **split_identity,
+    }))
+
+    class Association:
+        spectrum_id = np.asarray([1, 2], dtype=np.int64)
+        def align_values(self, indices):
+            return [indices[int(spectrum_id)] for spectrum_id in self.spectrum_id]
+
+    datamodule = types.SimpleNamespace(
+        lmdb_dir=lmdb_dir, split_dir=tmp_path / "splits",
+        engine=types.SimpleNamespace(dataset_index_association=lambda split: Association()),
+    )
     training_cfg = types.SimpleNamespace(
-        precomputed_embeddings_path=embeddings_dir, checkpoint_path=None,
+        precomputed_embeddings_path=embeddings_dir, checkpoint_path=checkpoint,
         train_annotation="all_classes", target_classes=None,
     )
+    raw_before = pl.read_parquet(embeddings_dir / "train_embeddings.parquet")["head_output"].to_list()
+    outputs = []
+    for fraction in (0.25, 0.75):
+        model = types.SimpleNamespace(
+            config=types.SimpleNamespace(classifier=types.SimpleNamespace(
+                embedding_source="head", pooling_strategy="mean",
+                ablation_ground_truth_embedding_fraction=fraction,
+            )),
+            classifier_input_dim=dimension,
+            fidelity_target=FidelityTarget(target_name, dimension),
+            embedding_dim_for_source=lambda source: dimension,
+        )
+        outputs.append(_extract_embeddings_for_classifier(
+            model, datamodule, training_cfg, "cpu", materialized_checkpoint=materialized,
+            split_identity=split_identity,
+        )["train"][0])
+    np.testing.assert_allclose(outputs[0], np.full((1, dimension), 4.25, dtype=np.float32))
+    np.testing.assert_allclose(outputs[1], np.full((1, dimension), 6.75, dtype=np.float32))
+    assert pl.read_parquet(embeddings_dir / "train_embeddings.parquet")["head_output"].to_list() == raw_before
 
-    with pytest.raises(ValueError, match="canonical checkpoint source"):
-        _extract_embeddings_for_classifier(model, datamodule, training_cfg, "cpu")
 
-
-def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("failure_stage", ["fit", "predict"])
+def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure_stage: str) -> None:
     class FakeClassifier:
         fit_count = 0
 
@@ -719,10 +771,12 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
 
         def fit(self, X, y):
             type(self).fit_count += 1
-            if type(self).fit_count == 2:
-                raise RuntimeError("interrupted class")
+            if failure_stage == "fit" and type(self).fit_count == 2:
+                raise RuntimeError("interrupted fit")
 
         def predict_proba(self, X):
+            if failure_stage == "predict":
+                raise RuntimeError("interrupted prediction")
             return np.column_stack([np.full(len(X), 0.25), np.full(len(X), 0.75)])
 
     fake_tabpfn = types.ModuleType("tabpfn")
@@ -739,7 +793,7 @@ def test_independent_fit_failure_publishes_no_recovery_state(monkeypatch: pytest
     (tmp_path / "predictions.parquet").write_bytes(b"stale")
     (tmp_path / "threshold_calibration.json").write_text("stale threshold")
 
-    with pytest.raises(RuntimeError, match="interrupted class"):
+    with pytest.raises(RuntimeError, match=f"interrupted {'fit' if failure_stage == 'fit' else 'prediction'}"):
         fit_independent_binary_tabpfn(
             {split: X for split in ("train", "val", "test")},
             {split: y for split in ("train", "val", "test")},
@@ -804,6 +858,119 @@ def test_generic_tabpfn_ensemble_can_skip_train_predictions(monkeypatch: pytest.
     assert not list(tmp_path.rglob("*.pkl"))
 
 
+@pytest.mark.parametrize("fit_fails", [False, True])
+def test_ordinary_deferred_train_from_configs_releases_model_and_cleans_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fit_fails: bool
+) -> None:
+    import weakref
+    from src.training import trainer as trainer_module
+
+    data = load_yaml_to_dataclass(Path("configs/finetune/data.yaml"), FinetuneDataConfig)
+    model = load_yaml_to_dataclass(Path("configs/finetune/model_mlp_from_scratch.yaml"), FinetuneModelConfig)
+    training = load_yaml_to_dataclass(Path("configs/finetune/training_from_scratch.yaml"), FinetuneTrainingConfig)
+    model.classifier.classifier_type = "tabpfn"
+    model.classifier.output_mode = "independent_binary"
+    model.classifier.pooling_strategy = None
+    model.classifier.embedding_source = "encoder"
+    training.load_mode = "from_scratch"
+    training.random_seed = 7
+    data.spectral_library_path = str(tmp_path / "library.parquet")
+    persistent_cache = tmp_path / "persistent-cache.parquet"
+    persistent_cache.write_bytes(b"persistent cache remains unchanged")
+    cache_bytes = persistent_cache.read_bytes()
+    requested_split_dir = tmp_path / "splits"
+
+    class FakeDataset:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            assert index == 0
+            return "dataset-still-usable"
+
+    class FakeDataModule:
+        def __init__(self, **kwargs):
+            self.split_dir = requested_split_dir
+            self.bounds = {}
+            self.featurizer_meta = {"norm_vec_formula_elements": [1.0], "max_dbe_val": 1.0}
+            self.split_meta = {"train": {}}
+            self.multi_target = None
+            self.datasets = {"train": FakeDataset()}
+
+        def prepare_data(self):
+            pass
+
+        def setup(self):
+            pass
+
+    class FakeClassifierModel(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.encoder = nn.Linear(1, 1)
+            self.pretraining_head = None
+
+    model_refs = []
+    encoder_refs = []
+    scratch_dirs = []
+    fit_calls = []
+
+    monkeypatch.setattr(trainer_module.ptl, "seed_everything", lambda *args, **kwargs: None)
+    monkeypatch.setattr(trainer_module, "resolve_requested_split_dir", lambda *args, **kwargs: requested_split_dir)
+    monkeypatch.setattr(trainer_module, "validate_config_compatibility", lambda *args, **kwargs: None)
+    monkeypatch.setattr(trainer_module, "SpectralLightningDataModule", FakeDataModule)
+    monkeypatch.setattr(trainer_module, "SimpleTokenClassifier", FakeClassifierModel)
+    monkeypatch.setattr(trainer_module, "_compile_encoder", lambda encoder: encoder)
+    monkeypatch.setattr(trainer_module, "compute_class_weight_from_meta", lambda *args, **kwargs: None)
+    monkeypatch.setattr(trainer_module, "_split_checkpoint_provenance", lambda *args, **kwargs: {})
+    monkeypatch.setattr(trainer_module, "_dataclass_to_dict", lambda value: {})
+    monkeypatch.setattr(trainer_module, "_stage3_artifact_metadata", lambda *args, **kwargs: {})
+
+    def extract_deferred(actual_model, actual_dm, training_cfg, device, **kwargs):
+        model_refs.append(weakref.ref(actual_model))
+        encoder_refs.append(weakref.ref(actual_model.encoder))
+        scratch_dir = kwargs["scratch_dir"]
+        scratch_dirs.append(scratch_dir)
+        scratch_path = scratch_dir / "train_embeddings.parquet"
+        pl.DataFrame({"spectrum_id": [1], "embedding": [[1.0]]}).write_parquet(scratch_path)
+        return {"train": (scratch_path, np.array([[1.0]]), np.array([[1.0]]), np.array([1]), None)}
+
+    def fit_deferred(**kwargs):
+        fit_calls.append(kwargs)
+        assert model_refs[-1]() is None, "extraction model remains alive at ordinary fit boundary"
+        assert encoder_refs[-1]() is None, "encoder remains alive at ordinary fit boundary"
+        source_path = kwargs["embedding_results"]["train"][0]
+        assert source_path.is_file()
+        assert pl.read_parquet(source_path)["spectrum_id"].to_list() == [1]
+        assert kwargs["datamodule"] is None
+        if fit_fails:
+            raise RuntimeError("deferred fit interrupted")
+
+    monkeypatch.setattr(trainer_module, "_extract_embeddings_for_classifier", extract_deferred)
+    monkeypatch.setattr(trainer_module, "_train_non_mlp_classifier", fit_deferred)
+    log_root = tmp_path / "logs"
+    monkeypatch.setenv("CUSTOM_LOG_DIR", str(log_root))
+    monkeypatch.setenv("CUSTOM_LOG_NAME", "ordinary-deferred-lifecycle")
+    monkeypatch.delenv("CUSTOM_LOG_VERSION", raising=False)
+
+    if fit_fails:
+        with pytest.raises(RuntimeError, match="deferred fit interrupted"):
+            train_from_configs(data, model, training, stage="finetune", lmdb_dir=str(tmp_path / "lmdb"))
+    else:
+        trainer, lit, returned_dm = train_from_configs(
+            data, model, training, stage="finetune", lmdb_dir=str(tmp_path / "lmdb")
+        )
+        assert trainer is None and lit is None
+        assert returned_dm is not None
+        assert returned_dm.datasets["train"][0] == "dataset-still-usable"
+        assert returned_dm.split_meta["train"] == {}
+
+    assert len(fit_calls) == 1
+    assert model_refs[-1]() is None
+    assert encoder_refs[-1]() is None
+    assert not scratch_dirs[-1].exists()
+    assert persistent_cache.read_bytes() == cache_bytes
+
+
 def test_classifier_config_has_no_resume_flag() -> None:
     from src.configs.definitions import ClassifierConfig
 
@@ -865,6 +1032,97 @@ def test_independent_fit_publishes_complete_manifest(monkeypatch: pytest.MonkeyP
     assert "Preflight: classes total=1" in caplog.text
     assert "Class complete 1/1" in caplog.text
     assert "predict_proba_seconds=" in caplog.text
+
+
+def test_independent_fit_loads_source_rows_by_eligible_ids(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from src.embedding_store import ParquetEmbeddingSource
+
+    monkeypatch.chdir(tmp_path)
+    observed: list[tuple[str, list[int]]] = []
+    class FakeClassifier:
+        classes_ = np.array([0, 1])
+        def __init__(self, **kwargs): pass
+        def fit(self, X, y):
+            assert X.ndim == 2
+        def predict_proba(self, X):
+            p = np.full(len(X), 0.75, dtype=np.float32)
+            return np.column_stack([1 - p, p])
+
+    fake_tabpfn = types.ModuleType("tabpfn")
+    fake_tabpfn.TabPFNClassifier = FakeClassifier
+    monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
+    import src.common_tabpfn as common
+    original_loader = ParquetEmbeddingSource.load_rows
+    def recording_loader(source, ids):
+        requested = list(ids)
+        observed.append((Path(source.path).name, requested))
+        return original_loader(source, requested)
+    monkeypatch.setattr(ParquetEmbeddingSource, "load_rows", recording_loader)
+
+    sources = {}
+    labels = np.array([[1], [0], [0]], dtype=np.float32)
+    possible = np.array([[1], [1], [0]], dtype=np.float32)
+    ids = np.array([11, 12, 13], dtype=np.int64)
+    for split in ("train", "val", "test"):
+        raw = tmp_path / f"{split}.parquet"
+        pl.DataFrame({"spectrum_id": ids, "embedding": [[1., 0.], [0., 1.], [9., 9.]]}).write_parquet(raw)
+        sources[split] = ParquetEmbeddingSource(raw, "embedding", 2, ids, ids, None, None)
+    fit_independent_binary_tabpfn(
+        sources, {split: labels for split in sources}, {split: possible for split in sources},
+        ["target"], 0.5, 4, 1, 3, "cpu", None, 8, Path("fitted_classifier"),
+        ids_by_split={split: ids for split in sources},
+    )
+    assert observed[0] == ("train.parquet", [12, 11])
+    assert all("13" not in str(requested) for _, requested in observed)
+    assert len(observed) == 4  # one context plus eligible rows for three splits
+
+
+def test_deferred_context_releases_previous_estimator_before_next_load(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import weakref
+    from src.embedding_store import ParquetEmbeddingSource
+
+    monkeypatch.chdir(tmp_path)
+    estimator_refs = []
+    train_loads = []
+    class FakeClassifier:
+        classes_ = np.array([0, 1])
+        def __init__(self, **kwargs): estimator_refs.append(weakref.ref(self))
+        def fit(self, X, y): assert X.ndim == 2
+        def predict_proba(self, X):
+            p = np.full(len(X), 0.75, dtype=np.float32)
+            return np.column_stack((1 - p, p))
+    fake_tabpfn = types.ModuleType("tabpfn")
+    fake_tabpfn.TabPFNClassifier = FakeClassifier
+    monkeypatch.setitem(sys.modules, "tabpfn", fake_tabpfn)
+    original_loader = ParquetEmbeddingSource.load_rows
+    def checking_loader(source, ids):
+        if Path(source.path).name == "train.parquet" and len(ids) == 3:
+            if train_loads:
+                assert all(reference() is None for reference in estimator_refs), "previous context estimator survived until next context load"
+            train_loads.append(list(ids))
+        return original_loader(source, ids)
+    monkeypatch.setattr(ParquetEmbeddingSource, "load_rows", checking_loader)
+
+    ids_by_split = {"train": np.arange(4), "val": np.arange(2), "test": np.arange(2)}
+    sources = {}
+    for split, ids in ids_by_split.items():
+        path = tmp_path / f"{split}.parquet"
+        vectors = np.arange(len(ids) * 2, dtype=np.float32).reshape(len(ids), 2)
+        pl.DataFrame({"spectrum_id": ids, "embedding": vectors.tolist()}).write_parquet(path)
+        sources[split] = ParquetEmbeddingSource(path, "embedding", 2, ids, ids, None, None)
+    labels = {
+        "train": np.array([[1], [1], [0], [0]], dtype=np.float32),
+        "val": np.array([[1], [0]], dtype=np.float32),
+        "test": np.array([[1], [0]], dtype=np.float32),
+    }
+    possible = {split: np.ones_like(value) for split, value in labels.items()}
+    fit_independent_binary_tabpfn(
+        sources, labels, possible, ["target"], .5, 3, 1, 13, "cpu", None, 8,
+        Path("fitted_classifier"), ids_by_split=ids_by_split,
+    )
+    assert len(train_loads) == 2
+    assert len(estimator_refs) == 2
+    assert all(reference() is None for reference in estimator_refs)
 
 
 def test_independent_tabpfn_can_skip_train_predictions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

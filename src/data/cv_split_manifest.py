@@ -22,6 +22,7 @@ import numpy as np
 import polars as pl
 
 from .cv_content_digest import digest_dataframe, digest_parquet
+from .exclusion_list import load_exclusion_keys
 
 SCHEMA = "list-exclude-cv-v2"
 ALLOCATION_POLICY = "molecule_shuffle_v1"
@@ -308,50 +309,16 @@ def validate_cv_split_manifest(path: str | Path, *, expected_assignment_digest: 
 def load_cv_exclusion_keys(
     exclusion_list_csv: str | Path, *, key_column: str = KEY_COLUMN,
 ) -> tuple[pl.DataFrame, CVExclusionAudit]:
-    """Load exact uppercase keys and return a deduplicated one-column frame plus audit."""
-    path = Path(exclusion_list_csv)
+    """CV-compatible wrapper around the method-neutral exclusion contract."""
     if key_column != KEY_COLUMN:
         raise ValueError(f"list_exclude_cv requires key column {KEY_COLUMN!r}; got {key_column!r}.")
-    if not path.is_file():
-        raise FileNotFoundError(f"list_exclude_cv exclusion CSV is not a readable file: {path}")
-    try:
-        raw = pl.read_csv(path, infer_schema_length=0)
-    except Exception as exc:
-        raise ValueError(f"Unable to read list_exclude_cv exclusion CSV {path}: {exc}") from exc
-    if key_column not in raw.columns:
-        raise ValueError(
-            f"list_exclude_cv CSV {path}: expected column {key_column!r}; actual columns={raw.columns!r}."
-        )
-    values = raw.get_column(key_column)
-    null_rows = [idx for idx, value in enumerate(values) if value is None]
-    if null_rows:
-        raise ValueError(
-            f"list_exclude_cv CSV {path}: {key_column!r} contains null values at rows={null_rows[:10]!r}; "
-            f"null_count={len(null_rows)}, expected exact uppercase keys."
-        )
-    # infer_schema_length=0 yields strings for CSV input, but validate this
-    # explicitly because an alternate reader must not silently coerce values.
-    bad_types = [type(value).__name__ for value in values if not isinstance(value, str)]
-    if bad_types:
-        raise ValueError(f"list_exclude_cv CSV {path}: {key_column!r} must contain strings; observed types={sorted(set(bad_types))!r}.")
-    bad = [(idx, value) for idx, value in enumerate(values) if value != value.upper() or value != value.strip()]
-    if bad:
-        raise ValueError(
-            f"list_exclude_cv CSV {path}: non-uppercase or surrounding-whitespace keys at rows="
-            f"{[idx for idx, _ in bad[:10]]!r}, values={[value for _, value in bad[:10]]!r}; "
-            "no normalization is performed."
-        )
-    unique = sorted(set(values))
-    counts = raw.group_by(key_column).len().get_column("len") if unique else pl.Series("len", [], dtype=pl.UInt32)
-    duplicate_count = int(sum(int(count) - 1 for count in counts))
-    raw_bytes = path.read_bytes()
-    key_digest = cv_key_set_digest(unique)
-    audit = CVExclusionAudit(
-        path=str(path), raw_row_count=raw.height, unique_key_count=len(unique),
-        duplicate_row_count=duplicate_count, matched_key_count=0, unmatched_key_count=len(unique),
-        raw_file_sha256=_sha256_bytes(raw_bytes), key_set_digest=key_digest,
+    keys, audit = load_exclusion_keys(exclusion_list_csv, method="list_exclude_cv")
+    return keys, CVExclusionAudit(
+        path=audit.path, raw_row_count=audit.raw_row_count, unique_key_count=audit.unique_key_count,
+        duplicate_row_count=audit.duplicate_row_count, matched_key_count=0,
+        unmatched_key_count=audit.unique_key_count, raw_file_sha256=audit.raw_file_sha256,
+        key_set_digest=audit.key_set_digest,
     )
-    return pl.DataFrame({key_column: unique}, schema={key_column: pl.String}), audit
 
 
 def _with_match_audit(audit: CVExclusionAudit, *, matched: int) -> CVExclusionAudit:

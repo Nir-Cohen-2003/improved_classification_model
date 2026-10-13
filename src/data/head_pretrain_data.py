@@ -162,7 +162,7 @@ class HeadPretrainDataset(Dataset):
     Dataset for Stage 2 head pretraining on molecular embeddings.
     
     Loads SMILES and labels from a source file, generates or loads pre-computed
-    embeddings (fingerprint, ChemBERTa, CDDD, Chemformer, MolFormer), and provides 
+    embeddings (fingerprint, ChemBERTa, CDDD, MolFormer), and provides
     (embedding, label) pairs.
     
     Example:
@@ -178,7 +178,7 @@ class HeadPretrainDataset(Dataset):
     # All supported embedding types from mol_embed_service
     MOL_EMBED_MODELS = [
         "chemberta-v1", "chemberta-v2", "chemberta-v3",
-        "cddd", "chemformer", "molformer",
+        "cddd", "molformer",
         "chemeleon", "mist-1.8B", "mist-28M"
     ]
     
@@ -189,7 +189,7 @@ class HeadPretrainDataset(Dataset):
         embedding_type: Literal[
             "fingerprint",
             "chemberta-v1", "chemberta-v2", "chemberta-v3",
-            "cddd", "chemformer", "molformer",
+            "cddd", "molformer",
             "chemeleon", "mist-1.8B", "mist-28M"
         ],
         embedding_cache_dir: Optional[str] = None,
@@ -204,7 +204,7 @@ class HeadPretrainDataset(Dataset):
             smiles: List of SMILES strings
             labels: Tensor of labels, shape (N, num_classes) for multi-label or (N,) for binary
             embedding_type: Type of embedding to use ("fingerprint", "chemberta-v1/v2/v3", 
-                           "cddd", "chemformer", "molformer")
+                           "cddd", "molformer")
             embedding_cache_dir: Directory to cache/load embeddings. If None, embeddings
                                 are generated on-the-fly without caching.
             fingerprint_params: Parameters for fingerprint generation (if using fingerprints)
@@ -362,7 +362,7 @@ class HeadPretrainDataset(Dataset):
         """
         Generate embeddings using mol_embed_service.
         
-        Supports: chemberta-v1, chemberta-v2, chemberta-v3, cddd, chemformer, molformer
+        Supports: chemberta-v1, chemberta-v2, chemberta-v3, cddd, molformer
         
         Args:
             model_name: Name of the model to use

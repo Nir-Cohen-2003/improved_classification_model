@@ -14,6 +14,7 @@ from .definitions import (
 from ..data.mol_annotation import FLAT_CLASSES
 from ..data.run_dir_manager import is_complete_base_split
 from ..data.split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, read_and_validate as validate_split_manifest
+from ..data.list_exclusion_manifest import SCHEMA as LIST_EXCLUSION_SCHEMA, validate_list_exclusion_publication
 
 
 FINETUNE_ENCODER_LOADING_MODES = frozenset(
@@ -32,6 +33,8 @@ def validate_finetune_data_config_against_checkpoint(
     data_config: FinetuneDataConfig,
     checkpoint_path: CheckpointSource,
     requested_split_dir: Path | str | None = None,
+    *,
+    mask_logic: str | None = None,
 ) -> None:
     """Require configured Stage 3 data provenance to match a checkpoint exactly.
 
@@ -114,6 +117,43 @@ def validate_finetune_data_config_against_checkpoint(
             "weights cannot be used with a different split."
         )
 
+    if data_config.splitting_method == "list_exclusion":
+        required = ("split_manifest_schema", "split_manifest_id", "split_publication_id", "split_assignment_digest", "split_source_bytes_sha256", "split_prepared_source_digest", "split_exclusion_keys_digest", "split_preparation_digest")
+        missing = [field for field in required if field not in payload]
+        if missing:
+            raise ValueError(f"Encoder checkpoint {checkpoint!r} has incomplete list_exclusion split provenance: missing={missing}.")
+        if payload["split_manifest_schema"] != LIST_EXCLUSION_SCHEMA:
+            raise ValueError(f"Encoder checkpoint {checkpoint!r} records list_exclusion schema {payload['split_manifest_schema']!r}, expected {LIST_EXCLUSION_SCHEMA!r}.")
+        prepared_path = requested.parent / "base_dataset.parquet"
+        if not prepared_path.is_file():
+            raise FileNotFoundError(f"list_exclusion canonical prepared source is missing: path={prepared_path}.")
+        import polars as pl
+        if mask_logic is None:
+            raise ValueError("list_exclusion checkpoint preflight requires the current model mask_logic before checkpoint materialization.")
+        from ..data.token_datamodule import _cv_base_cache_identity
+        current_preparation = _cv_base_cache_identity(Path(data_config.spectral_library_path), data_config, mask_logic)
+        live_manifest = validate_list_exclusion_publication(
+            requested,
+            source_path=data_config.spectral_library_path,
+            source_bytes_sha256=current_preparation["source_bytes_sha256"],
+            exclusion_csv=data_config.exclusion_list_csv,
+            prepared_source=pl.read_parquet(prepared_path),
+            preparation_identity=current_preparation["preparation_contract"],
+        )
+        compare = {
+            "split_manifest_id": "manifest_id",
+            "split_assignment_digest": "assignment_digest",
+            "split_source_bytes_sha256": "source_bytes_sha256",
+            "split_prepared_source_digest": "prepared_source_digest",
+            "split_exclusion_keys_digest": "exclusion_keys_digest",
+            "split_preparation_digest": "preparation_digest",
+        }
+        for checkpoint_field, manifest_field in compare.items():
+            if payload[checkpoint_field] != live_manifest.get(manifest_field):
+                raise ValueError(f"Stage 3 list_exclusion split provenance mismatch for {checkpoint_field}: checkpoint={payload[checkpoint_field]!r}, live_split={live_manifest.get(manifest_field)!r}.")
+        if live_manifest.get("validation") != "absent":
+            raise ValueError(f"list_exclusion split at {requested} does not attest validation absence.")
+
     if data_config.splitting_method == "bitbirch_stratified":
         required_manifest_fields = {
             "split_manifest_schema": BITBIRCH_SPLIT_SCHEMA,
@@ -152,11 +192,12 @@ def validate_finetune_data_config_against_checkpoint(
                     "Pretrained encoder weights cannot be used with a different split."
                 )
 
-    fields = (
+    fields = [
         ("spectral_library_path", "spectral library source file"),
         ("splitting_method", "split method"),
-        ("splitting_seed", "split seed"),
-    )
+    ]
+    if data_config.splitting_method != "list_exclusion":
+        fields.append(("splitting_seed", "split seed"))
     missing_fields = [
         field_name for field_name, _ in fields if field_name not in checkpoint_data_config
     ]
@@ -193,6 +234,17 @@ def validate_finetune_data_config_against_checkpoint(
             + "; ".join(mismatches)
             + ". An encoder checkpoint trained with a different spectral library "
             "source file or split assignment cannot be used."
+        )
+
+
+def validate_list_exclusion_training_contract(data_config: FinetuneDataConfig, training_config: Any) -> None:
+    """Require the one-shot no-validation route to use its configured threshold."""
+    if data_config.splitting_method != "list_exclusion":
+        return
+    if training_config.threshold_strategy != "fixed":
+        raise ValueError(
+            "list_exclusion has no validation/calibration population; expected "
+            f"threshold_strategy='fixed', actual={training_config.threshold_strategy!r}."
         )
 
 

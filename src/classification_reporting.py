@@ -43,7 +43,10 @@ def publish_wide_predictions(
         ids = np.asarray(ids_per_split[split], dtype=np.int64)
         if len(np.unique(ids)) != len(ids):
             raise ValueError(f"Prediction publication split={split!r} has duplicate {id_col_name}: rows={len(ids)}, unique={len(np.unique(ids))}.")
-        base_parts.append(pl.DataFrame({id_col_name: ids, "split": [split] * len(ids)}))
+        base_parts.append(pl.DataFrame({
+            id_col_name: ids,
+            "split": pl.Series("split", [split] * len(ids), dtype=pl.String),
+        }))
     result = pl.concat(base_parts, how="vertical")
     required = ("probs", "preds", "labels", "valid")
     for class_name in target_names:
@@ -80,7 +83,14 @@ def publish_wide_predictions(
                 if len(array) != len(observed_ids):
                     raise ValueError(f"Prediction publication class={class_name!r}, split={split!r}, field={key!r} has rows={len(array)}, IDs={len(observed_ids)}.")
                 values[key] = array[order]
-            pieces.append(pl.DataFrame({id_col_name: expected_ids, "split": [split] * len(expected_ids), f"prob_{safe}": values["probs"].astype(np.float32), f"pred_{safe}": values["preds"].astype(np.int8), f"target_{safe}": values["labels"].astype(np.int8), f"valid_{safe}": values["valid"].astype(bool)}))
+            pieces.append(pl.DataFrame({
+                id_col_name: expected_ids,
+                "split": pl.Series("split", [split] * len(expected_ids), dtype=pl.String),
+                f"prob_{safe}": values["probs"].astype(np.float32),
+                f"pred_{safe}": values["preds"].astype(np.int8),
+                f"target_{safe}": values["labels"].astype(np.int8),
+                f"valid_{safe}": values["valid"].astype(bool),
+            }))
         result = result.join(pl.concat(pieces, how="vertical"), on=[id_col_name, "split"], how="left", validate="1:1")
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)

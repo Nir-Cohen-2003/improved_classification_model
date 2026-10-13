@@ -118,6 +118,59 @@ def test_provenance_validation_consumes_source_without_tensor_load(tmp_path, act
     )
 
 
+def test_list_exclusion_preflight_rejects_current_preparation_before_tensor_load(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from src.data import token_datamodule
+    from src.data.list_exclusion_manifest import publish_list_exclusion_split, split_list_exclusion
+
+    source_path = tmp_path / "library.parquet"
+    source_path.write_bytes(b"raw-source")
+    exclusion = tmp_path / "excluded.csv"
+    exclusion.write_text("base_inchikey\nDROP\n")
+    config = FinetuneDataConfig(
+        spectral_library_path=str(source_path), splitting_method="list_exclusion",
+        exclusion_list_csv=str(exclusion), cv_folds=1,
+    )
+    prepared = pl.DataFrame({
+        "base_inchikey": ["KEEP", "DROP"], "spectrum_id": [1, 2],
+        "mol_label": [10, 20], "precursor_mz": [100.0, 200.0],
+    })
+    requested = tmp_path / "split"
+    prepared.write_parquet(tmp_path / "base_dataset.parquet")
+    identity = token_datamodule._cv_base_cache_identity(source_path, config, "none")
+    split = split_list_exclusion(
+        prepared, exclusion, source_bytes_sha256=identity["source_bytes_sha256"],
+        preparation_identity=identity["preparation_contract"],
+    )
+    publish_list_exclusion_split(split, requested)
+    manifest = split.manifest
+    checkpoint_dir = tmp_path / "encoder"
+    checkpoint_dir.mkdir()
+    checkpoint_path = checkpoint_dir / "best_model.ckpt"
+    checkpoint_path.touch()
+    payload = {
+        "resolved_split_dir": str(requested.resolve()),
+        "split_manifest_schema": manifest["schema"],
+        "split_manifest_id": manifest["manifest_id"],
+        "split_publication_id": manifest["publication_id"],
+        "split_assignment_digest": manifest["assignment_digest"],
+        "split_source_bytes_sha256": manifest["source_bytes_sha256"],
+        "split_prepared_source_digest": manifest["prepared_source_digest"],
+        "split_exclusion_keys_digest": manifest["exclusion_keys_digest"],
+        "split_preparation_digest": manifest["preparation_digest"],
+        "data_config": asdict(config),
+        "model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": "none", "use_collision_energy": "always"},
+    }
+    (checkpoint_dir / "configs_used.json").write_text(json.dumps(payload))
+    source = resolve_checkpoint_source(checkpoint_path)
+    config.store_mask = not config.store_mask
+    monkeypatch.setattr(torch, "load", lambda *args, **kwargs: pytest.fail("tensor materialized before current preparation preflight"))
+    with pytest.raises(ValueError, match="preparation identity mismatch"):
+        _validate_finetune_data_config_against_checkpoint(
+            config, source, requested, mask_logic="none",
+        )
+
+
 def test_bitbirch_same_path_republication_rejects_checkpoint_provenance(tmp_path, monkeypatch):
     """A replaced manifest at the same path is not the encoder's split."""
     source = tmp_path / "library.parquet"

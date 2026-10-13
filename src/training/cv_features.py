@@ -202,6 +202,7 @@ def assemble_cv_inference_features(
     encoder_outputs: Mapping[int, Any], *, spectrum_key: str = "spectrum_id", feature_column: str = "feature",
     molecule_key: str | None = None, metadata: pl.DataFrame | None = None, pooling: str | Callable[[np.ndarray], np.ndarray] | None = None,
     ablation_target_column: str | None = None, ablation_fraction: float | None = None,
+    ablation_expected_dim: int | None = None,
 ) -> pl.DataFrame:
     """Average all encoder outputs per spectrum, then optionally pool molecules."""
     frames = _normalise_outputs(encoder_outputs, spectrum_key=spectrum_key, feature_column=feature_column)
@@ -226,21 +227,37 @@ def assemble_cv_inference_features(
     if ablation_fraction is None or isinstance(ablation_fraction, bool) or not isinstance(ablation_fraction, (int, float)) or not np.isfinite(float(ablation_fraction)) or not 0 <= float(ablation_fraction) <= 1:
         raise ValueError(f"CV embedding ablation fraction must be finite in [0,1]; actual={ablation_fraction!r}.")
     target = metadata.select([spectrum_key] + ([molecule_key] if molecule_key and molecule_key in metadata.columns else []) + [ablation_target_column]).rename({ablation_target_column: "__ablation_target"}).unique(subset=[spectrum_key])
+    if target["__ablation_target"].null_count():
+        raise ValueError(f"CV embedding ablation target contains null values for column={ablation_target_column!r}.")
     if molecule_key and pooling is not None:
-        target = _pool(target, pooling="mean", spectrum_key=spectrum_key, molecule_key=molecule_key, feature_column="__ablation_target")
+        target_vectors = target["__ablation_target"].to_list()
+        target_ids = np.asarray(target[molecule_key].to_list())
+        from .embedding_ablation import pool_consistent_targets_numpy
+        target_matrix = np.asarray(target_vectors, dtype=np.float64)
+        if not target_vectors:
+            if ablation_expected_dim is None:
+                raise ValueError("Empty CV embedding-fidelity role requires the selected target's expected dimension.")
+            target_matrix = np.empty((0, ablation_expected_dim), dtype=np.float64)
+        pooled_targets = pool_consistent_targets_numpy(target_matrix, target_ids)
+        pooled_molecule_ids = np.unique(target_ids)
+        target = pl.DataFrame({
+            molecule_key: pl.Series(molecule_key, pooled_molecule_ids.tolist(), dtype=target[molecule_key].dtype),
+            "__ablation_target": pl.Series("__ablation_target", pooled_targets.tolist(), dtype=pl.List(pl.Float64)),
+        })
         pooled = pooled.join(target.select([molecule_key, "__ablation_target"]), on=molecule_key, how="left", validate="1:1")
     else:
         pooled = pooled.join(target.select([spectrum_key, "__ablation_target"]), on=spectrum_key, how="left", validate="1:1")
     if pooled["__ablation_target"].null_count():
         raise ValueError(f"CV embedding ablation target is missing for output IDs={pooled.filter(pl.col('__ablation_target').is_null()).select(molecule_key or spectrum_key).to_series().to_list()[:10]!r}.")
-    mixed = []
-    fraction = float(ablation_fraction)
-    for predicted, truth in zip(pooled[feature_column].to_list(), pooled["__ablation_target"].to_list()):
-        predicted_array, truth_array = np.asarray(predicted, dtype=np.float64), np.asarray(truth, dtype=np.float64)
-        if predicted_array.shape != truth_array.shape:
-            raise ValueError(f"CV embedding ablation target dimension mismatch: predicted_shape={predicted_array.shape}, target_shape={truth_array.shape}.")
-        mixed.append(((1.0 - fraction) * predicted_array + fraction * truth_array).tolist())
-    return pooled.drop("__ablation_target").with_columns(pl.Series(feature_column, mixed))
+    if ablation_expected_dim is None:
+        raise ValueError("CV embedding ablation requires the selected target's validated expected dimension.")
+    from .embedding_ablation import mix_embeddings_numpy
+    predicted = np.asarray(pooled[feature_column].to_list(), dtype=np.float64).reshape(-1, ablation_expected_dim)
+    truth = np.asarray(pooled["__ablation_target"].to_list(), dtype=np.float64).reshape(-1, ablation_expected_dim)
+    mixed = mix_embeddings_numpy(predicted, truth, ablation_fraction, expected_dim=ablation_expected_dim)
+    return pooled.drop("__ablation_target").with_columns(
+        pl.Series(feature_column, mixed.tolist(), dtype=pl.List(pl.Float64))
+    )
 
 
 def assemble_cv_test_features(encoder_outputs: Mapping[int, Any], *, labels: pl.DataFrame | None = None, **kwargs: Any) -> pl.DataFrame:

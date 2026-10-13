@@ -75,6 +75,36 @@ def pool_mlp_prediction_frame(
             f"lack a spectrum-to-molecule mapping; sample={missing_rows!r}."
         )
 
+    if joined.is_empty():
+        if split == "test":
+            metadata_path = annotation_path.with_name("test_meta.json")
+            if not metadata_path.is_file():
+                raise FileNotFoundError(
+                    f"Cannot pool empty MLP test split: zero-population attestation is missing at {metadata_path}."
+                )
+            metadata = json.loads(metadata_path.read_text())
+            if metadata["total"] != 0 or metadata["attested_empty"] is not True:
+                raise ValueError(
+                    f"Cannot pool empty MLP test split: {metadata_path} does not attest total=0; "
+                    f"metadata={metadata!r}."
+                )
+        schema = {"mol_label": annotation.schema["mol_label"]}
+        for probability_column in probability_columns:
+            suffix = probability_column.removeprefix("prob_")
+            target_column = f"target_{suffix}"
+            valid_column = f"valid_{suffix}"
+            missing = [c for c in (target_column, valid_column) if c not in frame.columns]
+            if missing:
+                raise ValueError(
+                    f"Cannot pool MLP split={split!r}, class={suffix!r}: missing columns={missing!r}, "
+                    f"columns={frame.columns!r}."
+                )
+            schema[f"target_{suffix}"] = frame.schema[target_column]
+            schema[f"pred_{suffix}"] = pl.Int8
+            schema[probability_column] = pl.Float32
+            schema[f"valid_{suffix}"] = pl.Boolean
+        return pl.DataFrame(schema={name: dtype for name, dtype in schema.items()})
+
     long_parts = []
     for probability_column in probability_columns:
         suffix = probability_column.removeprefix("prob_")
@@ -121,12 +151,13 @@ def pool_mlp_prediction_artifacts(
     annotation_dir: str | Path,
     *,
     threshold: float = 0.5,
+    splits: tuple[str, ...] = ("train", "val", "test"),
 ) -> None:
-    """Rewrite train/val/test MLP artifacts as molecule-level wide frames."""
+    """Rewrite requested MLP artifacts as molecule-level wide frames."""
     root = Path(log_dir)
     annotation_root = Path(annotation_dir)
     pooled_by_split: dict[str, tuple[Path, pl.DataFrame]] = {}
-    for split in ("train", "val", "test"):
+    for split in splits:
         path = root / f"{split}_predictions.parquet"
         if not path.is_file():
             raise ValueError(f"Cannot pool MLP artifacts: missing split artifact at {path}.")
@@ -145,7 +176,12 @@ def pool_mlp_prediction_artifacts(
 
 
 
-def canonical_mlp_metrics_from_artifacts(log_dir: str | Path, threshold: float) -> dict[str, dict[str, dict]]:
+def canonical_mlp_metrics_from_artifacts(
+    log_dir: str | Path,
+    threshold: float,
+    *,
+    splits: tuple[str, ...] = ("train", "val", "test"),
+) -> dict[str, dict[str, dict]]:
     """Recompute canonical metrics from the final persisted predictions.
 
     The prediction parquets are the publication source of truth after threshold
@@ -155,14 +191,16 @@ def canonical_mlp_metrics_from_artifacts(log_dir: str | Path, threshold: float) 
     from src.common_tabpfn import independent_binary_metrics
 
     root = Path(log_dir)
-    paths = {split: root / f"{split}_predictions.parquet" for split in ("train", "val", "test")}
+    if not splits:
+        raise ValueError("Canonical MLP metrics require at least one requested split.")
+    paths = {split: root / f"{split}_predictions.parquet" for split in splits}
     missing = [str(path) for path in paths.values() if not path.is_file()]
     if missing:
         raise ValueError(f"Cannot recompute canonical MLP metrics: required final artifacts are missing={missing!r}.")
-    validation = pl.read_parquet(paths["val"])
-    probability_columns = sorted(c for c in validation.columns if c.startswith("prob_"))
+    schema_source = pl.read_parquet(paths["train"])
+    probability_columns = sorted(c for c in schema_source.columns if c.startswith("prob_"))
     if not probability_columns:
-        raise ValueError(f"Cannot recompute canonical MLP metrics: validation artifact has no prob_* columns, columns={validation.columns!r}.")
+        raise ValueError(f"Cannot recompute canonical MLP metrics: train artifact has no prob_* columns, columns={schema_source.columns!r}.")
     result: dict[str, dict[str, dict]] = {}
     for split, path in paths.items():
         frame = pl.read_parquet(path)

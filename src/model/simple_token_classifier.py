@@ -165,6 +165,7 @@ class SimpleTokenClassifier(nn.Module):
         # Optional pretraining head (e.g. fingerprint predictor from Stage 1)
         self.pretraining_head = pretraining_head
         self._validate_injected_embedding_provenance()
+        self.fidelity_target = None
         if config.classifier.ablation_ground_truth_embedding_fraction is not None:
             provenance = {
                 "target_kind": getattr(pretraining_head, "target_kind", None),
@@ -174,7 +175,7 @@ class SimpleTokenClassifier(nn.Module):
             }
             from ..training.embedding_ablation import validate_fidelity_head_provenance
             try:
-                validate_fidelity_head_provenance(provenance)
+                self.fidelity_target = validate_fidelity_head_provenance(provenance)
             except ValueError as exc:
                 raise ValueError(f"Invalid injected embedding-fidelity head provenance: {exc}") from exc
 
@@ -184,13 +185,6 @@ class SimpleTokenClassifier(nn.Module):
         self._classifier_input_dim = self.embedding_dim_for_source(
             self.config.classifier.embedding_source
         )
-        fraction = self.config.classifier.ablation_ground_truth_embedding_fraction
-        if fraction is not None and self._classifier_input_dim != 384:
-            raise ValueError(
-                "Embedding-fidelity requires a runtime 384-D pretraining head output; "
-                f"resolved embedding_source={self.config.classifier.embedding_source!r}, "
-                f"head_dimension={self._classifier_input_dim!r}."
-            )
 
         # Classifier backend
         if classifier_backend is not None:
@@ -269,12 +263,19 @@ class SimpleTokenClassifier(nn.Module):
                         "Embedding-fidelity MLP requires batch.mol_label for molecule pooling; "
                         f"batch_size={len(batch)}, fraction={fraction!r}."
                     )
-                if batch.multi_y is None or "chemberta-v3" not in batch.multi_y:
+                fidelity_target = self.fidelity_target
+                if fidelity_target is None:
+                    raise ValueError("Active embedding-fidelity MLP lacks validated injected-head target provenance.")
+                target_name = fidelity_target.target_name
+                if batch.multi_y is None or target_name not in batch.multi_y:
                     raise ValueError(
-                        "Embedding-fidelity MLP requires batch.multi_y['chemberta-v3']; "
+                        f"Embedding-fidelity MLP requires batch.multi_y[{target_name!r}]; "
                         f"available_targets={sorted(batch.multi_y or {})!r}, batch_size={len(batch)}."
                     )
-                x = pool_and_mix_torch(x, batch.multi_y["chemberta-v3"], batch.mol_label, fraction)
+                x = pool_and_mix_torch(
+                    x, batch.multi_y[target_name], batch.mol_label, fraction,
+                    expected_dim=fidelity_target.output_dim,
+                )
             elif strat is not None:
                 assert batch.mol_label is not None, (
                     "pooling_strategy is set but batch.mol_label is None. "

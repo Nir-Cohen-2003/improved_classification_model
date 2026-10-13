@@ -1,0 +1,235 @@
+schema_version: 1
+output_root: logs/multiple_seeds_moljepa
+seeds:
+- 0
+- 1
+- 2
+split:
+  method: bitbirch_stratified
+normalization:
+  threshold: 0.5
+  threshold_strategy: validation_fbeta
+  threshold_scope: global
+  fbeta_beta: 1.0
+  molecule_pooling: mean
+phases:
+- name: moljepa_pretrain
+  stage: pretrain
+  data_config: configs/multiple_seeds/pretrain_encoder_moljepa/data.yaml
+  model_config: configs/multiple_seeds/pretrain_encoder_moljepa/model.yaml
+  training_config: configs/multiple_seeds/pretrain_encoder_moljepa/training.yaml
+  dependencies: []
+  artifact_profile: pretraining
+- name: fidelity_tabpfn_fraction_000
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - moljepa_pretrain
+  artifact_profile: tabpfn
+  overrides:
+    data_config:
+      annotations_to_generate: [all_classes, mol-jepa]
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.0
+- name: mlp_finetune_encoder
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_finetune.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+  - moljepa_pretrain
+  artifact_profile: mlp
+- name: mlp_finetune_encoder_no_formula_loss_mask
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_finetune.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_encoder.yaml
+  dependencies:
+    - moljepa_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      use_formula_to_mask_loss: false
+- name: mlp_on_head_unpooled
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_on_head_unpooled.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - moljepa_pretrain
+  artifact_profile: mlp
+  overrides:
+    training_config:
+      freeze_encoder: true
+# - name: fidelity_tabpfn_fraction_050
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: tabpfn
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.5
+# - name: fidelity_tabpfn_fraction_100
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: tabpfn
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 1.0
+- name: fidelity_mlp_fraction_000
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - moljepa_pretrain
+  artifact_profile: mlp
+  overrides:
+    data_config:
+      annotations_to_generate: [all_classes, mol-jepa]
+    training_config:
+      freeze_encoder: true
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.0
+# - name: fidelity_mlp_fraction_050
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: mlp
+#   overrides:
+#     training_config:
+#       freeze_encoder: true
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.5
+# - name: fidelity_mlp_fraction_100
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: mlp
+#   overrides:
+#     training_config:
+#       freeze_encoder: true
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 1.0
+- name: fidelity_xgboost_fraction_000
+  stage: finetune
+  data_config: configs/multiple_seeds/finetune/data.yaml
+  model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+  training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+  dependencies:
+  - moljepa_pretrain
+  artifact_profile: xgboost
+  overrides:
+    data_config:
+      annotations_to_generate: [all_classes, mol-jepa]
+    model_config:
+      classifier.ablation_ground_truth_embedding_fraction: 0.0
+# - name: fidelity_xgboost_fraction_050
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: xgboost
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.5
+# - name: fidelity_xgboost_fraction_100
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: xgboost
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 1.0
+# - name: fidelity_xgboost_fraction_025
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: xgboost
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.25
+# - name: fidelity_tabpfn_fraction_025
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: tabpfn
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.25
+# - name: fidelity_mlp_fraction_025
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: mlp
+#   overrides:
+#     training_config:
+#       freeze_encoder: true
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.25
+# - name: fidelity_xgboost_fraction_075
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_xgboost.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: xgboost
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.75
+# - name: fidelity_tabpfn_fraction_075
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_tabpfn.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: tabpfn
+#   overrides:
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.75
+# - name: fidelity_mlp_fraction_075
+#   stage: finetune
+#   data_config: configs/multiple_seeds/finetune/data.yaml
+#   model_config: configs/multiple_seeds/finetune/model_mlp_on_head.yaml
+#   training_config: configs/multiple_seeds/finetune/training_from_representation_head.yaml
+#   dependencies:
+#   - moljepa_pretrain
+#   artifact_profile: mlp
+#   overrides:
+#     training_config:
+#       freeze_encoder: true
+#     model_config:
+#       classifier.ablation_ground_truth_embedding_fraction: 0.75
+metadata:
+  description: Baseline three-seed bitbirch stratified comparison

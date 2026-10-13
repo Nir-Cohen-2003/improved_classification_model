@@ -17,7 +17,10 @@ from ..configs import (
     load_yaml_to_dataclass,
 )
 from .trainer import train_from_configs
-from ..configs.validation import validate_list_exclude_cv_training_contract
+from ..configs.validation import (
+    validate_list_exclude_cv_training_contract,
+    validate_list_exclusion_training_contract,
+)
 
 
 def validate_configs(data_cfg, model_cfg, training_cfg, stage: str):
@@ -198,7 +201,7 @@ Examples:
         choices=[
             "fingerprint",
             "chemberta-v1", "chemberta-v2", "chemberta-v3",
-            "cddd", "chemformer", "molformer"
+            "cddd", "molformer"
         ],
         help="Type of embedding to use for Stage 2"
     )
@@ -329,8 +332,9 @@ Examples:
 
     # Run the CV-only cross-stage contract after CLI overrides and before any
     # data/model construction.  Ordinary stages retain their existing checks.
-    if args.stage == "finetune" and isinstance(data_cfg, FinetuneDataConfig) and isinstance(model_cfg, FinetuneModelConfig) and isinstance(training_cfg, FinetuneTrainingConfig) and data_cfg.splitting_method == "list_exclude_cv":
+    if args.stage == "finetune" and isinstance(data_cfg, FinetuneDataConfig) and isinstance(model_cfg, FinetuneModelConfig) and isinstance(training_cfg, FinetuneTrainingConfig):
         validate_list_exclude_cv_training_contract(data_cfg, model_cfg, training_cfg)
+        validate_list_exclusion_training_contract(data_cfg, training_cfg)
 
     # Call the training entrypoint
     # Stage 2 (head_pretrain) doesn't require spectral_library

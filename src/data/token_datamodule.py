@@ -1136,6 +1136,9 @@ class TokenDataEngine:
         self.split_dir = spec.split_dir
         self.lmdb_dir = spec.lmdb_dir
         self._native_cv_split_dir = self.cv_native_root or self.split_dir
+        self.list_exclusion_manifest: dict | None = None
+        self.prepared_role_populations = {}
+        self._active_roles = ("train", "test") if self.data_config.splitting_method == "list_exclusion" else ("train", "val", "test")
         self._cv_work_dir = None
         self._cv_stage: OwnedCVStage | None = None
         if self.cv_heldout_fold is not None:
@@ -1188,10 +1191,15 @@ class TokenDataEngine:
                 raise
         self.ood_meta = None
 
+        role_lmdb_dir = (
+            self.lmdb_dir
+            if self.data_config.splitting_method == "list_exclusion"
+            else self.split_dir
+        )
         self.lmdb_paths = {
-            "train": self.split_dir / "train.lmdb",
-            "val": self.split_dir / "val.lmdb",
-            "test": self.split_dir / "test.lmdb",
+            "train": role_lmdb_dir / "train.lmdb",
+            "val": role_lmdb_dir / "val.lmdb",
+            "test": role_lmdb_dir / "test.lmdb",
         }
         self.full_tokens_path = self.graph_dir / "full_tokens.lmdb"
 
@@ -1325,7 +1333,7 @@ class TokenDataEngine:
         # root look occupied after an interrupted run.  Ordinary runs still
         # create their target namespace before validation.
         if not (
-            self.data_config.splitting_method == "list_exclude_cv"
+            self.data_config.splitting_method in {"list_exclude_cv", "list_exclusion"}
             and self.cv_heldout_fold is None
         ):
             self.lmdb_dir.mkdir(exist_ok=True, parents=True)
@@ -1404,6 +1412,39 @@ class TokenDataEngine:
         bounds_path = self.lmdb_dir / "bounds_meta.json"
         featurizer_meta_path = self.graph_dir / "featurizer_meta.json"
 
+        # list_exclusion owns only train/test. Move stale validation outputs out
+        # of the owned namespace before validating or regenerating it.
+        attested_empty_roles: tuple[str, ...] = ()
+        if self.data_config.splitting_method == "list_exclusion":
+            self._quarantine_forbidden_list_exclusion_val_artifacts()
+            from .list_exclusion_manifest import validate_list_exclusion_publication
+            try:
+                current_source = Path(self.spec.spectral_library_path)
+                current_identity = _cv_base_cache_identity(current_source, self.data_config, self.mask_logic)
+                self.list_exclusion_manifest = validate_list_exclusion_publication(
+                    self.split_dir,
+                    source_bytes_sha256=current_identity["source_bytes_sha256"],
+                    source_path=current_source,
+                    exclusion_csv=self.data_config.exclusion_list_csv,
+                    prepared_source=pl.read_parquet(self.graph_dir / "base_dataset.parquet"),
+                    preparation_identity=current_identity["preparation_contract"],
+                )
+                survivor_relations = self._list_exclusion_survivor_relations()
+                source_roles = {
+                    role: pl.read_parquet(self.split_dir / f"{role}_base.parquet")
+                    for role in ("train", "test")
+                }
+                self.prepared_role_populations = {
+                    role: self._role_population_record(role, survivor_relations[role], source=source_roles[role])
+                    for role in ("train", "test")
+                }
+                attested_empty_roles = tuple(
+                    role for role, relation in survivor_relations.items() if relation.height == 0
+                )
+            except (OSError, ValueError, FileNotFoundError, KeyError, TypeError):
+                # Invalid/missing publications are not empty-role attestations.
+                pass
+
         # Validate existing data
         print("[TokenDataEngine] prepare_data: Validating existing data...")
         with log_call("validate_existing_token_data", lmdb_dir=str(self.lmdb_dir)):
@@ -1417,8 +1458,35 @@ class TokenDataEngine:
                 self.data_config,
                 validation_annotation,
                 base_split_dir=self.split_dir,
+                attested_empty_roles=attested_empty_roles,
             )
         all_valid = all(validation["valid"].values())
+        if self.data_config.splitting_method == "list_exclusion":
+            from .list_exclusion_manifest import validate_list_exclusion_publication
+            try:
+                current_source = Path(self.spec.spectral_library_path)
+                current_identity = _cv_base_cache_identity(current_source, self.data_config, self.mask_logic)
+                self.list_exclusion_manifest = validate_list_exclusion_publication(
+                    self.split_dir,
+                    source_bytes_sha256=current_identity["source_bytes_sha256"],
+                    source_path=current_source,
+                    exclusion_csv=self.data_config.exclusion_list_csv,
+                    prepared_source=pl.read_parquet(self.graph_dir / "base_dataset.parquet"),
+                    preparation_identity=current_identity["preparation_contract"],
+                )
+                survivor_relations = self._list_exclusion_survivor_relations()
+                self.prepared_role_populations = {
+                    role: self._role_population_record(
+                        role, survivor_relations[role],
+                        source=pl.read_parquet(self.split_dir / f"{role}_base.parquet"),
+                    )
+                    for role in ("train", "test")
+                }
+                if _read_cv_base_cache_identity(self.graph_dir) != current_identity:
+                    raise ValueError("canonical prepared token cache source/preparation identity is stale")
+            except (OSError, ValueError, FileNotFoundError, KeyError, TypeError) as exc:
+                all_valid = False
+                validation.setdefault("invalid_reasons", {}).setdefault(str(self.split_dir), []).append(str(exc))
         if self.data_config.splitting_method == "list_exclude_cv":
             # Ordinary role completeness cannot satisfy a CV request.
             all_valid = False
@@ -1497,7 +1565,7 @@ class TokenDataEngine:
                     # config changes that would silently produce wrong targets.
                     # Train is required; val/test are optional.
                     self._load_base_splits_for_canonical(
-                        ["train", "val", "test"], required=["train"],
+                        list(self._active_roles), required=["train"],
                     )
 
                     print(
@@ -1673,8 +1741,9 @@ class TokenDataEngine:
         # ``{split}_annotated.parquet`` is never written or loaded.
         print("[TokenDataEngine] prepare_data: Loading splits...")
         concrete_cv = self.cv_heldout_fold is not None
+        role_names = ("train", "test") if self.data_config.splitting_method == "list_exclusion" else ("train", "val", "test")
         splits: dict[str, Optional[pl.DataFrame]] = {}
-        for split_name in ["train", "val", "test"]:
+        for split_name in role_names:
             target_path = self.lmdb_dir / f"{split_name}.parquet"
             base_path = self.split_dir / f"{split_name}_base.parquet"
 
@@ -1773,7 +1842,7 @@ class TokenDataEngine:
         # table so all splits share identical canonical properties for the
         # same label.
         base_splits = self._load_base_splits_for_canonical(
-            ["train", "val", "test"], required=["train"],
+            list(role_names), required=["train"],
             columns=["mol_label", "base_inchikey", "smiles", "precursor_mz"],
         )
         all_base_rows = pl.concat(
@@ -1893,7 +1962,7 @@ class TokenDataEngine:
         # one at a time from their path-backed sources; ordinary callers retain
         # the historical eager compatibility path.
         checkpoint_paths: dict[str, Path] = {}
-        for split_name in ["train", "val", "test"]:
+        for split_name in role_names:
             split_df = splits[split_name]
             if split_df is not None:
                 ckpt = private_root / f"{split_name}_checkpoint.parquet"
@@ -1927,10 +1996,10 @@ class TokenDataEngine:
 
         batch_size = self.data_config.embedding_batch_size
 
-        # ---- Phase A: class / all_classes annotations on all splits ----
+        # ---- Phase A: class / all_classes annotations on declared roles ----
         for ann in class_annotations:
             ann_col = annotation_column_name(ann)
-            for split_name in ["train", "val", "test"]:
+            for split_name in role_names:
                 split_df = splits[split_name]
                 if split_df is None:
                     continue
@@ -2054,8 +2123,8 @@ class TokenDataEngine:
                         f"Affected mol_labels: {affected}."
                     )
 
-                # --- B4. Apply mask to each split via streaming join ---
-                for split_name in ["train", "val", "test"]:
+                # --- B4. Apply mask to each declared role via streaming join ---
+                for split_name in role_names:
                     ckpt_path = checkpoint_paths.get(split_name)
                     if ckpt_path is None or not ckpt_path.exists():
                         continue
@@ -2130,7 +2199,7 @@ class TokenDataEngine:
         # ---- Phase C: remaining annotations (embeddings, fingerprints) ----
         for ann in other_annotations:
             ann_col = annotation_column_name(ann)
-            for split_name in ["train", "val", "test"]:
+            for split_name in role_names:
                 split_df = splits[split_name]
                 if split_df is None:
                     continue
@@ -2188,7 +2257,7 @@ class TokenDataEngine:
         if self.primary_annotation in ("class", "all_classes"):
             ann_col = annotation_column_name(self.primary_annotation)
             splits_for_json: dict[str, Optional[pl.DataFrame]] = {}
-            for sn in ["train", "val", "test"]:
+            for sn in role_names:
                 ckpt_path = checkpoint_paths.get(sn)
                 if ckpt_path is not None and ckpt_path.exists():
                     splits_for_json[sn] = (
@@ -2219,7 +2288,7 @@ class TokenDataEngine:
             final_cols.append(annotation_column_name(ann))
 
         concrete_sid_to_idx: Optional[dict[int, int]] = None
-        for split_name in ["train", "val", "test"]:
+        for split_name in role_names:
             ckpt_path = checkpoint_paths.get(split_name)
             if ckpt_path is None or not ckpt_path.exists():
                 if concrete_cv and split_name in ("val", "test"):
@@ -2379,6 +2448,16 @@ class TokenDataEngine:
                 mask_path=mask_path if mask_path.exists() else None,
             )
 
+        if self.data_config.splitting_method == "list_exclusion" and self._role_is_attested_empty("test"):
+            empty_target = self.lmdb_dir / "test.parquet"
+            train_target = self.lmdb_dir / "train.parquet"
+            if not train_target.is_file():
+                raise FileNotFoundError(f"Cannot derive schemaful empty test annotation metadata without train target: {train_target}.")
+            pl.read_parquet(train_target).head(0).write_parquet(empty_target)
+            (self.lmdb_dir / "test_meta.json").write_text(json.dumps({"total": 0, "is_multilabel": False, "attested_empty": True}) + "\n")
+            if self.lmdb_paths["test"].exists():
+                self.lmdb_paths["test"].unlink()
+
         # Remove private root if completely empty.
         try:
             private_root.rmdir()
@@ -2461,7 +2540,7 @@ class TokenDataEngine:
             path.exists() for path in (train_base_path, val_base_path, test_base_path)
         )
 
-        if base_tokens_exist and self.data_config.splitting_method == "list_exclude_cv":
+        if base_tokens_exist and self.data_config.splitting_method in {"list_exclude_cv", "list_exclusion"}:
             current_identity = _cv_base_cache_identity(
                 Path(self.spec.spectral_library_path), self.data_config, self.mask_logic
             )
@@ -2473,6 +2552,48 @@ class TokenDataEngine:
                     f"actual={cached_identity!r}."
                 )
                 base_tokens_exist = False
+
+        if base_tokens_exist and self.data_config.splitting_method == "list_exclusion":
+            from .list_exclusion_manifest import validate_list_exclusion_publication
+            identity = _cv_base_cache_identity(Path(self.spec.spectral_library_path), self.data_config, self.mask_logic)
+            try:
+                self.list_exclusion_manifest = validate_list_exclusion_publication(
+                    self.split_dir, source_bytes_sha256=identity["source_bytes_sha256"],
+                    exclusion_csv=self.data_config.exclusion_list_csv,
+                    prepared_source=pl.read_parquet(base_parquet_path),
+                    preparation_identity=identity["preparation_contract"],
+                )
+                survivor_relations = self._list_exclusion_survivor_relations()
+                self.lmdb_dir.mkdir(exist_ok=True, parents=True)
+                sid_to_idx: Optional[dict[int, int]] = None
+                for role in ("train", "test"):
+                    source_role = pl.read_parquet(self.split_dir / f"{role}_base.parquet")
+                    role_base = survivor_relations[role]
+                    role_lmdb = self.lmdb_paths[role]
+                    expected_count = role_base.height
+                    valid_lmdb = False
+                    if expected_count and role_lmdb.is_file():
+                        try:
+                            from .cache_validation import _count_token_lmdb_entries
+                            valid_lmdb = _count_token_lmdb_entries(role_lmdb) == expected_count
+                        except (OSError, ValueError, RuntimeError):
+                            valid_lmdb = False
+                    if expected_count and not valid_lmdb:
+                        if role_lmdb.exists():
+                            role_lmdb.unlink()
+                        sid_to_idx = split_tokens_to_lmdb(
+                            role, role_base, self.full_tokens_path, role_lmdb,
+                            self.primary_annotation, self.lmdb_dir, save_meta=False,
+                            sid_to_idx=sid_to_idx,
+                        )
+                    elif expected_count == 0 and role_lmdb.exists():
+                        role_lmdb.unlink()
+                    self.prepared_role_populations[role] = self._role_population_record(
+                        role, role_base, source=source_role,
+                    )
+                return pl.read_parquet(base_parquet_path)
+            except (OSError, ValueError, FileNotFoundError, KeyError, TypeError):
+                pass
 
         if base_tokens_exist and self.data_config.splitting_method == "list_exclude_cv" and not splits_exist:
             # A valid token/base cache is already the canonical source.  Publish
@@ -2739,6 +2860,61 @@ class TokenDataEngine:
                         self.mask_logic,
                     ),
                 )
+
+        if self.data_config.splitting_method == "list_exclusion":
+            from .list_exclusion_manifest import publish_list_exclusion_split, split_list_exclusion, validate_list_exclusion_publication
+            if not self.data_config.exclusion_list_csv:
+                raise ValueError("list_exclusion requires exclusion_list_csv before split publication; got None.")
+            identity = _cv_base_cache_identity(Path(self.spec.spectral_library_path), self.data_config, self.mask_logic)
+            base_tokens_exist = base_parquet_path.is_file() and self.full_tokens_path.is_file() and featurizer_meta_path.is_file()
+            if not base_tokens_exist:
+                raise RuntimeError("list_exclusion base token preparation did not produce its canonical base parquet and token artifacts.")
+            prepared_source = pl.read_parquet(base_parquet_path)
+            split = split_list_exclusion(
+                prepared_source, self.data_config.exclusion_list_csv,
+                source_bytes_sha256=identity["source_bytes_sha256"],
+                preparation_identity=identity["preparation_contract"],
+            )
+            if self.split_dir.exists():
+                try:
+                    validate_list_exclusion_publication(
+                        self.split_dir, source_bytes_sha256=identity["source_bytes_sha256"],
+                        prepared_source=prepared_source, exclusion_csv=self.data_config.exclusion_list_csv,
+                        preparation_identity=identity["preparation_contract"],
+                    )
+                    raise RuntimeError(f"Valid list_exclusion publication appeared during preparation: {self.split_dir}.")
+                except (OSError, ValueError, FileNotFoundError, KeyError, TypeError):
+                    quarantine = self.split_dir.with_name(f"{self.split_dir.name}.invalid-{uuid.uuid4().hex}")
+                    os.replace(self.split_dir, quarantine)
+            publish_list_exclusion_split(split, self.split_dir, source_path=self.spec.spectral_library_path)
+            self.list_exclusion_manifest = validate_list_exclusion_publication(
+                self.split_dir, source_bytes_sha256=identity["source_bytes_sha256"],
+                prepared_source=prepared_source, exclusion_csv=self.data_config.exclusion_list_csv,
+                preparation_identity=identity["preparation_contract"],
+            )
+            _write_cv_base_cache_identity(self.graph_dir, identity)
+            source_roles = {"train": split.train, "test": split.test}
+            survivor_relations = self._list_exclusion_survivor_relations(source_roles)
+            self.prepared_role_populations = {
+                role: self._role_population_record(
+                    role, survivor_relations[role], source=source_roles[role],
+                )
+                for role in ("train", "test")
+            }
+            self.lmdb_dir.mkdir(exist_ok=True, parents=True)
+            train_df, test_df = survivor_relations["train"], survivor_relations["test"]
+            if train_df.height == 0:
+                raise ValueError(f"list_exclusion train became empty after canonical filtering: source_rows={split.train.height}, surviving_rows=0.")
+            sid_to_idx: Optional[dict[int, int]] = None
+            for role, frame in (("train", train_df), ("test", test_df)):
+                if frame.height:
+                    sid_to_idx = split_tokens_to_lmdb(
+                        role, frame, self.full_tokens_path, self.lmdb_paths[role],
+                        self.primary_annotation, self.lmdb_dir, save_meta=False,
+                        sid_to_idx=sid_to_idx,
+                    )
+            del prepared_source, train_df, test_df, survivor_relations, source_roles
+            return pl.read_parquet(base_parquet_path)
 
         print("[TokenDataEngine] _prepare_base_tokens: Splitting dataset...")
         sink_result = None
@@ -3145,9 +3321,10 @@ class TokenDataEngine:
 
         require_mol_label = self.pooling_strategy is not None
 
-        for split in ["train", "val", "test"]:
-            # Skip splits that were not produced by the pipeline (e.g. a
-            # train-only config).  Train is required; val/test are optional.
+        active_roles = getattr(self, "_active_roles", ("train", "test") if self.data_config.splitting_method == "list_exclusion" else ("train", "val", "test"))
+        for split in active_roles:
+            # list_exclusion deliberately exposes train/test only; the manifest
+            # is the attestation for a schemaful zero-row test base.
             split_parquet_path = self.lmdb_dir / f"{split}.parquet"
             if not split_parquet_path.exists():
                 if split == "train":
@@ -3158,7 +3335,8 @@ class TokenDataEngine:
                     )
                 record = self.prepared_role_populations.get(split)
                 concrete_cv = self.data_config.splitting_method == "list_exclude_cv" and self.cv_heldout_fold is not None
-                if concrete_cv and not self._role_is_attested_empty(split):
+                one_shot_empty = self.data_config.splitting_method == "list_exclusion" and self._role_is_attested_empty(split)
+                if (concrete_cv and not self._role_is_attested_empty(split)) or (self.data_config.splitting_method == "list_exclusion" and split == "test" and not one_shot_empty):
                     raise FileNotFoundError(
                         f"[TokenDataEngine] setup: CV optional split '{split}' is missing without an attested zero-survivor role: "
                         f"path={split_parquet_path}, record={record!r}."
@@ -3167,6 +3345,12 @@ class TokenDataEngine:
                     f"[TokenDataEngine] setup: Split '{split}' has no parquet "
                     f"at {split_parquet_path}, skipping because its role attestation is empty."
                 )
+                continue
+
+            if self.data_config.splitting_method == "list_exclusion" and self._role_is_attested_empty(split):
+                target = pl.read_parquet(split_parquet_path)
+                if target.height != 0:
+                    raise ValueError(f"Attested empty role has non-empty annotation metadata: split={split!r}, rows={target.height}, path={split_parquet_path}.")
                 continue
 
             print(
@@ -3247,7 +3431,7 @@ class TokenDataEngine:
                         # (guaranteed to retain precursor_mz + base_inchikey).
                         # Train is required; val/test are optional.
                         base_splits = self._load_base_splits_for_canonical(
-                            ["train", "val", "test"], required=["train"],
+                            list(self._active_roles), required=["train"],
                         )
                         all_base_rows = pl.concat(base_splits)
                         canonical = _compute_canonical_molecule_table(
@@ -3474,9 +3658,15 @@ class TokenDataEngine:
             raise ValueError(f"Unknown split={split!r}; available={sorted(self.lmdb_paths)!r}.")
         if split not in self.datasets:
             self.setup()
-        dataset = self.datasets[split]
         identity_path = self.lmdb_dir / f"{split}.parquet"
         identity = pl.read_parquet(identity_path)
+        if self.data_config.splitting_method == "list_exclusion" and identity.height == 0 and self._role_is_attested_empty(split):
+            payload = {"version": 1, "split": split, "spectrum_id": [], "mol_label": [], "base_inchikey": []}
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            association = SplitSpectrumAssociation(split, (), (), (), digest)
+            self._associations[split] = association
+            return association
+        dataset = self.datasets[split]
         if len(dataset) != identity.height:
             raise ValueError(
                 f"Split association length mismatch for split={split!r}: "
@@ -3520,9 +3710,75 @@ class TokenDataEngine:
             pin_memory=False,
         )
 
+    def _quarantine_forbidden_list_exclusion_val_artifacts(self) -> Path | None:
+        forbidden = [
+            self.split_dir / "val_base.parquet",
+            self.lmdb_dir / "val.parquet",
+            self.lmdb_dir / "val_meta.json",
+            self.lmdb_paths["val"],
+        ]
+        present = [path for path in forbidden if path.exists()]
+        if not present:
+            return None
+        quarantine = self.split_dir.parent / f".{self.split_dir.name}.forbidden-val-{uuid.uuid4().hex}"
+        quarantine.mkdir(parents=True, exist_ok=False)
+        for path in present:
+            os.replace(path, quarantine / path.name)
+        return quarantine
+
+    def _list_exclusion_survivor_relations(
+        self, source_roles: dict[str, pl.DataFrame] | None = None,
+    ) -> dict[str, pl.DataFrame]:
+        """Return source-ordered roles filtered by the annotation canonical policy."""
+        if source_roles is None:
+            source_roles = {
+                role: pl.read_parquet(self.split_dir / f"{role}_base.parquet")
+                for role in ("train", "test")
+            }
+        nonempty = [frame for frame in source_roles.values() if frame.height]
+        if not nonempty:
+            raise ValueError("list_exclusion canonical survivor relation has no source rows.")
+        canonical = _compute_canonical_molecule_table(
+            pl.concat([_canonical_table_projection(frame) for frame in nonempty], how="vertical_relaxed")
+        )
+        surviving_labels = canonical.select("mol_label").unique()
+        relations = {
+            role: frame.join(
+                surviving_labels, on="mol_label", how="inner", maintain_order="left"
+            ).sort("spectrum_id")
+            for role, frame in source_roles.items()
+        }
+        if not relations["train"].height:
+            raise ValueError(
+                "list_exclusion train became empty after canonical filtering: "
+                f"source_rows={source_roles['train'].height}, surviving_rows=0."
+            )
+        return relations
+
+    @staticmethod
+    def _role_population_record(
+        role: str, frame: pl.DataFrame, *, source: pl.DataFrame | None = None,
+    ) -> dict[str, Any]:
+        ids = [int(value) for value in frame.get_column("spectrum_id").to_list()]
+        source_ids = ids if source is None else [
+            int(value) for value in source.get_column("spectrum_id").to_list()
+        ]
+        return {
+            "role": role,
+            "source_count": len(source_ids),
+            "source_ordered_id_digest": ordered_id_digest(source_ids),
+            "survivor_count": frame.height,
+            "spectra": frame.height,
+            "molecules": frame.get_column("base_inchikey").n_unique() if "base_inchikey" in frame.columns else 0,
+            "status": "present" if frame.height else "attested_empty",
+            "survivor_ordered_id_digest": ordered_id_digest(ids),
+        }
+
     def _role_is_attested_empty(self, split: str) -> bool:
         records = getattr(self, "prepared_role_populations", {})
         record = records.get(split) if isinstance(records, dict) else None
+        if isinstance(record, dict):
+            return record.get("survivor_count", record.get("spectra", -1)) == 0 and record.get("status") in {"attested_empty", "empty_native_role", "empty_after_canonical_filter"}
         return bool(record is not None and getattr(record, "survivor_count", -1) == 0 and getattr(record, "status", "") in {"empty_native_role", "empty_after_canonical_filter"})
 
     @log_function

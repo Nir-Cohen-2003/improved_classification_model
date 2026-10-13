@@ -57,7 +57,7 @@ def test_token_validation_accepts_intentional_empty_optional_splits(tmp_path, mo
 
     result = validate_existing_token_data(
         lmdb_dir, lmdb_paths, full_tokens,
-        SimpleNamespace(formula_length=7, fingerprint_params=None), "all_classes",
+        SimpleNamespace(formula_length=7, fingerprint_params=None, splitting_method="random"), "all_classes",
     )
 
     assert result["logical_empty_splits"] == ["val", "test"]
@@ -102,7 +102,7 @@ def test_token_validation_marks_count_mismatches_invalid(tmp_path, monkeypatch):
         lmdb_dir,
         lmdb_paths,
         full_tokens,
-        SimpleNamespace(formula_length=7, fingerprint_params=None),
+        SimpleNamespace(formula_length=7, fingerprint_params=None, splitting_method="random"),
         "all_classes",
     )
 

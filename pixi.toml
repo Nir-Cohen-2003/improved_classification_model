@@ -4,7 +4,7 @@ channels = [
   "https://prefix.dev/pixi-build-backends",
   "http://prefix.dev/conda-forge",
   "https://prefix.dev/nir-cohen",
-  "file:///data/nirc/dev/local_channel"
+  "file:///home/nirc/dev/local_channel"
 ]
 name = "multidrug_classification"
 platforms = [{platform="linux-64", cuda="13.0"}]
@@ -23,7 +23,6 @@ test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e 
 multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py" }
 multiple-seeds-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py" }
 multiple-seeds-embedding-accuracy = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_embedding_accuracy.py --config configs/multiple_seeds/predicted_embedding_class_accuracy.yaml" }
-embedding-fidelity-report = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_fidelity.py --config configs/multiple_seeds/embedding_fidelity_analysis.yaml" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple_seed_experiment.py" }
 plot-per-class-precision-recall = { cmd = "PYTHONPATH=. python scripts/plot_per_class_precision_recall.py" }
 predicted-embedding-cosine = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_cosine.py" }
@@ -224,9 +223,9 @@ nvmolkit = ">=0.4.0"
 chemprop= ">=2.2.0"
 hrms_utils = "==0.9.0"
 mol-embed-service = "*"
-parallel_rdkit= "*"
+parallel_rdkit= ">=0.7.0"
 token_loader = { path = "rust/token_loader" }
-
+molfeat="*"
 
 maturin = "*"
 pip = "*"

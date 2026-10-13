@@ -103,6 +103,7 @@ def validate_existing_token_data(
     train_annotation: str,
     *,
     base_split_dir: Path | None = None,
+    attested_empty_roles: tuple[str, ...] = (),
 ) -> dict:
     """
     Validate existing token data files for consistency and schema correctness.
@@ -146,7 +147,18 @@ def validate_existing_token_data(
     split_dir = base_split_dir if base_split_dir is not None else lmdb_dir.parent
     validation_result["logical_empty_splits"] = []
     split_states = {}
-    for split in ["train", "val", "test"]:
+    roles = ("train", "test") if data_config.splitting_method == "list_exclusion" else ("train", "val", "test")
+    if data_config.splitting_method == "list_exclusion":
+        try:
+            from .list_exclusion_manifest import validate_list_exclusion_publication
+            validate_list_exclusion_publication(split_dir)
+            if (split_dir / "val_base.parquet").exists() or any((lmdb_dir / name).exists() for name in ("val.parquet", "val_meta.json")) or lmdb_paths["val"].exists():
+                raise ValueError("validation artifacts are forbidden for list_exclusion")
+            validation_result["valid"]["list_exclusion_manifest"] = True
+        except (OSError, ValueError, FileNotFoundError, KeyError, TypeError) as exc:
+            validation_result["valid"]["list_exclusion_manifest"] = False
+            validation_result["invalid_reasons"][str(split_dir)] = [str(exc)]
+    for split in roles:
         base_path = split_dir / f"{split}_base.parquet"
         parquet_path = lmdb_dir / f"{split}.parquet"
         lmdb_path = lmdb_paths[split]
@@ -184,7 +196,37 @@ def validate_existing_token_data(
             validation_result["row_counts"][f"{split}_base"] = base_count
         split_states[split] = (base_valid, base_count)
 
-        logical_empty = base_valid and base_count == 0 and split in ("val", "test")
+        canonical_empty = (
+            data_config.splitting_method == "list_exclusion"
+            and split == "test"
+            and split in attested_empty_roles
+        )
+        logical_empty = base_valid and (base_count == 0 or canonical_empty) and split in ("val", "test")
+        if logical_empty and data_config.splitting_method == "list_exclusion" and split == "test":
+            validation_result["logical_empty_splits"].append(split)
+            validation_result["row_counts"][split] = 0
+            validation_result["row_counts"]["test_lmdb"] = 0
+            validation_result["row_counts"]["test_meta_total"] = 0
+            try:
+                if not parquet_path.is_file():
+                    raise ValueError(f"Schemaful attested-empty test annotation parquet is missing: {parquet_path}.")
+                actual = pl.scan_parquet(str(parquet_path)).collect_schema()
+                required = {"spectrum_id", annotation_column_name(train_annotation)}
+                if not required.issubset(set(actual.names())):
+                    raise ValueError(f"Attested-empty test annotation schema missing {sorted(required-set(actual.names()))}; columns={actual.names()}.")
+                if pl.scan_parquet(str(parquet_path)).select(pl.len()).collect().item() != 0:
+                    raise ValueError(f"Attested-empty test annotation parquet has rows: path={parquet_path}.")
+                if not meta_path.is_file() or json.loads(meta_path.read_text()).get("total") != 0:
+                    raise ValueError(f"Attested-empty test metadata missing or nonzero: path={meta_path}.")
+                if lmdb_path.exists():
+                    raise ValueError(f"Attested-empty test must not have an LMDB: path={lmdb_path}.")
+                validation_result["valid"].update({"test_parquet": True, "test_meta": True, "test_lmdb": True})
+                validation_result["row_counts"]["test"] = 0
+                continue
+            except Exception as exc:
+                validation_result["valid"].update({"test_parquet": False, "test_meta": False, "test_lmdb": not lmdb_path.exists()})
+                validation_result["invalid_reasons"][str(parquet_path)] = [str(exc)]
+                continue
         if logical_empty:
             validation_result["logical_empty_splits"].append(split)
             validation_result["row_counts"][split] = 0
@@ -251,7 +293,7 @@ def validate_existing_token_data(
             validation_result["invalid_reasons"][str(meta_path)] = ["File does not exist"]
 
     # --- per-split count consistency (parquet vs LMDB vs meta) ---
-    for split in ["train", "val", "test"]:
+    for split in roles:
         parquet_count = validation_result["row_counts"].get(split, 0)
         lmdb_count = validation_result["row_counts"].get(f"{split}_lmdb", 0)
         meta_count = validation_result["row_counts"].get(

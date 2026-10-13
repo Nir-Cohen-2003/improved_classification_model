@@ -24,6 +24,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from src.threshold_calibration import calibrate_threshold
+from src.embedding_store import ParquetEmbeddingSource
 from src.configs.definitions import (
     EncoderPretrainDataConfig,
     FinetuneDataConfig,
@@ -1235,8 +1236,7 @@ def _predict_proba_batched_positive(
     return np.concatenate(outputs).astype(np.float32)
 
 
-def build_independent_binary_contexts(
-    X: np.ndarray,
+def _build_independent_binary_context_indices(
     y: np.ndarray,
     possible_targets: np.ndarray,
     class_idx: int,
@@ -1245,15 +1245,13 @@ def build_independent_binary_contexts(
     seed: int,
     use_formula_filter_for_negatives: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build deterministic binary contexts while reserving both labels."""
+    """Select deterministic binary context indices without copying features."""
     if max_context_size < 2:
         raise ValueError(f"class_idx={class_idx}: max_context_size must be >= 2, got {max_context_size}.")
     if negatives_per_instance < 1:
         raise ValueError(f"class_idx={class_idx}: negatives_per_instance must be >= 1, got {negatives_per_instance}.")
     if y.ndim != 2 or possible_targets.ndim != 2 or y.shape != possible_targets.shape:
         raise ValueError(f"Expected matching binary matrices for class_idx={class_idx}; y.shape={y.shape}, possible_targets.shape={possible_targets.shape}.")
-    if X.shape[0] != y.shape[0]:
-        raise ValueError(f"class_idx={class_idx}: X rows={X.shape[0]} do not match labels={y.shape[0]}.")
     values = np.unique(y)
     if not np.all(np.isin(values, (0, 1))):
         raise ValueError(f"class_idx={class_idx}: labels must be binary {{0,1}}, got {values.tolist()}.")
@@ -1289,11 +1287,34 @@ def build_independent_binary_contexts(
         idx = idx[local_rng.permutation(len(idx))]
         labels = y[idx, class_idx].astype(np.int64)
         contexts.append({
-            "X": X[idx], "y": labels, "indices": idx,
+            "y": labels, "indices": idx,
             "n_positive": int((labels == 1).sum()), "n_negative": int((labels == 0).sum()),
         })
     if not contexts:
         raise ValueError(f"class_idx={class_idx}: no contexts produced from positives={len(positives)}, negatives={len(negatives)}, max_context_size={max_context_size}.")
+    return contexts
+
+
+def build_independent_binary_contexts(
+    X: np.ndarray,
+    y: np.ndarray,
+    possible_targets: np.ndarray,
+    class_idx: int,
+    max_context_size: int,
+    negatives_per_instance: int,
+    seed: int,
+    use_formula_filter_for_negatives: bool = True,
+) -> list[dict[str, Any]]:
+    """Build deterministic binary contexts while reserving both labels."""
+    X = np.asarray(X)
+    if X.ndim != 2 or X.shape[0] != y.shape[0]:
+        raise ValueError(f"class_idx={class_idx}: X shape={X.shape} does not align with labels={y.shape}.")
+    contexts = _build_independent_binary_context_indices(
+        y, possible_targets, class_idx, max_context_size, negatives_per_instance,
+        seed, use_formula_filter_for_negatives,
+    )
+    for context in contexts:
+        context["X"] = X[context["indices"]]
     return contexts
 
 
@@ -1338,11 +1359,11 @@ def _atomic_json(path: Path, value: dict) -> None:
 
 
 def _validate_independent_binary_inputs(
-    X_by_split: dict[str, np.ndarray], y_by_split: dict[str, np.ndarray],
+    X_by_split: dict[str, np.ndarray | ParquetEmbeddingSource], y_by_split: dict[str, np.ndarray],
     possible_by_split: dict[str, np.ndarray], ids_by_split: Optional[dict[str, np.ndarray]],
-    target_names: list[str],
+    target_names: list[str], required_splits: tuple[str, ...] = ("train", "val", "test"),
 ) -> None:
-    expected_splits = ("train", "val", "test")
+    expected_splits = required_splits
     for source_name, source in (("X", X_by_split), ("y", y_by_split), ("possible_targets", possible_by_split)):
         missing = [split for split in expected_splits if split not in source]
         if missing:
@@ -1357,18 +1378,24 @@ def _validate_independent_binary_inputs(
         raise ValueError(f"ids_by_split is missing required splits {missing}; got keys={sorted(ids_by_split)}.")
     for split in expected_splits:
         X, y, possible = X_by_split[split], y_by_split[split], possible_by_split[split]
-        if X.ndim != 2 or y.ndim != 2 or possible.ndim != 2:
-            raise ValueError(f"split={split}: expected X/y/possible 2-D arrays, got shapes X={X.shape}, y={y.shape}, possible={possible.shape}.")
-        if y.shape != possible.shape or y.shape[1] != len(target_names) or X.shape[0] != y.shape[0]:
-            raise ValueError(f"split={split}: alignment mismatch X={X.shape}, y={y.shape}, possible={possible.shape}, target_count={len(target_names)}.")
-        if not np.isfinite(X).all() or not np.isfinite(y).all() or not np.isfinite(possible).all():
-            raise ValueError(f"split={split}: non-finite values found in X/y/possible arrays; shapes X={X.shape}, y={y.shape}, possible={possible.shape}.")
+        x_shape = X.shape
+        if len(x_shape) != 2 or y.ndim != 2 or possible.ndim != 2:
+            raise ValueError(f"split={split}: expected X/y/possible 2-D inputs, got shapes X={x_shape}, y={y.shape}, possible={possible.shape}.")
+        if y.shape != possible.shape or y.shape[1] != len(target_names) or x_shape[0] != y.shape[0]:
+            raise ValueError(f"split={split}: alignment mismatch X={x_shape}, y={y.shape}, possible={possible.shape}, target_count={len(target_names)}.")
+        if isinstance(X, ParquetEmbeddingSource):
+            if not np.array_equal(np.asarray(ids_by_split[split], dtype=np.int64), X.classifier_ids):
+                raise ValueError(f"split={split}: deferred source IDs do not match metadata order; source_head={X.classifier_ids[:5].tolist()}, metadata_head={np.asarray(ids_by_split[split])[:5].tolist()}.")
+        elif not np.isfinite(X).all():
+            raise ValueError(f"split={split}: non-finite feature values found; shape={X.shape}.")
+        if not np.isfinite(y).all() or not np.isfinite(possible).all():
+            raise ValueError(f"split={split}: non-finite label/mask values; y={y.shape}, possible={possible.shape}.")
         if not np.all(np.isin(y, (0, 1))) or not np.all(np.isin(possible, (0, 1))):
             raise ValueError(f"split={split}: expected binary y and possible_targets values in {{0,1}}, got y_values={np.unique(y).tolist()}, possible_values={np.unique(possible).tolist()}.")
         if ids_by_split is not None:
             ids = np.asarray(ids_by_split[split])
-            if ids.ndim != 1 or len(ids) != len(X) or not np.isfinite(ids).all() or len(np.unique(ids)) != len(ids):
-                raise ValueError(f"split={split}: {len(ids)} IDs for {len(X)} rows must be finite, one-dimensional, and unique; shape={ids.shape}, unique_count={len(np.unique(ids))}.")
+            if ids.ndim != 1 or len(ids) != x_shape[0] or not np.isfinite(ids).all() or len(np.unique(ids)) != len(ids):
+                raise ValueError(f"split={split}: {len(ids)} IDs for {x_shape[0]} rows must be finite, one-dimensional, and unique; shape={ids.shape}, unique_count={len(np.unique(ids))}.")
 
 
 def fit_independent_binary_tabpfn_training_only(
@@ -1419,23 +1446,30 @@ def fit_independent_binary_tabpfn_training_only(
 
 
 def fit_independent_binary_tabpfn(
-    X_by_split: dict[str, np.ndarray], y_by_split: dict[str, np.ndarray], possible_by_split: dict[str, np.ndarray],
+    X_by_split: dict[str, np.ndarray | ParquetEmbeddingSource], y_by_split: dict[str, np.ndarray], possible_by_split: dict[str, np.ndarray],
     target_names: list[str], threshold: float, max_context_size: int, negatives_per_instance: int,
     seed: int, device: str, checkpoint_path: Optional[str], predict_batch_size: int, output_dir: Path,
     tabpfn_kwargs: Optional[dict[str, Any]] = None, ids_by_split: Optional[dict[str, np.ndarray]] = None,
     id_col_name: str = "spectrum_id", use_formula_filter_for_negatives: bool = True,
     beta: float = 1.0, eval_splits: Optional[List[str]] = None,
+    threshold_policy: str = "validation_calibrated",
 ) -> tuple[dict, dict, dict]:
-    if float(beta) != 1.0:
+    """Fit independent-binary contexts on train and publish selected role predictions.
+
+    ``validation_calibrated`` preserves the historical validation/test (or
+    train/validation/test) contract. ``fixed`` permits test-only or train/test
+    evaluation, never consumes validation, and publishes no calibration file.
+    """
+    if threshold_policy not in {"validation_calibrated", "fixed"}:
+        raise ValueError(f"Unknown threshold_policy={threshold_policy!r}; expected 'validation_calibrated' or 'fixed'.")
+    if threshold_policy == "validation_calibrated" and float(beta) != 1.0:
         raise ValueError(f"fit_independent_binary_tabpfn requires beta=1.0 (validation_macro_f1_v1), got {beta!r}.")
-    """Fit all independent-binary classes before publishing a complete run."""
-    all_splits = ("train", "val", "test")
-    split_order = tuple(all_splits if eval_splits is None else eval_splits)
-    if set(split_order) != {"val", "test"} and set(split_order) != set(all_splits):
-        raise ValueError(
-            "Independent-binary TabPFN evaluation must select exactly ('train', 'val', 'test') "
-            f"or ('val', 'test'); got eval_splits={list(split_order)!r}."
-        )
+    split_order = tuple(("train", "val", "test") if eval_splits is None else eval_splits)
+    if len(split_order) != len(set(split_order)):
+        raise ValueError(f"Independent-binary evaluation roles must be unique; got eval_splits={list(split_order)!r}.")
+    allowed_roles = ({"val", "test"}, {"train", "val", "test"}) if threshold_policy == "validation_calibrated" else ({"test"}, {"train", "test"})
+    if set(split_order) not in allowed_roles:
+        raise ValueError(f"Independent-binary evaluation roles are invalid for threshold_policy={threshold_policy!r}: eval_splits={list(split_order)!r}.")
     if len(split_order) != len(set(split_order)):
         raise ValueError(f"Independent-binary TabPFN evaluation splits must be unique; got eval_splits={list(split_order)!r}.")
     root = Path(output_dir).resolve().parent
@@ -1458,7 +1492,13 @@ def fit_independent_binary_tabpfn(
             if not stale_path.is_file():
                 raise ValueError(f"Expected stale output path to be a file or absent, got {stale_path}.")
             stale_path.unlink()
-    _validate_independent_binary_inputs(X_by_split, y_by_split, possible_by_split, ids_by_split, target_names)
+    required_splits = tuple(dict.fromkeys(("train", *split_order)))
+    _validate_independent_binary_inputs(
+        X_by_split, y_by_split, possible_by_split, ids_by_split, target_names,
+        required_splits=required_splits,
+    )
+    if ids_by_split is None:
+        raise ValueError("Independent-binary keyed publication requires ids_by_split.")
 
     run_dir = Path(tempfile.mkdtemp(prefix=".tabpfn-run-", dir=root))
     from tabpfn import TabPFNClassifier
@@ -1474,46 +1514,65 @@ def fit_independent_binary_tabpfn(
     )
 
     for class_idx, class_name in enumerate(target_names):
-        contexts = build_independent_binary_contexts(
-            X_by_split["train"], y_by_split["train"], possible_by_split["train"], class_idx,
+        contexts = _build_independent_binary_context_indices(
+            y_by_split["train"], possible_by_split["train"], class_idx,
             max_context_size, negatives_per_instance, seed + class_idx,
             use_formula_filter_for_negatives=use_formula_filter_for_negatives,
         )
         split_probs: dict[str, list[np.ndarray]] = {}
-        clf = None
+        native_classes: np.ndarray | None = None
         for inst_idx, context in enumerate(contexts):
-            kwargs = _build_tabpfn_constructor_kwargs(device, checkpoint_path, tabpfn_kwargs)
-            clf = TabPFNClassifier(**kwargs)
+            train_source = X_by_split["train"]
+            train_ids = np.asarray(ids_by_split["train"], dtype=np.int64)
+            context_X = (train_source.load_rows(train_ids[context["indices"]])
+                         if isinstance(train_source, ParquetEmbeddingSource)
+                         else train_source[context["indices"]])
+            clf = None
             started = time.perf_counter()
-            clf.fit(context["X"], context["y"])
-            if set(np.asarray(clf.classes_).tolist()) != {0, 1}:
-                raise ValueError(f"class={class_name}, instance={inst_idx}: native classes_ must contain exactly {{0,1}}, got {np.asarray(clf.classes_).tolist()}.")
-            for split in split_order:
-                Xs = X_by_split[split]
-                eligible = possible_by_split[split][:, class_idx].astype(bool)
-                probs = np.zeros(len(Xs), dtype=np.float32)
+            try:
+                kwargs = _build_tabpfn_constructor_kwargs(device, checkpoint_path, tabpfn_kwargs)
+                clf = TabPFNClassifier(**kwargs)
+                clf.fit(context_X, context["y"])
+                native_classes = np.asarray(clf.classes_).copy()
+                if set(native_classes.tolist()) != {0, 1}:
+                    raise ValueError(f"class={class_name}, instance={inst_idx}: native classes_ must contain exactly {{0,1}}, got {native_classes.tolist()}.")
+                for split in split_order:
+                    Xs = X_by_split[split]
+                    eligible = possible_by_split[split][:, class_idx].astype(bool)
+                    probs = np.zeros(Xs.shape[0], dtype=np.float32)
 
-                def _count_prediction_batch(batch_idx: int, total: int, elapsed: float, rows: int) -> None:
-                    nonlocal observed_prediction_batches
-                    observed_prediction_batches += 1
-                    logger.info(
-                        "[TabPFN independent_binary] Prediction batch class %d/%d (%s), instance=%d/%d, split=%s batch=%d/%d, predict_proba_seconds=%.3f, rows=%d",
-                        class_idx + 1, len(target_names), class_name, inst_idx + 1,
-                        len(contexts), split, batch_idx, total, elapsed, rows,
-                    )
+                    def _count_prediction_batch(batch_idx: int, total: int, elapsed: float, rows: int) -> None:
+                        nonlocal observed_prediction_batches
+                        observed_prediction_batches += 1
+                        logger.info(
+                            "[TabPFN independent_binary] Prediction batch class %d/%d (%s), instance=%d/%d, split=%s batch=%d/%d, predict_proba_seconds=%.3f, rows=%d",
+                            class_idx + 1, len(target_names), class_name, inst_idx + 1,
+                            len(contexts), split, batch_idx, total, elapsed, rows,
+                        )
 
-                probs[eligible] = _predict_proba_batched_positive(
-                    clf, Xs[eligible], predict_batch_size, on_batch=_count_prediction_batch
+                    if eligible.any():
+                        selected = (Xs.load_rows(np.asarray(ids_by_split[split])[eligible])
+                                    if isinstance(Xs, ParquetEmbeddingSource)
+                                    else Xs[eligible])
+                        try:
+                            probs[eligible] = _predict_proba_batched_positive(
+                                clf, selected, predict_batch_size, on_batch=_count_prediction_batch
+                            )
+                        finally:
+                            del selected
+                    split_probs.setdefault(split, []).append(probs)
+                observed_instances += 1
+                logger.info(
+                    "[TabPFN independent_binary] Instance complete class=%d/%d (%s), instance=%d/%d, seconds=%.3f",
+                    class_idx + 1, len(target_names), class_name, inst_idx + 1, len(contexts),
+                    time.perf_counter() - started,
                 )
-                split_probs.setdefault(split, []).append(probs)
-            observed_instances += 1
-            logger.info(
-                "[TabPFN independent_binary] Instance complete class=%d/%d (%s), instance=%d/%d, seconds=%.3f",
-                class_idx + 1, len(target_names), class_name, inst_idx + 1, len(contexts),
-                time.perf_counter() - started,
-            )
+            finally:
+                del context_X
+                if clf is not None:
+                    del clf
 
-        if clf is None:
+        if not contexts or native_classes is None:
             raise ValueError(f"Class {class_name!r} produced no fitted TabPFN instances.")
         class_predictions: dict[str, dict] = {}
         class_metrics: dict[str, dict] = {}
@@ -1534,7 +1593,7 @@ def fit_independent_binary_tabpfn(
         manifest_classes.append({
             "class_name": class_name,
             "class_idx": class_idx,
-            "classes": [int(v) for v in np.asarray(clf.classes_).tolist()],
+            "classes": [int(v) for v in native_classes.tolist()],
             "n_instances": len(contexts),
             "context_sizes": [{"positive": c["n_positive"], "negative": c["n_negative"]} for c in contexts],
         })
@@ -1548,20 +1607,21 @@ def fit_independent_binary_tabpfn(
             ),
         )
 
-    # Calibrate one global threshold from validation cells only, after member
-    # probabilities have been averaged for each class.
-    validation_labels = np.concatenate([predictions[class_name]["val"]["labels"] for class_name in target_names])
-    validation_probs = np.concatenate([predictions[class_name]["val"]["probs"] for class_name in target_names])
-    validation_masks = np.concatenate([predictions[class_name]["val"]["valid"] for class_name in target_names])
-    validation_class_ids = np.concatenate([
-        np.full(len(predictions[class_name]["val"]["labels"]), class_name, dtype=object)
-        for class_name in target_names
-    ])
-    calibration = calibrate_threshold(
-        validation_labels, validation_probs, validation_masks,
-        beta=float(beta), class_ids=validation_class_ids,
-    )
-    threshold = float(calibration["threshold"])
+    calibration = None
+    if threshold_policy == "validation_calibrated":
+        # Keep calibration local to the legacy validation-bearing policy.
+        validation_labels = np.concatenate([predictions[class_name]["val"]["labels"] for class_name in target_names])
+        validation_probs = np.concatenate([predictions[class_name]["val"]["probs"] for class_name in target_names])
+        validation_masks = np.concatenate([predictions[class_name]["val"]["valid"] for class_name in target_names])
+        validation_class_ids = np.concatenate([
+            np.full(len(predictions[class_name]["val"]["labels"]), class_name, dtype=object)
+            for class_name in target_names
+        ])
+        calibration = calibrate_threshold(
+            validation_labels, validation_probs, validation_masks,
+            beta=float(beta), class_ids=validation_class_ids,
+        )
+        threshold = float(calibration["threshold"])
     for class_name in target_names:
         for split in split_order:
             item = predictions[class_name][split]
@@ -1582,9 +1642,10 @@ def fit_independent_binary_tabpfn(
             vals = [m[key] for m in class_metrics if m[key] is not None]
             aggregate["macro"].setdefault(split, {})[key] = float(np.mean(vals)) if vals else None
 
-    (run_dir / "threshold_calibration.json").write_text(json.dumps({
-        **calibration, "source": "independent-binary validation probabilities", "scope": "global",
-    }, indent=2))
+    if calibration is not None:
+        (run_dir / "threshold_calibration.json").write_text(json.dumps({
+            **calibration, "source": "independent-binary validation probabilities", "scope": "global",
+        }, indent=2))
     predictions_tmp = run_dir / "predictions.parquet"
     df.write_parquet(predictions_tmp)
     per_class_tmp = run_dir / "per_class_metrics.json"
@@ -1601,6 +1662,7 @@ def fit_independent_binary_tabpfn(
         "completion": "complete",
         "target_order": target_names,
         "threshold": threshold,
+        "threshold_policy": threshold_policy,
         "id_col_name": id_col_name,
         "mask_policy": "possible_targets_false_excluded_zero_prob_pred_valid_false",
         "use_formula_filter_for_negatives": use_formula_filter_for_negatives,
@@ -1612,7 +1674,8 @@ def fit_independent_binary_tabpfn(
     os.replace(predictions_tmp, root / "predictions.parquet")
     os.replace(per_class_tmp, root / "per_class_metrics.json")
     os.replace(aggregate_tmp, root / "aggregate_metrics.json")
-    os.replace(run_dir / "threshold_calibration.json", root / "threshold_calibration.json")
+    if calibration is not None:
+        os.replace(run_dir / "threshold_calibration.json", root / "threshold_calibration.json")
     _atomic_json(manifest_path, manifest)
     run_dir.rmdir()
     logger.info(
@@ -1743,9 +1806,9 @@ def fit_and_evaluate_ensemble(
     X_train: np.ndarray,
     y_train: np.ndarray,
     pt_train: np.ndarray,
-    X_val: np.ndarray,
-    y_val: np.ndarray,
-    pt_val: np.ndarray,
+    X_val: Optional[np.ndarray],
+    y_val: Optional[np.ndarray],
+    pt_val: Optional[np.ndarray],
     X_test: np.ndarray,
     y_test: np.ndarray,
     pt_test: np.ndarray,
@@ -1778,6 +1841,11 @@ def fit_and_evaluate_ensemble(
     unused in ensemble mode (fitted estimators are not persisted and balancing is
     replaced by chunking).
     """
+    allowed_eval_roles = {"train", "val", "test"}
+    if not eval_splits or len(eval_splits) != len(set(eval_splits)) or not set(eval_splits) <= allowed_eval_roles:
+        raise ValueError(f"Invalid ensemble eval_splits={eval_splits!r}; expected unique roles from {sorted(allowed_eval_roles)}.")
+    if "val" in eval_splits and (X_val is None or y_val is None or pt_val is None):
+        raise ValueError("Validation evaluation was requested but X_val/y_val/pt_val is absent.")
     # Extract positives and negatives from train split
     if y_train.ndim == 1:
         y_c = y_train

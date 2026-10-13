@@ -384,8 +384,21 @@ def run(config_path: str | Path, *, analysis_root: str | Path | None = None, for
         ids = set(mapping["spectrum_id"].to_list())
         pred_ids = set(predicted["spectrum_id"].to_list())
         target_ids = set(target["spectrum_id"].to_list())
-        if ids != pred_ids or ids != target_ids:
-            raise ValueError(f"Test spectrum ID coverage differs for seed={seed}: mapping_rows={len(ids)}, predicted_rows={len(pred_ids)}, target_rows={len(target_ids)}, mapping_only={sorted(ids-pred_ids)[:5]!r}, predicted_only={sorted(pred_ids-ids)[:5]!r}, target_only={sorted(target_ids-ids)[:5]!r}.")
+        if pred_ids != target_ids:
+            raise ValueError(
+                f"Predicted and target test spectrum ID coverage differs for seed={seed}: "
+                f"mapping_rows={len(ids)}, predicted_rows={len(pred_ids)}, target_rows={len(target_ids)}, "
+                f"predicted_only_vs_target={sorted(pred_ids-target_ids)[:5]!r}, "
+                f"target_only_vs_predicted={sorted(target_ids-pred_ids)[:5]!r}."
+            )
+        unmapped_ids = pred_ids - ids
+        if unmapped_ids:
+            raise ValueError(
+                f"Predicted and target test spectrum IDs are absent from the canonical mapping for seed={seed}: "
+                f"mapping_rows={len(ids)}, predicted_rows={len(pred_ids)}, target_rows={len(target_ids)}, "
+                f"unmapped_vector_ids={len(unmapped_ids)}, examples={sorted(unmapped_ids)[:5]!r}."
+            )
+        excluded_mapping_ids = ids - pred_ids
         # Alias both vectors before joining: a configured target column may
         # intentionally equal the prediction column, and relying on Polars'
         # duplicate-column suffix would make the cosine operands ambiguous.
@@ -441,7 +454,7 @@ def run(config_path: str | Path, *, analysis_root: str | Path | None = None, for
                 molecule_scores.append(cosine_similarity(averaged_prediction, target_by_molecule[molecule], identifier=f"{seed}/test/{molecule}"))
             spectrum_rows.append(_stats(spectrum_scores, seed=seed, sample_level="spectrum", class_name=class_name))
             molecule_rows.append(_stats(molecule_scores, seed=seed, sample_level="molecule", class_name=class_name))
-        inputs.append({"seed": seed, "version": str(version), "checkpoint_path": str(checkpoint_path), "checkpoint_sha256": checkpoint_sha256, "cache_manifest": str(cache_manifest_path), "cache_manifest_sha256": digest(cache_manifest_path), "cache": str(cache_path), "cache_sha256": digest(cache_path), "mapping": str(mapping_path), "mapping_sha256": digest(mapping_path), "target": str(target_path), "target_sha256": digest(target_path), "split_manifest": str(split_manifest_path), "split_manifest_sha256": digest(split_manifest_path), "spectrum_count": mapping.height, "positive_classes": len(memberships)})
+        inputs.append({"seed": seed, "version": str(version), "checkpoint_path": str(checkpoint_path), "checkpoint_sha256": checkpoint_sha256, "cache_manifest": str(cache_manifest_path), "cache_manifest_sha256": digest(cache_manifest_path), "cache": str(cache_path), "cache_sha256": digest(cache_path), "mapping": str(mapping_path), "mapping_sha256": digest(mapping_path), "target": str(target_path), "target_sha256": digest(target_path), "split_manifest": str(split_manifest_path), "split_manifest_sha256": digest(split_manifest_path), "spectrum_count": mapping.height, "evaluated_spectrum_count": len(pred_ids), "excluded_mapping_spectrum_count": len(excluded_mapping_ids), "positive_classes": len(memberships)})
     spectrum_rows.sort(key=lambda row: (_LEVEL_ORDER[row["sample_level"]], row["class"], row["seed"]))
     molecule_rows.sort(key=lambda row: (_LEVEL_ORDER[row["sample_level"]], row["class"], row["seed"]))
     def aggregate(rows: list[dict[str, Any]], level: str) -> list[dict[str, Any]]:

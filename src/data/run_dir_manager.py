@@ -18,6 +18,8 @@ from .mol_annotation import CLASS_TO_TOPLEVEL, EMBEDDING_DIMS, FLAT_CLASSES
 from .split_manifest import SCHEMA as BITBIRCH_SPLIT_SCHEMA, read_and_validate as validate_split_manifest
 from .ood_split_metadata import validate_ood_cache
 from .cv_split_manifest import load_cv_exclusion_keys, SCHEMA as CV_SPLIT_SCHEMA
+from .exclusion_list import load_exclusion_keys
+from .list_exclusion_manifest import SCHEMA as LIST_EXCLUSION_SCHEMA, sha256_file, validate_list_exclusion_publication
 
 
 def get_target_dir_name(train_annotation: str, data_config) -> str:
@@ -66,6 +68,15 @@ def get_split_dir_name(data_config, test_fraction: float, val_fraction: float) -
     """Compute the splitting subdirectory name (named, not hashed)."""
     method = data_config.splitting_method
     seed = data_config.splitting_seed
+    if method == "list_exclusion":
+        if not data_config.exclusion_list_csv:
+            raise ValueError("list_exclusion split naming requires exclusion_list_csv; got None.")
+        source = Path(data_config.spectral_library_path)
+        if not source.is_file():
+            raise FileNotFoundError(f"list_exclusion split naming requires readable spectral source bytes: path={source}.")
+        _keys, audit = load_exclusion_keys(data_config.exclusion_list_csv, method="list_exclusion")
+        source_digest = sha256_file(source)
+        return f"list_exclusion_{LIST_EXCLUSION_SCHEMA}_{audit.key_set_digest[:12]}_{source_digest[:12]}"
     if method == "list_exclude_cv":
         if not data_config.exclusion_list_csv:
             raise ValueError("list_exclude_cv split naming requires exclusion_list_csv; got None.")
@@ -189,9 +200,16 @@ def _saved_split_path(data_config: dict, path_root: Path) -> Path:
         json.dumps(token_payload, sort_keys=True, default=str).encode()
     ).hexdigest()[:12]
     graph_dir = base_lmdb / f"tokens_{token_fingerprint}"
+    saved_config = dict(data_config)
+    saved_config["spectral_library_path"] = str(spectral_path.resolve())
+    if saved_config.get("exclusion_list_csv"):
+        exclusion = Path(saved_config["exclusion_list_csv"])
+        if not exclusion.is_absolute():
+            exclusion = path_root / exclusion
+        saved_config["exclusion_list_csv"] = str(exclusion.resolve())
     return (
         graph_dir / get_split_dir_name(
-            SimpleNamespace(**data_config),
+            SimpleNamespace(**saved_config),
             data_config["test_fraction"],
             data_config["val_fraction"],
         )
@@ -243,9 +261,20 @@ def _complete_base_dir(path: Path) -> bool:
     return True
 
 
-def is_complete_base_split(path: Path) -> bool:
+def _complete_list_exclusion_dir(path: Path) -> bool:
+    try:
+        validate_list_exclusion_publication(path)
+    except (OSError, ValueError, FileNotFoundError, KeyError, TypeError):
+        return False
+    return True
+
+
+def is_complete_base_split(path: Path, splitting_method: str | None = None) -> bool:
     """Return whether ``path`` contains a complete readable base split."""
-    return _complete_base_dir(path.resolve())
+    resolved = path.resolve()
+    if splitting_method == "list_exclusion" or (resolved / "list_exclusion_manifest.json").is_file():
+        return _complete_list_exclusion_dir(resolved)
+    return _complete_base_dir(resolved)
 
 
 def get_complete_bitbirch_split_cache_candidates(
@@ -313,7 +342,7 @@ def resolve_split_dir_from_saved_configs(
             f"missing fields={missing}, data_config_keys={sorted(data_config)}, "
             f"training_config_keys={sorted(training_config)}."
         )
-    allowed_methods = {"bitbirch_stratified", "bitbirch_ood"}
+    allowed_methods = {"bitbirch_stratified", "bitbirch_ood", "list_exclusion"}
     method = data_config["splitting_method"]
     if method not in allowed_methods:
         raise ValueError(
@@ -326,7 +355,23 @@ def resolve_split_dir_from_saved_configs(
 
     if selected_split_dir is not None and selected_split_dir.resolve() != split_dir:
         raise ValueError(f"Selected split {selected_split_dir.resolve()} does not exactly match canonical split {split_dir}.")
-    if data_config.get("splitting_method") == "bitbirch_ood":
+    if data_config.get("splitting_method") == "list_exclusion":
+        source_path = Path(data_config["spectral_library_path"])
+        if not source_path.is_absolute():
+            source_path = root / source_path
+        if not data_config.get("exclusion_list_csv"):
+            raise ValueError("Saved list_exclusion provenance is missing exclusion_list_csv.")
+        exclusion_path = Path(data_config["exclusion_list_csv"])
+        if not exclusion_path.is_absolute():
+            exclusion_path = root / exclusion_path
+        prepared_path = split_dir.parent / "base_dataset.parquet"
+        if not prepared_path.is_file():
+            raise FileNotFoundError(f"Saved list_exclusion split lacks its canonical prepared source: path={prepared_path}.")
+        validate_list_exclusion_publication(
+            split_dir, source_path=source_path, exclusion_csv=exclusion_path,
+            prepared_source=pl.read_parquet(prepared_path),
+        )
+    elif data_config.get("splitting_method") == "bitbirch_ood":
         validate_ood_cache(split_dir, data_config)
     elif data_config.get("splitting_method") == "bitbirch_stratified":
         schema_marker = f"_{BITBIRCH_SPLIT_SCHEMA}"
@@ -346,12 +391,14 @@ def resolve_split_dir_from_saved_configs(
             f"Resolved split directory does not exist: {split_dir}. "
             "The ensemble refuses to create or guess data directories."
         )
+    required_roles = ("train", "test") if data_config.get("splitting_method") == "list_exclusion" else ("train", "val", "test")
     missing_files = [
         str(split_dir / f"{split}_base.parquet")
-        for split in ("train", "val", "test")
+        for split in required_roles
         if not (split_dir / f"{split}_base.parquet").is_file()
     ]
-    if missing_files or not _complete_base_dir(split_dir):
+    complete = _complete_list_exclusion_dir(split_dir) if data_config.get("splitting_method") == "list_exclusion" else _complete_base_dir(split_dir)
+    if missing_files or not complete:
         raise FileNotFoundError(
             f"Resolved canonical split directory {split_dir} is missing required base parquet files or has an incomplete/corrupt base parquet cache; "
             f"missing_files={missing_files}. Rebuild the exact canonical split rather than selecting a parent or sibling cache."

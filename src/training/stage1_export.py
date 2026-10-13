@@ -164,6 +164,33 @@ def build_stage1_export_profile(model: Any, training_config: Any) -> Stage1Expor
     )
 
 
+def resolve_stage1_embedding_target(training_config: Any, requested_target: str | None) -> dict[str, Any]:
+    """Resolve a named embedding head from effective Stage-1 target config."""
+    from ..data.mol_annotation import EMBEDDING_DIMS
+
+    if isinstance(training_config, Mapping):
+        primary = training_config["train_annotation"]
+        configured = training_config["multi_target"] if "multi_target" in training_config else None
+    else:
+        primary = training_config.train_annotation
+        configured = training_config.multi_target
+    targets = list(configured) if configured is not None else [primary]
+    if len(targets) > 1 and requested_target is None:
+        raise ValueError(
+            "Stage-1 multi-target embedding export requires an explicit selected target: "
+            f"configured_targets={targets!r}."
+        )
+    target = requested_target if requested_target is not None else primary
+    if target not in targets:
+        raise ValueError(
+            f"Selected Stage-1 embedding target is not exported: selected={target!r}, "
+            f"configured_targets={targets!r}."
+        )
+    if target not in EMBEDDING_DIMS:
+        raise ValueError(f"Selected Stage-1 target is not a registered embedding head: target={target!r}.")
+    return {"target_name": target, "output_dim": int(EMBEDDING_DIMS[target])}
+
+
 def resolve_cv_feature_selection(
     profile: Stage1ExportProfile | Mapping[str, Any] | list[Stage1ExportProfile | Mapping[str, Any]],
     source: str,

@@ -23,20 +23,10 @@ from .logging_utils import log_call, log_function
 
 RDLogger.DisableLog("rdApp.*")
 
-# Embedding dimensions from mol_embed_service
-EMBEDDING_DIMS = {
-    "chemberta-v1": 768,
-    "chemberta-v2": 384,
-    "chemberta-v3": 384,
-    "cddd": 512,
-    "chemformer": 384,
-    "molformer": 768,
-    "chemeleon": 2048,
-    "mist-1.8B": 2304,
-    "mist-28M": 512,
-}
+from mol_embed_service import EMBEDDING_SIZES, embed_smiles
 
-# All valid embedding model names
+# Preserve the project-facing alias while keeping service IDs and widths canonical.
+EMBEDDING_DIMS: dict[str, int] = dict(EMBEDDING_SIZES)
 EMBEDDING_MODELS = list(EMBEDDING_DIMS.keys())
 
 
@@ -604,14 +594,6 @@ def get_embedding_polars(
         )
 
     # Generate embeddings
-    try:
-        from mol_embed_service import embed_smiles
-    except ImportError as exc:
-        raise ImportError(
-            f"mol_embed_service is required for embedding target '{model_name}'. "
-            f"Ensure it is installed in the pixi environment."
-        ) from exc
-
     import tempfile
 
     with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:

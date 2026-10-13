@@ -19,8 +19,10 @@ from src.experiments.multiple_seeds import (
     run_experiment,
     sha256,
     validate_attempt,
+    _reuse_identity,
 )
 from src.configs.definitions import FinetuneModelConfig, FinetuneTrainingConfig, load_yaml_to_dataclass
+from src.training.stage1_export import resolve_stage1_embedding_target
 
 
 def _config(tmp_path: Path) -> Path:
@@ -33,6 +35,206 @@ def _config(tmp_path: Path) -> Path:
         "phases": [{"name": "p", "stage": "pretrain", "data_config": "d.yaml", "model_config": "m.yaml", "training_config": "t.yaml"}],
     }
     path = tmp_path / "experiment.yaml"; path.write_text(yaml.safe_dump(value)); return path
+
+
+def test_list_exclusion_pretraining_adoption_requires_final_checkpoint_and_two_role_cache(tmp_path):
+    version = tmp_path / "version_0"; version.mkdir()
+    checkpoint = version / "best_model.ckpt"; checkpoint.write_bytes(b"final weights")
+    checkpoint_sha = sha256(checkpoint)
+    split_provenance = {
+        "split_manifest_schema": "list-exclusion-v1", "split_manifest_id": "manifest-id",
+        "split_assignment_digest": "assignment", "split_source_bytes_sha256": "source-sha",
+        "split_prepared_source_digest": "prepared", "split_exclusion_keys_digest": "keys-sha",
+        "split_preparation_digest": "preparation", "split_validation": "absent",
+    }
+    metadata_path = version / "configs_used.json"
+    metadata_path.write_text(json.dumps({
+        **split_provenance, "checkpoint_selection_policy": "final_epoch", "configured_epochs": 3,
+        "completed_epochs": 3, "last_trained_epoch_index": 2,
+        "final_checkpoint_sha256": checkpoint_sha,
+    }))
+    import polars as pl
+    cache = version / "precomputed_embeddings"; cache.mkdir()
+    role_artifacts = {}
+    for role, ids in (("train", [10, 11]), ("test", [])):
+        artifact = cache / f"{role}_embeddings.parquet"
+        pl.DataFrame({"spectrum_id": pl.Series(ids, dtype=pl.Int64), "encoder_embedding": pl.Series([[0.1, 0.2] for _ in ids], dtype=pl.List(pl.Float64))}).write_parquet(artifact)
+        ordered_digest = _ordered_id_digest(ids)
+        role_artifacts[role] = {
+            "file": artifact.name, "sha256": sha256(artifact), "row_count": len(ids),
+            "schema": {name: str(dtype) for name, dtype in pl.read_parquet(artifact).schema.items()},
+            "id_column": "spectrum_id", "ordered_id_digest": ordered_digest,
+            "population": {"survivor_count": len(ids), "survivor_ordered_id_digest": ordered_digest,
+                          "status": "present" if ids else "attested_empty"},
+        }
+    (cache / "manifest.json").write_text(json.dumps({
+        "required_splits": ["train", "test"], "checkpoint_sha256": checkpoint_sha,
+        "metadata_sha256": sha256(metadata_path), "profile": {
+            "required_columns": ["encoder_embedding"], "output_columns": {"target": "encoder_embedding"},
+            "output_dims": {"target": 2},
+        }, "role_artifacts": role_artifacts, **split_provenance,
+    }))
+    identity = _reuse_identity({"version": 2, "body": {"configs": {"data_config": {
+        "splitting_method": "list_exclusion", "source_bytes_sha256": "source-sha",
+        "exclusion_keys_digest": "keys-sha",
+    }}}})
+    marker = {"attempt_id": "one-shot", "phase_digest": "digest", "semantic_identity": identity["sha256"]}
+    (version / "experiment_attempt.json").write_text(json.dumps(marker))
+    record = {
+        "status": "completed", "version_path": str(version), "attempt_id": "one-shot", "phase_digest": "digest",
+        "artifact_profile": "pretraining", "semantic_identity": identity, "generated_configs": {},
+        "checkpoint_sha256": checkpoint_sha,
+    }
+    assert validate_attempt(record)
+    (cache / "train_embeddings.parquet").write_bytes(b"not parquet")
+    assert not validate_attempt(record)
+    train_frame = pl.DataFrame({"spectrum_id": pl.Series([10, 11], dtype=pl.Int64), "encoder_embedding": pl.Series([[0.1, 0.2], [0.3, 0.4]], dtype=pl.List(pl.Float64))})
+    train_frame.write_parquet(cache / "train_embeddings.parquet")
+    role_artifacts["train"]["sha256"] = sha256(cache / "train_embeddings.parquet")
+    role_artifacts["train"]["schema"] = {name: str(dtype) for name, dtype in train_frame.schema.items()}
+    (cache / "manifest.json").write_text(json.dumps({
+        "required_splits": ["train", "test"], "checkpoint_sha256": checkpoint_sha,
+        "metadata_sha256": sha256(metadata_path), "profile": {
+            "required_columns": ["encoder_embedding"], "output_columns": {"target": "encoder_embedding"},
+            "output_dims": {"target": 2},
+        }, "role_artifacts": role_artifacts, **split_provenance,
+    }))
+    assert validate_attempt(record)
+    (cache / "val_embeddings.parquet").write_bytes(b"forbidden")
+    assert not validate_attempt(record)
+    (cache / "val_embeddings.parquet").unlink()
+    metadata = json.loads((version / "configs_used.json").read_text())
+    metadata["final_checkpoint_sha256"] = "stale"
+    (version / "configs_used.json").write_text(json.dumps(metadata))
+    assert not validate_attempt(record)
+
+
+def _ordered_id_digest(ids):
+    digest = hashlib.sha256()
+    for value in ids:
+        digest.update(int(value).to_bytes(8, "little", signed=True))
+    return digest.hexdigest()
+
+
+def _write_role_parquet(path, role, ids):
+    import polars as pl
+    ids = list(ids)
+    frame = pl.DataFrame({
+        "spectrum_id": pl.Series(ids, dtype=pl.Int64),
+        "prob_class": pl.Series([0.7] * len(ids), dtype=pl.Float32),
+        "pred_class": pl.Series([1] * len(ids), dtype=pl.Int8),
+        "target_class": pl.Series([1] * len(ids), dtype=pl.Int8),
+        "valid_class": pl.Series([True] * len(ids), dtype=pl.Boolean),
+    })
+    frame.write_parquet(path)
+    ordered_digest = _ordered_id_digest(ids)
+    return {
+        "file": Path(path).name, "sha256": sha256(path), "row_count": len(ids),
+        "schema": {name: str(dtype) for name, dtype in frame.schema.items()},
+        "id_column": "spectrum_id", "ordered_id_digest": ordered_digest,
+        "population": {"survivor_count": len(ids), "survivor_ordered_id_digest": ordered_digest,
+                      "status": "present" if ids else "attested_empty"},
+    }
+
+
+def test_frozen_backend_adoption_accepts_declared_test_only_and_empty_roles(tmp_path):
+    import polars as pl
+    from src.experiments.multiple_seeds import validate_attempt
+
+    for predict_train, test_ids in ((True, [30]), (True, []), (False, [30]), (False, [])):
+        version = tmp_path / f"backend-{predict_train}-{bool(test_ids)}"; version.mkdir()
+        artifact = version / "predictions.parquet"
+        split_rows = (["train"] if predict_train else []) + (["test"] if test_ids else [])
+        id_rows = ([10] if predict_train else []) + test_ids
+        pl.DataFrame({
+            "spectrum_id": pl.Series(id_rows, dtype=pl.Int64),
+            "split": pl.Series(split_rows, dtype=pl.String),
+            "prob_class": pl.Series([0.7] * len(id_rows), dtype=pl.Float32),
+        }).write_parquet(artifact)
+        roles = ("train", "test") if predict_train else ("test",)
+        attestations = {}
+        for role in roles:
+            selected = [10] if role == "train" and predict_train else test_ids if role == "test" else []
+            frame = pl.read_parquet(artifact).filter(pl.col("split") == role)
+            ids = frame.get_column("spectrum_id").to_list()
+            ordered_digest = _ordered_id_digest(ids)
+            attestations[role] = {
+                "file": "predictions.parquet", "sha256": sha256(artifact), "row_count": frame.height,
+                "schema": {name: str(dtype) for name, dtype in pl.read_parquet(artifact).schema.items()},
+                "id_column": "spectrum_id", "ordered_id_digest": ordered_digest,
+                "population": {"survivor_count": len(ids), "survivor_ordered_id_digest": ordered_digest,
+                              "status": "present" if ids else "attested_empty"},
+            }
+        metadata_path = version / "configs_used.json"
+        metadata_path.write_text(json.dumps({"training_config": {"threshold_strategy": "fixed"}}))
+        (version / "predictions.manifest.json").write_text(json.dumps({
+            "evaluated_splits": list(roles), "role_artifacts": attestations,
+            "metadata_sha256": sha256(metadata_path),
+        }))
+        identity = _reuse_identity({"version": 2, "body": {"configs": {
+            "data_config": {"splitting_method": "list_exclusion"},
+            "model_config": {"classifier": {"predict_train_split": predict_train}},
+        }}})
+        attempt_id = f"backend-{predict_train}-{bool(test_ids)}"
+        (version / "experiment_attempt.json").write_text(json.dumps({
+            "attempt_id": attempt_id, "phase_digest": "digest", "semantic_identity": identity["sha256"],
+        }))
+        record = {"status": "completed", "version_path": str(version), "attempt_id": attempt_id,
+                  "phase_digest": "digest", "semantic_identity": identity, "generated_configs": {},
+                  "artifact_profile": "tabpfn"}
+        assert validate_attempt(record)
+        artifact.write_bytes(b"corrupt parquet")
+        assert not validate_attempt(record)
+
+
+def test_mlp_adoption_rejects_corrupt_role_prediction_parquet(tmp_path):
+    import polars as pl
+    from src.experiments.multiple_seeds import validate_attempt
+
+    version = tmp_path / "mlp"; version.mkdir()
+    checkpoint = version / "best_model.ckpt"; checkpoint.write_bytes(b"final")
+    checkpoint_sha = sha256(checkpoint)
+    split_provenance = {
+        "split_manifest_schema": "list-exclusion-v1", "split_source_bytes_sha256": "source-sha",
+        "split_exclusion_keys_digest": "keys-sha", "split_validation": "absent",
+    }
+    metadata = {
+        **split_provenance, "checkpoint_selection_policy": "final_epoch", "configured_epochs": 2,
+        "completed_epochs": 2, "last_trained_epoch_index": 1, "final_checkpoint_sha256": checkpoint_sha,
+        "training_config": {"threshold_strategy": "fixed"},
+    }
+    metadata_path = version / "configs_used.json"; metadata_path.write_text(json.dumps(metadata))
+    attestations = {}
+    for role, ids in (("train", [1, 2]), ("test", [])):
+        attestations[role] = _write_role_parquet(version / f"{role}_predictions.parquet", role, ids)
+    (version / "predictions.manifest.json").write_text(json.dumps({
+        "evaluated_splits": ["train", "test"], "role_artifacts": attestations,
+        "checkpoint_sha256": checkpoint_sha, "metadata_sha256": sha256(metadata_path),
+    }))
+    identity = _reuse_identity({"version": 2, "body": {"configs": {
+        "data_config": {"splitting_method": "list_exclusion", "source_bytes_sha256": "source-sha",
+                        "exclusion_keys_digest": "keys-sha"},
+        "model_config": {"classifier": {"classifier_type": "mlp"}},
+    }}})
+    attempt_id = "mlp-adoption"
+    (version / "experiment_attempt.json").write_text(json.dumps({
+        "attempt_id": attempt_id, "phase_digest": "digest", "semantic_identity": identity["sha256"],
+    }))
+    record = {"status": "completed", "version_path": str(version), "attempt_id": attempt_id,
+              "phase_digest": "digest", "semantic_identity": identity, "generated_configs": {},
+              "artifact_profile": "mlp", "checkpoint_sha256": checkpoint_sha}
+    assert validate_attempt(record)
+    (version / "test_predictions.parquet").write_bytes(b"corrupt parquet")
+    assert not validate_attempt(record)
+
+
+def test_experiment_parser_accepts_list_exclusion_without_cv_allocation_contract(tmp_path):
+    path = _config(tmp_path)
+    raw = yaml.safe_load(path.read_text())
+    raw["split"]["method"] = "list_exclusion"
+    path.write_text(yaml.safe_dump(raw))
+    spec = load_experiment(path)
+    assert spec.split["method"] == "list_exclusion"
 
 
 def test_phases_selection_is_nonforcing_and_validates_unknown_before_writes(tmp_path):
@@ -191,12 +393,11 @@ def test_validate_reverse_attempt_requires_provenance_predictions_and_mlp_artifa
 def test_fidelity_phases_share_main_manifest_and_pretraining_dependency():
     spec = load_experiment("configs/multiple_seeds/experiment.yaml")
     assert spec.output_root == Path("logs/multiple_seeds")
-    fidelity_names = {entry["phase"] for entry in spec.metadata["embedding_fidelity"]["phases"]}
+    fidelity_names = {phase.name for phase in spec.phases if phase.name.startswith("fidelity_")}
+    assert "embedding_fidelity" not in spec.metadata
     assert len(fidelity_names) == 15
-    assert all(name.startswith("fidelity_") for name in fidelity_names)
     assert {phase.name for phase in spec.phases} >= fidelity_names | {"chemberta_v3_pretrain"}
     assert all(phase.dependencies == ("chemberta_v3_pretrain",) for phase in spec.phases if phase.name in fidelity_names)
-    assert {phase.name for phase in spec.phases if phase.name.startswith("fidelity_")} == fidelity_names
     assert "ensemble" not in yaml.safe_load(Path("configs/multiple_seeds/experiment.yaml").read_text())
     phases_by_name = {phase.name: phase for phase in spec.phases}
     assert "mlp_finetune_encoder_no_formula_loss_mask" in phases_by_name
@@ -205,28 +406,107 @@ def test_fidelity_phases_share_main_manifest_and_pretraining_dependency():
     assert no_mask_phase.overrides["training_config"] == {"use_formula_to_mask_loss": False}
 
 
-def test_embedding_fidelity_metadata_requires_complete_condition_matrix(tmp_path):
-    value = yaml.safe_load(Path("configs/multiple_seeds/experiment.yaml").read_text())
+def test_cv_export_selection_keeps_explicit_named_multi_target_contract():
+    from src.training.stage1_export import Stage1ExportProfile, resolve_cv_feature_selection
+    profile = Stage1ExportProfile(
+        schema="stage1-export-profile-v1", mode="multi", encoder_dim=16,
+        targets=("chemberta-v3", "chemeleon"), output_dims=(("chemberta-v3", 384), ("chemeleon", 2048)),
+        hidden_dims=(("chemberta-v3", 8), ("chemeleon", 8)),
+        output_columns=(("chemberta-v3", "out-a"), ("chemeleon", "out-b")),
+        hidden_columns=(("chemberta-v3", "hidden-a"), ("chemeleon", "hidden-b")), profile_hash="profile",
+    )
+    selected = resolve_cv_feature_selection(profile, "head", "chemeleon")
+    assert selected["effective_target"] == "chemeleon" and selected["dimension"] == 2048
+    with pytest.raises(ValueError, match="requires cv_embedding_target"):
+        resolve_cv_feature_selection(profile, "head", None)
+
+
+def test_stage1_fidelity_target_selection_uses_registered_head_dimensions_and_requires_cv_multi_selection():
+    training = {"train_annotation": "chemberta-v3", "multi_target": ["chemberta-v3", "chemeleon"]}
+    assert resolve_stage1_embedding_target(training, "chemeleon") == {"target_name": "chemeleon", "output_dim": 2048}
+    assert resolve_stage1_embedding_target(training, "chemberta-v3") == {"target_name": "chemberta-v3", "output_dim": 384}
+    with pytest.raises(ValueError, match="explicit selected target"):
+        resolve_stage1_embedding_target(training, None)
+    with pytest.raises(ValueError, match="not exported"):
+        resolve_stage1_embedding_target(training, "fingerprint")
+
+
+def test_partial_active_fidelity_phases_load_without_duplicate_metadata(tmp_path):
+    value = yaml.safe_load(Path("configs/multiple_seeds/experiment_chemeleon.yaml").read_text())
     value["output_root"] = str(tmp_path / "logs")
-    value["metadata"]["embedding_fidelity"]["phases"] = value["metadata"]["embedding_fidelity"]["phases"][:-1]
-    path = tmp_path / "malformed-fidelity.yaml"
+    assert "embedding_fidelity" not in value.get("metadata", {})
+    path = tmp_path / "partial-fidelity.yaml"
     path.write_text(yaml.safe_dump(value))
-    with pytest.raises(ValueError, match="exactly 15 conditions"):
-        load_experiment(path)
+    spec = load_experiment(path)
+    active = [phase for phase in spec.phases if phase.name.startswith("fidelity_")]
+    assert {phase.name for phase in active} == {
+        "fidelity_tabpfn_fraction_000", "fidelity_mlp_fraction_000", "fidelity_xgboost_fraction_000"
+    }
+    assert all(
+        phase.overrides["data_config"]["annotations_to_generate"] == ["all_classes", "chemeleon"]
+        for phase in active
+    )
 
 
-def test_embedding_fidelity_metadata_rejects_model_fraction_mismatch(tmp_path):
-    value = yaml.safe_load(Path("configs/multiple_seeds/experiment.yaml").read_text())
-    value["output_root"] = str(tmp_path / "logs")
-    entries = value["metadata"]["embedding_fidelity"]["phases"]
-    entries[0]["fraction"], entries[1]["fraction"] = entries[1]["fraction"], entries[0]["fraction"]
-    path = tmp_path / "mismatched-fidelity.yaml"
-    path.write_text(yaml.safe_dump(value))
-    with pytest.raises(ValueError, match="model config fraction"):
-        load_experiment(path)
+def test_materialize_active_cv_fidelity_accepts_tabpfn_cv_profile_and_configured_manifest(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src.training import cv_artifacts, cv_embedding_cache, stage1_export
+
+    spec = load_experiment("configs/multiple_seeds/experiment.yaml")
+    phase = next(item for item in spec.phases if item.name == "fidelity_tabpfn_fraction_000")
+    copied = {}
+    for key in ("data_config", "model_config", "training_config"):
+        source = Path(getattr(phase, key))
+        raw = yaml.safe_load(source.read_text())
+        wrapper = key if key in raw else None
+        payload = raw[wrapper] if wrapper else raw
+        if key == "model_config":
+            payload["classifier"].update({"embedding_source": "head", "pooling_strategy": "mean", "cv_embedding_target": "chemeleon", "ablation_ground_truth_embedding_fraction": 0.0})
+        elif key == "data_config":
+            payload["annotations_to_generate"] = list(dict.fromkeys([*payload["annotations_to_generate"], "chemeleon"]))
+        else:
+            payload["cv_checkpoint_manifest"] = str(tmp_path / "configured-cv.json")
+            payload["cv_checkpoint_manifest_sha256"] = "configured-cv-sha"
+            payload.pop("checkpoint_path", None); payload.pop("checkpoint_sha256", None)
+        path = tmp_path / f"{key}.yaml"
+        path.write_text(yaml.safe_dump({wrapper: payload} if wrapper else payload))
+        copied[key] = str(path)
+    manifest_path = Path(tmp_path / "configured-cv.json"); manifest_path.write_text("{}")
+    cv_member = SimpleNamespace(cache_manifest_path=tmp_path / "cache.json", checkpoint_sha256="checkpoint", metadata_sha256="metadata")
+    checkpoint_set = SimpleNamespace(members=[cv_member])
+    monkeypatch.setattr(cv_artifacts, "validate_cv_checkpoint_set", lambda *args, **kwargs: checkpoint_set)
+    monkeypatch.setattr(cv_embedding_cache, "validate_cv_embedding_cache", lambda *args, **kwargs: {"profile": {"validated": True}})
+    calls = []
+    def resolve_selection(profiles, source, requested):
+        calls.append((profiles, source, requested))
+        return {"source": source, "requested_target": requested, "effective_target": requested, "dimension": 2048, "profile_hash": "profile"}
+    monkeypatch.setattr(stage1_export, "resolve_cv_feature_selection", resolve_selection)
+    cv_phase = replace(phase, dependencies=(), artifact_profile="tabpfn_cv", **copied)
+    cv_spec = replace(spec, phases=(cv_phase,))
+    generated = _materialize_configs(cv_spec, cv_phase, 0, None)
+    training = generated["training_config"]["training_config"]
+    assert training["cv_checkpoint_manifest"] == str(manifest_path)
+    assert calls == [([{"validated": True}], "head", "chemeleon")]
+    from src.experiments.multiple_seeds import _semantic_identity
+    identity = _semantic_identity(cv_spec, cv_phase, 0, None, generated)
+    assert identity["body"]["fidelity_contract"] == {"target_name": "chemeleon", "output_dim": 2048}
 
 
-def test_canonical_fidelity_mlp_config_binds_seed_checkpoint_and_freezes_encoder(tmp_path):
+def test_pending_tabpfn_cv_child_materializes_fidelity_preview_before_binding_validation(tmp_path):
+    spec = load_experiment("configs/multiple_seeds/experiment.yaml")
+    parent = next(item for item in spec.phases if item.name == "chemberta_v3_pretrain")
+    parent = replace(parent, name="pretraining_cv", artifact_profile="pretraining_cv")
+    child = next(item for item in spec.phases if item.name == "fidelity_tabpfn_fraction_000")
+    child = replace(child, name="pending_tabpfn_cv", dependencies=(parent.name,), artifact_profile="tabpfn_cv")
+    pending_spec = replace(spec, phases=(parent, child))
+
+    materialized = _materialize_configs(pending_spec, child, 0, None)
+
+    assert materialized["training_config"]["training_config"].get("cv_checkpoint_manifest") is None
+    assert materialized["data_config"]["data_config"]["annotations_to_generate"]
+
+
+def test_canonical_fidelity_mlp_config_binds_seed_checkpoint_and_freezes_encoder(tmp_path, monkeypatch):
     spec = replace(load_experiment("configs/multiple_seeds/experiment.yaml"), output_root=tmp_path / "logs")
     phase = next(phase for phase in spec.phases if phase.name == "fidelity_mlp_fraction_000")
     assert phase.dependencies == ("chemberta_v3_pretrain",)
@@ -246,6 +526,11 @@ def test_canonical_fidelity_mlp_config_binds_seed_checkpoint_and_freezes_encoder
     }
 
     checkpoint = tmp_path / "best_model.ckpt"
+    from types import SimpleNamespace
+    monkeypatch.setattr(
+        "src.model.checkpoint_metadata.resolve_checkpoint_source",
+        lambda *args, **kwargs: SimpleNamespace(head_provenance={"target_kind": "EMBEDDING", "target_name": "chemberta-v3", "single_target": True, "output_dim": 384}),
+    )
     binding = {
         "attempt_id": "pretrain-attempt",
         "checkpoint_path": str(checkpoint),
@@ -492,7 +777,6 @@ def test_failed_attempts_do_not_block_independent_seeds_or_same_seed_dependents(
 @pytest.mark.parametrize(
     ("child_name", "expected_load_mode"),
     [
-        ("fidelity_mlp_fraction_000", "encoder_and_representation_head"),
         ("mlp_finetune_encoder", "encoder_only"),
     ],
 )
@@ -964,3 +1248,73 @@ def test_tabpfn_cv_legacy_predictions_reusable_without_model_files(tmp_path):
     (version / "cv_model_manifest.json").write_text("{}")
     (version / "cv_inference_manifest.json").write_text("{}")
     assert not validate_attempt(record)
+
+
+def test_moljepa_experiment_mirrors_seven_active_chemeleon_phases():
+    spec = load_experiment("configs/multiple_seeds/experiment_moljepa.yaml")
+    expected = {
+        "moljepa_pretrain",
+        "mlp_finetune_encoder",
+        "mlp_finetune_encoder_no_formula_loss_mask",
+        "mlp_on_head_unpooled",
+        "fidelity_tabpfn_fraction_000",
+        "fidelity_mlp_fraction_000",
+        "fidelity_xgboost_fraction_000",
+    }
+    assert {phase.name for phase in spec.phases} == expected
+    assert spec.seeds == (0, 1, 2)
+    fidelity = [phase for phase in spec.phases if phase.name.startswith("fidelity_")]
+    assert all(
+        phase.overrides["data_config"]["annotations_to_generate"] == ["all_classes", "mol-jepa"]
+        for phase in fidelity
+    )
+    assert all(phase.dependencies == ("moljepa_pretrain",) for phase in spec.phases if phase.name != "moljepa_pretrain")
+
+    from src.configs.definitions import (
+        EncoderPretrainDataConfig,
+        PretrainEncoderConfig,
+        PretrainEncoderTrainingConfig,
+        load_yaml_to_dataclass,
+    )
+    base = Path("configs/multiple_seeds/pretrain_encoder_moljepa")
+    data = load_yaml_to_dataclass(base / "data.yaml", EncoderPretrainDataConfig, strict=True)
+    model = load_yaml_to_dataclass(base / "model.yaml", PretrainEncoderConfig, strict=True)
+    training = load_yaml_to_dataclass(base / "training.yaml", PretrainEncoderTrainingConfig, strict=True)
+    assert data.annotations_to_generate == ["mol-jepa"]
+    assert training.train_annotation == "mol-jepa"
+    assert not hasattr(model, "fingerprint_dim") or model.fingerprint_dim == 2048
+
+    pretrain = next(phase for phase in spec.phases if phase.name == "moljepa_pretrain")
+    materialized = _materialize_configs(spec, pretrain, 0, None)
+    assert materialized["data_config"]["data_config"]["annotations_to_generate"] == ["mol-jepa"]
+    assert materialized["training_config"]["training_config"]["train_annotation"] == "mol-jepa"
+
+
+def test_pretrain_semantic_identity_changes_with_materialized_embedding_target(tmp_path):
+    from src.experiments.multiple_seeds import _semantic_identity
+
+    spec = load_experiment("configs/multiple_seeds/experiment_moljepa.yaml")
+    phase = next(phase for phase in spec.phases if phase.name == "moljepa_pretrain")
+    changed_data = tmp_path / "data.yaml"
+    changed_training = tmp_path / "training.yaml"
+    data_document = yaml.safe_load(Path(phase.data_config).read_text())
+    data_document["data_config"]["annotations_to_generate"] = ["chemberta-v3"]
+    changed_data.write_text(yaml.safe_dump(data_document, sort_keys=False))
+    training_document = yaml.safe_load(Path(phase.training_config).read_text())
+    training_document["training_config"]["train_annotation"] = "chemberta-v3"
+    changed_training.write_text(yaml.safe_dump(training_document, sort_keys=False))
+
+    mol_spec = replace(spec, phases=(phase,))
+    other_phase = replace(
+        phase, data_config=str(changed_data), training_config=str(changed_training)
+    )
+    other_spec = replace(spec, phases=(other_phase,))
+    mol_configs = _materialize_configs(mol_spec, phase, 0, None)
+    other_configs = _materialize_configs(other_spec, other_phase, 0, None)
+    mol_identity = _semantic_identity(mol_spec, phase, 0, None, mol_configs)
+    other_identity = _semantic_identity(other_spec, other_phase, 0, None, other_configs)
+
+    assert phase.name == other_phase.name
+    assert mol_configs["training_config"]["training_config"]["train_annotation"] == "mol-jepa"
+    assert other_configs["training_config"]["training_config"]["train_annotation"] == "chemberta-v3"
+    assert mol_identity["sha256"] != other_identity["sha256"]

@@ -25,18 +25,23 @@ logger = logging.getLogger(__name__)
 # Valid annotation targets for Stage 1 encoder pretraining.
 # Used in PretrainEncoderTrainingConfig for both single-target and multi-target modes.
 STAGE1_VALID_ANNOTATIONS: tuple[str, ...] = (
-    "fingerprint",
-    "class",
-    "all_classes",
-    "chemberta-v1",
-    "chemberta-v2",
-    "chemberta-v3",
-    "cddd",
-    "chemformer",
-    "molformer",
-    "chemeleon",
-    "mist-1.8B",
-    "mist-28M",
+    "fingerprint", "class", "all_classes", "chemberta-v1", "chemberta-v2",
+    "chemberta-v3", "cddd", "molformer", "chemeleon", "mist-1.8B",
+    "mist-28M", "mol-jepa",
+)
+Stage1Annotation = Literal[
+    "fingerprint", "class", "all_classes", "chemberta-v1", "chemberta-v2",
+    "chemberta-v3", "cddd", "molformer", "chemeleon", "mist-1.8B",
+    "mist-28M", "mol-jepa",
+]
+
+STAGE2_MODEL_EMBEDDINGS: tuple[str, ...] = (
+    "chemberta-v1", "chemberta-v2", "chemberta-v3", "cddd",
+    "molformer", "chemeleon", "mist-1.8B", "mist-28M",
+)
+REMOVED_STAGE2_DIM_FIELDS = (
+    "chemberta_v1_dim", "chemberta_v2_dim", "chemberta_v3_dim", "cddd_dim",
+    "chemformer_dim", "molformer_dim", "chemeleon_dim", "mist_1_8B_dim", "mist_28M_dim",
 )
 
 # Canonical token-feature layout descriptor. Bumping this version changes the
@@ -271,9 +276,8 @@ class ClassifierConfig:
     # runs on numpy arrays after embedding extraction. Metrics are per-molecule.
     pooling_strategy: Optional[Literal["mean", "median", "density", "robust", "cluster"]] = None
 
-    # Optional embedding-fidelity ablation.  None is the ordinary classifier
-    # path; enabled fidelity phases mix the predicted head output with the
-    # seed/split-bound ChemBERTa-v3 target after molecule-level mean pooling.
+    # Optional embedding-fidelity ablation. None is the ordinary classifier path;
+    # enabled phases mix the predicted head output with its configured truth target.
     ablation_ground_truth_embedding_fraction: Optional[float] = None
 
     # ------------------------------------------------------------------
@@ -328,13 +332,6 @@ class ClassifierConfig:
                 f"pooling_strategy='mean'; got embedding_source={self.embedding_source!r}, "
                 f"pooling_strategy={self.pooling_strategy!r}."
             )
-        expected_dim = EMBEDDING_DIMS.get("chemberta-v3")
-        if expected_dim != 384:
-            raise ValueError(
-                "Embedding-fidelity target registry must attest ChemBERTa-v3 as 384-D; "
-                f"registry dimension={expected_dim!r}."
-            )
-
     def validate_xgboost_config(self) -> None:
         """Validate the complete native external-memory XGBoost contract."""
         if self.xgboost_external_memory is None:
@@ -440,37 +437,11 @@ class EncoderPretrainDataConfig:
 
     # What annotations to generate during data preparation
     annotations_to_generate: List[
-        Literal[
-            "fingerprint",
-            "class",
-            "all_classes",
-            "chemberta-v1",
-            "chemberta-v2",
-            "chemberta-v3",
-            "cddd",
-            "chemformer",
-            "molformer",
-            "chemeleon",
-            "mist-1.8B",
-            "mist-28M",
-        ]
+        Stage1Annotation
     ] = field(
         default_factory=lambda: cast(
             List[
-                Literal[
-                    "fingerprint",
-                    "class",
-                    "all_classes",
-                    "chemberta-v1",
-                    "chemberta-v2",
-                    "chemberta-v3",
-                    "cddd",
-                    "chemformer",
-                    "molformer",
-                    "chemeleon",
-                    "mist-1.8B",
-                    "mist-28M",
-                ]
+                Stage1Annotation
             ],
             ["fingerprint"],
         )
@@ -490,7 +461,7 @@ class EncoderPretrainDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood", "list_exclude_cv"] = "bitbirch_stratified"
+    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood", "list_exclude_cv", "list_exclusion"] = "bitbirch_stratified"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -560,20 +531,20 @@ class EncoderPretrainDataConfig:
                 "EncoderPretrainDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
             )
-        allowed_methods = ("bitbirch_stratified", "bitbirch_ood", "list_exclude_cv")
+        allowed_methods = ("bitbirch_stratified", "bitbirch_ood", "list_exclude_cv", "list_exclusion")
         if self.splitting_method not in allowed_methods:
             raise ValueError(
                 f"{type(self).__name__}.splitting_method received "
                 f"{self.splitting_method!r}; allowed values are {allowed_methods}. "
                 "Legacy ordinary split methods require configuration migration."
             )
-        if self.splitting_method == "list_exclude_cv":
+        if self.splitting_method in ("list_exclude_cv", "list_exclusion"):
             if not self.exclusion_list_csv:
-                raise ValueError("exclusion_list_csv is required when splitting_method='list_exclude_cv'; got None.")
+                raise ValueError(f"exclusion_list_csv is required when splitting_method={self.splitting_method!r}; got None.")
             exclusion_path = Path(self.exclusion_list_csv)
             if not exclusion_path.is_file():
-                raise ValueError(f"list_exclude_cv exclusion_list_csv must be a readable file; path={str(exclusion_path)!r}.")
-            if isinstance(self.cv_folds, bool) or not isinstance(self.cv_folds, int) or self.cv_folds < 2:
+                raise ValueError(f"{self.splitting_method} exclusion_list_csv must be a readable file; path={str(exclusion_path)!r}.")
+            if self.splitting_method == "list_exclude_cv" and (isinstance(self.cv_folds, bool) or not isinstance(self.cv_folds, int) or self.cv_folds < 2):
                 raise ValueError(f"cv_folds must be a non-boolean integer >= 2; got {self.cv_folds!r} (type={type(self.cv_folds).__name__}).")
         elif self.splitting_method == "bitbirch_ood":
             if not self.ood_class_pairs:
@@ -703,7 +674,7 @@ class PretrainEncoderTrainingConfig:
     min_delta: float = 0.0
 
     # Which annotation to train on (must be in STAGE1_VALID_ANNOTATIONS, or "multi" for multi-target)
-    train_annotation: Literal[*STAGE1_VALID_ANNOTATIONS, "multi"] = "fingerprint"
+    train_annotation: Union[Stage1Annotation, Literal["multi"]] = "fingerprint"
 
     # SSL parameters
     ssl_method: Literal["barlow_twins", "contrastive"] = "barlow_twins"
@@ -853,7 +824,7 @@ class HeadPretrainDataConfig:
     smiles_column: str = "smiles"
     label_column: str = "label"
 
-    # Embeddings to generate/cache - supports all mol_embed_service models
+    # Embeddings to generate/cache for the established Stage-2 subset.
     embeddings_to_generate: List[
         Literal[
             "fingerprint",
@@ -861,7 +832,6 @@ class HeadPretrainDataConfig:
             "chemberta-v2",
             "chemberta-v3",
             "cddd",
-            "chemformer",
             "molformer",
         ]
     ] = field(
@@ -873,7 +843,6 @@ class HeadPretrainDataConfig:
                     "chemberta-v2",
                     "chemberta-v3",
                     "cddd",
-                    "chemformer",
                     "molformer",
                 ]
             ],
@@ -906,31 +875,11 @@ class HeadPretrainDataConfig:
 class PretrainHeadConfig:
     """Model configuration for head pretraining (Stage 2)."""
 
-    # Type of embedding input - supports fingerprint and all mol_embed_service models
-    embedding_type: Literal[
-        "fingerprint",
-        "chemberta-v1",
-        "chemberta-v2",
-        "chemberta-v3",
-        "cddd",
-        "chemformer",
-        "molformer",
-        "chemeleon",
-        "mist-1.8B",
-        "mist-28M",
-    ] = "fingerprint"
+    # Stage 2 intentionally retains its established subset of service models.
+    embedding_type: Literal["fingerprint", "chemberta-v1", "chemberta-v2", "chemberta-v3", "cddd", "molformer", "chemeleon", "mist-1.8B", "mist-28M"] = "fingerprint"
 
-    # Embedding dimensions (based on mol_embed_service specifications)
+    # Fingerprint width is project-configurable; molecular widths are service-owned.
     fingerprint_dim: int = 2048
-    chemberta_v1_dim: int = 768  # Original ChemBERTa (ZINC base)
-    chemberta_v2_dim: int = 384  # 77M MLM
-    chemberta_v3_dim: int = 384  # 77M MTR
-    cddd_dim: int = 512  # Continuous descriptors
-    chemformer_dim: int = 384  # ChemBERTa-v3 based
-    molformer_dim: int = 768  # MoLFormer-XL
-    chemeleon_dim: int = 2048  # ChemProp MPNN
-    mist_1_8B_dim: int = 2304  # MIST 1.8B
-    mist_28M_dim: int = 512  # MIST 28M
 
     # Head architecture
     head: MLPHeadConfig = field(default_factory=MLPHeadConfig)
@@ -943,25 +892,14 @@ class PretrainHeadConfig:
     @property
     def input_dim(self) -> int:
         """Get input dimension based on embedding type."""
-        dims = {
-            "fingerprint": self.fingerprint_dim,
-            "chemberta-v1": self.chemberta_v1_dim,
-            "chemberta-v2": self.chemberta_v2_dim,
-            "chemberta-v3": self.chemberta_v3_dim,
-            "cddd": self.cddd_dim,
-            "chemformer": self.chemformer_dim,
-            "molformer": self.molformer_dim,
-            "chemeleon": self.chemeleon_dim,
-            "mist-1.8B": self.mist_1_8B_dim,
-            "mist-28M": self.mist_28M_dim,
-        }
-        dim = dims.get(self.embedding_type)
-        if dim is None:
-            raise ValueError(
-                f"Unknown embedding_type '{self.embedding_type}'. "
-                f"Supported types: {list(dims.keys())}"
-            )
-        return dim
+        if self.embedding_type == "fingerprint":
+            return self.fingerprint_dim
+        if self.embedding_type in STAGE2_MODEL_EMBEDDINGS:
+            return EMBEDDING_DIMS[self.embedding_type]
+        supported = ["fingerprint", *STAGE2_MODEL_EMBEDDINGS]
+        raise ValueError(
+            f"Unknown embedding_type {self.embedding_type!r}. Supported types: {supported}"
+        )
 
 
 @dataclass
@@ -979,7 +917,6 @@ class PretrainHeadTrainingConfig:
         "chemberta-v2",
         "chemberta-v3",
         "cddd",
-        "chemformer",
         "molformer",
     ] = "fingerprint"
 
@@ -1060,37 +997,11 @@ class FinetuneDataConfig:
 
     # What annotations to generate during data preparation
     annotations_to_generate: List[
-        Literal[
-            "fingerprint",
-            "class",
-            "all_classes",
-            "chemberta-v1",
-            "chemberta-v2",
-            "chemberta-v3",
-            "cddd",
-            "chemformer",
-            "molformer",
-            "chemeleon",
-            "mist-1.8B",
-            "mist-28M",
-        ]
+        Stage1Annotation
     ] = field(
         default_factory=lambda: cast(
             List[
-                Literal[
-                    "fingerprint",
-                    "class",
-                    "all_classes",
-                    "chemberta-v1",
-                    "chemberta-v2",
-                    "chemberta-v3",
-                    "cddd",
-                    "chemformer",
-                    "molformer",
-                    "chemeleon",
-                    "mist-1.8B",
-                    "mist-28M",
-                ]
+                Stage1Annotation
             ],
             ["all_classes"],
         )
@@ -1113,7 +1024,7 @@ class FinetuneDataConfig:
     # If True, drop spectra where collision_energy_NCE is null.
     # If False, retain them; allowed for use_collision_energy="never" and
     # "when_available"; forbidden for "always" (enforced in validation.py).
-    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood", "list_exclude_cv"] = "bitbirch_stratified"
+    splitting_method: Literal["bitbirch_stratified", "bitbirch_ood", "list_exclude_cv", "list_exclusion"] = "bitbirch_stratified"
     splitting_seed: int = 42
     test_fraction: float = 0.1
     val_fraction: float = 0.1
@@ -1176,20 +1087,20 @@ class FinetuneDataConfig:
                 "FinetuneDataConfig.filter_ion_mode must be None, 'P', or 'N' "
                 f"(got {self.filter_ion_mode!r})."
             )
-        allowed_methods = ("bitbirch_stratified", "bitbirch_ood", "list_exclude_cv")
+        allowed_methods = ("bitbirch_stratified", "bitbirch_ood", "list_exclude_cv", "list_exclusion")
         if self.splitting_method not in allowed_methods:
             raise ValueError(
                 f"{type(self).__name__}.splitting_method received "
                 f"{self.splitting_method!r}; allowed values are {allowed_methods}. "
                 "Legacy ordinary split methods require configuration migration."
             )
-        if self.splitting_method == "list_exclude_cv":
+        if self.splitting_method in ("list_exclude_cv", "list_exclusion"):
             if not self.exclusion_list_csv:
-                raise ValueError("exclusion_list_csv is required when splitting_method='list_exclude_cv'; got None.")
+                raise ValueError(f"exclusion_list_csv is required when splitting_method={self.splitting_method!r}; got None.")
             exclusion_path = Path(self.exclusion_list_csv)
             if not exclusion_path.is_file():
-                raise ValueError(f"list_exclude_cv exclusion_list_csv must be a readable file; path={str(exclusion_path)!r}.")
-            if isinstance(self.cv_folds, bool) or not isinstance(self.cv_folds, int) or self.cv_folds < 2:
+                raise ValueError(f"{self.splitting_method} exclusion_list_csv must be a readable file; path={str(exclusion_path)!r}.")
+            if self.splitting_method == "list_exclude_cv" and (isinstance(self.cv_folds, bool) or not isinstance(self.cv_folds, int) or self.cv_folds < 2):
                 raise ValueError(f"cv_folds must be a non-boolean integer >= 2; got {self.cv_folds!r} (type={type(self.cv_folds).__name__}).")
         elif self.splitting_method == "bitbirch_ood":
             if not self.ood_class_pairs:
@@ -1349,7 +1260,7 @@ class FinetuneTrainingConfig:
     # preserves the legacy finetuning data/model/loss path exactly.
     embedding_loss: Literal["cosine", "mse", "cosine_mse", "none"] = "none"
     embedding_loss_fraction: float = 0.0
-    embedding_target: Literal[*STAGE1_VALID_ANNOTATIONS] = "fingerprint"
+    embedding_target: Stage1Annotation = "fingerprint"
 
     # Class imbalance handling
     false_negative_penalty_factor: Union[float, Dict[str, float]] = 1.0
@@ -1884,6 +1795,9 @@ def load_yaml_to_dataclass(
                 "non-boolean integer >= 0 for new training execution."
             )
 
+    if cls is PretrainHeadConfig and isinstance(data, dict):
+        _reject_removed_stage2_dimensions(data, path)
+
     if not is_dataclass(cls):
         raise RuntimeError(f"{cls} is not a dataclass")
 
@@ -1925,8 +1839,20 @@ def load_yaml_to_dataclass(
     return config
 
 
+def _reject_removed_stage2_dimensions(data: Dict[str, Any], source: Any) -> None:
+    removed = {key: data[key] for key in REMOVED_STAGE2_DIM_FIELDS if key in data}
+    if removed:
+        raise ValueError(
+            f"Removed Stage-2 service dimension override(s) in {source}: {removed}. "
+            "Molecular embedding widths are owned by mol_embed_service; delete these keys. "
+            "Only fingerprint_dim remains configurable."
+        )
+
+
 def load_yaml_to_dataclass_dict(data: Dict[str, Any], cls: Type[T]) -> T:
     """Helper to load a dict into a dataclass (used for nested configs)."""
+    if cls is PretrainHeadConfig:
+        _reject_removed_stage2_dimensions(data, "configuration dictionary")
     if not is_dataclass(cls):
         raise RuntimeError(f"{cls} is not a dataclass")
 

@@ -499,17 +499,16 @@ def compute_embeddings_for_smiles(
     device: str,
 ) -> np.ndarray:
     """Compute embeddings via mol_embed_service."""
+    if model_name not in EMBEDDING_DIMS:
+        raise ValueError(
+            f"Unknown embedding model {model_name!r}; supported service models: "
+            f"{list(EMBEDDING_DIMS)}"
+        )
+    expected_dim = EMBEDDING_DIMS[model_name]
     if not smiles_list:
-        expected_dim = EMBEDDING_DIMS.get(model_name, 2048)
         return np.zeros((0, expected_dim), dtype=np.float32)
 
-    try:
-        from mol_embed_service import embed_smiles
-    except ImportError as exc:
-        raise ImportError(
-            f"mol_embed_service is required for embedding type '{model_name}'. "
-            "Ensure it is installed in the pixi environment."
-        ) from exc
+    from mol_embed_service import embed_smiles
 
     with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tmp:
         temp_path = tmp.name
@@ -526,7 +525,6 @@ def compute_embeddings_for_smiles(
     finally:
         Path(temp_path).unlink(missing_ok=True)
 
-    expected_dim = EMBEDDING_DIMS.get(model_name, 2048)
     if embeddings.shape != (len(smiles_list), expected_dim):
         raise ValueError(
             f"Embedding shape mismatch for model '{model_name}': "

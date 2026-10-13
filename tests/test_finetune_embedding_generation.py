@@ -151,7 +151,8 @@ def test_finetuned_embedding_override_reaches_constructed_classifier_sources():
         _get_finetuned_embedding_extractor(model_without_head, "head", Path("checkpoint.ckpt"))
 
 
-def test_finetune_chemberta_annotation_uses_embedding_config(monkeypatch):
+@pytest.mark.parametrize("model_name", ["chemberta-v3", "mol-jepa"])
+def test_finetune_embedding_annotation_uses_embedding_config(monkeypatch, model_name):
     calls = {}
 
     def fake_get_embedding_polars(smiles, *, model_name, cache_dir, batch_size, device):
@@ -173,15 +174,15 @@ def test_finetune_chemberta_annotation_uses_embedding_config(monkeypatch):
 
     result = target_generation.add_annotation(
         pl.DataFrame({"smiles": ["CCO", "CCN"]}),
-        "chemberta-v3",
+        model_name,
         data_config,
     )
 
     assert calls == {
-        "model_name": "chemberta-v3",
+        "model_name": model_name,
         "smiles": ["CCO", "CCN"],
         "cache_dir": "data/embedding-cache",
         "batch_size": 17,
         "device": "cpu",
     }
-    assert annotation_column_name("chemberta-v3") in result.columns
+    assert annotation_column_name(model_name) in result.columns

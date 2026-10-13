@@ -101,6 +101,44 @@ except Exception:
     InductorError = Exception  # type: ignore[misc,assignment]
 
 
+def _stage1_artifact_metadata(
+    model_cfg: PretrainEncoderConfig,
+    training_cfg: PretrainEncoderTrainingConfig,
+    target_dim: Any,
+    metadata_path: Path,
+) -> dict[str, Any]:
+    """Publish the physical Stage 1 head width resolved during model construction."""
+    resolved_model = {
+        "encoder_architecture": _dataclass_to_dict(model_cfg.architecture),
+        "mask_logic": model_cfg.mask_logic,
+        "use_collision_energy": model_cfg.use_collision_energy,
+    }
+    annotation = training_cfg.train_annotation
+    is_single_representation = (
+        isinstance(target_dim, int)
+        and not training_cfg.multi_target
+        and annotation in ("fingerprint", *EMBEDDING_DIMS)
+    )
+    head = None
+    if is_single_representation:
+        head = {
+            "target_kind": "FINGERPRINT" if annotation == "fingerprint" else "EMBEDDING",
+            "single_target": True,
+            "head_config": _dataclass_to_dict(model_cfg.fingerprint_head),
+            "output_dim": target_dim,
+            "source_stage": "pretrain",
+            "source_path": str(metadata_path),
+        }
+        if annotation != "fingerprint":
+            head["target_name"] = annotation
+    return {
+        "schema_version": 1,
+        "stage": "pretrain",
+        "resolved_model": resolved_model,
+        "pretrained_head": head,
+    }
+
+
 def _stage3_artifact_metadata(
     model_cfg: FinetuneModelConfig,
     training_cfg: FinetuneTrainingConfig,
@@ -135,12 +173,13 @@ def _stage3_artifact_metadata(
             {
                 "fraction": model_cfg.classifier.ablation_ground_truth_embedding_fraction,
                 "representation": "head_output",
-                "target": "chemberta-v3",
-                "target_dimension": 384,
+                "target": resolved_checkpoint.head_provenance["target_name"],
+                "target_dimension": resolved_checkpoint.head_provenance["output_dim"],
                 "pooling": "mean",
                 "mix_order": "molecule_mean_before_mix",
             }
             if model_cfg.classifier.ablation_ground_truth_embedding_fraction is not None
+            and resolved_checkpoint is not None
             else None
         ),
     }
@@ -215,9 +254,14 @@ def _canonical_mlp_split_metrics(
     }
 
 
-def _write_canonical_mlp_metrics(log_dir: Path, split_metrics: dict[str, dict[str, dict]]) -> None:
+def _write_canonical_mlp_metrics(
+    log_dir: Path,
+    split_metrics: dict[str, dict[str, dict]],
+    *,
+    splits: tuple[str, ...] = ("train", "val", "test"),
+) -> None:
     """Publish the canonical independent-binary MLP metric artifacts."""
-    expected_splits = ("train", "val", "test")
+    expected_splits = splits
     missing = [split for split in expected_splits if split not in split_metrics]
     if missing:
         raise RuntimeError(
@@ -299,10 +343,15 @@ def _clean_legacy_mlp_metric_artifacts(log_dir: Path) -> None:
             raise ValueError(f"Expected MLP metric staging path to be a directory or absent, got {staging_path}.")
 
 
-def _clean_mlp_artifacts_before_fit(trainer: ptl.Trainer, log_dir: Path) -> None:
-    """Clean shared legacy MLP artifacts once, then release all ranks."""
+def _clean_mlp_artifacts_before_fit(
+    trainer: ptl.Trainer, log_dir: Path, *, list_exclusion: bool = False
+) -> None:
+    """Clean stale metric/publication artifacts once before a new fit."""
     if trainer.strategy.is_global_zero:
         _clean_legacy_mlp_metric_artifacts(log_dir)
+        if list_exclusion:
+            for name in ("val_predictions.parquet", "threshold_calibration.json"):
+                (log_dir / name).unlink(missing_ok=True)
     trainer.strategy.barrier("mlp_legacy_metric_artifact_cleanup")
 
 
@@ -341,6 +390,106 @@ def _publish_calibrated_mlp_artifacts(
     trainer.strategy.barrier("mlp_threshold_calibration_publication")
     if error is not None:
         raise RuntimeError(f"Global-zero MLP threshold publication failed: {error}")
+
+
+def _write_attested_empty_prediction(log_dir: Path, split: str) -> None:
+    """Create a typed zero-row prediction artifact from a fitted role schema."""
+    template_path = log_dir / "train_predictions.parquet"
+    if not template_path.is_file():
+        raise ValueError(f"Cannot attest empty split={split!r}: train prediction schema is absent at {template_path}.")
+    pl.read_parquet(template_path).head(0).write_parquet(log_dir / f"{split}_predictions.parquet")
+
+
+def _role_population(dm: Any, split: str) -> Any:
+    return getattr(getattr(dm, "engine", None), "prepared_role_populations", {}).get(split)
+
+
+def _role_artifact_attestation(path: Path, role: str, *, id_column: str) -> dict[str, Any]:
+    frame = pl.read_parquet(path)
+    ids = frame.get_column(id_column).to_list()
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"Role artifact has duplicate IDs: role={role!r}, path={path}, id_column={id_column!r}.")
+    ordered_hash = hashlib.sha256()
+    for value in ids:
+        ordered_hash.update(int(value).to_bytes(8, "little", signed=True))
+    ordered_digest = ordered_hash.hexdigest()
+    return {
+        "file": path.name, "sha256": sha256_file(path),
+        "row_count": frame.height, "schema": {name: str(dtype) for name, dtype in frame.schema.items()},
+        "id_column": id_column, "ordered_id_digest": ordered_digest,
+        "population": {
+            "role": role, "survivor_count": frame.height,
+            "survivor_ordered_id_digest": ordered_digest,
+            "status": "present" if frame.height else "attested_empty",
+        },
+    }
+
+
+def _publish_role_artifact_manifest(
+    path: Path, roles: tuple[str, ...], *, suffix: str, id_column: str,
+    shared_file: bool = False,
+) -> dict[str, Any]:
+    role_artifacts = {}
+    for role in roles:
+        role_path = path if shared_file else path.parent / f"{role}{suffix}"
+        attestation = _role_artifact_attestation(role_path, role, id_column=id_column)
+        if shared_file:
+            frame = pl.read_parquet(role_path).filter(pl.col("split") == role)
+            ids = frame.get_column(id_column).to_list()
+            ordered_hash = hashlib.sha256()
+            for value in ids:
+                ordered_hash.update(int(value).to_bytes(8, "little", signed=True))
+            ordered_digest = ordered_hash.hexdigest()
+            attestation.update({"row_count": frame.height, "ordered_id_digest": ordered_digest,
+                                "population": {"role": role, "survivor_count": frame.height,
+                                               "survivor_ordered_id_digest": ordered_digest,
+                                               "status": "present" if frame.height else "attested_empty"}})
+        role_artifacts[role] = attestation
+    return {"schema": "list-exclusion-role-artifacts-v1", "evaluated_splits": list(roles),
+            "role_artifacts": role_artifacts}
+
+
+def _publish_fixed_mlp_artifacts(
+    trainer: ptl.Trainer,
+    log_dir: Path,
+    *,
+    annotation_dir: Path,
+    outputs_are_spectrum_level: bool,
+    prediction_threshold: float,
+) -> None:
+    """Publish train/test MLP metrics at the configured threshold, without calibration."""
+    error: str | None = None
+    if trainer.strategy.is_global_zero:
+        try:
+            (log_dir / "threshold_calibration.json").unlink(missing_ok=True)
+            if outputs_are_spectrum_level:
+                pool_mlp_prediction_artifacts(
+                    log_dir, annotation_dir, threshold=prediction_threshold,
+                    splits=("train", "test"),
+                )
+            metrics = canonical_mlp_metrics_from_artifacts(
+                log_dir, prediction_threshold, splits=("train", "test")
+            )
+            prediction_frame = pl.read_parquet(log_dir / "train_predictions.parquet")
+            id_column = "mol_label" if "mol_label" in prediction_frame.columns else "spectrum_id"
+            manifest = _publish_role_artifact_manifest(
+                log_dir / "train_predictions.parquet", ("train", "test"),
+                suffix="_predictions.parquet", id_column=id_column,
+            )
+            checkpoint_path = log_dir / "best_model.ckpt"
+            metadata_path = log_dir / "configs_used.json"
+            manifest.update({
+                "checkpoint_sha256": sha256_file(checkpoint_path),
+                "metadata_sha256": sha256_file(metadata_path),
+            })
+            (log_dir / "predictions.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            _write_canonical_mlp_metrics(log_dir, metrics, splits=("train", "test"))
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+    error = trainer.strategy.broadcast(error)
+    trainer.strategy.barrier("list_exclusion_fixed_mlp_publication")
+    if error is not None:
+        raise RuntimeError(f"Global-zero fixed-threshold MLP publication failed: {error}")
 
 
 def _cleanup_cuda_after_compile_failure() -> None:
@@ -386,9 +535,8 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
     recompilation storms from dropout masks, train/eval modes, and SSL views.
 
     Compilation is skipped when ``DISABLE_TORCH_COMPILE`` is set in the
-    environment, or when the active environment cannot compile the encoder
-    (e.g. missing CUDA development headers for the Triton backend). In the
-    latter case a warning is logged and the uncompiled encoder is returned.
+    environment. If the compile probe fails, the exception and traceback are
+    logged, and the uncompiled encoder is returned.
     """
     if os.environ.get("DISABLE_TORCH_COMPILE", "").lower() in ("1", "true", "yes"):
         print("[train_from_configs] DISABLE_TORCH_COMPILE is set; using uncompiled encoder.")
@@ -418,18 +566,12 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
             device = torch.device("cuda")
         encoder = encoder.to(device)
 
-        # Use ``reduce-overhead`` for the FlexAttention block-mask path.
-        # ``max-autotune-no-cudagraphs`` was historically used here, but the
-        # aggressive autotuning can select triton kernel configurations that
-        # trigger device-side index-out-of-bounds asserts on real batches
-        # (even though the probe-dummy-batch benchmark succeeds).
-        # ``reduce-overhead`` suppresses the risky autotuning while still
-        # applying inductor's optimisation passes and lowering FlexAttention
-        # to fused triton kernels.  CUDA graph capture is skipped here anyway
-        # because it is incompatible with the dynamic sequence lengths we use.
+        # Let Dynamo infer dynamic dimensions while retaining guards for static
+        # block geometry. Default mode avoids reduce-overhead CUDA Graph
+        # recordings for every distinct packed sequence length.
         # ``flash_attn`` is not installed, so the ``AUTO`` backend in
         # ``flex_attention`` will fall back to the Triton Flex kernel.
-        compiled = torch.compile(encoder, dynamic=True, mode="reduce-overhead")
+        compiled = torch.compile(encoder, mode="default")
 
         # Probe-compile the encoder on a tiny dummy batch. This catches
         # environment issues (e.g. missing cuda.h for Triton) before training
@@ -472,16 +614,18 @@ def _compile_encoder(encoder: torch.nn.Module) -> torch.nn.Module:
         return compiled
     except InductorError as exc:
         logger.warning(
-            f"torch.compile probe failed (likely missing CUDA dev headers); "
-            f"using uncompiled encoder with eager Flex Attention. Error: {exc}"
+            f"torch.compile probe failed with {type(exc).__name__}: {exc}; "
+            "using uncompiled encoder with eager Flex Attention.",
+            exc_info=True,
         )
         _disable_flex_attention_compile(encoder)
         _cleanup_cuda_after_compile_failure()
         return encoder
     except Exception as exc:
         logger.warning(
-            f"Failed to torch.compile encoder; proceeding with uncompiled encoder "
-            f"and eager Flex Attention. Error: {exc}"
+            f"Failed to torch.compile encoder with {type(exc).__name__}: {exc}; "
+            "proceeding with uncompiled encoder and eager Flex Attention.",
+            exc_info=True,
         )
         _disable_flex_attention_compile(encoder)
         _cleanup_cuda_after_compile_failure()
@@ -2327,8 +2471,14 @@ def _canonicalize_keyed_values(values: np.ndarray, ids: np.ndarray, association:
         raise ValueError(f"Keyed extraction values split={split!r} row mismatch: values_shape={values.shape}, ids_shape={ids.shape}.")
     if len(np.unique(ids)) != len(ids):
         raise ValueError(f"Keyed extraction values split={split!r} have duplicate spectrum IDs: count={len(ids)}, unique={len(np.unique(ids))}.")
-    positions = association.align_values({int(sid): index for index, sid in enumerate(ids.tolist())})
-    return values[np.asarray(positions, dtype=np.int64)]
+    canonical_ids = np.asarray(association.spectrum_id, dtype=np.int64)
+    if len(np.unique(canonical_ids)) != len(canonical_ids) or len(canonical_ids) != len(ids):
+        raise ValueError(f"Keyed extraction association mismatch split={split!r}: canonical_rows={len(canonical_ids)}, canonical_unique={len(np.unique(canonical_ids))}, value_rows={len(ids)}.")
+    positions = {int(spectrum_id): index for index, spectrum_id in enumerate(ids.tolist())}
+    missing = [int(spectrum_id) for spectrum_id in canonical_ids if int(spectrum_id) not in positions]
+    if missing:
+        raise ValueError(f"Keyed extraction values split={split!r} do not cover canonical spectrum IDs: missing_ids={missing[:5]}.")
+    return values[np.asarray([positions[int(spectrum_id)] for spectrum_id in canonical_ids], dtype=np.int64)]
 
 
 def _canonicalize_extraction_rows(
@@ -2433,33 +2583,14 @@ def _pool_classifier_embedding_results(
     return results
 
 
-def _pool_fidelity_targets(target: np.ndarray, molecule_ids: np.ndarray) -> np.ndarray:
-    """Pool one raw ground-truth embedding per molecule, preserving target identity."""
-    target = np.asarray(target)
-    molecule_ids = np.asarray(molecule_ids)
-    if target.ndim != 2 or target.shape[0] != len(molecule_ids):
-        raise ValueError(
-            f"Embedding-fidelity target alignment failed: target_shape={target.shape!r}, "
-            f"molecule_ids_shape={molecule_ids.shape!r}."
-        )
-    rows = []
-    for molecule_id in np.unique(molecule_ids):
-        group = target[molecule_ids == molecule_id]
-        if not np.array_equal(group, np.broadcast_to(group[0], group.shape)):
-            raise ValueError(
-                f"Conflicting ChemBERTa targets for molecule_id={molecule_id!r}: "
-                f"shape={group.shape!r}, values={group.tolist()!r}."
-            )
-        rows.append(group[0])
-    return np.stack(rows).astype(np.float32, copy=False)
-
-
 def _apply_embedding_fidelity_fraction(
     results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]],
     raw_targets: Dict[str, Tuple[np.ndarray, np.ndarray]],
     fraction: float,
     pooling_strategy: Optional[str],
     associations: Optional[Mapping[str, Any]] = None,
+    *,
+    expected_dim: int,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Pool raw predictions, then mix them with pooled targets.
 
@@ -2467,7 +2598,7 @@ def _apply_embedding_fidelity_fraction(
     after cache writes ensures a fraction run can never persist its mixed
     representation for a later fraction.
     """
-    from src.training.embedding_ablation import mix_embeddings_numpy
+    from src.training.embedding_ablation import mix_embeddings_numpy, pool_consistent_targets_numpy
 
     pooled = _pool_classifier_embedding_results(results, pooling_strategy, associations)
     if pooling_strategy != "mean":
@@ -2482,15 +2613,376 @@ def _apply_embedding_fidelity_fraction(
                 f"mol_labels={mol_labels!r}, target_splits={sorted(raw_targets)!r}."
             )
         target_rows, target_molecules = raw_targets[split]
-        target = _pool_fidelity_targets(target_rows, target_molecules)
+        target = pool_consistent_targets_numpy(target_rows, target_molecules)
         if target.shape != X.shape:
             raise ValueError(
                 f"Embedding-fidelity pooled target shape mismatch for split={split}: "
                 f"predicted_shape={X.shape!r}, target_shape={target.shape!r}."
             )
-        mixed = mix_embeddings_numpy(X, target, fraction)
+        mixed = mix_embeddings_numpy(X, target, fraction, expected_dim=expected_dim)
         pooled[split] = (mixed, y, pt, ids, mol_labels)
     return pooled
+
+
+def _stage1_profile_feature(
+    profile: Mapping[str, Any], embedding_source: str, fidelity_target: Any,
+    requested_target: str | None = None,
+) -> tuple[str, int]:
+    """Resolve profile columns using the Stage-1 export target contract."""
+    if embedding_source == "encoder":
+        return "encoder_embedding", int(profile["encoder_dim"])
+    targets = tuple(profile["targets"])
+    if fidelity_target is not None:
+        target = fidelity_target.target_name
+    elif requested_target is not None:
+        target = requested_target
+    elif len(targets) == 1:
+        target = targets[0]
+    else:
+        raise ValueError(
+            f"Stage-1 {embedding_source!r} cache needs an explicit target for a multi-target profile; "
+            f"available_targets={targets!r}."
+        )
+    columns_key, dims_key = (
+        ("output_columns", "output_dims") if embedding_source == "head"
+        else ("hidden_columns", "hidden_dims") if embedding_source == "last_hidden_layer"
+        else (None, None)
+    )
+    if columns_key is None:
+        raise ValueError(f"Unsupported Stage-1 embedding source={embedding_source!r}.")
+    try:
+        return str(profile[columns_key][target]), int(profile[dims_key][target])
+    except KeyError as exc:
+        raise ValueError(
+            f"Stage-1 profile lacks selected {embedding_source!r} target={target!r}; "
+            f"available_targets={targets!r}."
+        ) from exc
+
+
+def _extract_deferred_embeddings_for_classifier(
+    model: SimpleTokenClassifier,
+    datamodule: SpectralLightningDataModule,
+    training_cfg: FinetuneTrainingConfig,
+    device: str,
+    materialized_checkpoint: Any,
+    split_identity: Optional[Mapping[str, Any]],
+    scratch_dir: Path,
+) -> Dict[str, Tuple[Any, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+    """Prepare scalar metadata and keyed raw-feature stores without split matrices."""
+    from torch.utils.data import DataLoader
+    from src.embedding_store import ParquetEmbeddingSource, ParquetEmbeddingWriter
+    from src.utils.pooling import reduce_labels_by_mol_numpy
+
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    classifier = model.config.classifier
+    embedding_source = classifier.embedding_source
+    pooling_strategy = classifier.pooling_strategy
+    if pooling_strategy not in (None, "mean"):
+        raise ValueError(f"Deferred extraction supports mean or no pooling, got {pooling_strategy!r}.")
+    fraction = classifier.ablation_ground_truth_embedding_fraction
+    fidelity_target = model.fidelity_target
+    if fraction is not None and (embedding_source != "head" or pooling_strategy != "mean" or fidelity_target is None):
+        raise ValueError("Deferred fidelity extraction requires validated head provenance and mean pooling.")
+    emb_col = {"encoder": "encoder_embedding", "last_hidden_layer": "last_hidden_layer_embedding", "head": "head_output"}.get(embedding_source, f"embedding_{embedding_source}")
+    ann_col = annotation_column_name(training_cfg.train_annotation)
+    target_col = None
+    fidelity_target_name = None
+    fidelity_target_dim = None
+    if fraction is not None:
+        if fidelity_target is None:
+            raise ValueError("Deferred fidelity extraction lacks validated target provenance.")
+        fidelity_target_name = fidelity_target.target_name
+        fidelity_target_dim = int(fidelity_target.output_dim)
+        target_col = annotation_column_name(fidelity_target_name)
+    output_dim = int(model.embedding_dim_for_source(embedding_source))
+    required_splits = ("train", "test") if (split_identity or {}).get("split_validation") == "absent" else ("train", "val", "test")
+    associations = {split: datamodule.engine.dataset_index_association(split) for split in required_splits}
+    source_dir = (Path(training_cfg.precomputed_embeddings_path) if training_cfg.precomputed_embeddings_path is not None
+                  else Path(training_cfg.checkpoint_path).parent / "precomputed_embeddings" if training_cfg.checkpoint_path is not None else None)
+    save_dir = source_dir
+    stage1_cache = False
+    if source_dir is not None and (source_dir / "manifest.json").is_file():
+        try:
+            stage1_payload = json.loads((source_dir / "manifest.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            stage1_payload = {}
+        stage1_cache = "profile" in stage1_payload and "role_artifacts" in stage1_payload
+        if stage1_cache:
+            save_dir = source_dir.with_name("classifier_features")
+    cache_dir = save_dir if save_dir is not None and save_dir.is_dir() else source_dir
+    expected_manifest = None
+    if save_dir is not None and training_cfg.checkpoint_path is not None and materialized_checkpoint is not None:
+        source = materialized_checkpoint.source
+        expected_manifest = {
+            "schema_version": 2 if required_splits == ("train", "test") else 1,
+            "required_splits": list(required_splits), "checkpoint_path": str(source.checkpoint_path),
+            "checkpoint_sha256": source.checkpoint_sha256, "metadata_path": str(source.metadata_path),
+            "metadata_sha256": source.metadata_sha256, "embedding_source": embedding_source,
+            "output_dim": output_dim, "split_dir": str(Path(datamodule.split_dir).expanduser().resolve()),
+            "split_manifest_schema": (split_identity or {}).get("split_manifest_schema"),
+            "split_publication_id": (split_identity or {}).get("split_publication_id"),
+            "split_manifest_id": (split_identity or {}).get("split_manifest_id"),
+            "split_assignment_digest": (split_identity or {}).get("split_assignment_digest"),
+        }
+    if cache_dir is not None and any((cache_dir / f"{split}_embeddings.parquet").exists() for split in associations):
+        if training_cfg.checkpoint_path is None or materialized_checkpoint is None:
+            raise ValueError("Precomputed embedding Parquets require canonical checkpoint provenance.")
+    cache_valid = False
+    if cache_dir is not None and expected_manifest is not None and all((cache_dir / f"{s}_embeddings.parquet").is_file() for s in associations):
+        try:
+            cached_manifest = json.loads((cache_dir / "manifest.json").read_text())
+            profile = cached_manifest.get("profile")
+            if profile is None:
+                cache_valid = all(cached_manifest.get(k) == v for k, v in expected_manifest.items())
+            else:
+                profile_column, profile_dim = _stage1_profile_feature(
+                    profile, embedding_source, fidelity_target,
+                )
+                cache_valid = all(
+                    cached_manifest.get(k) == v for k, v in expected_manifest.items()
+                    if k not in {"output_dim", "embedding_source"}
+                )
+                cache_valid = cache_valid and (
+                    profile_column == emb_col
+                    and profile_dim == output_dim
+                    and isinstance(cached_manifest.get("role_artifacts"), dict)
+                )
+            if required_splits == ("train", "test"):
+                cache_valid = cache_valid and not (cache_dir / "val_embeddings.parquet").exists()
+            if cache_valid:
+                for split in associations:
+                    if emb_col not in pl.scan_parquet(cache_dir / f"{split}_embeddings.parquet").collect_schema():
+                        cache_valid = False
+                        break
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            cache_valid = False
+
+    staging_dir = (save_dir.with_name(save_dir.name + ".tmp") if save_dir is not None else scratch_dir / "raw")
+    live_metadata = {}
+    if not cache_valid:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        model.eval()
+        model.to(device)
+        for param in model.parameters():
+            param.requires_grad = False
+        try:
+            datasets = {"train": datamodule.train_dataset, "val": datamodule.val_dataset, "test": datamodule.test_dataset}
+            for split, association in associations.items():
+                dataset = datasets[split]
+                if dataset is None or len(dataset) == 0:
+                    if split == "test" and required_splits == ("train", "test"):
+                        empty_writer = ParquetEmbeddingWriter(staging_dir / f"{split}_embeddings.parquet", emb_col, output_dim)
+                        empty_writer.finish(np.asarray(association.spectrum_id, dtype=np.int64))
+                        if fraction is not None:
+                            if fidelity_target_dim is None:
+                                raise ValueError("Deferred fidelity extraction lacks a validated target dimension.")
+                            empty_target_writer = ParquetEmbeddingWriter(
+                                scratch_dir / "fidelity-targets" / f"{split}_targets.parquet",
+                                "ground_truth_target", fidelity_target_dim,
+                            )
+                            empty_target_writer.finish(np.asarray(association.spectrum_id, dtype=np.int64))
+                        train_ids, train_y, train_possible, train_molecules = live_metadata["train"]
+                        live_metadata[split] = (
+                            np.empty((0,), dtype=np.int64),
+                            np.empty((0,) + train_y.shape[1:], dtype=np.float32),
+                            np.empty((0,) + train_possible.shape[1:], dtype=np.float32),
+                            np.empty((0,), dtype=np.int64) if train_molecules is not None else None,
+                        )
+                    continue
+                writer = ParquetEmbeddingWriter(staging_dir / f"{split}_embeddings.parquet", emb_col, output_dim)
+                metadata_ids, metadata_y, metadata_possible, metadata_molecules = [], [], [], []
+                possible_present = True
+                target_writer = None
+                if fraction is not None:
+                    if fidelity_target_dim is None:
+                        raise ValueError("Deferred fidelity extraction lacks a validated target dimension.")
+                    target_dir = scratch_dir / "fidelity-targets"
+                    target_writer = ParquetEmbeddingWriter(
+                        target_dir / f"{split}_targets.parquet", "ground_truth_target", fidelity_target_dim
+                    )
+                try:
+                    loader = DataLoader(dataset, batch_size=datamodule.batch_size, shuffle=False, num_workers=0, collate_fn=dataset.collate)
+                    with torch.no_grad():
+                        for batch in loader:
+                            batch = batch.to(device)
+                            features = model.get_embedding(batch).detach().cpu().numpy()
+                            batch_ids = batch.spectrum_id.detach().cpu().numpy()
+                            writer.write(batch_ids, features)
+                            batch_y = batch.y.detach().cpu().numpy()
+                            if batch_y.ndim == 2 and batch_y.shape[1] == 1:
+                                batch_y = batch_y.squeeze(1)
+                            metadata_ids.append(batch_ids)
+                            metadata_y.append(batch_y.astype(np.float32, copy=False))
+                            if batch.possible_targets is not None:
+                                batch_possible = batch.possible_targets.detach().cpu().numpy()
+                                if batch_possible.ndim == 2 and batch_possible.shape[1] == 1:
+                                    batch_possible = batch_possible.squeeze(1)
+                                metadata_possible.append(batch_possible.astype(np.float32, copy=False))
+                            else:
+                                possible_present = False
+                            if pooling_strategy is not None:
+                                metadata_molecules.append(batch.mol_label.detach().cpu().numpy().astype(np.int64, copy=False))
+                            if target_writer is not None:
+                                if batch.multi_y is None or fidelity_target_name not in batch.multi_y:
+                                    raise ValueError(
+                                        f"Deferred fidelity extraction requires batch.multi_y[{fidelity_target_name!r}]; "
+                                        f"available_targets={sorted(batch.multi_y or {})!r}."
+                                    )
+                                target_values = batch.multi_y[fidelity_target_name].detach().cpu().numpy()
+                                target_writer.write(batch_ids, target_values)
+                                del target_values
+                            del batch_ids, features, batch, batch_y
+                    if not possible_present:
+                        possible_values = np.ones_like(np.concatenate(metadata_y))
+                    else:
+                        possible_values = np.concatenate(metadata_possible).astype(np.float32, copy=False)
+                    live_metadata[split] = (
+                        np.concatenate(metadata_ids).astype(np.int64, copy=False),
+                        np.concatenate(metadata_y).astype(np.float32, copy=False),
+                        possible_values,
+                        np.concatenate(metadata_molecules).astype(np.int64, copy=False) if metadata_molecules else None,
+                    )
+                    expected_ids = np.asarray(association.spectrum_id, dtype=np.int64)
+                    writer.finish(expected_ids)
+                    if target_writer is not None:
+                        target_writer.finish(expected_ids)
+                except BaseException:
+                    writer.abort()
+                    if target_writer is not None:
+                        target_writer.abort()
+                    raise
+                finally:
+                    del loader
+            feature_dir = staging_dir
+        except BaseException:
+            if staging_dir.exists() and (save_dir is not None or staging_dir != scratch_dir):
+                shutil.rmtree(staging_dir)
+            raise
+        finally:
+            model.cpu()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    else:
+        feature_dir = cache_dir
+    if feature_dir is None:
+        raise ValueError("Deferred extraction did not resolve a raw-feature store directory.")
+
+    try:
+        results = {}
+        # Metadata is deliberately narrow and comes from the batches that produced
+        # each cold raw feature store; cache hits use persisted annotations instead.
+        for split, association in associations.items():
+            annotation_path = Path(datamodule.lmdb_dir) / f"{split}.parquet"
+            ann_scan = pl.scan_parquet(annotation_path) if cache_valid else None
+            schema = ann_scan.collect_schema() if ann_scan is not None else pl.Schema()
+            required = ["spectrum_id", ann_col]
+            if "possible_targets" in schema:
+                required.append("possible_targets")
+            if pooling_strategy is not None:
+                required.append("mol_label")
+            if cache_valid:
+                missing_columns = [col for col in required if col not in schema]
+                if missing_columns:
+                    raise ValueError(f"Deferred metadata columns missing for split={split}: missing={missing_columns}, available={schema.names()}.")
+            canonical_ids = np.asarray(association.spectrum_id, dtype=np.int64)
+            if cache_valid:
+                assert ann_scan is not None
+                if target_col is not None and target_col not in schema:
+                    raise ValueError(f"Cached fidelity target column missing for split={split}: required={target_col!r}, available={schema.names()}.")
+                annotation_ids = ann_scan.select("spectrum_id").collect()["spectrum_id"].to_numpy().astype(np.int64, copy=False)
+                missing_ids = np.setdiff1d(canonical_ids, annotation_ids)[:5].tolist()
+                extra_ids = np.setdiff1d(annotation_ids, canonical_ids)[:5].tolist()
+                if len(annotation_ids) != len(canonical_ids) or len(np.unique(annotation_ids)) != len(annotation_ids) or missing_ids or extra_ids:
+                    raise ValueError(f"Deferred annotation coverage mismatch split={split}: association_rows={len(canonical_ids)}, annotation_rows={len(annotation_ids)}, unique_annotation_ids={len(np.unique(annotation_ids))}, missing_ids={missing_ids}, extra_ids={extra_ids}.")
+                ordered = (pl.DataFrame({"spectrum_id": canonical_ids, "__ordinal": np.arange(len(canonical_ids), dtype=np.int64)})
+                           .lazy().join(ann_scan.select(required), on="spectrum_id", how="left").sort("__ordinal").collect())
+                if ordered.height != len(canonical_ids) or ordered[ann_col].null_count():
+                    raise ValueError(f"Deferred metadata coverage mismatch for split={split}: expected_rows={len(canonical_ids)}, observed_rows={ordered.height}, null_labels={ordered[ann_col].null_count()}.")
+                yraw = ordered[ann_col].to_list()
+                first = next((value for value in yraw if value is not None), None)
+                if not yraw:
+                    train_sample = pl.read_parquet(Path(datamodule.lmdb_dir) / "train.parquet")[ann_col][0]
+                    sample_array = np.asarray(train_sample)
+                    y = np.empty((0, sample_array.size), dtype=np.float32) if sample_array.ndim else np.empty((0,), dtype=np.float32)
+                else:
+                    y = np.vstack(yraw).astype(np.float32) if first is not None and hasattr(first, "__len__") and not isinstance(first, (str, bytes)) else np.asarray(yraw, dtype=np.float32)
+                if "possible_targets" in ordered.columns:
+                    praw = ordered["possible_targets"].to_list()
+                    pfirst = next((value for value in praw if value is not None), None)
+                    if not praw:
+                        possible = np.empty_like(y)
+                    else:
+                        possible = np.vstack(praw).astype(np.float32) if pfirst is not None and hasattr(pfirst, "__len__") and not isinstance(pfirst, (str, bytes)) else np.asarray(praw, dtype=np.float32)
+                else:
+                    possible = np.ones_like(y)
+            else:
+                raw_ids, y, possible, raw_molecules = live_metadata[split]
+                y = _canonicalize_keyed_values(y, raw_ids, association, split)
+                possible = _canonicalize_keyed_values(possible, raw_ids, association, split)
+                if raw_molecules is not None:
+                    raw_molecules = _canonicalize_keyed_values(raw_molecules, raw_ids, association, split)
+                ordered = pl.DataFrame({"spectrum_id": canonical_ids})
+                if raw_molecules is not None:
+                    ordered = ordered.with_columns(pl.Series("mol_label", raw_molecules))
+            if training_cfg.target_classes is not None and y.ndim > 1:
+                target_indices = [FLAT_CLASSES.index(c) for c in training_cfg.target_classes if c in FLAT_CLASSES]
+                if target_indices:
+                    y = y[:, target_indices]
+                    if possible.ndim > 1:
+                        possible = possible[:, target_indices]
+            if pooling_strategy is not None and ordered["mol_label"].null_count():
+                raise ValueError(f"Deferred molecule metadata contains null mol_label values: split={split}, nulls={ordered['mol_label'].null_count()}, rows={ordered.height}.")
+            molecules = ordered["mol_label"].to_numpy().astype(np.int64) if pooling_strategy is not None else None
+            if molecules is not None:
+                y, possible = reduce_labels_by_mol_numpy(y, possible, molecules)
+                classifier_ids = np.unique(molecules)
+            else:
+                classifier_ids = canonical_ids
+            target_path = None
+            target_column_source = None
+            if target_col is not None:
+                if cache_valid:
+                    target_path, target_column_source = annotation_path, target_col
+                else:
+                    target_path = scratch_dir / "fidelity-targets" / f"{split}_targets.parquet"
+                    target_column_source = "ground_truth_target"
+            source = ParquetEmbeddingSource(
+                feature_dir / f"{split}_embeddings.parquet", emb_col, output_dim,
+                classifier_ids, canonical_ids, molecules, pooling_strategy,
+                target_path=target_path, target_column=target_column_source,
+                target_dim=None if fidelity_target is None else fidelity_target.output_dim,
+                fidelity_fraction=fraction,
+            )
+            if len(y) != source.shape[0] or len(possible) != source.shape[0]:
+                raise ValueError(f"Deferred metadata/source alignment mismatch split={split}: source={source.shape}, y={y.shape}, possible={possible.shape}.")
+            results[split] = (source, y, possible, classifier_ids, classifier_ids if molecules is not None else None)
+        if not cache_valid and save_dir is not None:
+            if expected_manifest is None:
+                raise ValueError("Embedding cache publication requires canonical checkpoint provenance.")
+            (staging_dir / "manifest.json").write_text(json.dumps(expected_manifest, indent=2) + "\n")
+            backup = save_dir.with_name(save_dir.name + ".old")
+            if backup.exists():
+                shutil.rmtree(backup)
+            had_previous_cache = save_dir.exists()
+            if had_previous_cache:
+                save_dir.replace(backup)
+            try:
+                staging_dir.replace(save_dir)
+            except BaseException:
+                if had_previous_cache and backup.exists() and not save_dir.exists():
+                    backup.replace(save_dir)
+                raise
+            for feature_source, *_ in results.values():
+                feature_source.path = save_dir / feature_source.path.name
+            if backup.exists():
+                shutil.rmtree(backup)
+        return results
+    except BaseException:
+        if not cache_valid and save_dir is not None and staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        raise
 
 
 def _extract_embeddings_for_classifier(
@@ -2500,7 +2992,10 @@ def _extract_embeddings_for_classifier(
     device: str,
     materialized_checkpoint: Any = None,
     split_identity: Optional[Mapping[str, Any]] = None,
-) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+    *,
+    deferred_features: bool = False,
+    scratch_dir: Optional[Path] = None,
+) -> Dict[str, Tuple[Any, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Extract embeddings and labels from all splits for non-MLP classifiers.
 
     Returns a dict with keys ``train``, ``val``, ``test``.  Each value is a
@@ -2511,9 +3006,18 @@ def _extract_embeddings_for_classifier(
     - ``ids``: spectrum_ids      (n_samples,)
     - ``mol_labels``: molecule labels (n_samples,) or None when pooling is off
     """
+    if deferred_features:
+        if scratch_dir is None:
+            raise ValueError("Deferred embedding extraction requires a caller-owned scratch_dir.")
+        return _extract_deferred_embeddings_for_classifier(
+            model, datamodule, training_cfg, device, materialized_checkpoint,
+            split_identity, Path(scratch_dir),
+        )
+
     # ------------------------------------------------------------------
     # Fast path: load precomputed embeddings from Stage 1
     # ------------------------------------------------------------------
+    no_validation = (split_identity or {}).get("split_validation") == "absent"
     embedding_source = model.config.classifier.embedding_source
     pooling_strategy = model.config.classifier.pooling_strategy
     ablation_fraction = model.config.classifier.ablation_ground_truth_embedding_fraction
@@ -2522,10 +3026,15 @@ def _extract_embeddings_for_classifier(
             "Embedding-fidelity extraction requires embedding_source='head' and pooling_strategy='mean'; "
             f"got embedding_source={embedding_source!r}, pooling_strategy={pooling_strategy!r}."
         )
-    ablation_target_col = annotation_column_name("chemberta-v3") if ablation_fraction is not None else None
+    fidelity_target = model.fidelity_target
+    if ablation_fraction is not None and fidelity_target is None:
+        raise ValueError("Active embedding-fidelity extraction lacks validated head target provenance.")
+    ablation_target_col = annotation_column_name(fidelity_target.target_name) if fidelity_target is not None else None
+    emb_col = {"encoder": "encoder_embedding", "last_hidden_layer": "last_hidden_layer_embedding", "head": "head_output"}.get(embedding_source, f"embedding_{embedding_source}")
+    required_splits = ("train", "test") if no_validation else ("train", "val", "test")
     associations = {
         split: datamodule.engine.dataset_index_association(split)
-        for split in ("train", "val", "test")
+        for split in required_splits
     }
 
     # Determine where to look for precomputed embeddings.
@@ -2542,10 +3051,23 @@ def _extract_embeddings_for_classifier(
         embeddings_dir = None
         dir_source = ""
 
+    derived_embeddings_dir = None
+    if embeddings_dir is not None:
+        source_manifest_path = embeddings_dir / "manifest.json"
+        if source_manifest_path.is_file():
+            try:
+                source_manifest = json.loads(source_manifest_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                source_manifest = {}
+            if "profile" in source_manifest and "role_artifacts" in source_manifest:
+                derived_embeddings_dir = embeddings_dir.with_name("classifier_features")
+                if derived_embeddings_dir.is_dir():
+                    embeddings_dir = derived_embeddings_dir
+
     if embeddings_dir is not None:
         required_files = [
             embeddings_dir / f"{split}_embeddings.parquet"
-            for split in ("train", "val", "test")
+            for split in required_splits
         ]
         all_found = all(f.exists() for f in required_files)
         manifest_path = embeddings_dir / "manifest.json"
@@ -2567,7 +3089,8 @@ def _extract_embeddings_for_classifier(
                 try:
                     manifest = json.loads(manifest_path.read_text())
                     expected_manifest = {
-                        "schema_version": 1,
+                        "schema_version": 2 if no_validation else 1,
+                        "required_splits": ["train", "test"] if no_validation else ["train", "val", "test"],
                         "checkpoint_path": str(cache_source.checkpoint_path),
                         "checkpoint_sha256": cache_source.checkpoint_sha256,
                         "metadata_path": str(cache_source.metadata_path),
@@ -2580,7 +3103,23 @@ def _extract_embeddings_for_classifier(
                         "split_manifest_id": (split_identity or {}).get("split_manifest_id"),
                         "split_assignment_digest": (split_identity or {}).get("split_assignment_digest"),
                     }
-                    manifest_valid = all(manifest.get(key) == value for key, value in expected_manifest.items())
+                    profile = manifest.get("profile")
+                    manifest_valid = all(
+                        manifest.get(key) == value
+                        for key, value in expected_manifest.items()
+                        if profile is None or key not in {"output_dim", "embedding_source"}
+                    )
+                    if profile is not None:
+                        profile_column, profile_dim = _stage1_profile_feature(
+                            profile, embedding_source, fidelity_target,
+                        )
+                        manifest_valid = manifest_valid and (
+                            profile_column == emb_col
+                            and profile_dim == int(model.embedding_dim_for_source(embedding_source))
+                            and isinstance(manifest.get("role_artifacts"), dict)
+                        )
+                    if no_validation:
+                        manifest_valid = manifest_valid and not (embeddings_dir / "val_embeddings.parquet").exists()
                 except (OSError, json.JSONDecodeError, ValueError, TypeError):
                     manifest_valid = False
             all_found = all_found and manifest_valid
@@ -2611,13 +3150,18 @@ def _extract_embeddings_for_classifier(
             ann_col = annotation_column_name(training_cfg.train_annotation)
             cache_miss = False
 
-            for split in ("train", "val", "test"):
+            for split in required_splits:
                 embeddings_df = pl.read_parquet(embeddings_dir / f"{split}_embeddings.parquet")
                 annotations_df = pl.read_parquet(datamodule.lmdb_dir / f"{split}.parquet")
 
                 # Select only needed columns from annotations
                 needed_cols = ["spectrum_id", ann_col]
                 if ablation_target_col is not None:
+                    if ablation_target_col not in annotations_df.columns:
+                        raise ValueError(
+                            f"Embedding-fidelity requires annotation column={ablation_target_col!r}; "
+                            f"available_columns={annotations_df.columns!r}, split={split!r}."
+                        )
                     needed_cols.append(ablation_target_col)
                 if "possible_targets" in annotations_df.columns:
                     needed_cols.append("possible_targets")
@@ -2628,7 +3172,7 @@ def _extract_embeddings_for_classifier(
                 if ann_col not in annotations_df.columns:
                     raise ValueError(
                         f"Annotation column '{ann_col}' not found in {datamodule.lmdb_dir / f'{split}.parquet'}. "
-                        f"Available columns: {annotations_df.columns.tolist()}. "
+                        f"Available columns: {annotations_df.columns!r}. "
                         f"train_annotation='{training_cfg.train_annotation}'"
                     )
 
@@ -2656,16 +3200,7 @@ def _extract_embeddings_for_classifier(
                         f"Available columns: {joined.columns.tolist()}"
                     )
 
-                # Select embedding column
-                if embedding_source == "encoder":
-                    emb_col = "encoder_embedding"
-                elif embedding_source == "last_hidden_layer":
-                    emb_col = "last_hidden_layer_embedding"
-                elif embedding_source == "head":
-                    emb_col = "head_output"
-                else:
-                    emb_col = f"embedding_{embedding_source}"
-
+                # Select the profile-attested Stage-1 feature column.
                 # Graceful fall-through if expected column is not in cached file
                 if emb_col not in joined.columns:
                     logger.warning(
@@ -2676,7 +3211,10 @@ def _extract_embeddings_for_classifier(
                     cache_miss = True
                     break
 
-                X = np.vstack(joined[emb_col].to_list()).astype(np.float32)
+                X = (
+                    np.vstack(joined[emb_col].to_list()).astype(np.float32)
+                    if joined.height else np.empty((0, int(model.embedding_dim_for_source(embedding_source))), dtype=np.float32)
+                )
                 ids = joined["spectrum_id"].to_numpy().astype(np.int64)
 
                 # Extract mol_label if pooling; null IDs cannot be pooled safely.
@@ -2692,8 +3230,11 @@ def _extract_embeddings_for_classifier(
 
                 # Extract labels
                 y_raw = joined[ann_col].to_list()
-                first_y = y_raw[0]
-                if hasattr(first_y, "__len__") and not isinstance(first_y, (str, bytes)):
+                if not y_raw:
+                    annotation_meta = pl.read_parquet(datamodule.lmdb_dir / f"train.parquet")[ann_col]
+                    sample_target = np.asarray(annotation_meta[0])
+                    y = np.empty((0, sample_target.size), dtype=np.float32) if sample_target.ndim else np.empty((0,), dtype=np.float32)
+                elif hasattr(y_raw[0], "__len__") and not isinstance(y_raw[0], (str, bytes)):
                     y = np.vstack(y_raw).astype(np.float32)
                 else:
                     y = np.array(y_raw, dtype=np.float32)
@@ -2705,7 +3246,11 @@ def _extract_embeddings_for_classifier(
                             f"available_columns={joined.columns!r}."
                         )
                     target_raw = joined[ablation_target_col].to_list()
-                    target = np.vstack(target_raw).astype(np.float32)
+                    target = (
+                        np.vstack(target_raw).astype(np.float32)
+                        if target_raw
+                        else np.empty((0, int(fidelity_target.output_dim)), dtype=np.float32)
+                    )
                     if "mol_label" not in joined.columns:
                         raise ValueError(
                             f"Embedding-fidelity target validation requires mol_label for split={split}; "
@@ -2719,8 +3264,9 @@ def _extract_embeddings_for_classifier(
                 # Extract possible_targets
                 if "possible_targets" in joined.columns:
                     pt_raw = joined["possible_targets"].to_list()
-                    first_pt = pt_raw[0]
-                    if hasattr(first_pt, "__len__") and not isinstance(first_pt, (str, bytes)):
+                    if not pt_raw:
+                        pt = np.empty_like(y, dtype=np.float32)
+                    elif hasattr(pt_raw[0], "__len__") and not isinstance(pt_raw[0], (str, bytes)):
                         pt = np.vstack(pt_raw).astype(np.float32)
                     else:
                         pt = np.array(pt_raw, dtype=np.float32)
@@ -2759,13 +3305,14 @@ def _extract_embeddings_for_classifier(
                 )
 
             if not cache_miss:
-                return _apply_embedding_fidelity_fraction(
-                    results,
-                    raw_targets,
-                    ablation_fraction,
-                    pooling_strategy,
-                    associations,
-                ) if ablation_fraction is not None else _pool_classifier_embedding_results(results, pooling_strategy, associations)
+                if ablation_fraction is not None:
+                    if fidelity_target is None:
+                        raise ValueError("Active embedding-fidelity cache extraction lacks validated target provenance.")
+                    return _apply_embedding_fidelity_fraction(
+                        results, raw_targets, ablation_fraction, pooling_strategy, associations,
+                        expected_dim=fidelity_target.output_dim,
+                    )
+                return _pool_classifier_embedding_results(results, pooling_strategy, associations)
 
     # ------------------------------------------------------------------
     # Compute embeddings from scratch via the frozen encoder + dataloader.
@@ -2785,15 +3332,24 @@ def _extract_embeddings_for_classifier(
     results: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
     raw_targets: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
 
-    for split_name, split_dataset in [
-        ("train", datamodule.train_dataset),
-        ("val", datamodule.val_dataset),
-        ("test", datamodule.test_dataset),
-    ]:
+    available_datasets = {"train": datamodule.train_dataset, "val": datamodule.val_dataset, "test": datamodule.test_dataset}
+    for split_name in required_splits:
+        split_dataset = available_datasets[split_name]
         if split_dataset is None or len(split_dataset) == 0:
-            logger.warning(
-                f"[_extract_embeddings] {split_name} dataset is empty or None, skipping."
-            )
+            if no_validation and split_name == "test":
+                train_result = results["train"]
+                empty_ids = np.asarray(associations["test"].spectrum_id, dtype=np.int64)
+                results["test"] = (
+                    np.empty((0, train_result[0].shape[1]), dtype=np.float32),
+                    np.empty((0,) + train_result[1].shape[1:], dtype=np.float32),
+                    np.empty((0,) + train_result[2].shape[1:], dtype=np.float32),
+                    empty_ids,
+                    np.empty((0,), dtype=np.int64) if train_result[4] is not None else None,
+                )
+                if ablation_fraction is not None:
+                    raw_targets["test"] = (np.empty((0, fidelity_target.output_dim), dtype=np.float32), empty_ids)
+                continue
+            logger.warning(f"[_extract_embeddings] {split_name} dataset is empty or None, skipping.")
             continue
 
         loader = DataLoader(
@@ -2813,12 +3369,15 @@ def _extract_embeddings_for_classifier(
                 emb = model.get_embedding(batch)
                 all_X.append(emb.cpu().numpy())
                 if ablation_fraction is not None:
-                    if batch.multi_y is None or "chemberta-v3" not in batch.multi_y:
+                    if fidelity_target is None:
+                        raise ValueError("Active embedding-fidelity live extraction lacks validated target provenance.")
+                    target_name = fidelity_target.target_name
+                    if batch.multi_y is None or target_name not in batch.multi_y:
                         raise ValueError(
-                            "Embedding-fidelity live extraction requires batch.multi_y['chemberta-v3']; "
+                            f"Embedding-fidelity live extraction requires batch.multi_y[{target_name!r}]; "
                             f"available_targets={sorted(batch.multi_y or {})!r}."
                         )
-                    all_targets.append(batch.multi_y["chemberta-v3"].cpu().numpy())
+                    all_targets.append(batch.multi_y[target_name].cpu().numpy())
 
                 y = batch.y.cpu().numpy()
                 if y.ndim == 2 and y.shape[1] == 1:
@@ -2868,11 +3427,12 @@ def _extract_embeddings_for_classifier(
     # Save extracted embeddings for reuse on future runs.
     # Save to the same dir we would have loaded from (encoder checkpoint dir).
     # ------------------------------------------------------------------
-    save_dir: Optional[Path] = None
-    if training_cfg.precomputed_embeddings_path is not None:
-        save_dir = Path(training_cfg.precomputed_embeddings_path)
-    elif training_cfg.checkpoint_path is not None:
-        save_dir = Path(training_cfg.checkpoint_path).parent / "precomputed_embeddings"
+    save_dir: Optional[Path] = derived_embeddings_dir
+    if save_dir is None:
+        if training_cfg.precomputed_embeddings_path is not None:
+            save_dir = Path(training_cfg.precomputed_embeddings_path)
+        elif training_cfg.checkpoint_path is not None:
+            save_dir = Path(training_cfg.checkpoint_path).parent / "precomputed_embeddings"
 
     if save_dir is not None:
         if training_cfg.checkpoint_path is None or materialized_checkpoint is None:
@@ -2894,10 +3454,16 @@ def _extract_embeddings_for_classifier(
             emb_col = f"embedding_{embedding_source}"
         for split_name, (X_s, _y_s, _pt_s, ids_s, _mol_labels_s) in results.items():
             out_path = staging_dir / f"{split_name}_embeddings.parquet"
-            df = pl.DataFrame({
-                "spectrum_id": ids_s.astype(np.int64),
-                emb_col: X_s.tolist(),
-            })
+            if len(ids_s):
+                df = pl.DataFrame({
+                    "spectrum_id": ids_s.astype(np.int64),
+                    emb_col: X_s.tolist(),
+                })
+            else:
+                df = pl.DataFrame([
+                    pl.Series("spectrum_id", [], dtype=pl.Int64),
+                    pl.Series(emb_col, [], dtype=pl.List(pl.Float32)),
+                ])
             df.write_parquet(out_path)
             logger.info(
                 f"[_extract_embeddings] Staged {split_name} embeddings ({emb_col}) at {out_path} "
@@ -2906,7 +3472,8 @@ def _extract_embeddings_for_classifier(
         if training_cfg.checkpoint_path is not None:
             cache_source = materialized_checkpoint.source
             manifest = {
-                "schema_version": 1,
+                "schema_version": 2 if (split_identity or {}).get("split_validation") == "absent" else 1,
+                "required_splits": ["train", "test"] if (split_identity or {}).get("split_validation") == "absent" else ["train", "val", "test"],
                 "checkpoint_path": str(cache_source.checkpoint_path),
                 "checkpoint_sha256": cache_source.checkpoint_sha256,
                 "metadata_path": str(cache_source.metadata_path),
@@ -2945,7 +3512,12 @@ def _extract_embeddings_for_classifier(
     )
 
     if ablation_fraction is not None:
-        return _apply_embedding_fidelity_fraction(results, raw_targets, ablation_fraction, pooling_strategy, associations)
+        if fidelity_target is None:
+            raise ValueError("Active embedding-fidelity extraction lacks validated target provenance.")
+        return _apply_embedding_fidelity_fraction(
+            results, raw_targets, ablation_fraction, pooling_strategy, associations,
+            expected_dim=fidelity_target.output_dim,
+        )
     return _pool_classifier_embedding_results(results, pooling_strategy, associations)
 
 
@@ -3020,26 +3592,29 @@ def _train_non_mlp_classifier(
         )
     )
     X_train, y_train, pt_train, ids_train, mol_labels_train = embeddings["train"]
-    X_val, y_val, pt_val, ids_val, mol_labels_val = embeddings["val"]
+    no_validation = (split_identity or {}).get("split_validation") == "absent"
+    if no_validation:
+        X_val = y_val = pt_val = ids_val = mol_labels_val = None
+    else:
+        X_val, y_val, pt_val, ids_val, mol_labels_val = embeddings["val"]
     X_test, y_test, pt_test, ids_test, mol_labels_test = embeddings["test"]
-    eval_splits = ("train", "val", "test")
-    if ctype == "tabpfn" and not classifier_cfg.predict_train_split:
+    eval_splits = (("train", "test") if classifier_cfg.predict_train_split else ("test",)) if no_validation else ("train", "val", "test")
+    if not no_validation and ctype == "tabpfn" and not classifier_cfg.predict_train_split:
         eval_splits = ("val", "test")
 
     if ctype == "tabpfn" and classifier_cfg.output_mode == "independent_binary":
         from src.common_tabpfn import fit_independent_binary_tabpfn
 
         use_molecule_ids = force_molecule_ids or classifier_cfg.pooling_strategy is not None
-        ids_by_split = {
-            "train": mol_labels_train if use_molecule_ids else ids_train,
-            "val": mol_labels_val if use_molecule_ids else ids_val,
-            "test": mol_labels_test if use_molecule_ids else ids_test,
-        }
+        ids_by_split = {"train": mol_labels_train if use_molecule_ids else ids_train,
+                        "test": mol_labels_test if use_molecule_ids else ids_test}
+        if not no_validation:
+            ids_by_split["val"] = mol_labels_val if use_molecule_ids else ids_val
         id_col_name = "mol_label" if use_molecule_ids else "spectrum_id"
         per_class, predictions, aggregate = fit_independent_binary_tabpfn(
-            X_by_split={"train": X_train, "val": X_val, "test": X_test},
-            y_by_split={"train": y_train, "val": y_val, "test": y_test},
-            possible_by_split={"train": pt_train, "val": pt_val, "test": pt_test},
+            X_by_split={"train": X_train, **({} if no_validation else {"val": X_val}), "test": X_test},
+            y_by_split={"train": y_train, **({} if no_validation else {"val": y_val}), "test": y_test},
+            possible_by_split={"train": pt_train, **({} if no_validation else {"val": pt_val}), "test": pt_test},
             target_names=target_names,
             threshold=float(training_cfg.positive_threshold),
             max_context_size=classifier_cfg.max_context_size,
@@ -3055,7 +3630,19 @@ def _train_non_mlp_classifier(
             id_col_name=id_col_name,
             beta=float(training_cfg.fbeta_beta),
             eval_splits=list(eval_splits),
+            threshold_policy="fixed" if no_validation else "validation_calibrated",
         )
+        if no_validation:
+            manifest = _publish_role_artifact_manifest(
+                ckpt_dir / "predictions.parquet", tuple(eval_splits), suffix=".parquet",
+                id_column=id_col_name, shared_file=True,
+            )
+            metadata_path = ckpt_dir / "configs_used.json"
+            if metadata_path.is_file():
+                manifest["metadata_sha256"] = sha256_file(metadata_path)
+            (ckpt_dir / "predictions.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            return {"per_class_metrics": per_class, "all_predictions": predictions,
+                    "aggregate_metrics": aggregate, "fitted_paths": {}}
         validation_labels = []
         validation_probs = []
         validation_masks = []
@@ -3135,17 +3722,17 @@ def _train_non_mlp_classifier(
         # Slice labels for this class
         if y_train.ndim == 1:
             y_train_c = y_train
-            y_val_c = y_val
+            y_val_c = None if y_val is None else y_val
             y_test_c = y_test
             pt_train_c = pt_train
-            pt_val_c = pt_val
+            pt_val_c = None if pt_val is None else pt_val
             pt_test_c = pt_test
         else:
             y_train_c = y_train[:, class_idx]
-            y_val_c = y_val[:, class_idx]
+            y_val_c = None if y_val is None else y_val[:, class_idx]
             y_test_c = y_test[:, class_idx]
             pt_train_c = pt_train[:, class_idx]
-            pt_val_c = pt_val[:, class_idx]
+            pt_val_c = None if pt_val is None else pt_val[:, class_idx]
             pt_test_c = pt_test[:, class_idx]
 
         # Build context mask (in-bounds samples)
@@ -3345,6 +3932,8 @@ def _train_non_mlp_classifier(
             ("val", (X_val, y_val_c, pt_val_c)),
             ("test", (X_test, y_test_c, pt_test_c)),
         ]:
+            if split_name not in eval_splits:
+                continue
             mask = pt_s > 0.5
             probs = np.zeros(len(y_s), dtype=np.float32)
 
@@ -3431,67 +4020,75 @@ def _train_non_mlp_classifier(
         _log_class_metrics(class_name, class_idx, metrics)
         _save_incremental_metrics(ckpt_dir, per_class_metrics)
 
-    # Final prediction thresholds are calibrated once from pooled validation
-    # cells across classes. The same scalar is applied to every split.
-    validation_labels = []
-    validation_probs = []
-    validation_masks = []
-    validation_class_ids = []
-    for class_name, class_predictions in all_predictions.items():
-        status = per_class_metrics.get(class_name, {})
-        if status.get("insufficient_data", False) or "val" not in class_predictions:
-            continue
-        item = class_predictions["val"]
-        valid = np.asarray(item.get("in_bounds", item.get("valid")), dtype=bool)
-        if not valid.any():
-            continue
-        # Slice to valid cells before concatenating so skipped/insufficient
-        # classes and their zero placeholders cannot enter calibration.
-        valid_count = int(valid.sum())
-        validation_labels.append(np.asarray(item["labels"])[valid])
-        validation_probs.append(np.asarray(item["probs"])[valid])
-        validation_masks.append(np.ones(valid_count, dtype=bool))
-        validation_class_ids.append(np.full(valid_count, class_name, dtype=object))
-    if not validation_labels:
-        raise ValueError(
-            "Final classifier threshold calibration found no successfully fitted valid validation cells; "
-            f"per_class_status={per_class_metrics!r}."
+    # Validation-based calibration is preserved for ordinary methods only.
+    if no_validation:
+        (ckpt_dir / "threshold_calibration.json").unlink(missing_ok=True)
+        threshold = float(training_cfg.positive_threshold)
+        for class_predictions in all_predictions.values():
+            for item in class_predictions.values():
+                item["preds"] = (np.asarray(item["probs"]) >= threshold).astype(np.int8)
+        calibration = None
+    else:
+        validation_labels = []
+        validation_probs = []
+        validation_masks = []
+        validation_class_ids = []
+    if not no_validation:
+        for class_name, class_predictions in all_predictions.items():
+            status = per_class_metrics.get(class_name, {})
+            if status.get("insufficient_data", False) or "val" not in class_predictions:
+                continue
+            item = class_predictions["val"]
+            valid = np.asarray(item.get("in_bounds", item.get("valid")), dtype=bool)
+            if not valid.any():
+                continue
+            # Slice to valid cells before concatenating so skipped/insufficient
+            # classes and their zero placeholders cannot enter calibration.
+            valid_count = int(valid.sum())
+            validation_labels.append(np.asarray(item["labels"])[valid])
+            validation_probs.append(np.asarray(item["probs"])[valid])
+            validation_masks.append(np.ones(valid_count, dtype=bool))
+            validation_class_ids.append(np.full(valid_count, class_name, dtype=object))
+        if not validation_labels:
+            raise ValueError(
+                "Final classifier threshold calibration found no successfully fitted valid validation cells; "
+                f"per_class_status={per_class_metrics!r}."
+            )
+        calibration = calibrate_threshold(
+            np.concatenate(validation_labels), np.concatenate(validation_probs), np.concatenate(validation_masks),
+            beta=beta, class_ids=np.concatenate(validation_class_ids),
         )
-    calibration = calibrate_threshold(
-        np.concatenate(validation_labels), np.concatenate(validation_probs), np.concatenate(validation_masks),
-        beta=beta, class_ids=np.concatenate(validation_class_ids),
-    )
-    threshold = float(calibration["threshold"])
-    calibration.update({"source": "final classifier validation probabilities", "scope": "global"})
-    for class_name, class_predictions in all_predictions.items():
-        if per_class_metrics.get(class_name, {}).get("insufficient_data", False):
-            continue
-        for split_name, item in class_predictions.items():
-            item["preds"] = (np.asarray(item["probs"]) >= threshold).astype(np.int8)
-            metric = per_class_metrics.get(class_name, {}).get(split_name)
-            mask = np.asarray(item["in_bounds"], dtype=bool)
-            if metric is not None and mask.any():
-                yt = np.asarray(item["labels"])[mask].astype(np.int64)
-                yp = item["preds"][mask].astype(np.int64)
-                metric["precision"] = float(precision_score(yt, yp, zero_division=0))
-                metric["recall"] = float(recall_score(yt, yp, zero_division=0))
-                metric["f1"] = float(f1_score(yt, yp, zero_division=0))
-                metric["fbeta"] = float(fbeta_score(yt, yp, beta=beta, zero_division=0))
-                tp = int(((yt == 1) & (yp == 1)).sum())
-                fp = int(((yt == 0) & (yp == 1)).sum())
-                tn = int(((yt == 0) & (yp == 0)).sum())
-                fn = int(((yt == 1) & (yp == 0)).sum())
-                metric["tp"] = tp
-                metric["fp"] = fp
-                metric["tn"] = tn
-                metric["fn"] = fn
-                metric["support_positive"] = tp + fn
-                metric["support_negative"] = tn + fp
-                metric["specificity"] = float(tn / (tn + fp)) if (tn + fp) else 0.0
-                metric["threshold"] = threshold
-                metric["beta"] = beta
-    with open(ckpt_dir / "threshold_calibration.json", "w") as fh:
-        json.dump(calibration, fh, indent=2)
+        threshold = float(calibration["threshold"])
+        calibration.update({"source": "final classifier validation probabilities", "scope": "global"})
+        for class_name, class_predictions in all_predictions.items():
+            if per_class_metrics.get(class_name, {}).get("insufficient_data", False):
+                continue
+            for split_name, item in class_predictions.items():
+                item["preds"] = (np.asarray(item["probs"]) >= threshold).astype(np.int8)
+                metric = per_class_metrics.get(class_name, {}).get(split_name)
+                mask = np.asarray(item["in_bounds"], dtype=bool)
+                if metric is not None and mask.any():
+                    yt = np.asarray(item["labels"])[mask].astype(np.int64)
+                    yp = item["preds"][mask].astype(np.int64)
+                    metric["precision"] = float(precision_score(yt, yp, zero_division=0))
+                    metric["recall"] = float(recall_score(yt, yp, zero_division=0))
+                    metric["f1"] = float(f1_score(yt, yp, zero_division=0))
+                    metric["fbeta"] = float(fbeta_score(yt, yp, beta=beta, zero_division=0))
+                    tp = int(((yt == 1) & (yp == 1)).sum())
+                    fp = int(((yt == 0) & (yp == 1)).sum())
+                    tn = int(((yt == 0) & (yp == 0)).sum())
+                    fn = int(((yt == 1) & (yp == 0)).sum())
+                    metric["tp"] = tp
+                    metric["fp"] = fp
+                    metric["tn"] = tn
+                    metric["fn"] = fn
+                    metric["support_positive"] = tp + fn
+                    metric["support_negative"] = tn + fp
+                    metric["specificity"] = float(tn / (tn + fp)) if (tn + fp) else 0.0
+                    metric["threshold"] = threshold
+                    metric["beta"] = beta
+        with open(ckpt_dir / "threshold_calibration.json", "w") as fh:
+            json.dump(calibration, fh, indent=2)
 
     # 3. Aggregate metrics
     aggregate: Dict[str, dict] = {}
@@ -3563,6 +4160,15 @@ def _train_non_mlp_classifier(
         id_col_name=id_col_name,
         splits=eval_splits,
     )
+    if (split_identity or {}).get("split_validation") == "absent":
+        manifest = _publish_role_artifact_manifest(
+            ckpt_dir / "predictions.parquet", tuple(eval_splits), suffix=".parquet",
+            id_column=id_col_name, shared_file=True,
+        )
+        metadata_path = ckpt_dir / "configs_used.json"
+        if metadata_path.is_file():
+            manifest["metadata_sha256"] = sha256_file(metadata_path)
+        (ckpt_dir / "predictions.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     # Save metrics JSONs
     with open(ckpt_dir / "per_class_metrics.json", "w") as fh:
@@ -3968,6 +4574,25 @@ def _dataclass_to_dict(obj):
 def _split_checkpoint_provenance(dm, data_cfg) -> dict:
     """Persist exact split identity for encoder-producing checkpoints."""
     payload = {"resolved_split_dir": str(Path(dm.split_dir).resolve())}
+    if data_cfg.splitting_method == "list_exclusion":
+        manifest = getattr(getattr(dm, "engine", None), "list_exclusion_manifest", None)
+        if manifest is None:
+            from ..data.list_exclusion_manifest import validate_list_exclusion_publication
+            manifest = validate_list_exclusion_publication(
+                Path(dm.split_dir), source_path=data_cfg.spectral_library_path,
+                exclusion_csv=data_cfg.exclusion_list_csv,
+            )
+        payload.update({
+            "split_manifest_schema": manifest["schema"],
+            "split_manifest_id": manifest["manifest_id"],
+            "split_publication_id": manifest["publication_id"],
+            "split_assignment_digest": manifest["assignment_digest"],
+            "split_source_bytes_sha256": manifest["source_bytes_sha256"],
+            "split_prepared_source_digest": manifest["prepared_source_digest"],
+            "split_exclusion_keys_digest": manifest["exclusion_keys_digest"],
+            "split_preparation_digest": manifest["preparation_digest"],
+            "split_validation": "absent",
+        })
     if data_cfg.splitting_method == "list_exclude_cv":
         publication = getattr(getattr(dm, "engine", None), "cv_native_publication", None)
         if publication is None:
@@ -4140,6 +4765,15 @@ def _train_from_configs_impl(
             )
         validate_stage1_target_contract(data_cfg, training_cfg)
 
+    list_exclusion = bool(
+        stage in {"pretrain", "finetune"}
+        and data_cfg is not None
+        and data_cfg.splitting_method == "list_exclusion"
+    )
+    if list_exclusion and stage == "finetune":
+        from .list_exclusion_policy import validate_fixed_threshold
+        validate_fixed_threshold(training_cfg)
+
     # Reject unsupported CV classifier paths before resolving splits,
     # constructing datamodules, or constructing models.  CV has a distinct
     # lifecycle (complete checkpoint set, no classifier validation role), so it
@@ -4218,6 +4852,7 @@ def _train_from_configs_impl(
 
     requested_finetune_model_cfg = None
     resolved_checkpoint = None
+    resolved_fidelity_target = None
     materialized_checkpoint = None
     requested_split_dir = None
 
@@ -4330,10 +4965,22 @@ def _train_from_configs_impl(
                 requested_model_config=model_cfg,
                 expected_checkpoint_sha256=expected_sha,
             )
+            if model_cfg.classifier.ablation_ground_truth_embedding_fraction is not None:
+                from src.training.embedding_ablation import validate_fidelity_head_provenance
+                resolved_fidelity_target = validate_fidelity_head_provenance(resolved_checkpoint.head_provenance)
+                required_annotations = {training_cfg.train_annotation, resolved_fidelity_target.target_name}
+                missing_annotations = required_annotations.difference(data_cfg.annotations_to_generate)
+                if missing_annotations:
+                    raise ValueError(
+                        "Embedding-fidelity annotations must include the class and selected head targets: "
+                        f"required={sorted(required_annotations)!r}, missing={sorted(missing_annotations)!r}, "
+                        f"configured={data_cfg.annotations_to_generate!r}."
+                    )
             validate_finetune_data_config_against_checkpoint(
                 data_config=data_cfg,
                 checkpoint_path=resolved_checkpoint,
                 requested_split_dir=requested_split_dir,
+                mask_logic=model_cfg.mask_logic,
             )
             if training_cfg.load_mode == "encoder_and_representation_head" and resolved_checkpoint.stage != "pretrain":
                 raise ValueError(
@@ -4487,7 +5134,9 @@ def _train_from_configs_impl(
         finetune_model_for_targets = cast(FinetuneModelConfig, model_cfg)
         finetune_training_for_targets = cast(FinetuneTrainingConfig, training_cfg)
         if finetune_model_for_targets.classifier.ablation_ground_truth_embedding_fraction is not None:
-            multi_target = [finetune_training_for_targets.train_annotation, "chemberta-v3"]
+            if resolved_fidelity_target is None:
+                raise ValueError("Active embedding-fidelity requires a resolved checkpoint target before datamodule construction.")
+            multi_target = [finetune_training_for_targets.train_annotation, resolved_fidelity_target.target_name]
         elif finetune_training_for_targets.embedding_loss_fraction > 0:
             multi_target = [finetune_training_for_targets.train_annotation, finetune_training_for_targets.embedding_target]
         else:
@@ -4542,6 +5191,7 @@ def _train_from_configs_impl(
     max_dbe = meta.get("max_dbe_val")
     # --- Select Model based on Stage ---
     print(f"[train_from_configs] Initializing model for stage='{stage}'")
+    target_dim: Any = None
 
     if stage == "pretrain":
         # Stage 1: Pre-training (Fingerprints / SSL / Embeddings)
@@ -4652,7 +5302,10 @@ def _train_from_configs_impl(
         )
         if _cv_heldout_fold is not None and "val" not in dm.datasets and not val_is_attested_empty:
             raise ValueError("CV validation dataset is missing without an attested zero-survivor role population: fold=%s, records=%r." % (_cv_heldout_fold, getattr(getattr(dm, "engine", None), "prepared_role_populations", {})))
-        if pretrain_training_cfg.multi_target:
+        if list_exclusion:
+            monitor_metric = "train/loss"
+            monitor_mode = "min"
+        elif pretrain_training_cfg.multi_target:
             monitor_metric = "train/loss" if val_is_attested_empty else "val/loss"
             monitor_mode = "min"
         else:
@@ -4764,15 +5417,6 @@ def _train_from_configs_impl(
         # ------------------------------------------------------------------
         # Optionally load pretraining head for "head" or "last_hidden_layer" embedding source
         # ------------------------------------------------------------------
-        if model_cfg.classifier.ablation_ground_truth_embedding_fraction is not None:
-            provenance = resolved_checkpoint.head_provenance if resolved_checkpoint is not None else None
-            from src.training.embedding_ablation import validate_fidelity_head_provenance
-            try:
-                validate_fidelity_head_provenance(provenance)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid embedding-fidelity head provenance for checkpoint={training_cfg.checkpoint_path!r}: {exc}"
-                ) from exc
         pretraining_head: Optional[nn.Module] = None
         if model_cfg.classifier.embedding_source in ("head", "last_hidden_layer"):
             if training_cfg.load_mode not in {"encoder_and_representation_head", "strict", "finetuned_full", "resume"}:
@@ -4882,16 +5526,51 @@ def _train_from_configs_impl(
                     json.dump(cfg_payload, fh, indent=2)
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
-            _train_non_mlp_classifier(
-                model=model,
-                datamodule=dm,
-                training_cfg=training_cfg,
-                target_names=class_names,
-                ckpt_dir=ckpt_dir,
-                device=device,
-                materialized_checkpoint=materialized_checkpoint,
-                split_identity=_split_checkpoint_provenance(dm, data_cfg),
+            use_deferred_tabpfn = (
+                model_cfg.classifier.classifier_type == "tabpfn"
+                and model_cfg.classifier.output_mode == "independent_binary"
+                and model_cfg.classifier.pooling_strategy in (None, "mean")
             )
+            if use_deferred_tabpfn:
+                from types import SimpleNamespace
+                import gc
+                with tempfile.TemporaryDirectory(prefix="tabpfn-raw-embeddings-") as scratch:
+                    deferred_results = _extract_embeddings_for_classifier(
+                        model, dm, training_cfg, device,
+                        materialized_checkpoint=materialized_checkpoint,
+                        split_identity=_split_checkpoint_provenance(dm, data_cfg),
+                        deferred_features=True, scratch_dir=Path(scratch),
+                    )
+                    # Extraction is the final use of the encoder; the returned
+                    # datamodule remains caller-owned and is deliberately kept.
+                    model.cpu()
+                    del model
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    fit_config = SimpleNamespace(config=SimpleNamespace(classifier=model_cfg.classifier))
+                    _train_non_mlp_classifier(
+                        model=fit_config,
+                        datamodule=None,
+                        training_cfg=training_cfg,
+                        target_names=class_names,
+                        ckpt_dir=ckpt_dir,
+                        device=device,
+                        embedding_results=deferred_results,
+                        materialized_checkpoint=materialized_checkpoint,
+                        split_identity=_split_checkpoint_provenance(dm, data_cfg),
+                    )
+            else:
+                _train_non_mlp_classifier(
+                    model=model,
+                    datamodule=dm,
+                    training_cfg=training_cfg,
+                    target_names=class_names,
+                    ckpt_dir=ckpt_dir,
+                    device=device,
+                    materialized_checkpoint=materialized_checkpoint,
+                    split_identity=_split_checkpoint_provenance(dm, data_cfg),
+                )
 
             print(
                 f"[train_from_configs] Non-MLP classifier training complete. Results saved to {ckpt_dir}"
@@ -4960,8 +5639,8 @@ def _train_from_configs_impl(
             )
 
         fbeta_metric_name = f"fbeta_{training_cfg.fbeta_beta:.1f}"
-        monitor_metric = f"val/{fbeta_metric_name}"
-        monitor_mode = "max"
+        monitor_metric = "train/loss" if list_exclusion else f"val/{fbeta_metric_name}"
+        monitor_mode = "min" if list_exclusion else "max"
         print(
             f"[train_from_configs] Model selection metric: {monitor_metric} (mode: {monitor_mode})"
         )
@@ -5017,6 +5696,13 @@ def _train_from_configs_impl(
     if stage == "finetune":
         cfg_payload["artifact_metadata"] = _stage3_artifact_metadata(
             model_cfg, training_cfg, resolved_checkpoint
+        )
+    elif stage == "pretrain":
+        cfg_payload["artifact_metadata"] = _stage1_artifact_metadata(
+            cast(PretrainEncoderConfig, model_cfg),
+            cast(PretrainEncoderTrainingConfig, training_cfg),
+            target_dim,
+            configs_path,
         )
     if stage == "pretrain" and _cv_heldout_fold is not None:
         cfg_payload["cv_role_populations"] = {
@@ -5078,16 +5764,16 @@ def _train_from_configs_impl(
             with open(configs_path, "w") as fh:
                 json.dump(cfg_payload, fh, indent=2)
 
-    # Callbacks: save best model as best_model.ckpt next to metrics.csv
-    ckpt_cb = ModelCheckpoint(
+    # list_exclusion deliberately has no metric-selected checkpoint or stopping callback.
+    ckpt_cb = None if list_exclusion else ModelCheckpoint(
         dirpath=str(ckpt_dir),
         monitor=monitor_metric,
         mode=monitor_mode,
         save_top_k=1,
-        filename="best_model",  # results in best_model.ckpt
+        filename="best_model",
     )
     lr_cb = LearningRateMonitor(logging_interval="epoch")
-    early_stop_cb = EarlyStopping(
+    early_stop_cb = None if list_exclusion else EarlyStopping(
         monitor=monitor_metric,
         patience=training_cfg.early_stop_patience,
         mode=monitor_mode,
@@ -5097,7 +5783,7 @@ def _train_from_configs_impl(
     epoch_metrics_cb = EpochMetricsLogger()
     final_metrics_cb = FinalMetricsWriter()
 
-    callbacks = [ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb]
+    callbacks = [cb for cb in (ckpt_cb, lr_cb, early_stop_cb, epoch_metrics_cb) if cb is not None]
     if stage != "finetune":
         callbacks.append(final_metrics_cb)
 
@@ -5146,24 +5832,37 @@ def _train_from_configs_impl(
         log_every_n_steps=10,
         enable_progress_bar=True,
         gradient_clip_val=gradient_clip_val,
+        enable_checkpointing=not list_exclusion,
+        limit_val_batches=0 if list_exclusion else 1.0,
+        num_sanity_val_steps=0 if list_exclusion else 2,
     )
 
     if stage == "finetune":
         # Logger artifacts are shared across DDP ranks.  Let global zero remove
         # stale MLP artifacts, then use Lightning's strategy barrier so no rank
         # starts fitting before cleanup has completed.
-        _clean_mlp_artifacts_before_fit(trainer, Path(logger.log_dir))
+        _clean_mlp_artifacts_before_fit(
+            trainer, Path(logger.log_dir), list_exclusion=list_exclusion
+        )
 
     try:
         trainer.fit(lit, datamodule=dm, ckpt_path=ckpt_path, weights_only=False)
+        if list_exclusion:
+            from .list_exclusion_policy import finalize_checkpoint
+            best_path = str(ckpt_dir / "best_model.ckpt")
+            finalize_checkpoint(
+                trainer, Path(best_path), configs_path, epochs=int(training_cfg.epochs)
+            )
+        else:
+            best_path = ckpt_cb.best_model_path if ckpt_cb is not None else ""
 
-        # CHANGED: run test using the best saved checkpoint
-        if ckpt_cb.best_model_path:
-            best_path = ckpt_cb.best_model_path
+        # Run post-fit evaluation with the selected policy's checkpoint.
+        if best_path:
             if stage == "pretrain":
                 pretrain_lit = cast(Stage1LitModule, lit)
                 print(
-                    f"[train_from_configs] Evaluating best pretrain model on train/val/test: {best_path}"
+                    f"[train_from_configs] Evaluating pretrain model on roles: "
+                    f"{('train', 'test') if list_exclusion else ('train', 'val', 'test')}: {best_path}"
                 )
                 pretrain_lit.eval_prefix = "train"
                 trainer.test(pretrain_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
@@ -5173,25 +5872,31 @@ def _train_from_configs_impl(
                     if k.startswith("train/")
                 }
 
-                pretrain_lit.eval_prefix = "val"
-                trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
-                val_metrics = {
-                    k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                    for k, v in trainer.callback_metrics.items()
-                    if k.startswith("val/")
-                }
+                val_metrics = {}
+                if not list_exclusion:
+                    pretrain_lit.eval_prefix = "val"
+                    trainer.test(pretrain_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
+                    val_metrics = {
+                        k.replace("val/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                        for k, v in trainer.callback_metrics.items()
+                        if k.startswith("val/")
+                    }
 
                 pretrain_lit.eval_prefix = "test"
-                trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
-                test_metrics = {
-                    k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
-                    for k, v in trainer.callback_metrics.items()
-                    if k.startswith("test/")
-                }
+                test_population = _role_population(dm, "test") if list_exclusion else None
+                if list_exclusion and test_population is not None and int(test_population["survivor_count"]) == 0:
+                    test_metrics = {"evaluated": False, "valid_count": 0}
+                else:
+                    trainer.test(pretrain_lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
+                    test_metrics = {
+                        k.replace("test/", ""): (v.item() if isinstance(v, torch.Tensor) else float(v))
+                        for k, v in trainer.callback_metrics.items()
+                        if k.startswith("test/")
+                    }
 
                 payload = {
                     "train": train_metrics,
-                    "val": val_metrics,
+                    **({} if list_exclusion else {"val": val_metrics}),
                     "test": test_metrics,
                     "epoch": pretrain_lit.current_epoch,
                     "hparams": dict(pretrain_lit.training_config.__dict__),
@@ -5206,89 +5911,146 @@ def _train_from_configs_impl(
                 # Always write into a private directory first.  A partially
                 # written train/val/test set must never look adoptable after a
                 # worker interruption.
-                final_embeddings_dir = ckpt_dir / "precomputed_embeddings"
-                from ..utils.cv_artifact_lifecycle import OwnedCVStage
-                cache_stage = OwnedCVStage.create(
-                    ckpt_dir,
-                    artifact_kind="embedding-cache",
-                    owner=f"{os.getpid()}:{ckpt_dir.resolve()}",
-                )
-                cache_stage.__enter__()
-                embeddings_dir = cache_stage.path
-                from .stage1_export import build_stage1_export_profile
-                export_model = _load_stage1_export_model(
-                    pretrain_lit, best_path,
-                    norm_vec_formula_elements=norm_vec,
-                    max_dbe_val=max_dbe,
-                )
-                export_profile = build_stage1_export_profile(export_model, pretrain_lit.training_config)
-                try:
-                    for split_name in ("train", "val", "test"):
-                        if hasattr(dm, "embedding_dataloader"):
-                            dl = dm.embedding_dataloader(split_name)
-                        else:
-                            dl = dm.engine.embedding_dataloader(split_name)
-                        pretrain_lit.save_split_embeddings(
-                            dataloader=dl,
-                            split_name=split_name,
-                            output_dir=embeddings_dir,
-                            device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
-                            export_model=export_model,
-                            export_profile=export_profile,
-                            expected_role_population=(
-                                getattr(dm.engine, "prepared_role_populations", {}).get(split_name).as_dict()
-                                if getattr(dm.engine, "prepared_role_populations", {}).get(split_name) is not None
-                                else None
-                            ),
+                from .list_exclusion_policy import _distributed_error
+                export_error = None
+                if not list_exclusion or trainer.is_global_zero:
+                    cache_stage = None
+                    try:
+                        final_embeddings_dir = ckpt_dir / "precomputed_embeddings"
+                        from ..utils.cv_artifact_lifecycle import OwnedCVStage
+                        cache_stage = OwnedCVStage.create(
+                            ckpt_dir,
+                            artifact_kind="embedding-cache",
+                            owner=f"{os.getpid()}:{ckpt_dir.resolve()}",
                         )
-                finally:
-                    del export_model
-                cache_source = type("CheckpointSource", (), {
-                    "checkpoint_path": Path(best_path).resolve(),
-                    "checkpoint_sha256": sha256_file(best_path),
-                    "metadata_path": configs_path.resolve(),
-                    "metadata_sha256": sha256_file(configs_path),
-                })()
-                from .cv_embedding_cache import publish_cv_embedding_cache
-                profile_payload = export_profile.as_dict()
-                profile_payload["required_columns"] = [
-                    name for _, name in export_profile.output_columns
-                ] + [name for _, name in export_profile.hidden_columns]
-                cache_manifest = {
-                    "schema_version": 2,
-                    "checkpoint_path": str(cache_source.checkpoint_path),
-                    "checkpoint_sha256": cache_source.checkpoint_sha256,
-                    "metadata_path": str(cache_source.metadata_path),
-                    "metadata_sha256": cache_source.metadata_sha256,
-                    "embedding_source": "encoder",
-                    "split_dir": str(Path(dm.split_dir).resolve()),
-                    **_split_checkpoint_provenance(dm, data_cfg),
-                }
-                if _cv_heldout_fold is not None:
-                    manifest_path = publish_cv_embedding_cache(
-                        embeddings_dir,
-                        final_embeddings_dir,
-                        checkpoint_sha256=cache_source.checkpoint_sha256,
-                        metadata_sha256=cache_source.metadata_sha256,
-                        checkpoint_path=cache_source.checkpoint_path,
-                        metadata_path=cache_source.metadata_path,
-                        profile=profile_payload,
-                        native_identity={**_split_checkpoint_provenance(dm, data_cfg), "native_schema": "cv-native-v2"},
-                        role_populations={
-                            role: record.as_dict() if hasattr(record, "as_dict") else dict(record)
-                            for role, record in getattr(dm.engine, "prepared_role_populations", {}).items()
-                        },
-                    )
-                    cache_stage.release_after_transfer()
-                    embeddings_dir = final_embeddings_dir
-                else:
-                    final_embeddings_dir.mkdir(parents=True, exist_ok=True)
-                    for path in embeddings_dir.iterdir():
-                        os.replace(path, final_embeddings_dir / path.name)
-                    cache_stage.release_after_transfer()
-                    manifest_path = final_embeddings_dir / "manifest.json"
-                    manifest_path.write_text(json.dumps(cache_manifest, indent=2) + "\n")
-                print(f"[train_from_configs] Saved precomputed embeddings and manifest to {embeddings_dir}")
+                        cache_stage.__enter__()
+                        embeddings_dir = cache_stage.path
+                        from .stage1_export import build_stage1_export_profile
+                        export_model = _load_stage1_export_model(
+                            pretrain_lit, best_path,
+                            norm_vec_formula_elements=norm_vec,
+                            max_dbe_val=max_dbe,
+                        )
+                        export_profile = build_stage1_export_profile(export_model, pretrain_lit.training_config)
+                        try:
+                            for split_name in (("train", "test") if list_exclusion else ("train", "val", "test")):
+                                if hasattr(dm, "embedding_dataloader"):
+                                    dl = dm.embedding_dataloader(split_name)
+                                else:
+                                    dl = dm.engine.embedding_dataloader(split_name)
+                                pretrain_lit.save_split_embeddings(
+                                    dataloader=dl,
+                                    split_name=split_name,
+                                    output_dir=embeddings_dir,
+                                    device=str(trainer.strategy.root_device) if trainer.strategy else "cuda",
+                                    export_model=export_model,
+                                    export_profile=export_profile,
+                                    expected_role_population=(
+                                        (
+                                            getattr(dm.engine, "prepared_role_populations", {})[split_name].as_dict()
+                                            if hasattr(getattr(dm.engine, "prepared_role_populations", {}).get(split_name), "as_dict")
+                                            else dict(getattr(dm.engine, "prepared_role_populations", {})[split_name])
+                                        )
+                                        if split_name in getattr(dm.engine, "prepared_role_populations", {})
+                                        else None
+                                    ),
+                                )
+                        finally:
+                            del export_model
+                        cache_source = type("CheckpointSource", (), {
+                            "checkpoint_path": Path(best_path).resolve(),
+                            "checkpoint_sha256": sha256_file(best_path),
+                            "metadata_path": configs_path.resolve(),
+                            "metadata_sha256": sha256_file(configs_path),
+                        })()
+                        from .cv_embedding_cache import publish_cv_embedding_cache
+                        profile_payload = export_profile.as_dict()
+                        profile_payload["required_columns"] = [
+                            name for _, name in export_profile.output_columns
+                        ] + [name for _, name in export_profile.hidden_columns]
+                        cache_manifest = {
+                            "schema_version": 2,
+                            "required_splits": ["train", "test"] if list_exclusion else ["train", "val", "test"],
+                            "checkpoint_path": str(cache_source.checkpoint_path),
+                            "checkpoint_sha256": cache_source.checkpoint_sha256,
+                            "metadata_path": str(cache_source.metadata_path),
+                            "metadata_sha256": cache_source.metadata_sha256,
+                            "embedding_source": "encoder",
+                            "profile": profile_payload,
+                            "split_dir": str(Path(dm.split_dir).resolve()),
+                            **_split_checkpoint_provenance(dm, data_cfg),
+                        }
+                        if list_exclusion:
+                            role_artifacts = {}
+                            for role in ("train", "test"):
+                                attestation = _role_artifact_attestation(
+                                    embeddings_dir / f"{role}_embeddings.parquet", role, id_column="spectrum_id"
+                                )
+                                population_record = _role_population(dm, role)
+                                population = (
+                                    population_record.as_dict() if hasattr(population_record, "as_dict")
+                                    else dict(population_record)
+                                )
+                                if (
+                                    population.get("survivor_count") != attestation["row_count"]
+                                    or population.get("survivor_ordered_id_digest") != attestation["ordered_id_digest"]
+                                ):
+                                    raise ValueError(
+                                        f"Encoder cache role population mismatch: role={role!r}, "
+                                        f"artifact={attestation!r}, prepared_population={population!r}."
+                                    )
+                                attestation["population"] = population
+                                role_artifacts[role] = attestation
+                            cache_manifest["role_artifacts"] = role_artifacts
+                        if _cv_heldout_fold is not None:
+                            manifest_path = publish_cv_embedding_cache(
+                                embeddings_dir,
+                                final_embeddings_dir,
+                                checkpoint_sha256=cache_source.checkpoint_sha256,
+                                metadata_sha256=cache_source.metadata_sha256,
+                                checkpoint_path=cache_source.checkpoint_path,
+                                metadata_path=cache_source.metadata_path,
+                                profile=profile_payload,
+                                native_identity={**_split_checkpoint_provenance(dm, data_cfg), "native_schema": "cv-native-v2"},
+                                role_populations={
+                                    role: record.as_dict() if hasattr(record, "as_dict") else dict(record)
+                                    for role, record in getattr(dm.engine, "prepared_role_populations", {}).items()
+                                },
+                            )
+                            cache_stage.release_after_transfer()
+                            embeddings_dir = final_embeddings_dir
+                        else:
+                            manifest_path = embeddings_dir / "manifest.json"
+                            manifest_path.write_text(json.dumps(cache_manifest, indent=2) + "\n")
+                            if list_exclusion:
+                                backup_dir = final_embeddings_dir.with_name(final_embeddings_dir.name + ".old")
+                                if backup_dir.exists():
+                                    shutil.rmtree(backup_dir)
+                                if final_embeddings_dir.exists():
+                                    os.replace(final_embeddings_dir, backup_dir)
+                                os.replace(embeddings_dir, final_embeddings_dir)
+                                if backup_dir.exists():
+                                    shutil.rmtree(backup_dir)
+                            else:
+                                final_embeddings_dir.mkdir(parents=True, exist_ok=True)
+                                for path in embeddings_dir.iterdir():
+                                    os.replace(path, final_embeddings_dir / path.name)
+                            cache_stage.release_after_transfer()
+                        print(f"[train_from_configs] Saved precomputed embeddings and manifest to {embeddings_dir}")
+                    except BaseException as exc:
+                        if not list_exclusion:
+                            raise
+                        failures = [f"{type(exc).__name__}: {exc}"]
+                        if cache_stage is not None and cache_stage._entered:
+                            try:
+                                cache_stage.__exit__(type(exc), exc, exc.__traceback__)
+                            except BaseException as cleanup_error:
+                                failures.append(f"cleanup {type(cleanup_error).__name__}: {cleanup_error}")
+                        export_error = "; ".join(failures)
+                if list_exclusion:
+                    export_error = _distributed_error(trainer, export_error)
+                    if export_error is not None:
+                        raise RuntimeError(f"Encoder cache publication failed: {export_error}")
             else:
                 finetune_lit = cast(GNNLitModule, lit)
                 print(
@@ -5298,29 +6060,38 @@ def _train_from_configs_impl(
                 finetune_lit._skip_prediction_metrics = True
                 trainer.test(finetune_lit, dataloaders=dm.train_dataloader(), ckpt_path=best_path, weights_only=False)
 
-                print(
-                    f"[train_from_configs] Saving val predictions with best model at {best_path}"
-                )
-                finetune_lit.prediction_prefix = "val"
-                finetune_lit._skip_prediction_metrics = True
-                trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
+                if not list_exclusion:
+                    print(f"[train_from_configs] Saving val predictions with best model at {best_path}")
+                    finetune_lit.prediction_prefix = "val"
+                    finetune_lit._skip_prediction_metrics = True
+                    trainer.test(finetune_lit, dataloaders=dm.val_dataloader(), ckpt_path=best_path, weights_only=False)
                 finetune_lit.prediction_prefix = "test"
                 finetune_lit._skip_prediction_metrics = False
 
                 print(
                     f"[train_from_configs] Testing with best model at {best_path}"
                 )
-                # All ranks have completed the three test calls above; only
-                # global zero owns the canonical filesystem publication.
-                trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
-                _publish_calibrated_mlp_artifacts(
-                    trainer,
-                    ckpt_dir,
-                    float(finetune_lit.training_config.fbeta_beta),
-                    annotation_dir=dm.lmdb_dir,
-                    outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
-                    prediction_threshold=float(finetune_lit.training_config.positive_threshold),
-                )
+                # All ranks have completed the requested role calls; only global zero owns publication.
+                test_population = _role_population(dm, "test") if list_exclusion else None
+                if list_exclusion and test_population is not None and int(test_population["survivor_count"]) == 0:
+                    if trainer.strategy.is_global_zero:
+                        _write_attested_empty_prediction(ckpt_dir, "test")
+                    trainer.strategy.barrier("list_exclusion_empty_test_artifact")
+                else:
+                    trainer.test(lit, datamodule=dm, ckpt_path=best_path, weights_only=False)
+                if list_exclusion:
+                    _publish_fixed_mlp_artifacts(
+                        trainer, ckpt_dir, annotation_dir=dm.lmdb_dir,
+                        outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                        prediction_threshold=float(finetune_lit.training_config.positive_threshold),
+                    )
+                else:
+                    _publish_calibrated_mlp_artifacts(
+                        trainer, ckpt_dir, float(finetune_lit.training_config.fbeta_beta),
+                        annotation_dir=dm.lmdb_dir,
+                        outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                        prediction_threshold=float(finetune_lit.training_config.positive_threshold),
+                    )
         else:
             print(
                 "[train_from_configs] No best checkpoint recorded; testing with current weights."
@@ -5339,14 +6110,19 @@ def _train_from_configs_impl(
                 # All ranks have completed the three test calls above; only
                 # global zero owns the canonical filesystem publication.
                 trainer.test(finetune_lit, datamodule=dm, weights_only=False)
-                _publish_calibrated_mlp_artifacts(
-                    trainer,
-                    ckpt_dir,
-                    float(finetune_lit.training_config.fbeta_beta),
-                    annotation_dir=dm.lmdb_dir,
-                    outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
-                    prediction_threshold=float(finetune_lit.training_config.positive_threshold),
-                )
+                if list_exclusion:
+                    _publish_fixed_mlp_artifacts(
+                        trainer, ckpt_dir, annotation_dir=dm.lmdb_dir,
+                        outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                        prediction_threshold=float(finetune_lit.training_config.positive_threshold),
+                    )
+                else:
+                    _publish_calibrated_mlp_artifacts(
+                        trainer, ckpt_dir, float(finetune_lit.training_config.fbeta_beta),
+                        annotation_dir=dm.lmdb_dir,
+                        outputs_are_spectrum_level=(finetune_lit.model.config.classifier.pooling_strategy is None),
+                        prediction_threshold=float(finetune_lit.training_config.positive_threshold),
+                    )
             else:
                 trainer.test(lit, datamodule=dm)
 
