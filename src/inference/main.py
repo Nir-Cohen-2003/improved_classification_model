@@ -325,6 +325,23 @@ def _resolve_embedding_target_dim(
     return dimension
 
 
+def _restore_embedding_transfer(model, materialized, source, embedding_source: str) -> None:
+    """Strictly restore the checkpoint subtrees needed by the selected representation."""
+    if source.stage == "pretrain" and embedding_source != "encoder":
+        from ..model.representation_checkpoint import load_encoder_and_representation_head
+        load_encoder_and_representation_head(model, materialized)
+        return
+    prefixes = ("encoder.",) if embedding_source == "encoder" else ("encoder.", "pretraining_head.")
+    transfer_state = {key: value for key, value in materialized.state_dict.items() if key.startswith(prefixes)}
+    if not any(key.startswith("encoder.") for key in transfer_state):
+        raise ValueError(f"Embedding classifier source has no encoder weights: checkpoint={materialized.checkpoint_path!r}, source_stage={source.stage!r}.")
+    missing, unexpected = model.load_state_dict(transfer_state, strict=False)
+    missing = [key for key in missing if key.startswith(prefixes)]
+    unexpected = [key for key in unexpected if key.startswith(prefixes)]
+    if missing or unexpected:
+        raise ValueError(f"Embedding classifier encoder/representation transfer did not strictly match: checkpoint={materialized.checkpoint_path!r}, missing={missing!r}, unexpected={unexpected!r}.")
+
+
 def _build_model(
     checkpoint_dir: Path,
     ckpt_path: Path,
@@ -445,7 +462,10 @@ def _build_model(
     )
 
     print(f"[inference] Loading trained weights from {ckpt_path.name}")
-    model.load_state_dict(materialized.state_dict, strict=True)
+    if model_cfg.classifier.classifier_type == "mlp":
+        model.load_state_dict(materialized.state_dict, strict=True)
+    else:
+        _restore_embedding_transfer(model, materialized, source, model_cfg.classifier.embedding_source)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.eval()
@@ -462,6 +482,8 @@ def _predict_scores(
     target_names: list[str],
     num_classes: int,
     batch_size: int,
+    *,
+    singleton_candidates: bool = False,
 ) -> pl.DataFrame:
     """Build tokens and return raw, full-width checkpoint probabilities.
 
@@ -472,6 +494,17 @@ def _predict_scores(
     """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size!r}.")
+    singleton_embedding = False
+    if singleton_candidates and hasattr(model, "config"):
+        classifier_cfg = model.config.classifier
+        fidelity_fraction = classifier_cfg.ablation_ground_truth_embedding_fraction
+        if fidelity_fraction is not None and fidelity_fraction > 0:
+            target = classifier_cfg.cv_embedding_target or "configured ground-truth embedding"
+            raise ValueError(
+                f"Plasma annotation rows do not contain the required ground-truth embedding target={target!r}; "
+                f"ablation_ground_truth_embedding_fraction={fidelity_fraction!r} cannot be evaluated."
+            )
+        singleton_embedding = classifier_cfg.pooling_strategy is not None or fidelity_fraction is not None
     legacy_two_logit = len(target_names) == 1 and num_classes == 2
     if len(target_names) != num_classes and not legacy_two_logit:
         raise ValueError(
@@ -510,7 +543,10 @@ def _predict_scores(
             )
             batch = pack_samples(samples, with_labels=False).to(device)
             batch_ids = batch.spectrum_id.detach().cpu().numpy().astype(np.uint32)
-            model_output = model(batch)
+            if singleton_embedding and model.classifier is not None:
+                model_output = model.classifier(model.get_embedding(batch))
+            else:
+                model_output = model(batch)
             if isinstance(model_output, dict):
                 if "class_logits" not in model_output:
                     raise RuntimeError(

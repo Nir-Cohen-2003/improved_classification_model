@@ -14,6 +14,7 @@ from src.training.prediction_schema import (
 )
 from src.experiments.multiple_seeds import validate_attempt
 from src.threshold_calibration import calibrate_threshold
+from src.analysis.classwise_fbeta import FBETA_BETAS, FBETA_POLICY_ID, GLOBAL_METRIC_FIELDS, METRIC_FIELDS, apply_classwise_fbeta, classwise_rates
 from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import read_and_validate
 
@@ -47,15 +48,6 @@ def _atomic_text(path: Path, value: str) -> None:
     finally:
         if Path(name).exists(): Path(name).unlink()
 
-
-def _atomic_plot(path: Path, figure: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".png", dir=path.parent); os.close(fd)
-    try:
-        figure.savefig(name, format="png", dpi=150, bbox_inches="tight")
-        os.replace(name, path)
-    finally:
-        if Path(name).exists(): Path(name).unlink()
 
 def _read_table(path: Path) -> pl.DataFrame:
     if path.suffix == ".parquet": return pl.read_parquet(path)
@@ -2006,32 +1998,30 @@ def _confusion_counts(rows: pl.DataFrame) -> dict[str, int]:
 
 
 def metrics(root: str | Path, output: str | Path | None = None) -> Path:
-    root=Path(root); normalized=root / "analysis" / "normalized"; out=Path(output) if output else root / "analysis" / "metrics"; global_rows=[]; class_rows=[]; confusion_rows=[]
+    root=Path(root); normalized=root / "analysis" / "normalized"; out=Path(output) if output else root / "analysis" / "metrics"; global_rows=[]; class_rows=[]; confusion_rows=[]; threshold_records=[]
     manifest = json.loads((root / "experiment_manifest.json").read_text())
     sources = sorted(normalized.glob("seed_*/predictions.parquet"))
     all_frames = {int(source.parent.name.split("_")[1]): pl.read_parquet(source) for source in sources}
     configured_seeds = _configured_seeds(manifest, root, all_frames)
     missing = [seed for seed in configured_seeds if seed not in all_frames]
     if missing:
-        raise ValueError(
-            f"Configured seeds are missing normalized artifacts: {missing!r}; "
-            f"available={sorted(all_frames)!r}."
-        )
-    # Normalized directories can contain stale artifacts from previous runs.
-    # Metrics are a publication for the configured seed contract only.
+        raise ValueError(f"Configured seeds are missing normalized artifacts: {missing!r}; available={sorted(all_frames)!r}.")
     frames = {seed: all_frames[seed] for seed in configured_seeds}
     for seed, frame in sorted(frames.items()):
         for method in frame.get_column("method").unique().to_list():
             method_frame = frame.filter(pl.col("method") == method)
-            for split in ("validation", "val", "test"):
-                subset=method_frame.filter(pl.col("split")==split)
-                if subset.is_empty(): continue
-                split_name = "validation" if split=="val" else split
-                r=_rates(subset); global_rows.append({"seed":seed,"method":method,"split":split_name,**r})
+            evaluated, records = apply_classwise_fbeta(method_frame, seed=seed, method=str(method))
+            threshold_records.extend(records)
+            for split_name in ("validation", "test"):
+                subset = evaluated.filter(pl.col("split") == split_name)
+                if subset.is_empty():
+                    continue
+                global_rates = classwise_rates(subset)
+                global_rows.append({"seed":seed,"method":method,"split":split_name,**{field: global_rates[field] for field in GLOBAL_METRIC_FIELDS},"n":global_rates["n"]})
                 for name in subset.get_column("class").unique().to_list():
                     class_subset = subset.filter(pl.col("class")==name)
-                    class_rows.append({"seed":seed,"method":method,"split":split_name,"class":name,**_rates(class_subset)})
-                    confusion_rows.append({"seed":seed,"method":method,"split":split_name,"fold":split_name,"class":_canonical_output_class(str(name)),**_confusion_counts(class_subset)})
+                    class_rows.append({"seed":seed,"method":method,"split":split_name,"class":name,**classwise_rates(class_subset)})
+                    confusion_rows.append({"seed":seed,"method":method,"split":split_name,"fold":split_name,"class":_canonical_output_class(str(name)),**_confusion_counts(class_subset.with_columns(pl.col("analysis_prediction_f1").alias("prediction")))})
     if not global_rows: raise ValueError(f"No normalized validation/test rows found under {normalized}.")
     class_order = {name: index for index, name in enumerate(FLAT_CLASSES)}
     def confusion_sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -2045,313 +2035,10 @@ def metrics(root: str | Path, output: str | Path | None = None) -> Path:
     _atomic_json(out / "per_class_confusion_counts.json", confusion_rows)
     _atomic_frame(out / "global_metrics.parquet", global_frame)
     _atomic_frame(out / "per_class_metrics.parquet", class_frame)
-    _atomic_json(out / "metadata.json", {"threshold_strategy":"validation_fbeta","threshold_source":"../normalized/thresholds.json","metrics":["precision","recall","f1","pr_auc"],"pr_auc":"average_precision_score from valid continuous score values; null with no valid rows, no positive labels, or non-finite scores","zero_denominator":{"precision_or_recall":"null when its denominator is zero","f1_when_both_rates_defined_zero":0.0,"f1_when_either_rate_undefined":None},"class_macro":"unweighted","global":"recomputed from rows"})
+    threshold_payload = {"policy_id": FBETA_POLICY_ID, "betas": FBETA_BETAS, "records": sorted(threshold_records, key=lambda row: (row["seed"], row["method"], row["class"], row["beta"]))}
+    _atomic_json(out / "fbeta_thresholds.json", threshold_payload)
+    _atomic_json(out / "metadata.json", {"policy_id": FBETA_POLICY_ID, "threshold_artifact":"fbeta_thresholds.json","threshold_policy":"independent per-class and per-beta calibration on valid validation cells; frozen on test","betas":{"global":{"f1":1.0},"per_class":FBETA_BETAS},"metrics":{"global":list(GLOBAL_METRIC_FIELDS),"per_class":list(METRIC_FIELDS)},"pr_auc":"average_precision_score from valid continuous score values; null with no valid rows, no positive labels, or non-finite scores","zero_denominator":{"precision_or_recall":"null when its denominator is zero","fbeta":"0.0 when denominator is zero with nonempty valid rows; null with no valid rows"},"global":"pooled valid class cells within each seed and split","schema_version":3})
     _analysis_event(root, "metrics", out); return out
-
-def _rank_values(values: np.ndarray) -> np.ndarray:
-    """Average ranks, including ties, without requiring scipy."""
-    order = np.argsort(values, kind="mergesort")
-    ranks = np.empty(len(values), dtype=float)
-    sorted_values = values[order]
-    start = 0
-    while start < len(values):
-        end = start + 1
-        while end < len(values) and sorted_values[end] == sorted_values[start]:
-            end += 1
-        ranks[order[start:end]] = (start + end - 1) / 2.0 + 1.0
-        start = end
-    return ranks
-
-
-def _correlations(size: list[float], score: list[float]) -> tuple[float | None, float | None]:
-    if len(size) < 2:
-        return None, None
-    x = np.asarray(size, dtype=float)
-    y = np.asarray(score, dtype=float)
-    if not np.isfinite(x).all() or not np.isfinite(y).all():
-        return None, None
-    if np.ptp(x) == 0 or np.ptp(y) == 0:
-        return None, None
-    pearson = float(np.corrcoef(x, y)[0, 1])
-    xr, yr = _rank_values(x), _rank_values(y)
-    spearman = float(np.corrcoef(xr, yr)[0, 1])
-    return pearson, spearman
-
-
-def _class_size_analysis(
-    out: Path, class_sizes: pl.DataFrame, per_class_summary: pl.DataFrame
-) -> None:
-    """Publish class-size performance tables, correlations, report, and plot."""
-    known_sizes = {row["class"]: int(row["class_size"]) for row in class_sizes.to_dicts()}
-    aliases = []
-    aliases_by_canonical: dict[str, list[str]] = {}
-    for class_name in per_class_summary.get_column("class").unique().to_list():
-        if class_name not in known_sizes:
-            canonical = re.sub(r"_(\d+)_(\d+)$", r"_\1,\2", str(class_name))
-            if canonical in known_sizes:
-                aliases.append({"class": class_name, "class_size": known_sizes[canonical]})
-                aliases_by_canonical.setdefault(canonical, []).append(str(class_name))
-    join_sizes = class_sizes if not aliases else pl.concat([class_sizes, pl.DataFrame(aliases)], how="vertical")
-    performance = (
-        per_class_summary.join(join_sizes, on="class", how="left")
-        .select(["method", "split", "class", "class_size", "precision_mean", "precision_std", "recall_mean", "recall_std", "f1_mean", "f1_std", "seed_count"])
-        .sort(["split", "method", "class_size", "class"])
-    )
-    missing_sizes = performance.filter(pl.col("class_size").is_null())
-    if not missing_sizes.is_empty():
-        raise ValueError(
-            "Per-class F1 summary contains classes absent from class_sizes.parquet; "
-            f"sample={missing_sizes.select(["method", "split", "class"]).head(3).to_dicts()!r}."
-        )
-    _atomic_frame(out / "class_size_f1_summary.parquet", performance)
-    _atomic_json(out / "class_size_f1_summary.json", performance.to_dicts())
-
-    correlations: list[dict[str, Any]] = []
-    for (method, split), rows in performance.group_by(["method", "split"], maintain_order=True):
-        usable = rows.filter(pl.col("f1_mean").is_not_null())
-        sizes = [float(value) for value in usable.get_column("class_size").to_list()]
-        scores = [float(value) for value in usable.get_column("f1_mean").to_list()]
-        pearson, spearman = _correlations(sizes, scores)
-
-        # Log-size correlations intentionally exclude zero-sized classes: log(0)
-        # is undefined, and adding an offset would change the requested measure.
-        log_usable = usable.filter(pl.col("class_size") > 0)
-        log_sizes = [float(np.log(int(value))) for value in log_usable.get_column("class_size").to_list()]
-        log_scores = [float(value) for value in log_usable.get_column("f1_mean").to_list()]
-        log_pearson, log_spearman = _correlations(log_sizes, log_scores)
-        correlations.append({
-            "method": method,
-            "split": split,
-            "class_count": len(scores),
-            "pearson": pearson,
-            "spearman": spearman,
-            "log_class_size_class_count": len(log_scores),
-            "log_class_size_pearson": log_pearson,
-            "log_class_size_spearman": log_spearman,
-        })
-    correlation_frame = pl.DataFrame(
-        correlations,
-        schema={
-            "method": pl.String,
-            "split": pl.String,
-            "class_count": pl.Int64,
-            "pearson": pl.Float64,
-            "spearman": pl.Float64,
-            "log_class_size_class_count": pl.Int64,
-            "log_class_size_pearson": pl.Float64,
-            "log_class_size_spearman": pl.Float64,
-        },
-    ).sort(["split", "method"])
-    _atomic_frame(out / "class_size_f1_correlations.parquet", correlation_frame)
-    _atomic_json(out / "class_size_f1_correlations.json", correlation_frame.to_dicts())
-
-    plot_source = (
-        performance.filter(pl.col("f1_mean").is_not_null())
-        .group_by(["method", "split", "class_size"])
-        .agg(pl.col("f1_mean").mean().alias("mean_f1"), pl.len().alias("class_count"))
-        .sort(["split", "method", "class_size"])
-    )
-    _atomic_frame(out / "class_size_f1_plot_source.parquet", plot_source)
-    _atomic_json(out / "class_size_f1_plot_source.json", plot_source.to_dicts())
-
-    methods = sorted(str(value) for value in performance.get_column("method").unique().to_list())
-    splits = sorted(str(value) for value in performance.get_column("split").unique().to_list())
-    lines = ["# Class size versus F1", "", "Class size is the number of distinct molecules positive for each flat class in the validated, captured split annotation vectors across train, validation, and test.", ""]
-    if not splits:
-        lines.append("No per-class F1 rows were published.")
-    for split in splits:
-        lines.extend([f"## Split: {split}", "", "| Class | Size | " + " | ".join(f"{method} mean_f1 ± std_f1" for method in methods) + " |", "|---|---:|" + "---:|" * len(methods)])
-        split_rows = performance.filter(pl.col("split") == split).to_dicts()
-        by_method_class = {(row["method"], row["class"]): row for row in split_rows}
-        for canonical_name, class_size in class_sizes.iter_rows():
-            # Prediction artifacts may spell a class with underscores where the
-            # authoritative flat-class list uses a comma (for example
-            # benzodiazepine_1_4 versus benzodiazepine_1,4).  Use the alias in
-            # the report when it is the spelling carrying the metric, rather
-            # than publishing a misleading row of dashes for the canonical name.
-            candidate_names = [*aliases_by_canonical.get(canonical_name, []), canonical_name]
-            display_name = next(
-                (name for name in candidate_names if any((method, name) in by_method_class for method in methods)),
-                canonical_name,
-            )
-            cells = []
-            for method in methods:
-                row = next((by_method_class.get((method, name)) for name in candidate_names if (method, name) in by_method_class), None)
-                if row is None or row["f1_mean"] is None:
-                    cells.append("—")
-                else:
-                    std = "—" if row["f1_std"] is None else f"{float(row['f1_std']):.6g}"
-                    cells.append(f"{float(row['f1_mean']):.6g} ± {std}")
-            escaped = str(display_name).replace("|", "\\|")
-            lines.append(f"| {escaped} | {int(class_size)} | " + " | ".join(cells) + " |")
-        lines.append("")
-    lines.extend([
-        "## Correlations",
-        "",
-        "Raw size includes zero-sized classes. Log-size correlations use natural log(class size) and exclude zero-sized classes and null F1 values.",
-        "",
-        "| Split | Model | Raw classes used | Raw Pearson | Raw Spearman | Log-size classes used | Log-size Pearson | Log-size Spearman |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
-    ])
-    for row in correlation_frame.to_dicts():
-        pearson = "undefined" if row["pearson"] is None else f"{float(row['pearson']):.6g}"
-        spearman = "undefined" if row["spearman"] is None else f"{float(row['spearman']):.6g}"
-        log_pearson = "undefined" if row["log_class_size_pearson"] is None else f"{float(row['log_class_size_pearson']):.6g}"
-        log_spearman = "undefined" if row["log_class_size_spearman"] is None else f"{float(row['log_class_size_spearman']):.6g}"
-        lines.append(
-            f"| {row['split']} | {row['method']} | {row['class_count']} | {pearson} | {spearman} | "
-            f"{row['log_class_size_class_count']} | {log_pearson} | {log_spearman} |"
-        )
-    _atomic_text(out / "class_size_f1_report.md", "\n".join(lines) + "\n")
-
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    figure, axes = plt.subplots(max(1, len(splits)), 1, figsize=(9, 4 * max(1, len(splits))), squeeze=False)
-    axes_flat = axes[:, 0]
-    for index, split in enumerate(splits):
-        axis = axes_flat[index]
-        split_source = plot_source.filter(pl.col("split") == split)
-        for method in methods:
-            rows = split_source.filter(pl.col("method") == method)
-            if not rows.is_empty():
-                axis.plot(rows.get_column("class_size").to_list(), rows.get_column("mean_f1").to_list(), marker="o", label=method)
-        axis.set_title(split); axis.set_xlabel("Class size (positive molecules)"); axis.set_ylabel("Mean F1"); axis.grid(True, alpha=0.3)
-        if axis.lines: axis.legend()
-    if not splits:
-        axes_flat[0].set_title("No per-class F1 rows")
-        axes_flat[0].set_xlabel("Class size (positive molecules)"); axes_flat[0].set_ylabel("Mean F1")
-    figure.tight_layout()
-    _atomic_plot(out / "class_size_f1.png", figure)
-    plt.close(figure)
-    _class_size_pr_auc_analysis(out, class_sizes, per_class_summary)
-
-
-def _class_size_pr_auc_analysis(
-    out: Path, class_sizes: pl.DataFrame, per_class_summary: pl.DataFrame
-) -> None:
-    """Publish the PR-AUC counterpart to the backward-compatible F1 report."""
-    known_sizes = {row["class"]: int(row["class_size"]) for row in class_sizes.to_dicts()}
-    aliases: list[dict[str, Any]] = []
-    aliases_by_canonical: dict[str, list[str]] = {}
-    for class_name in per_class_summary.get_column("class").unique().to_list():
-        if class_name not in known_sizes:
-            canonical = re.sub(r"_(\d+)_(\d+)$", r"_\1,\2", str(class_name))
-            if canonical in known_sizes:
-                aliases.append({"class": class_name, "class_size": known_sizes[canonical]})
-                aliases_by_canonical.setdefault(canonical, []).append(str(class_name))
-    join_sizes = class_sizes if not aliases else pl.concat([class_sizes, pl.DataFrame(aliases)], how="vertical")
-    source = per_class_summary
-    if "pr_auc_mean" not in source.columns:
-        source = source.with_columns(
-            pl.lit(None, dtype=pl.Float64).alias("pr_auc_mean"),
-            pl.lit(None, dtype=pl.Float64).alias("pr_auc_std"),
-        )
-    performance = (
-        source.join(join_sizes, on="class", how="left")
-        .select(["method", "split", "class", "class_size", "pr_auc_mean", "pr_auc_std", "seed_count"])
-        .sort(["split", "method", "class_size", "class"])
-    )
-    missing_sizes = performance.filter(pl.col("class_size").is_null())
-    if not missing_sizes.is_empty():
-        raise ValueError(
-            "Per-class PR-AUC summary contains classes absent from class_sizes.parquet; "
-            f"sample={missing_sizes.select(["method", "split", "class"]).head(3).to_dicts()!r}."
-        )
-    _atomic_frame(out / "class_size_pr_auc_summary.parquet", performance)
-    _atomic_json(out / "class_size_pr_auc_summary.json", performance.to_dicts())
-
-    correlations: list[dict[str, Any]] = []
-    for (method, split), rows in performance.group_by(["method", "split"], maintain_order=True):
-        usable = rows.filter(pl.col("pr_auc_mean").is_not_null())
-        sizes = [float(value) for value in usable.get_column("class_size").to_list()]
-        scores = [float(value) for value in usable.get_column("pr_auc_mean").to_list()]
-        pearson, spearman = _correlations(sizes, scores)
-        log_usable = usable.filter(pl.col("class_size") > 0)
-        log_sizes = [float(np.log(int(value))) for value in log_usable.get_column("class_size").to_list()]
-        log_scores = [float(value) for value in log_usable.get_column("pr_auc_mean").to_list()]
-        log_pearson, log_spearman = _correlations(log_sizes, log_scores)
-        correlations.append({
-            "method": method, "split": split, "class_count": len(scores),
-            "pearson": pearson, "spearman": spearman,
-            "log_class_size_class_count": len(log_scores),
-            "log_class_size_pearson": log_pearson,
-            "log_class_size_spearman": log_spearman,
-        })
-    correlation_frame = pl.DataFrame(
-        correlations,
-        schema={
-            "method": pl.String, "split": pl.String, "class_count": pl.Int64,
-            "pearson": pl.Float64, "spearman": pl.Float64,
-            "log_class_size_class_count": pl.Int64,
-            "log_class_size_pearson": pl.Float64,
-            "log_class_size_spearman": pl.Float64,
-        },
-    ).sort(["split", "method"])
-    _atomic_frame(out / "class_size_pr_auc_correlations.parquet", correlation_frame)
-    _atomic_json(out / "class_size_pr_auc_correlations.json", correlation_frame.to_dicts())
-
-    plot_source = (
-        performance.filter(pl.col("pr_auc_mean").is_not_null())
-        .group_by(["method", "split", "class_size"])
-        .agg(pl.col("pr_auc_mean").mean().alias("mean_pr_auc"), pl.len().alias("class_count"))
-        .sort(["split", "method", "class_size"])
-    )
-    _atomic_frame(out / "class_size_pr_auc_plot_source.parquet", plot_source)
-    _atomic_json(out / "class_size_pr_auc_plot_source.json", plot_source.to_dicts())
-
-    methods = sorted(str(value) for value in performance.get_column("method").unique().to_list())
-    splits = sorted(str(value) for value in performance.get_column("split").unique().to_list())
-    lines = ["# Class size versus PR-AUC", "", "Class size is the number of distinct molecules positive for each flat class in the validated, captured split annotation vectors across train, validation, and test.", ""]
-    if not splits:
-        lines.append("No per-class PR-AUC rows were published.")
-    for split in splits:
-        lines.extend([f"## Split: {split}", "", "| Class | Size | " + " | ".join(f"{method} mean_pr_auc ± std_pr_auc" for method in methods) + " |", "|---|---:|" + "---:|" * len(methods)])
-        by_method_class = {(row["method"], row["class"]): row for row in performance.filter(pl.col("split") == split).to_dicts()}
-        for canonical_name, class_size in class_sizes.iter_rows():
-            candidate_names = [*aliases_by_canonical.get(canonical_name, []), canonical_name]
-            display_name = next((name for name in candidate_names if any((method, name) in by_method_class for method in methods)), canonical_name)
-            cells = []
-            for method in methods:
-                row = next((by_method_class.get((method, name)) for name in candidate_names if (method, name) in by_method_class), None)
-                if row is None or row["pr_auc_mean"] is None:
-                    cells.append("—")
-                else:
-                    std = "—" if row["pr_auc_std"] is None else f"{float(row['pr_auc_std']):.6g}"
-                    cells.append(f"{float(row['pr_auc_mean']):.6g} ± {std}")
-            lines.append(f"| {str(display_name).replace('|', '\\\\|')} | {int(class_size)} | " + " | ".join(cells) + " |")
-        lines.append("")
-    lines.extend([
-        "## Correlations", "", "Raw size includes zero-sized classes. Log-size correlations use natural log(class size) and exclude zero-sized classes and null PR-AUC values.", "",
-        "| Split | Model | Raw classes used | Raw Pearson | Raw Spearman | Log-size classes used | Log-size Pearson | Log-size Spearman |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
-    ])
-    for row in correlation_frame.to_dicts():
-        fmt = lambda value: "undefined" if value is None else f"{float(value):.6g}"
-        lines.append(f"| {row['split']} | {row['method']} | {row['class_count']} | {fmt(row['pearson'])} | {fmt(row['spearman'])} | {row['log_class_size_class_count']} | {fmt(row['log_class_size_pearson'])} | {fmt(row['log_class_size_spearman'])} |")
-    _atomic_text(out / "class_size_pr_auc_report.md", "\n".join(lines) + "\n")
-
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    figure, axes = plt.subplots(max(1, len(splits)), 1, figsize=(9, 4 * max(1, len(splits))), squeeze=False)
-    axes_flat = axes[:, 0]
-    for index, split in enumerate(splits):
-        axis = axes_flat[index]
-        split_source = plot_source.filter(pl.col("split") == split)
-        for method in methods:
-            rows = split_source.filter(pl.col("method") == method)
-            if not rows.is_empty():
-                axis.plot(rows.get_column("class_size").to_list(), rows.get_column("mean_pr_auc").to_list(), marker="o", label=method)
-        axis.set_title(split); axis.set_xlabel("Class size (positive molecules)"); axis.set_ylabel("Mean PR-AUC"); axis.grid(True, alpha=0.3)
-        if axis.lines: axis.legend()
-    if not splits:
-        axes_flat[0].set_title("No per-class PR-AUC rows")
-        axes_flat[0].set_xlabel("Class size (positive molecules)"); axes_flat[0].set_ylabel("Mean PR-AUC")
-    figure.tight_layout()
-    _atomic_plot(out / "class_size_pr_auc.png", figure)
-    plt.close(figure)
-
 
 def _pairwise_f1_report(global_metrics: pl.DataFrame) -> str:
     """Summarize paired global-F1 differences and wins for each method pair."""
@@ -2471,31 +2158,32 @@ def _pairwise_metric_report(global_metrics: pl.DataFrame, metric: str, label: st
 
 
 def summary(root: str | Path, output: str | Path | None = None) -> Path:
-    root=Path(root); source=root / "analysis" / "metrics"; out=Path(output) if output else root / "analysis" / "summary"; global_df=pl.read_parquet(source / "global_metrics.parquet"); class_df=pl.read_parquet(source / "per_class_metrics.parquet")
-    if "pr_auc" not in global_df.columns:
-        global_df = global_df.with_columns(pl.lit(None, dtype=pl.Float64).alias("pr_auc"))
-    if "pr_auc" not in class_df.columns:
-        class_df = class_df.with_columns(pl.lit(None, dtype=pl.Float64).alias("pr_auc"))
-    def aggregate(frame: pl.DataFrame, keys: list[str]) -> pl.DataFrame:
-        if "pr_auc" not in frame.columns:
-            frame = frame.with_columns(pl.lit(None, dtype=pl.Float64).alias("pr_auc"))
-        metrics = ("precision", "recall", "f1", "pr_auc")
-        return frame.group_by(keys).agg([pl.col(x).mean().alias(f"{x}_mean") for x in metrics]+[pl.col(x).std(ddof=1).alias(f"{x}_std") for x in metrics]+[pl.len().alias("seed_count")])
-    global_summary = aggregate(global_df,["method","split"]).sort(["split", "method"])
-    per_class_summary = aggregate(class_df,["method","split","class"]).sort(["split", "method", "class"])
+    root=Path(root); source=root / "analysis" / "metrics"; out=Path(output) if output else root / "analysis" / "summary"
+    global_path=source / "global_metrics.parquet"; class_path=source / "per_class_metrics.parquet"
+    global_df=pl.read_parquet(global_path); class_df=pl.read_parquet(class_path)
+    for path, frame, fields in ((global_path, global_df, GLOBAL_METRIC_FIELDS), (class_path, class_df, METRIC_FIELDS)):
+        missing = sorted(set(fields) - set(frame.columns))
+        if missing:
+            raise ValueError(f"Metrics artifact {path} has old/incomplete schema; missing columns={missing!r}, actual={frame.columns!r}; rerun metrics/analyze.")
+    def aggregate(frame: pl.DataFrame, keys: list[str], fields: tuple[str, ...]) -> pl.DataFrame:
+        expressions = [pl.col(metric).mean().alias(f"{metric}_mean") for metric in fields]
+        expressions += [pl.col(metric).std(ddof=1).alias(f"{metric}_std") for metric in fields]
+        expressions += [pl.col(metric).count().alias(f"{metric}_seed_count") for metric in fields]
+        expressions += [pl.len().alias("seed_count")]
+        return frame.group_by(keys).agg(expressions)
+    global_summary = aggregate(global_df,["method","split"], GLOBAL_METRIC_FIELDS).sort(["split", "method"])
+    per_class_summary = aggregate(class_df,["method","split","class"], METRIC_FIELDS).sort(["split", "method", "class"])
     _atomic_frame(out / "global_summary.parquet", global_summary)
     _atomic_frame(out / "per_class_summary.parquet", per_class_summary)
     _atomic_json(out / "global_summary.json", global_summary.to_dicts())
     _atomic_json(out / "per_class_summary.json", per_class_summary.to_dicts())
     _atomic_text(out / "pairwise_f1_differences.txt", _pairwise_f1_report(global_df))
     _atomic_text(out / "pairwise_pr_auc_differences.txt", _pairwise_metric_report(global_df, "pr_auc", "PR-AUC"))
-    class_size_path = source / "class_sizes.parquet"
-    if not class_size_path.is_file():
-        raise FileNotFoundError(
-            f"Summary requires the metrics class-size artifact at {class_size_path}; run the metrics phase first."
-        )
-    class_sizes = pl.read_parquet(class_size_path).sort("class")
-    _class_size_analysis(out, class_sizes, per_class_summary)
+    obsolete = ("_summary.parquet", "_summary.json", "_correlations.parquet", "_correlations.json", "_plot_source.parquet", "_plot_source.json", "_report.md", ".png")
+    for prefix in ("class_size_f1", "class_size_pr_auc"):
+        for suffix in obsolete:
+            (out / f"{prefix}{suffix}").unlink(missing_ok=True)
+    _atomic_json(out / "metadata.json", {"schema_version":3,"policy_id":FBETA_POLICY_ID,"betas":{"global":{"f1":1.0},"per_class":FBETA_BETAS},"metrics":{"global":list(GLOBAL_METRIC_FIELDS),"per_class":list(METRIC_FIELDS)},"threshold_artifact":"../metrics/fbeta_thresholds.json","global":"pooled valid class cells within each seed and split","aggregation":"mean and sample SD (ddof=1) across defined seed values; metric-specific seed counts"})
     _analysis_event(root, "summary", out); return out
 
 def _f1(frame: pl.DataFrame) -> float:

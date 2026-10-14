@@ -56,6 +56,12 @@ class RustTokenReader:
             f"formula_length={self.formula_length})"
         )
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_reader"] = None
+        state["_pid"] = None
+        return state
+
     def _get_rust_reader(self) -> token_loader.TokenReader:
         if self._reader is None or self._pid != os.getpid():
             cfg = token_loader.TokenConfig(self.formula_length)

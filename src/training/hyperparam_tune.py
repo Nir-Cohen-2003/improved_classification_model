@@ -219,10 +219,12 @@ def _validate_finetune_checkpoint_before_tuning(
             expected_checkpoint_sha256=expected_checkpoint_sha256 or bound_sha,
         )
         _validate_checkpoint_source_stage_for_tuning(source, load_mode)
+        # The checkpoint owns mask_logic; source resolution already rejected explicit conflicts.
         validate_finetune_data_config_against_checkpoint(
             data_config=data_cfg,
             checkpoint_path=source,
             requested_split_dir=requested_split_dir,
+            mask_logic=source.mask_logic,
         )
         return source
 

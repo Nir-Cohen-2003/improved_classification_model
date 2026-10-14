@@ -22,6 +22,37 @@ def _write_checkpoint(tmp_path: Path, payload: dict) -> Path:
     return checkpoint
 
 
+def test_materialized_stage1_and_finetuned_encoder_restore_encoder_without_head(tmp_path):
+    from types import SimpleNamespace
+    from src.inference.main import _restore_embedding_transfer
+
+    checkpoint = tmp_path / "best_model.ckpt"
+    torch.save({"state_dict": {
+        "model.encoder.weight": torch.tensor([[3.0]]),
+        "model.pretraining_head.weight": torch.tensor([[7.0]]),
+    }}, checkpoint)
+    (tmp_path / "configs_used.json").write_text(json.dumps({
+        "model_config": {"architecture": {"hidden_dim": 1, "depth": 1, "heads": 1},
+                         "mask_logic": "none", "use_collision_energy": False},
+        "training_config": {"train_annotation": "class"},
+    }))
+    materialized = materialize_checkpoint(resolve_checkpoint_source(checkpoint))
+
+    class TransferModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = torch.nn.Linear(1, 1, bias=False)
+            self.pretraining_head = torch.nn.Linear(1, 1, bias=False)
+            torch.nn.init.zeros_(self.encoder.weight)
+            torch.nn.init.zeros_(self.pretraining_head.weight)
+
+    for stage in ("pretrain", "finetune"):
+        model = TransferModel()
+        _restore_embedding_transfer(model, materialized, SimpleNamespace(stage=stage), "encoder")
+        assert model.encoder.weight.item() == 3.0
+        assert model.pretraining_head.weight.item() == 0.0
+
+
 def test_source_resolution_is_metadata_only_and_materialization_is_single_load(tmp_path, monkeypatch):
     checkpoint = _write_checkpoint(
         tmp_path,

@@ -12,6 +12,7 @@ attention boundaries required by Flex Attention.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -20,6 +21,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .mol_annotation import EMBEDDING_DIMS, FLAT_CLASSES, annotation_column_name
+from .annotation_store import AnnotationStore
 from .token_building.rust_loader import RustTokenReader, _read_len
 
 
@@ -80,15 +82,6 @@ class TokenBatch:
         return int(self.offsets.shape[0]) - 1
 
 
-def _to_float_array(value: Any) -> np.ndarray:
-    """Normalize a scalar/list/tuple/np.ndarray annotation to a float32 array."""
-    if isinstance(value, (list, tuple)):
-        return np.array(value, dtype=np.float32)
-    if isinstance(value, np.ndarray):
-        return value.astype(np.float32)
-    return np.array([value], dtype=np.float32)
-
-
 class LMDBTokenDataset(Dataset):
     """
     Index-only dataset over a flat-binary token LMDB.
@@ -133,122 +126,68 @@ class AnnotatedLMDBTokenDataset(Dataset):
     def __init__(
         self,
         lmdb_dataset: LMDBTokenDataset,
-        annotation_df: pl.DataFrame,
+        annotation_df: pl.DataFrame | pl.LazyFrame,
         annotation_type: str,
-        possible_targets_df: pl.DataFrame | None = None,
+        possible_targets_df: pl.DataFrame | pl.LazyFrame | None = None,
         target_classes: list[str] | None = None,
         flat_classes: list[str] | None = None,
         annotation_types: Optional[List[str]] = None,
         require_mol_label: bool = False,
+        ingestion_batch_size: int = 65536,
     ):
         self.lmdb_dataset = lmdb_dataset
+        annotation_lf = annotation_df.lazy() if isinstance(annotation_df, pl.DataFrame) else annotation_df
+        annotation_schema = annotation_lf.collect_schema()
+        annotation_columns = annotation_schema.names()
         self.annotation_type = annotation_type
         self.target_classes = target_classes
         self.flat_classes = flat_classes
         self.annotation_types = annotation_types
-
-        if annotation_types is not None and len(annotation_types) > 0:
-            # --- Multi-target mode ---
-            # annotation_types takes precedence; annotation_type is ignored.
-            self._lookups: Dict[str, Dict[int, np.ndarray]] = {}
-            for target in annotation_types:
-                col = annotation_column_name(target)
-                if col not in annotation_df.columns:
-                    raise ValueError(
-                        f"Annotation column '{col}' (for target '{target}') not found "
-                        f"in annotation_df. Available columns: {annotation_df.columns}"
-                    )
-                lookup: Dict[int, np.ndarray] = {}
-                for row in annotation_df.iter_rows(named=True):
-                    sid = int(row["spectrum_id"])
-                    value = _to_float_array(row[col])
-                    previous = lookup.get(sid)
-                    if previous is not None and not np.array_equal(previous, value):
-                        raise ValueError(
-                            f"Conflicting duplicate annotation for target={target!r}, spectrum_id={sid}: "
-                            f"previous_shape={previous.shape}, previous_value={previous.tolist()}, "
-                            f"new_shape={value.shape}, new_value={value.tolist()}."
-                        )
-                    lookup[sid] = value
-                self._lookups[target] = lookup
-
-            # Preserve the primary class target in batch.y for finetuning while
-            # retaining every requested target in batch.multi_y. Stage 1 may use
-            # a composite cache name, so select its first explicitly requested
-            # target when annotation_type is not a key.
-            self._primary_target = (
-                self.annotation_type
-                if self.annotation_type in self._lookups
-                else self.annotation_types[0]
-            )
-            self._lookup = self._lookups[self._primary_target]
-            self._target_indices = None
-            if self.target_classes is not None and self.flat_classes is not None:
-                self._target_indices = [
-                    self.flat_classes.index(c)
-                    for c in self.target_classes
-                    if c in self.flat_classes
-                ]
-            self._possible_targets_lookup = None
-            if possible_targets_df is not None and "possible_targets" in possible_targets_df.columns:
-                self._possible_targets_lookup = {
-                    int(row["spectrum_id"]): _to_float_array(row["possible_targets"])
-                    for row in possible_targets_df.iter_rows(named=True)
-                }
+        if annotation_types:
+            targets = {target: annotation_column_name(target) for target in annotation_types}
+            missing = [column for column in targets.values() if column not in annotation_columns]
+            if missing:
+                raise ValueError(f"Missing multi-target annotation columns={missing!r}; available={annotation_columns!r}.")
+            self._primary_target = annotation_type if annotation_type in targets else annotation_types[0]
+            self._target_columns = targets
+            self._annotation_column = targets[self._primary_target]
         else:
-            # --- Single-target mode (existing behavior) ---
             if not annotation_type:
-                raise ValueError(
-                    "At least one of annotation_type or annotation_types must be provided."
-                )
-
-            ann_col = annotation_column_name(annotation_type)
-            if ann_col not in annotation_df.columns:
-                raise ValueError(
-                    f"Annotation column '{ann_col}' not found in annotation_df. "
-                    f"Available columns: {annotation_df.columns}"
-                )
-
-            # Precompute target-class indices exactly like AnnotatedLMDBGraphDataset.
-            # When target_classes/flat_classes are provided, the position of each
-            # requested class in flat_classes defines the column index we keep.
-            self._target_indices: list[int] | None = None
-            if self.target_classes is not None and self.flat_classes is not None:
-                self._target_indices = [
-                    self.flat_classes.index(c)
-                    for c in self.target_classes
-                    if c in self.flat_classes
-                ]
-
-            self._lookup: dict[int, np.ndarray] = {}
-            for row in annotation_df.iter_rows(named=True):
-                sid = int(row["spectrum_id"])
-                self._lookup[sid] = _to_float_array(row[ann_col])
-
-            self._possible_targets_lookup: dict[int, np.ndarray] | None = None
-            if possible_targets_df is not None and "possible_targets" in possible_targets_df.columns:
-                self._possible_targets_lookup = {}
-                for row in possible_targets_df.iter_rows(named=True):
-                    sid = int(row["spectrum_id"])
-                    self._possible_targets_lookup[sid] = _to_float_array(row["possible_targets"])
-
-        # --- mol_label lookup (for molecule-level pooling) ---
-        if require_mol_label:
-            if "mol_label" not in annotation_df.columns:
-                raise ValueError(
-                    f"annotation_df missing 'mol_label' column required for pooling. "
-                    f"Available columns: {annotation_df.columns}. "
-                    f"mol_label is assigned in _prepare_base_tokens "
-                    f"(_make_mol_label_from_base_inchikey) and kept in split parquets "
-                    f"(token_datamodule.py:565). Ensure 'mol_label' is included in "
-                    f"annotation_selection when require_mol_label=True."
-                )
-            self._mol_label_lookup: dict[int, int] | None = {
-                int(row["spectrum_id"]): int(row["mol_label"])
-                for row in annotation_df.iter_rows(named=True)
-            }
+                raise ValueError("At least one of annotation_type or annotation_types must be provided.")
+            self._annotation_column = annotation_column_name(annotation_type)
+            if self._annotation_column not in annotation_columns:
+                raise ValueError(f"Annotation column {self._annotation_column!r} not found; available={annotation_columns!r}.")
+            self._target_columns = {}
+            self._primary_target = annotation_type
+        self._target_indices = None
+        if target_classes is not None and flat_classes is not None:
+            self._target_indices = [flat_classes.index(name) for name in target_classes if name in flat_classes]
+        if require_mol_label and "mol_label" not in annotation_columns:
+            raise ValueError(f"annotation_df must contain Int64 mol_label for pooling; available={annotation_columns!r}.")
+        if possible_targets_df is not None:
+            mask_lf = possible_targets_df.lazy() if isinstance(possible_targets_df, pl.DataFrame) else possible_targets_df
+            mask_names = mask_lf.collect_schema().names()
+            if "possible_targets" in mask_names:
+                possible_targets_df = mask_lf.unique(subset="spectrum_id", keep="last", maintain_order=True)
+                self._mask_available = True
+            else:
+                self._mask_available = False
+        elif "possible_targets" in annotation_columns:
+            self._mask_available = True
         else:
-            self._mol_label_lookup = None
+            self._mask_available = False
+        numeric = list(self._target_columns.values()) if self._target_columns else [self._annotation_column]
+        selected = list(dict.fromkeys(["spectrum_id", *numeric, *( ["mol_label"] if "mol_label" in annotation_columns else []), *( ["possible_targets"] if "possible_targets" in annotation_columns else [])]))
+        self.annotation_store = AnnotationStore.from_lazy(
+            annotation_lf.select(selected),
+            numeric,
+            possible_targets_lf=(possible_targets_df.lazy() if isinstance(possible_targets_df, pl.DataFrame) else possible_targets_df),
+            scratch_dir=os.environ.get("TOKEN_ANNOTATION_SCRATCH_DIR"),
+            batch_size=ingestion_batch_size,
+            compare_duplicate_columns=list(self._target_columns.values()),
+        )
+        self._has_mol_label = require_mol_label
+        self._has_possible_targets = self._mask_available
 
     def __len__(self) -> int:
         return len(self.lmdb_dataset)
@@ -257,61 +196,22 @@ class AnnotatedLMDBTokenDataset(Dataset):
         return int(idx)
 
     def collate(self, indices: list[int]) -> TokenBatch:
-        """Read a feature batch, merge annotations, and pack."""
+        """Gather a batch from read-only backing arrays and build writable tensors."""
         samples = self.lmdb_dataset._read_batch_raw(indices)
+        ids = np.fromiter((int(sample["spectrum_id"]) for sample in samples), dtype=np.int64, count=len(samples))
+        if self._has_mol_label:
+            labels = self.annotation_store.lookup_labels(ids)
+            for sample, label in zip(samples, labels, strict=True):
+                sample["mol_label"] = int(label)
+        masks = self.annotation_store.lookup(ids, self.annotation_store.metadata["mask_column"]) if self._has_possible_targets else None
 
-        if self.annotation_types is not None and len(self.annotation_types) > 0:
-            # --- Multi-target mode ---
-            # Extract per-sample target arrays without putting them on samples
-            # (so pack_samples does NOT see them as a single y).
-            per_sample_targets: List[Dict[str, np.ndarray]] = []
-            for sample in samples:
-                sid_int = int(sample["spectrum_id"])
-                # Inject mol_label when lookup is available.
-                if self._mol_label_lookup is not None:
-                    if sid_int not in self._mol_label_lookup:
-                        raise KeyError(
-                            f"Spectrum ID {sid_int} not found in mol_label lookup."
-                        )
-                    sample["mol_label"] = self._mol_label_lookup[sid_int]
-                target_dict: Dict[str, np.ndarray] = {}
-                for target in self.annotation_types:
-                    if sid_int not in self._lookups[target]:
-                        raise KeyError(
-                            f"Spectrum ID {sid_int} not found in annotation lookup "
-                            f"for target={target!r}."
-                        )
-                    target_dict[target] = self._lookups[target][sid_int]
-                per_sample_targets.append(target_dict)
-
-            # Pack features only (no labels).
+        if self.annotation_types:
+            target_arrays = {target: self.annotation_store.lookup(ids, column) for target, column in self._target_columns.items()}
+            # Batch arrays are writable copies; mapped annotation payload stays read-only.
             batch = pack_samples(samples, with_labels=False)
-
-            # Build multi_y: one stacked tensor per target.
-            multi_y: Dict[str, torch.Tensor] = {}
-            for target in self.annotation_types:
-                tensors = [
-                    torch.from_numpy(pts[target]).float()
-                    for pts in per_sample_targets
-                ]
-                multi_y[target] = torch.stack(tensors)
-
+            multi_y = {target: torch.from_numpy(values) for target, values in target_arrays.items()}
             primary_y = multi_y[self._primary_target]
-            possible_targets = None
-            if self._possible_targets_lookup is not None:
-                missing = [
-                    int(sample["spectrum_id"])
-                    for sample in samples
-                    if int(sample["spectrum_id"]) not in self._possible_targets_lookup
-                ]
-                if missing:
-                    raise KeyError(
-                        f"Spectrum IDs missing from possible_targets lookup: {missing}"
-                    )
-                possible_targets = torch.stack([
-                    torch.from_numpy(self._possible_targets_lookup[int(sample["spectrum_id"])]).float()
-                    for sample in samples
-                ])
+            possible_targets = torch.from_numpy(masks) if masks is not None else None
             if self._target_indices:
                 primary_y = primary_y[:, self._target_indices]
                 if possible_targets is not None:
@@ -346,36 +246,17 @@ class AnnotatedLMDBTokenDataset(Dataset):
             batch.possible_targets = possible_targets
             return batch
 
-        # --- Single-target mode (existing behavior) ---
-        for sample in samples:
-            sid_int = int(sample["spectrum_id"])
-            # Inject mol_label when lookup is available.
-            if self._mol_label_lookup is not None:
-                if sid_int not in self._mol_label_lookup:
-                    raise KeyError(
-                        f"Spectrum ID {sid_int} not found in mol_label lookup."
-                    )
-                sample["mol_label"] = self._mol_label_lookup[sid_int]
-            if sid_int not in self._lookup:
-                raise KeyError(
-                    f"Spectrum ID {sid_int} not found in annotation lookup "
-                    f"for annotation_type={self.annotation_type!r}."
-                )
-            y = self._lookup[sid_int]
-            if self._target_indices is not None and self._target_indices:
-                y = y[self._target_indices]
-            sample["y"] = y
-
-            if self._possible_targets_lookup is not None:
-                if sid_int not in self._possible_targets_lookup:
-                    raise KeyError(
-                        f"Spectrum ID {sid_int} not found in possible_targets lookup."
-                    )
-                pt = self._possible_targets_lookup[sid_int]
-                if self._target_indices is not None and self._target_indices:
-                    pt = pt[self._target_indices]
-                sample["possible_targets"] = pt
-
+        # --- Single-target mode ---
+        y = self.annotation_store.lookup(ids, self._annotation_column)
+        if self._target_indices:
+            y = y[:, self._target_indices]
+        for row, sample in enumerate(samples):
+            sample["y"] = y[row]
+            if masks is not None:
+                mask = masks[row]
+                if self._target_indices:
+                    mask = mask[self._target_indices]
+                sample["possible_targets"] = mask
         batch = pack_samples(samples, with_labels=True)
 
         # --- Data validation ---

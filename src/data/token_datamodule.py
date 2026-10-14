@@ -23,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -33,6 +34,7 @@ from torch.utils.data import DataLoader
 
 from ..configs.definitions import EncoderPretrainDataConfig, FinetuneDataConfig
 from .association import SplitSpectrumAssociation
+from .managed_dataloader import ManagedDataLoader, WorkerRegistry, shutdown_iterators
 from .batch_utils import MoleculeExclusiveSampler, MoleculeGroupingBatchSampler
 from .cache_validation import validate_existing_token_data
 from .data_preprocessing import (
@@ -1076,6 +1078,7 @@ class TokenDataEngine:
 
     def __init__(self, spec: TokenDataSpec):
         self.spec = spec
+        self._loader_iterators = WorkerRegistry()
         self.data_config = spec.data_config
         self.multi_target = spec.multi_target
         if self.multi_target:
@@ -3283,13 +3286,18 @@ class TokenDataEngine:
     # ---------------------------------------------------------------------
 
     def _close_datasets(self) -> None:
-        """Close any open LMDB environments and clear the dataset map.
+        """Stop registered training workers, dispose annotation stores, and clear datasets.
 
         The token ``LMDBTokenDataset`` lazily opens the env per-process inside
         the Rust reader (or opens/closes it per batch in the Python fallback),
         so there is no persistent env to close at the Python level. We still
         clear ``self.datasets`` to drop references and free memory.
         """
+        shutdown_iterators(self._loader_iterators)
+        for dataset in self.datasets.values():
+            store = getattr(dataset, "annotation_store", None)
+            if store is not None:
+                store.close(dispose=True)
         self.datasets.clear()
         self._associations.clear()
 
@@ -3367,8 +3375,21 @@ class TokenDataEngine:
                 f"[TokenDataEngine] setup: Loading annotations for split='{split}' "
                 f"with {targets_desc}"
             )
-            with log_call("pl.read_parquet", path=str(split_parquet_path)):
-                annotation_df = pl.read_parquet(split_parquet_path)
+            annotation_schema = pl.scan_parquet(split_parquet_path).collect_schema()
+            if self.multi_target:
+                requested_columns = [annotation_column_name(target) for target in self.multi_target]
+            else:
+                requested_columns = [annotation_column_name(self.train_annotation)]
+            if require_mol_label or self.primary_annotation in ("class", "all_classes"):
+                requested_columns.append("mol_label")
+            if "possible_targets" in annotation_schema:
+                requested_columns.append("possible_targets")
+            annotation_columns = ["spectrum_id", *dict.fromkeys(requested_columns)]
+            missing_columns = [name for name in annotation_columns if name not in annotation_schema]
+            if missing_columns:
+                raise ValueError(f"Split annotation schema is missing required projected columns={missing_columns!r}; available={annotation_schema.names()!r}.")
+            with log_call("pl.scan_parquet", path=str(split_parquet_path), columns=annotation_columns):
+                annotation_df = pl.scan_parquet(split_parquet_path).select(annotation_columns)
 
             if self.multi_target:
                 # Multi-target: validate all annotation columns exist, select them all.
@@ -3378,12 +3399,12 @@ class TokenDataEngine:
                 if require_mol_label:
                     ann_cols.append("mol_label")
                 missing_cols = [
-                    c for c in ann_cols[1:] if c not in annotation_df.columns
+                    c for c in ann_cols[1:] if c not in annotation_schema
                 ]
                 if missing_cols:
                     raise ValueError(
                         f"Annotation columns missing for multi-target: {missing_cols}. "
-                        f"Available columns: {annotation_df.columns}. "
+                        f"Available columns: {annotation_schema.names()}. "
                         f"Please run prepare_data() first."
                     )
                 annotation_selection = annotation_df.select(ann_cols)
@@ -3391,9 +3412,9 @@ class TokenDataEngine:
                 # Get annotation column name
                 ann_col = annotation_column_name(self.train_annotation)
 
-                if ann_col not in annotation_df.columns:
+                if ann_col not in annotation_schema:
                     available_cols = [
-                        c for c in annotation_df.columns if "annotation" in c.lower()
+                        c for c in annotation_schema.names() if "annotation" in c.lower()
                     ]
                     raise ValueError(
                         f"Annotation column '{ann_col}' not found in split data. "
@@ -3415,7 +3436,7 @@ class TokenDataEngine:
                 else None
             )
             if class_target is not None:
-                if "possible_targets" in annotation_df.columns:
+                if "possible_targets" in annotation_schema:
                     possible_targets_df = annotation_df.select(
                         ["spectrum_id", "possible_targets"]
                     )
@@ -3446,16 +3467,14 @@ class TokenDataEngine:
                         # dropped by _compute_canonical_molecule_table (zero or
                         # multiple integer-DBE pairs) are excluded rather than
                         # receiving null possible_targets.
-                        tmp_joined = annotation_df.join(
-                            mol_masks.select(["mol_label", "possible_targets"]),
+                        possible_targets_df = annotation_df.select(
+                            "spectrum_id", "mol_label"
+                        ).join(
+                            mol_masks.select(["mol_label", "possible_targets"]).lazy(),
                             on="mol_label",
                             how="inner",
-                        )
-                        if "possible_targets" in tmp_joined.columns:
-                            possible_targets_df = tmp_joined.select(
-                                ["spectrum_id", "possible_targets"]
-                            )
-                        del canonical, mol_masks, tmp_joined
+                        ).select("spectrum_id", "possible_targets")
+                        del canonical, mol_masks
 
             # Create annotated dataset that injects y (+ possible_targets) at collate time.
             if self.multi_target:
@@ -3470,6 +3489,7 @@ class TokenDataEngine:
                     if class_target == "all_classes"
                     else None,
                     require_mol_label=require_mol_label,
+                    ingestion_batch_size=min(int(self.data_config.dataprep_batch_size), 65536),
                 )
             else:
                 dataset = AnnotatedLMDBTokenDataset(
@@ -3482,6 +3502,7 @@ class TokenDataEngine:
                     if self.train_annotation == "all_classes"
                     else None,
                     require_mol_label=require_mol_label,
+                    ingestion_batch_size=min(int(self.data_config.dataprep_batch_size), 65536),
                 )
 
             self.datasets[split] = dataset
@@ -3659,7 +3680,9 @@ class TokenDataEngine:
         if split not in self.datasets:
             self.setup()
         identity_path = self.lmdb_dir / f"{split}.parquet"
-        identity = pl.read_parquet(identity_path)
+        schema = pl.scan_parquet(identity_path).collect_schema()
+        identity_columns = [name for name in ("spectrum_id", "mol_label", "base_inchikey") if name in schema]
+        identity = pl.scan_parquet(identity_path).select(identity_columns).collect()
         if self.data_config.splitting_method == "list_exclusion" and identity.height == 0 and self._role_is_attested_empty(split):
             payload = {"version": 1, "split": split, "spectrum_id": [], "mol_label": [], "base_inchikey": []}
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -3799,7 +3822,7 @@ class TokenDataEngine:
                 max_spectra_per_batch=effective_batch_size,
                 shuffle=True,
             )
-            dl = DataLoader(
+            dl = ManagedDataLoader(
                 self.datasets["train"],
                 batch_sampler=sampler,
                 collate_fn=self.datasets["train"].collate,
@@ -3808,6 +3831,7 @@ class TokenDataEngine:
                 persistent_workers=False,
                 pin_memory=True,
                 multiprocessing_context="forkserver",
+                iterator_registry=self._loader_iterators,
             )
         # Use molecule-exclusive sampler for Barlow Twins if requested
         elif self.barlow_exclusive_batches:
@@ -3831,7 +3855,7 @@ class TokenDataEngine:
                     f"Effective batch size will be {sampler.num_unique_molecules}."
                 )
 
-            dl = DataLoader(
+            dl = ManagedDataLoader(
                 self.datasets["train"],
                 batch_sampler=sampler,
                 collate_fn=self.datasets["train"].collate,
@@ -3840,11 +3864,12 @@ class TokenDataEngine:
                 persistent_workers=False,
                 pin_memory=True,
                 multiprocessing_context="forkserver",
+                iterator_registry=self._loader_iterators,
             )
         else:
             shuffle = True
 
-            dl = DataLoader(
+            dl = ManagedDataLoader(
                 self.datasets["train"],
                 batch_size=effective_batch_size,
                 shuffle=shuffle,
@@ -3854,6 +3879,7 @@ class TokenDataEngine:
                 persistent_workers=False,
                 pin_memory=True,
                 multiprocessing_context="forkserver",
+                iterator_registry=self._loader_iterators,
             )
         elapsed = perf_counter() - t0
         print(

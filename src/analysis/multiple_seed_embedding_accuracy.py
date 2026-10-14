@@ -25,10 +25,8 @@ def _resolve(value: str | Path, base: Path) -> Path:
     return path if path.is_absolute() else (base / path).resolve()
 
 
-def _atomic(path: Path, writer: Any, *, force: bool) -> None:
+def _atomic(path: Path, writer: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing analysis artifact {path}; pass --force.")
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     os.close(fd)
     temporary = Path(name)
@@ -39,12 +37,12 @@ def _atomic(path: Path, writer: Any, *, force: bool) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _write_frame(path: Path, frame: pl.DataFrame, *, force: bool) -> None:
-    _atomic(path, frame.write_parquet, force=force)
+def _write_frame(path: Path, frame: pl.DataFrame) -> None:
+    _atomic(path, frame.write_parquet)
 
 
-def _write_json(path: Path, value: Any, *, force: bool) -> None:
-    _atomic(path, lambda target: target.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n"), force=force)
+def _write_json(path: Path, value: Any) -> None:
+    _atomic(path, lambda target: target.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n"))
 
 
 def _stats(values: list[float], *, seed: int, sample_level: str, class_name: str) -> dict[str, Any]:
@@ -87,13 +85,16 @@ def _load_mapping(path: Path, molecule_key: str = "base_inchikey") -> pl.DataFra
     return selected
 
 
-def _vector_matrix(values: list[Any], *, path: Path, column: str, dimension: int, label: str) -> np.ndarray:
+def _vector_matrix(values: list[Any], *, path: Path, column: str, label: str) -> np.ndarray:
     try:
         matrix = np.asarray(values, dtype=np.float64)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{label} {path} column={column!r} is not a rectangular numeric matrix: sample={values[:2]!r}.") from exc
-    if matrix.ndim != 2 or matrix.shape != (len(values), dimension):
-        raise ValueError(f"{label} {path} column={column!r} has shape={matrix.shape!r}; expected=({len(values)}, {dimension}).")
+    if matrix.ndim != 2 or matrix.shape[0] == 0 or matrix.shape[1] == 0:
+        raise ValueError(
+            f"{label} {path} column={column!r} must contain a nonempty rectangular matrix with positive width; "
+            f"actual_shape={matrix.shape!r}, rows={len(values)}."
+        )
     if not np.isfinite(matrix).all():
         raise ValueError(f"{label} {path} column={column!r} contains non-finite values; sample={values[:2]!r}.")
     norms = np.linalg.norm(matrix, axis=1)
@@ -103,7 +104,7 @@ def _vector_matrix(values: list[Any], *, path: Path, column: str, dimension: int
     return matrix
 
 
-def _load_vectors(path: Path, id_column: str, vector_column: str, dimension: int, label: str) -> pl.DataFrame:
+def _load_vectors(path: Path, id_column: str, vector_column: str, label: str) -> pl.DataFrame:
     if not path.is_file():
         raise FileNotFoundError(f"Missing {label} parquet {path}.")
     frame = pl.read_parquet(path)
@@ -112,7 +113,7 @@ def _load_vectors(path: Path, id_column: str, vector_column: str, dimension: int
         raise ValueError(f"{label} {path} is missing columns={missing!r}; columns={frame.columns!r}.")
     if frame[id_column].null_count() or frame[id_column].n_unique() != frame.height:
         raise ValueError(f"{label} {path} has null/duplicate {id_column}; rows={frame.height}, unique={frame[id_column].n_unique()}.")
-    _vector_matrix(frame[vector_column].to_list(), path=path, column=vector_column, dimension=dimension, label=label)
+    _vector_matrix(frame[vector_column].to_list(), path=path, column=vector_column, label=label)
     return frame
 
 
@@ -268,7 +269,7 @@ def _cache_versions(
 
 
 def _validate_config(config: Mapping[str, Any], config_path: Path) -> None:
-    required = {"schema_version", "analysis_root", "phase", "split", "embedding_source", "embedding_column", "embedding_dimension", "target_annotation", "target_embedding_column", "output", "force"}
+    required = {"schema_version", "analysis_root", "phase", "split", "embedding_source", "embedding_column", "target_annotation", "target_embedding_column", "output", "force"}
     missing = sorted(required - set(config))
     if missing:
         raise ValueError(f"Embedding accuracy config {config_path} is missing required keys={missing!r}; no defaults are applied.")
@@ -284,9 +285,6 @@ def _validate_config(config: Mapping[str, Any], config_path: Path) -> None:
         raise ValueError(f"Embedding accuracy currently requires split='test'; got split={config['split']!r}, path={config_path}.")
     if config["embedding_source"] != "head" or config["embedding_column"] != "head_output":
         raise ValueError(f"Embedding accuracy requires embedding_source='head' and embedding_column='head_output'; got source={config['embedding_source']!r}, column={config['embedding_column']!r}.")
-    dimension = config["embedding_dimension"]
-    if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension < 1:
-        raise ValueError(f"Embedding accuracy embedding_dimension must be a positive integer; got {dimension!r}, path={config_path}.")
     if not isinstance(config["force"], bool):
         raise ValueError(f"Embedding accuracy force must be boolean; got {config['force']!r}, path={config_path}.")
 
@@ -310,19 +308,17 @@ def run(config_path: str | Path, *, analysis_root: str | Path | None = None, for
         raise ValueError(f"Analysis manifest seeds must be unique non-negative integers: path={manifest_path}, seeds={raw_seeds!r}.")
     seeds = sorted(raw_seeds)
     output = _resolve(config["output"], root)
-    effective_force = force or config["force"]
+    # Analysis publication is repeatable by default; force remains accepted for compatibility.
     output_names = [
         "per_spectrum.parquet", "per_spectrum.json", "per_molecule.parquet", "per_molecule.json",
-        "per_spectrum_summary.parquet", "per_spectrum_summary.json", "per_molecule_summary.parquet", "per_molecule_summary.json", "metadata.json",
+        "per_spectrum_summary.parquet", "per_spectrum_summary.json", "per_molecule_summary.parquet", "per_molecule_summary.json",
+        "embedding_accuracy_metadata.json",
     ]
-    existing = [str(output / name) for name in output_names if (output / name).exists()]
-    if existing and not effective_force:
-        raise FileExistsError(f"Refusing to overwrite existing embedding accuracy artifacts={existing!r}; pass --force.")
     versions = _cache_versions(root, manifest, config["phase"], seeds)
     spectrum_rows: list[dict[str, Any]] = []
     molecule_rows: list[dict[str, Any]] = []
     inputs: list[dict[str, Any]] = []
-    dimension = config["embedding_dimension"]
+    dimensions_by_seed: dict[int, dict[str, int]] = {}
     for seed in seeds:
         version, checkpoint_path, checkpoint_sha256 = versions[seed]
         cache_dir = version / "precomputed_embeddings"
@@ -379,8 +375,18 @@ def run(config_path: str | Path, *, analysis_root: str | Path | None = None, for
         molecule_key = raw_molecule_key
         memberships = _authoritative_positive_memberships(split_dir, split_manifest, seed, config["split"])
         mapping = _load_mapping(mapping_path, molecule_key)
-        predicted = _load_vectors(cache_path, "spectrum_id", config["embedding_column"], dimension, "Predicted embedding cache")
-        target = _load_vectors(target_path, "spectrum_id", config["target_embedding_column"], dimension, "Target embedding annotation")
+        predicted = _load_vectors(cache_path, "spectrum_id", config["embedding_column"], "Predicted embedding cache")
+        target = _load_vectors(target_path, "spectrum_id", config["target_embedding_column"], "Target embedding annotation")
+        predicted_width = len(predicted[config["embedding_column"]].item(0))
+        target_width = len(target[config["target_embedding_column"]].item(0))
+        if predicted_width != target_width:
+            raise ValueError(
+                f"Predicted and target embedding widths are incompatible for seed={seed}: "
+                f"predicted_path={cache_path}, predicted_column={config['embedding_column']!r}, "
+                f"predicted_width={predicted_width}; target_path={target_path}, "
+                f"target_column={config['target_embedding_column']!r}, target_width={target_width}."
+            )
+        dimensions_by_seed[seed] = {"embedding": predicted_width, "target": target_width}
         ids = set(mapping["spectrum_id"].to_list())
         pred_ids = set(predicted["spectrum_id"].to_list())
         target_ids = set(target["spectrum_id"].to_list())
@@ -418,14 +424,12 @@ def run(config_path: str | Path, *, analysis_root: str | Path | None = None, for
             joined[predicted_column].to_list(),
             path=cache_path,
             column=config["embedding_column"],
-            dimension=dimension,
             label="Predicted embedding cache",
         )
         target_matrix = _vector_matrix(
             joined[target_column].to_list(),
             path=target_path,
             column=config["target_embedding_column"],
-            dimension=dimension,
             label="Target embedding annotation",
         )
         spectrum_norms = np.linalg.norm(predicted_matrix, axis=1)
@@ -475,16 +479,16 @@ def run(config_path: str | Path, *, analysis_root: str | Path | None = None, for
     molecule_frame = pl.DataFrame(molecule_rows).sort(["sample_level", "class", "seed"])
     spectrum_summary_frame = pl.DataFrame(spectrum_summary).sort(["sample_level", "class"])
     molecule_summary_frame = pl.DataFrame(molecule_summary).sort(["sample_level", "class"])
-    _write_frame(output / "per_spectrum.parquet", spectrum_frame, force=effective_force)
-    _write_json(output / "per_spectrum.json", spectrum_rows, force=effective_force)
-    _write_frame(output / "per_molecule.parquet", molecule_frame, force=effective_force)
-    _write_json(output / "per_molecule.json", molecule_rows, force=effective_force)
-    _write_frame(output / "per_spectrum_summary.parquet", spectrum_summary_frame, force=effective_force)
-    _write_json(output / "per_spectrum_summary.json", spectrum_summary, force=effective_force)
-    _write_frame(output / "per_molecule_summary.parquet", molecule_summary_frame, force=effective_force)
-    _write_json(output / "per_molecule_summary.json", molecule_summary, force=effective_force)
-    metadata = {"schema_version": 1, "analysis_config": {"path": str(config_file), "sha256": digest(config_file)}, "analysis_root": str(root), "phase": config["phase"], "split": config["split"], "seeds": seeds, "embedding": {"source": config["embedding_source"], "column": config["embedding_column"], "dimension": dimension}, "target": {"annotation": config["target_annotation"], "column": config["target_embedding_column"]}, "definitions": {"spectrum": "Each test spectrum is one sample; cosine(predicted head_output, target annotation embedding) is summarized within each positive class and seed.", "molecule": "Each test molecule is one sample; predicted head_output vectors are averaged within molecule before one cosine against its target annotation embedding is calculated.", "class_membership": "Ground-truth positive classes are derived from the captured test_base.parquet universal_all_classes annotations in the authoritative split manifest class order.", "cross_seed": "Per-seed statistics are averaged across seeds; SD is sample SD with ddof=1."}, "metrics": list(_METRICS), "inputs": inputs, "outputs": output_names}
-    _write_json(output / "metadata.json", metadata, force=effective_force)
+    _write_frame(output / "per_spectrum.parquet", spectrum_frame)
+    _write_json(output / "per_spectrum.json", spectrum_rows)
+    _write_frame(output / "per_molecule.parquet", molecule_frame)
+    _write_json(output / "per_molecule.json", molecule_rows)
+    _write_frame(output / "per_spectrum_summary.parquet", spectrum_summary_frame)
+    _write_json(output / "per_spectrum_summary.json", spectrum_summary)
+    _write_frame(output / "per_molecule_summary.parquet", molecule_summary_frame)
+    _write_json(output / "per_molecule_summary.json", molecule_summary)
+    metadata = {"schema_version": 1, "analysis_config": {"path": str(config_file), "sha256": digest(config_file)}, "analysis_root": str(root), "phase": config["phase"], "split": config["split"], "seeds": seeds, "embedding": {"source": config["embedding_source"], "column": config["embedding_column"], "dimensions_by_seed": {str(seed): dimensions_by_seed[seed]["embedding"] for seed in seeds}}, "target": {"annotation": config["target_annotation"], "column": config["target_embedding_column"], "dimensions_by_seed": {str(seed): dimensions_by_seed[seed]["target"] for seed in seeds}}, "definitions": {"spectrum": "Each test spectrum is one sample; cosine(predicted head_output, target annotation embedding) is summarized within each positive class and seed.", "molecule": "Each test molecule is one sample; predicted head_output vectors are averaged within molecule before one cosine against its target annotation embedding is calculated.", "class_membership": "Ground-truth positive classes are derived from the captured test_base.parquet universal_all_classes annotations in the authoritative split manifest class order.", "cross_seed": "Per-seed statistics are averaged across seeds; SD is sample SD with ddof=1."}, "metrics": list(_METRICS), "inputs": inputs, "outputs": output_names}
+    _write_json(output / "embedding_accuracy_metadata.json", metadata)
     return output
 
 

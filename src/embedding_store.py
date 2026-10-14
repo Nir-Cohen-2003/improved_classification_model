@@ -121,7 +121,15 @@ class ParquetEmbeddingSource:
             if not np.array_equal(self.classifier_ids, expected):
                 raise ValueError(f"Mean source classifier IDs must be sorted unique molecule IDs: expected_head={expected[:5].tolist()}, observed_head={self.classifier_ids[:5].tolist()}.")
         else:
-            raise ValueError(f"Deferred feature source supports only mean or no pooling, got {self.pooling_strategy!r}.")
+            from .utils.pooling import POOLING_STRATEGIES
+
+            if self.pooling_strategy not in POOLING_STRATEGIES:
+                raise ValueError(f"Deferred feature source has unsupported pooling strategy={self.pooling_strategy!r}, supported={POOLING_STRATEGIES!r}.")
+            if self.molecule_ids is None or self.molecule_ids.shape != self.spectrum_ids.shape:
+                raise ValueError(f"Pooled embedding source requires aligned molecule IDs: spectrum_shape={self.spectrum_ids.shape}, molecule_shape={None if self.molecule_ids is None else self.molecule_ids.shape}.")
+            expected = np.unique(self.molecule_ids)
+            if not np.array_equal(self.classifier_ids, expected):
+                raise ValueError(f"Pooled source classifier IDs must be sorted unique molecule IDs: expected_head={expected[:5].tolist()}, observed_head={self.classifier_ids[:5].tolist()}.")
         scan = pl.scan_parquet(self.path)
         schema = scan.collect_schema()
         if "spectrum_id" not in schema or self.embedding_column not in schema:
@@ -243,6 +251,30 @@ class ParquetEmbeddingSource:
             )]
             keys = requested
             del frame, query, values
+        elif self.pooling_strategy is not None:
+            from .utils.pooling import pool_embeddings_numpy
+
+            assert self.molecule_ids is not None
+            spectrum_mask = np.isin(self.molecule_ids, requested)
+            selected_spectra = self.spectrum_ids[spectrum_mask]
+            selected_molecules = self.molecule_ids[spectrum_mask]
+            frame = (pl.scan_parquet(self.path)
+                     .filter(pl.col("spectrum_id").is_in(selected_spectra.tolist()))
+                     .select("spectrum_id", *[
+                         pl.col(self.embedding_column).list.get(i).cast(pl.Float32).alias(f"__f{i}")
+                         for i in range(self.feature_dim)
+                     ]).collect(engine="streaming"))
+            keys = frame["spectrum_id"].to_numpy().astype(np.int64, copy=False)
+            raw = frame.select([f"__f{i}" for i in range(self.feature_dim)]).to_numpy().astype(np.float32, copy=False)
+            order = {int(key): index for index, key in enumerate(keys.tolist())}
+            aligned = raw[np.asarray([order[int(key)] for key in selected_spectra], dtype=np.int64)]
+            result_by_id, pooled_ids = pool_embeddings_numpy(aligned, selected_molecules, self.pooling_strategy)
+            if not np.array_equal(pooled_ids, requested):
+                positions = {int(key): index for index, key in enumerate(pooled_ids.tolist())}
+                result_by_id = result_by_id[np.asarray([positions[int(key)] for key in requested], dtype=np.int64)]
+                pooled_ids = requested
+            keys = pooled_ids
+            del raw, aligned, frame
         else:
             query = pl.scan_parquet(self.path).filter(pl.col("spectrum_id").is_in(requested.tolist())).select("spectrum_id", self.embedding_column)
             frame = query.select([pl.col("spectrum_id"), *[

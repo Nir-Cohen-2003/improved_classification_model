@@ -4,7 +4,6 @@ phase: chemberta_v3_pretrain
 split: test
 embedding_source: head
 embedding_column: head_output
-embedding_dimension: 384
 target_annotation: chemberta-v3
 target_embedding_column: mol_annotation_embedding_chemberta-v3
 output: analysis/summary

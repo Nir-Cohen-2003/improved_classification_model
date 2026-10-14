@@ -43,6 +43,7 @@ def test_train_dataloaders_use_nonpersistent_forkserver_workers(monkeypatch, tmp
             pass
 
     monkeypatch.setattr(token_datamodule, "DataLoader", FakeLoader)
+    monkeypatch.setattr(token_datamodule, "ManagedDataLoader", FakeLoader)
     monkeypatch.setattr(token_datamodule, "MoleculeGroupingBatchSampler", FakeSampler)
     monkeypatch.setattr(token_datamodule, "MoleculeExclusiveSampler", FakeSampler)
     monkeypatch.setattr(
@@ -53,6 +54,8 @@ def test_train_dataloaders_use_nonpersistent_forkserver_workers(monkeypatch, tmp
 
     engine = token_datamodule.TokenDataEngine.__new__(token_datamodule.TokenDataEngine)
     engine.datasets = {"train": SimpleNamespace(collate=lambda batch: batch)}
+    import weakref
+    engine._loader_iterators = weakref.WeakSet()
     engine._associations = {"train": SimpleNamespace(mol_label=(1,), spectrum_id=(1,))}
     engine.batch_size = 2
     engine.lmdb_dir = Path(tmp_path)

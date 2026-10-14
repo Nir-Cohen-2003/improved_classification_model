@@ -2668,7 +2668,12 @@ def _extract_deferred_embeddings_for_classifier(
     split_identity: Optional[Mapping[str, Any]],
     scratch_dir: Path,
 ) -> Dict[str, Tuple[Any, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
-    """Prepare scalar metadata and keyed raw-feature stores without split matrices."""
+    """Prepare scalar metadata and keyed raw-feature stores without split matrices.
+
+    Live batches already carry labels/masks in configured target order; annotation
+    parquet retains canonical ``FLAT_CLASSES`` order. Raw feature stores contain
+    no selected label columns, so projection is determined by the metadata source.
+    """
     from torch.utils.data import DataLoader
     from src.embedding_store import ParquetEmbeddingSource, ParquetEmbeddingWriter
     from src.utils.pooling import reduce_labels_by_mol_numpy
@@ -2685,6 +2690,16 @@ def _extract_deferred_embeddings_for_classifier(
         raise ValueError("Deferred fidelity extraction requires validated head provenance and mean pooling.")
     emb_col = {"encoder": "encoder_embedding", "last_hidden_layer": "last_hidden_layer_embedding", "head": "head_output"}.get(embedding_source, f"embedding_{embedding_source}")
     ann_col = annotation_column_name(training_cfg.train_annotation)
+    project_all_classes = (
+        training_cfg.train_annotation == "all_classes"
+        and training_cfg.target_classes is not None
+        and len(training_cfg.target_classes) > 0
+    )
+    target_indices = (
+        [FLAT_CLASSES.index(name) for name in training_cfg.target_classes]
+        if project_all_classes
+        else None
+    )
     target_col = None
     fidelity_target_name = None
     fidelity_target_dim = None
@@ -2811,13 +2826,13 @@ def _extract_deferred_embeddings_for_classifier(
                             batch_ids = batch.spectrum_id.detach().cpu().numpy()
                             writer.write(batch_ids, features)
                             batch_y = batch.y.detach().cpu().numpy()
-                            if batch_y.ndim == 2 and batch_y.shape[1] == 1:
+                            if not project_all_classes and batch_y.ndim == 2 and batch_y.shape[1] == 1:
                                 batch_y = batch_y.squeeze(1)
                             metadata_ids.append(batch_ids)
                             metadata_y.append(batch_y.astype(np.float32, copy=False))
                             if batch.possible_targets is not None:
                                 batch_possible = batch.possible_targets.detach().cpu().numpy()
-                                if batch_possible.ndim == 2 and batch_possible.shape[1] == 1:
+                                if not project_all_classes and batch_possible.ndim == 2 and batch_possible.shape[1] == 1:
                                     batch_possible = batch_possible.squeeze(1)
                                 metadata_possible.append(batch_possible.astype(np.float32, copy=False))
                             else:
@@ -2908,6 +2923,13 @@ def _extract_deferred_embeddings_for_classifier(
                     y = np.empty((0, sample_array.size), dtype=np.float32) if sample_array.ndim else np.empty((0,), dtype=np.float32)
                 else:
                     y = np.vstack(yraw).astype(np.float32) if first is not None and hasattr(first, "__len__") and not isinstance(first, (str, bytes)) else np.asarray(yraw, dtype=np.float32)
+                if project_all_classes:
+                    expected_width = len(FLAT_CLASSES)
+                    if y.ndim != 2 or y.shape[1] != expected_width:
+                        raise ValueError(
+                            f"Deferred target shape mismatch split={split}, source=cached annotations, field={ann_col!r}, "
+                            f"observed_shape={y.shape}, expected_width={expected_width}, configured_names={training_cfg.target_classes!r}."
+                        )
                 if "possible_targets" in ordered.columns:
                     praw = ordered["possible_targets"].to_list()
                     pfirst = next((value for value in praw if value is not None), None)
@@ -2917,21 +2939,32 @@ def _extract_deferred_embeddings_for_classifier(
                         possible = np.vstack(praw).astype(np.float32) if pfirst is not None and hasattr(pfirst, "__len__") and not isinstance(pfirst, (str, bytes)) else np.asarray(praw, dtype=np.float32)
                 else:
                     possible = np.ones_like(y)
+                if project_all_classes:
+                    expected_width = len(FLAT_CLASSES)
+                    if possible.ndim != 2 or possible.shape[1] != expected_width:
+                        raise ValueError(
+                            f"Deferred target shape mismatch split={split}, source=cached annotations, field='possible_targets', "
+                            f"observed_shape={possible.shape}, expected_width={expected_width}, configured_names={training_cfg.target_classes!r}."
+                        )
+                    possible = possible[:, target_indices]
+                    y = y[:, target_indices]
             else:
                 raw_ids, y, possible, raw_molecules = live_metadata[split]
                 y = _canonicalize_keyed_values(y, raw_ids, association, split)
                 possible = _canonicalize_keyed_values(possible, raw_ids, association, split)
+                if project_all_classes:
+                    expected_width = len(training_cfg.target_classes)
+                    for field, values in ((ann_col, y), ("possible_targets", possible)):
+                        if values.ndim != 2 or values.shape[1] != expected_width:
+                            raise ValueError(
+                                f"Deferred target shape mismatch split={split}, source=live batches, field={field!r}, "
+                                f"observed_shape={values.shape}, expected_width={expected_width}, configured_names={training_cfg.target_classes!r}."
+                            )
                 if raw_molecules is not None:
                     raw_molecules = _canonicalize_keyed_values(raw_molecules, raw_ids, association, split)
                 ordered = pl.DataFrame({"spectrum_id": canonical_ids})
                 if raw_molecules is not None:
                     ordered = ordered.with_columns(pl.Series("mol_label", raw_molecules))
-            if training_cfg.target_classes is not None and y.ndim > 1:
-                target_indices = [FLAT_CLASSES.index(c) for c in training_cfg.target_classes if c in FLAT_CLASSES]
-                if target_indices:
-                    y = y[:, target_indices]
-                    if possible.ndim > 1:
-                        possible = possible[:, target_indices]
             if pooling_strategy is not None and ordered["mol_label"].null_count():
                 raise ValueError(f"Deferred molecule metadata contains null mol_label values: split={split}, nulls={ordered['mol_label'].null_count()}, rows={ordered.height}.")
             molecules = ordered["mol_label"].to_numpy().astype(np.int64) if pooling_strategy is not None else None
@@ -4681,14 +4714,13 @@ class _CVFoldLifecycle:
         self.cleaned = False
 
     def register(self, datamodule: Any) -> None:
-        if self.enabled:
-            self.datamodule = datamodule
+        self.datamodule = datamodule
 
     def transfer(self) -> None:
         self.transferred = True
 
     def cleanup_after_failure(self, original: BaseException) -> None:
-        if not self.enabled or self.transferred or self.cleaned or self.datamodule is None:
+        if self.transferred or self.cleaned or self.datamodule is None:
             return
         self.cleaned = True
         try:
@@ -4976,11 +5008,12 @@ def _train_from_configs_impl(
                         f"required={sorted(required_annotations)!r}, missing={sorted(missing_annotations)!r}, "
                         f"configured={data_cfg.annotations_to_generate!r}."
                     )
+            # The checkpoint owns mask_logic; source resolution already rejected explicit conflicts.
             validate_finetune_data_config_against_checkpoint(
                 data_config=data_cfg,
                 checkpoint_path=resolved_checkpoint,
                 requested_split_dir=requested_split_dir,
-                mask_logic=model_cfg.mask_logic,
+                mask_logic=resolved_checkpoint.mask_logic,
             )
             if training_cfg.load_mode == "encoder_and_representation_head" and resolved_checkpoint.stage != "pretrain":
                 raise ValueError(
@@ -6147,7 +6180,7 @@ def train_from_configs(*args: Any, **kwargs: Any) -> Tuple[
     Optional[ptl.LightningModule],
     Optional[SpectralLightningDataModule],
 ]:
-    """Run one training lifecycle with terminal cleanup for owned CV folds."""
+    """Run one training lifecycle with dataset cleanup on every failed attempt."""
     # The concrete CV coordinator passes this private control argument by
     # keyword, but retain the positional index for older programmatic callers
     # that used the original public signature.

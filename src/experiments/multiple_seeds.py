@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 import uuid
+
+from src.utils.managed_subprocess import ProcessGroupCleanupError, run_managed
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -2049,7 +2051,9 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
             version_root = root / f"seed_{seed}_{phase.name}"
             # Lightning owns version_N allocation.  The marker is written by
             # trainer.py once CSVLogger has allocated the immutable directory.
-            env = os.environ.copy(); env.update({"CUSTOM_LOG_DIR": str(root), "CUSTOM_LOG_NAME": f"seed_{seed}_{phase.name}", "EXPERIMENT_ATTEMPT_ID": attempt_id, "EXPERIMENT_PHASE": phase.name, "EXPERIMENT_PHASE_DIGEST": pdigest, "EXPERIMENT_SEMANTIC_IDENTITY": semantic_identity["sha256"]})
+            attempt_scratch = root / ".runtime" / attempt_id
+            attempt_scratch.mkdir(parents=True, exist_ok=False)
+            env = os.environ.copy(); env.update({"CUSTOM_LOG_DIR": str(root), "CUSTOM_LOG_NAME": f"seed_{seed}_{phase.name}", "EXPERIMENT_ATTEMPT_ID": attempt_id, "EXPERIMENT_PHASE": phase.name, "EXPERIMENT_PHASE_DIGEST": pdigest, "EXPERIMENT_SEMANTIC_IDENTITY": semantic_identity["sha256"], "TOKEN_ANNOTATION_SCRATCH_DIR": str(attempt_scratch.resolve())})
             if binding and "checkpoint_manifest" not in binding:
                 env.update({"EXPERIMENT_UPSTREAM_CHECKPOINT": binding["checkpoint_path"], "EXPERIMENT_UPSTREAM_CHECKPOINT_SHA256": binding["checkpoint_sha256"]})
             command = _command(spec, phase, configs, binding)
@@ -2057,7 +2061,24 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
             manifest["attempts"][key] = record; _atomic_json(manifest_path, manifest)
             start = time.time(); journal.event(event="phase_start", **record)
             try:
-                completed = subprocess.run(command, env=env, check=False)
+                try:
+                    completed = run_managed(command, env=env)
+                except (InterruptedError, KeyboardInterrupt):
+                    # run_managed raises only after verifying the owned process group stopped.
+                    try:
+                        shutil.rmtree(attempt_scratch)
+                    except OSError as cleanup_exc:
+                        raise ProcessGroupCleanupError(
+                            f"Could not remove verified attempt scratch={attempt_scratch}: {cleanup_exc!r}; scratch retained."
+                        ) from cleanup_exc
+                    raise
+                try:
+                    shutil.rmtree(attempt_scratch)
+                except OSError as cleanup_exc:
+                    raise ProcessGroupCleanupError(
+                        f"Could not remove attempt scratch={attempt_scratch} after child returncode={completed.returncode}: "
+                        f"{cleanup_exc!r}; scratch retained and scheduling aborted."
+                    ) from cleanup_exc
                 if completed.returncode != 0: raise subprocess.CalledProcessError(completed.returncode, command)
                 candidates = sorted(version_root.glob("version_*/"), key=lambda p: int(p.name.split("_")[1]))
                 candidates = [p for p in candidates if (p / "experiment_attempt.json").is_file() and json.loads((p / "experiment_attempt.json").read_text()).get("attempt_id") == attempt_id]
@@ -2069,6 +2090,16 @@ def run_experiment(config: str | Path, dry_run: bool = False, seeds: Iterable[in
                     raise RuntimeError(f"Artifact validation failed for completed attempt {attempt_id!r} at {version}; profile={phase.artifact_profile!r}.")
                 manifest["attempts"][key] = record; _atomic_json(manifest_path, manifest)
                 journal.event(event="phase_end", seed=seed, phase=phase.name, attempt_id=attempt_id, status="completed", version_path=str(version), duration=record["duration"])
+            except ProcessGroupCleanupError as exc:
+                record.update({"status": "failed", "duration": time.time() - start, "error": repr(exc), "scratch_retained": str(attempt_scratch)})
+                manifest["attempts"][key] = record; _atomic_json(manifest_path, manifest)
+                journal.event(event="phase_failure", seed=seed, phase=phase.name, attempt_id=attempt_id, status="failed", error=repr(exc), duration=record["duration"])
+                raise
+            except (InterruptedError, KeyboardInterrupt) as exc:
+                record.update({"status": "interrupted", "duration": time.time() - start, "error": repr(exc)})
+                manifest["attempts"][key] = record; _atomic_json(manifest_path, manifest)
+                journal.event(event="phase_interrupted", seed=seed, phase=phase.name, attempt_id=attempt_id, status="interrupted", error=repr(exc), duration=record["duration"])
+                raise
             except Exception as exc:
                 record.update({"status": "failed", "duration": time.time() - start, "error": repr(exc)})
                 manifest["attempts"][key] = record; _atomic_json(manifest_path, manifest)

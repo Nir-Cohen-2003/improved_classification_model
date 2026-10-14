@@ -54,3 +54,5 @@ src/analysis/*
 !src/analysis/class_performance_predictors.py
 reports/
 configs/multiple_seeds/finetune/model_hyperparameter_tables.tex
+multi_drug_classification_updated/
+**.zip

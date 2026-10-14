@@ -118,7 +118,7 @@ def test_provenance_validation_consumes_source_without_tensor_load(tmp_path, act
     )
 
 
-def test_list_exclusion_preflight_rejects_current_preparation_before_tensor_load(tmp_path, monkeypatch):
+def _write_list_exclusion_checkpoint(tmp_path, mask_logic="none"):
     from dataclasses import asdict
     from src.data import token_datamodule
     from src.data.list_exclusion_manifest import publish_list_exclusion_split, split_list_exclusion
@@ -137,7 +137,7 @@ def test_list_exclusion_preflight_rejects_current_preparation_before_tensor_load
     })
     requested = tmp_path / "split"
     prepared.write_parquet(tmp_path / "base_dataset.parquet")
-    identity = token_datamodule._cv_base_cache_identity(source_path, config, "none")
+    identity = token_datamodule._cv_base_cache_identity(source_path, config, mask_logic)
     split = split_list_exclusion(
         prepared, exclusion, source_bytes_sha256=identity["source_bytes_sha256"],
         preparation_identity=identity["preparation_contract"],
@@ -159,9 +159,14 @@ def test_list_exclusion_preflight_rejects_current_preparation_before_tensor_load
         "split_exclusion_keys_digest": manifest["exclusion_keys_digest"],
         "split_preparation_digest": manifest["preparation_digest"],
         "data_config": asdict(config),
-        "model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": "none", "use_collision_energy": "always"},
+        "model_config": {"architecture": {"hidden_dim": 16, "depth": 2, "heads": 4}, "mask_logic": mask_logic, "use_collision_energy": "always"},
     }
     (checkpoint_dir / "configs_used.json").write_text(json.dumps(payload))
+    return config, requested, checkpoint_path
+
+
+def test_list_exclusion_preflight_rejects_current_preparation_before_tensor_load(tmp_path, monkeypatch):
+    config, requested, checkpoint_path = _write_list_exclusion_checkpoint(tmp_path)
     source = resolve_checkpoint_source(checkpoint_path)
     config.store_mask = not config.store_mask
     monkeypatch.setattr(torch, "load", lambda *args, **kwargs: pytest.fail("tensor materialized before current preparation preflight"))
@@ -169,6 +174,104 @@ def test_list_exclusion_preflight_rejects_current_preparation_before_tensor_load
         _validate_finetune_data_config_against_checkpoint(
             config, source, requested, mask_logic="none",
         )
+
+
+@pytest.mark.parametrize("mask_logic", ["none", "formula_dominance"])
+def test_trainer_and_tuning_use_real_list_exclusion_preflight_for_inherited_mask(
+    tmp_path, monkeypatch, mask_logic,
+):
+    import src.model.checkpoint_metadata as checkpoint_metadata
+    import src.training.trainer as trainer
+    import src.training.hyperparam_tune as hyperparam_tune
+
+    data, requested, checkpoint = _write_list_exclusion_checkpoint(tmp_path, mask_logic)
+    monkeypatch.setattr(trainer, "resolve_requested_split_dir", lambda *args: requested)
+    monkeypatch.setattr(hyperparam_tune, "resolve_requested_split_dir", lambda *args: requested)
+    monkeypatch.setattr(torch, "load", lambda *args, **kwargs: pytest.fail("caller loaded checkpoint tensors during provenance preflight"))
+
+    class ReachedMaterialization(Exception):
+        pass
+
+    monkeypatch.setattr(
+        checkpoint_metadata, "materialize_checkpoint",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ReachedMaterialization()),
+    )
+    monkeypatch.setattr(
+        trainer, "SpectralLightningDataModule",
+        lambda **kwargs: pytest.fail("trainer constructed a datamodule before materialization boundary"),
+    )
+    model = FinetuneModelConfig()
+    training = FinetuneTrainingConfig(
+        random_seed=17, threshold_strategy="fixed", load_mode="encoder_only",
+        checkpoint_path=str(checkpoint),
+    )
+    with pytest.raises(ReachedMaterialization):
+        trainer._train_from_configs_impl(data, model, training, lmdb_dir=str(tmp_path / "lmdb"))
+    assert model.mask_logic is None
+
+    source = hyperparam_tune._validate_finetune_checkpoint_before_tuning(
+        data, checkpoint, "encoder_only", model_cfg=model, requested_split_dir=requested,
+    )
+    assert source.mask_logic == mask_logic
+    assert model.mask_logic is None
+
+    data.store_mask = not data.store_mask
+    with pytest.raises(ValueError, match="preparation identity mismatch"):
+        trainer._train_from_configs_impl(data, model, training, lmdb_dir=str(tmp_path / "lmdb"))
+    with pytest.raises(ValueError, match="preparation identity mismatch"):
+        hyperparam_tune._validate_finetune_checkpoint_before_tuning(
+            data, checkpoint, "encoder_only", model_cfg=model, requested_split_dir=requested,
+        )
+
+
+def test_trainer_and_tuning_preflight_receive_checkpoint_owned_mask(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import src.model.checkpoint_metadata as checkpoint_metadata
+    import src.training.trainer as trainer
+    import src.training.hyperparam_tune as hyperparam_tune
+
+    checkpoint = tmp_path / "checkpoint.ckpt"
+    checkpoint.touch()
+    source = SimpleNamespace(
+        checkpoint_path=checkpoint, checkpoint_sha256="hash", metadata_path=checkpoint.with_suffix(".json"),
+        metadata_sha256="metadata-hash", stage="pretrain", mask_logic="formula_dominance",
+        head_provenance=None,
+    )
+    monkeypatch.setattr(checkpoint_metadata, "resolve_checkpoint_source", lambda *args, **kwargs: source)
+    split = tmp_path / "split"
+    monkeypatch.setattr(trainer, "resolve_requested_split_dir", lambda *args: split)
+    captured = []
+    monkeypatch.setattr(
+        trainer, "validate_finetune_data_config_against_checkpoint",
+        lambda **kwargs: captured.append(kwargs["mask_logic"]),
+    )
+    class ReachedPreflightBoundary(Exception):
+        pass
+    monkeypatch.setattr(
+        checkpoint_metadata, "materialize_checkpoint",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ReachedPreflightBoundary()),
+    )
+    data = FinetuneDataConfig(spectral_library_path=str(tmp_path / "library.parquet"))
+    model = FinetuneModelConfig()
+    training = FinetuneTrainingConfig(
+        random_seed=17, load_mode="encoder_only", checkpoint_path=str(checkpoint),
+    )
+    with pytest.raises(ReachedPreflightBoundary):
+        trainer._train_from_configs_impl(data, model, training, lmdb_dir=str(tmp_path / "lmdb"))
+    assert captured == ["formula_dominance"]
+    assert model.mask_logic is None
+
+    monkeypatch.setattr(hyperparam_tune, "resolve_checkpoint_source", lambda *args, **kwargs: source)
+    monkeypatch.setattr(
+        hyperparam_tune, "validate_finetune_data_config_against_checkpoint",
+        lambda **kwargs: captured.append(kwargs["mask_logic"]),
+    )
+    returned = hyperparam_tune._validate_finetune_checkpoint_before_tuning(
+        data, checkpoint, "encoder_only", model_cfg=model, requested_split_dir=split,
+    )
+    assert returned is source
+    assert captured == ["formula_dominance", "formula_dominance"]
+    assert model.mask_logic is None
 
 
 def test_bitbirch_same_path_republication_rejects_checkpoint_provenance(tmp_path, monkeypatch):

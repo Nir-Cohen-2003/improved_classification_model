@@ -684,25 +684,25 @@ def extract_embeddings(
             f"Split parquet not found: {parquet_path}. Expected {split}.parquet in {annotation_dir}."
         )
 
-    annotation_df = pl.read_parquet(parquet_path)
+    annotation_columns = pl.scan_parquet(parquet_path).collect_schema().names()
 
     resolved_annotation_type: str
     if annotation_type is not None:
         ann_col = annotation_column_name(annotation_type)
-        if ann_col not in annotation_df.columns:
+        if ann_col not in annotation_columns:
             raise ValueError(
                 f"Explicit annotation_type='{annotation_type}' maps to column '{ann_col}', "
                 f"but '{ann_col}' not found in {parquet_path}. "
-                f"Available columns: {annotation_df.columns}"
+                f"Available columns: {annotation_columns}"
             )
         resolved_annotation_type = annotation_type
     else:
-        if "mol_annotation_all_classes" in annotation_df.columns:
+        if "mol_annotation_all_classes" in annotation_columns:
             resolved_annotation_type = "all_classes"
         else:
             ann_cols = [
                 c
-                for c in annotation_df.columns
+                for c in annotation_columns
                 if c.startswith("mol_annotation_class_")
             ]
             if ann_cols:
@@ -711,12 +711,14 @@ def extract_embeddings(
                 raise ValueError(
                     f"No annotation columns found in {parquet_path}. "
                     f"Expected 'mol_annotation_all_classes' or 'mol_annotation_class_*'. "
-                    f"Available columns: {annotation_df.columns}"
+                    f"Available columns: {annotation_columns}"
                 )
 
-    possible_targets_df = (
-        annotation_df if "possible_targets" in annotation_df.columns else None
-    )
+    projected_columns = ["spectrum_id", annotation_column_name(resolved_annotation_type)]
+    if "possible_targets" in annotation_columns:
+        projected_columns.append("possible_targets")
+    annotation_df = pl.scan_parquet(parquet_path).select(projected_columns)
+    possible_targets_df = annotation_df if "possible_targets" in annotation_columns else None
 
     lmdb_ds = LMDBTokenDataset(str(lmdb_path), data_config)
     annotated = AnnotatedLMDBTokenDataset(
@@ -726,49 +728,52 @@ def extract_embeddings(
         possible_targets_df=possible_targets_df,
         target_classes=target_names,
         flat_classes=FLAT_CLASSES,
+        ingestion_batch_size=min(int(data_config.dataprep_batch_size), 65536),
     )
 
-    if len(annotated) == 0:
-        raise ValueError(f"Split '{split}' has 0 samples in LMDB at {lmdb_path}.")
+    try:
+        if len(annotated) == 0:
+            raise ValueError(f"Split '{split}' has 0 samples in LMDB at {lmdb_path}.")
 
-    loader = DataLoader(
-        annotated,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=0,
-        collate_fn=annotated.collate,
-    )
+        loader = DataLoader(
+            annotated,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=annotated.collate,
+        )
 
-    all_X, all_y, all_pt, all_ids = [], [], [], []
-    with torch.no_grad():
-        for batch in loader:
-            assert isinstance(batch, TokenBatch)
-            batch = batch.to(device)
-            emb = extract_fn(batch)
-            all_X.append(emb.cpu().numpy())
+        all_X, all_y, all_pt, all_ids = [], [], [], []
+        with torch.no_grad():
+            for batch in loader:
+                assert isinstance(batch, TokenBatch)
+                batch = batch.to(device)
+                emb = extract_fn(batch)
+                all_X.append(emb.cpu().numpy())
 
-            if batch.y is None:
-                raise RuntimeError(
-                    f"TokenBatch for split '{split}' is missing 'y' (annotation_type="
-                    f"{resolved_annotation_type}). The LMDB / annotation pair is inconsistent."
-                )
-            y = batch.y.cpu().numpy()
-            if y.ndim == 2 and y.shape[1] == 1:
-                y = y.squeeze(1)
-            all_y.append(y)
+                if batch.y is None:
+                    raise RuntimeError(
+                        f"TokenBatch for split '{split}' is missing 'y' (annotation_type="
+                        f"{resolved_annotation_type}). The LMDB / annotation pair is inconsistent."
+                    )
+                y = batch.y.cpu().numpy()
+                if y.ndim == 2 and y.shape[1] == 1:
+                    y = y.squeeze(1)
+                all_y.append(y)
 
-            if batch.possible_targets is None:
-                raise RuntimeError(
-                    f"TokenBatch for split '{split}' is missing 'possible_targets'. "
-                    f"This is required for TabPFN/TabICL bounds-aware evaluation."
-                )
-            pt = batch.possible_targets.cpu().numpy()
-            if pt.ndim == 2 and pt.shape[1] == 1:
-                pt = pt.squeeze(1)
-            all_pt.append(pt)
+                if batch.possible_targets is None:
+                    raise RuntimeError(
+                        f"TokenBatch for split '{split}' is missing 'possible_targets'. "
+                        f"This is required for TabPFN/TabICL bounds-aware evaluation."
+                    )
+                pt = batch.possible_targets.cpu().numpy()
+                if pt.ndim == 2 and pt.shape[1] == 1:
+                    pt = pt.squeeze(1)
+                all_pt.append(pt)
 
-            all_ids.append(batch.spectrum_id.cpu().numpy())
-
+                all_ids.append(batch.spectrum_id.cpu().numpy())
+    finally:
+        annotated.annotation_store.close(dispose=True)
     X = np.concatenate(all_X).astype(np.float32)
     y = np.concatenate(all_y).astype(np.float32)
     pt = np.concatenate(all_pt).astype(np.float32)
@@ -1801,6 +1806,56 @@ def fit_and_evaluate(
     return result, predictions
 
 
+def build_generic_ensemble_context_indices(
+    y: np.ndarray,
+    possible_targets: np.ndarray,
+    class_idx: int,
+    max_context_size: int,
+    negatives_per_instance: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Reproduce generic foundation negative-chunk contexts as row indices."""
+    y = np.asarray(y)
+    possible_targets = np.asarray(possible_targets)
+    y_class = y if y.ndim == 1 else y[:, class_idx]
+    possible_class = possible_targets if possible_targets.ndim == 1 else possible_targets[:, class_idx]
+    if y_class.shape != possible_class.shape:
+        raise ValueError(f"Generic context target/mask shape mismatch: class_idx={class_idx}, labels={y_class.shape}, possible={possible_class.shape}.")
+    mask = possible_class > 0.5
+    if not np.any(mask):
+        raise ValueError(f"Class index {class_idx} has 0 candidate samples within bounds. Cannot build context.")
+    positives = np.flatnonzero(mask & (y_class == 1))
+    negatives = np.flatnonzero(mask & (y_class == 0))
+    if len(positives) == 0:
+        raise ValueError(f"Class index {class_idx} has 0 positive samples within bounds in training split. Cannot build context.")
+    if len(negatives) and negatives_per_instance <= 0:
+        raise ValueError(f"Generic context negatives_per_instance must be positive when negatives exist, got {negatives_per_instance}.")
+    chunks = [negatives[start : start + negatives_per_instance] for start in range(0, len(negatives), negatives_per_instance)] if len(negatives) else []
+    if not chunks:
+        chunks = [np.empty(0, dtype=np.int64)]
+    contexts = []
+    for instance, negative_chunk in enumerate(chunks):
+        if len(positives) >= max_context_size:
+            selected_pos = positives[:max_context_size]
+            selected_neg = np.empty(0, dtype=np.int64)
+        else:
+            selected_pos = positives
+            selected_neg = negative_chunk[: max_context_size - len(positives)]
+        indices = np.concatenate([selected_pos, selected_neg])
+        if len(indices) > 1:
+            indices = indices[np.random.RandomState(seed + instance).permutation(len(indices))]
+        labels = y_class[indices].astype(np.int64)
+        contexts.append({
+            "indices": indices,
+            "y": labels,
+            "n_positive": int((labels == 1).sum()),
+            "n_negative": int((labels == 0).sum()),
+            "n_population_positive": len(positives),
+            "n_population_negative": len(negatives),
+        })
+    return contexts
+
+
 def fit_and_evaluate_ensemble(
     backend: str,
     X_train: np.ndarray,
@@ -1846,54 +1901,16 @@ def fit_and_evaluate_ensemble(
         raise ValueError(f"Invalid ensemble eval_splits={eval_splits!r}; expected unique roles from {sorted(allowed_eval_roles)}.")
     if "val" in eval_splits and (X_val is None or y_val is None or pt_val is None):
         raise ValueError("Validation evaluation was requested but X_val/y_val/pt_val is absent.")
-    # Extract positives and negatives from train split
-    if y_train.ndim == 1:
-        y_c = y_train
-    else:
-        y_c = y_train[:, class_idx]
-
-    if pt_train.ndim == 1:
-        pt_c = pt_train
-    else:
-        pt_c = pt_train[:, class_idx]
-
-    mask = pt_c > 0.5
-    X_cand = X_train[mask]
-    y_cand = y_c[mask]
-
-    if len(y_cand) == 0:
-        raise ValueError(
-            f"Class index {class_idx} has 0 candidate samples within bounds. "
-            f"Cannot build context."
-        )
-
-    positives = X_cand[y_cand == 1]
-    negatives = X_cand[y_cand == 0]
-
-    if len(positives) == 0:
-        raise ValueError(
-            f"Class index {class_idx} has 0 positive samples within bounds in training split. "
-            f"Cannot build context."
-        )
-
-    n_pos = len(positives)
-    n_neg_total = len(negatives)
-
-    # Determine chunk count
+    contexts = build_generic_ensemble_context_indices(
+        y_train, pt_train, class_idx, max_context_size, negatives_per_instance, seed
+    )
+    n_pos = contexts[0]["n_population_positive"]
+    n_neg_total = contexts[0]["n_population_negative"]
+    n_chunks = len(contexts)
     if n_neg_total == 0:
         logger.warning(
             f"[{class_name}] No negatives found. Falling back to single instance with only positives."
         )
-        n_chunks = 1
-        chunks = [np.zeros((0, X_train.shape[1]), dtype=X_train.dtype)]
-    else:
-        n_per_chunk = negatives_per_instance
-        n_chunks = math.ceil(n_neg_total / n_per_chunk)
-        chunks = []
-        for i in range(n_chunks):
-            start = i * n_per_chunk
-            end = min(start + n_per_chunk, n_neg_total)
-            chunks.append(negatives[start:end])
 
     instance_dir = ensemble_predictions_dir / _get_safe_cname(class_name)
     instance_dir.mkdir(parents=True, exist_ok=True)
@@ -1923,38 +1940,20 @@ def fit_and_evaluate_ensemble(
     else:
         raise ValueError(f"Unknown backend: {backend}. Must be 'tabpfn', 'tabicl', or 'tabfm'.")
 
-    # Loop chunks
-    for i, chunk_neg in enumerate(tqdm(chunks, desc=f"[{class_name}] ensemble instances")):
-        rng = np.random.RandomState(seed + i)
-
-        # Truncate negatives if total context would exceed max_context_size
+    # Loop deterministic indexed contexts shared with artifact replay.
+    for i, context in enumerate(tqdm(contexts, desc=f"[{class_name}] ensemble instances")):
         if n_pos >= max_context_size:
             logger.warning(
                 f"[{class_name}] Positives ({n_pos}) exceed max_context_size ({max_context_size}). "
                 f"Truncating positives for instance {i}."
             )
-            pos_trunc = positives[:max_context_size]
-            X_ctx = pos_trunc
-            y_ctx = np.ones(len(pos_trunc), dtype=np.int64)
-        else:
-            max_neg = max_context_size - n_pos
-            if len(chunk_neg) > max_neg:
-                chunk_neg = chunk_neg[:max_neg]
-            X_ctx = np.concatenate([positives, chunk_neg], axis=0)
-            y_ctx = np.concatenate([
-                np.ones(n_pos, dtype=np.int64),
-                np.zeros(len(chunk_neg), dtype=np.int64)
-            ])
-
-        # Shuffle context so positives are not all at the top
-        if len(X_ctx) > 1:
-            shuffle_idx = rng.permutation(len(X_ctx))
-            X_ctx = X_ctx[shuffle_idx]
-            y_ctx = y_ctx[shuffle_idx]
+        X_ctx = X_train[context["indices"]]
+        y_ctx = context["y"]
+        n_neg_context = context["n_negative"]
 
         logger.info(
             f"[{class_name}] Fitting instance {i+1}/{n_chunks} on context size {len(X_ctx)} "
-            f"({n_pos} pos, {len(chunk_neg)} neg)"
+            f"({n_pos} pos, {n_neg_context} neg)"
         )
 
         try:
@@ -2059,14 +2058,10 @@ def fit_and_evaluate_ensemble(
                 f"[{class_name}] {split_name}: 0 in-bounds samples, skipping metrics."
             )
 
-    # Report context size of the first instance as representative
-    first_chunk_neg = len(chunks[0]) if chunks else 0
-    if n_pos >= max_context_size:
-        ctx_size = max_context_size
-        ctx_neg = 0
-    else:
-        ctx_size = n_pos + min(first_chunk_neg, max_context_size - n_pos)
-        ctx_neg = min(first_chunk_neg, max_context_size - n_pos)
+    # Report context size of the first instance as representative.
+    first_context = contexts[0]
+    ctx_size = len(first_context["indices"])
+    ctx_neg = first_context["n_negative"]
 
     result = {
         **metrics,

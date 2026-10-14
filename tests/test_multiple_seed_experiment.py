@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from src.utils.managed_subprocess import ProcessGroupCleanupError
 from src.experiments.multiple_seeds import (
     _apply_overrides,
     _command,
@@ -286,8 +287,7 @@ def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path
     experiment_path.write_text(yaml.safe_dump(experiment))
     calls = []
 
-    def fake_reverse_process(command, *, env, check):
-        assert check is False
+    def fake_reverse_process(command, *, env):
         calls.append((command, env.copy()))
         version = Path(env["CUSTOM_LOG_DIR"]) / env["CUSTOM_LOG_NAME"] / "version_0"
         version.mkdir(parents=True)
@@ -306,7 +306,7 @@ def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path
         (version / "mlp_classifier.pt").write_bytes(b"mock classifier")
         return subprocess.CompletedProcess(command, 1)
 
-    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", fake_reverse_process)
+    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", fake_reverse_process)
     with pytest.raises(MultipleSeedExperimentError) as failure:
         run_experiment(experiment_path)
 
@@ -703,6 +703,54 @@ def _fake_mlp_process(calls: list, command, *, env, check):
     return subprocess.CompletedProcess(command, 0)
 
 
+def test_process_group_cleanup_failure_retains_scratch_and_aborts_scheduling(tmp_path, monkeypatch):
+    output_root = tmp_path / "cleanup-failure"
+    experiment = _runner_phase_experiment(tmp_path, output_root)
+    calls = []
+
+    def fail_cleanup(command, *, env):
+        calls.append(env["CUSTOM_LOG_NAME"])
+        raise ProcessGroupCleanupError("unverified child group")
+
+    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", fail_cleanup)
+    with pytest.raises(ProcessGroupCleanupError, match="unverified child group"):
+        run_experiment(experiment)
+    assert calls == ["seed_0_p"]
+    manifest = json.loads((output_root / "experiment_manifest.json").read_text())
+    record = manifest["attempts"]["0:p"]
+    assert record["status"] == "failed"
+    assert Path(record["scratch_retained"]).is_dir()
+
+
+def test_attempt_scratch_removal_failure_aborts_seed_scheduling(tmp_path, monkeypatch):
+    import src.experiments.multiple_seeds as multiple_seeds
+
+    output_root = tmp_path / "scratch-cleanup-failure"
+    experiment = _runner_phase_experiment(tmp_path, output_root)
+    value = yaml.safe_load(experiment.read_text())
+    value["seeds"] = [0, 1]
+    experiment.write_text(yaml.safe_dump(value))
+    calls = []
+    monkeypatch.setattr(
+        "src.experiments.multiple_seeds.run_managed",
+        lambda command, *, env: (calls.append(env["CUSTOM_LOG_NAME"]) or subprocess.CompletedProcess(command, 0)),
+    )
+    original_rmtree = multiple_seeds.shutil.rmtree
+
+    def fail_runtime_removal(path, *args, **kwargs):
+        if Path(path).parent.name == ".runtime":
+            raise PermissionError("scratch cleanup denied")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(multiple_seeds.shutil, "rmtree", fail_runtime_removal)
+    with pytest.raises(ProcessGroupCleanupError, match="scratch cleanup denied"):
+        run_experiment(experiment)
+    assert calls == ["seed_0_p"]
+    manifest = json.loads((output_root / "experiment_manifest.json").read_text())
+    scratch = Path(manifest["attempts"]["0:p"]["scratch_retained"])
+    assert scratch.is_dir()
+
+
 def test_failed_attempts_do_not_block_independent_seeds_or_same_seed_dependents(tmp_path, monkeypatch):
     value = yaml.safe_load((_config(tmp_path)).read_text())
     value["seeds"] = [0, 1, 2]
@@ -732,8 +780,7 @@ def test_failed_attempts_do_not_block_independent_seeds_or_same_seed_dependents(
     calls = []
     failed = {"seed_0_parent", "seed_2_child"}
 
-    def fake_process(command, *, env, check):
-        assert check is False
+    def fake_process(command, *, env):
         log_name = env["CUSTOM_LOG_NAME"]
         calls.append((command, env.copy()))
         if log_name in failed:
@@ -750,7 +797,7 @@ def test_failed_attempts_do_not_block_independent_seeds_or_same_seed_dependents(
         }))
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", fake_process)
+    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", fake_process)
     with pytest.raises(MultipleSeedExperimentError) as failure:
         run_experiment(experiment_path)
 
@@ -867,7 +914,7 @@ def test_legacy_dependent_attempt_reuses_with_materialized_load_mode(tmp_path, c
 def test_runner_skips_when_only_annotation_generation_targets_change(tmp_path, monkeypatch):
     output_root = tmp_path / "annotation-logs"
     calls: list = []
-    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", lambda command, *, env: _fake_mlp_process(calls, command, env=env, check=False))
     original_data = Path("configs/multiple_seeds/finetune/data.yaml").resolve()
     changed_data = tmp_path / "data-with-extra-annotations.yaml"
     document = yaml.safe_load(original_data.read_text())
@@ -882,7 +929,7 @@ def test_runner_skips_when_only_annotation_generation_targets_change(tmp_path, m
 def test_runner_reuses_semantics_across_source_paths_and_comments_but_runs_parameter_change(tmp_path, monkeypatch):
     output_root = tmp_path / "logs"
     calls: list = []
-    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", lambda command, *, env: _fake_mlp_process(calls, command, env=env, check=False))
     first_path = _runner_phase_experiment(tmp_path, output_root)
     run_experiment(first_path)
 
@@ -903,7 +950,7 @@ def test_runner_reuses_semantics_across_source_paths_and_comments_but_runs_param
 def test_invalid_legacy_evidence_starts_new_attempt_and_retains_surplus(tmp_path, monkeypatch):
     output_root = tmp_path / "legacy-recovery"
     calls: list = []
-    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", lambda command, *, env: _fake_mlp_process(calls, command, env=env, check=False))
     experiment = _runner_phase_experiment(tmp_path, output_root)
     first = run_experiment(experiment)
     old = first["attempts"]["0:p"]
@@ -938,7 +985,7 @@ def test_runner_rejects_snapshot_checkpoint_and_marker_tampering(tmp_path, monke
     for tamper_kind in ("snapshot", "checkpoint", "marker"):
         output_root = tmp_path / tamper_kind
         calls: list = []
-        monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+        monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", lambda command, *, env: _fake_mlp_process(calls, command, env=env, check=False))
         experiment_path = _runner_phase_experiment(tmp_path, output_root)
         manifest = run_experiment(experiment_path)
         record = manifest["attempts"]["0:p"]
@@ -964,7 +1011,7 @@ def test_runner_rejects_snapshot_checkpoint_and_marker_tampering(tmp_path, monke
 def test_semantic_identity_body_tampering_is_rejected_before_reuse(tmp_path, monkeypatch):
     output_root = tmp_path / "identity-logs"
     calls: list = []
-    monkeypatch.setattr("src.experiments.multiple_seeds.subprocess.run", lambda command, *, env, check: _fake_mlp_process(calls, command, env=env, check=check))
+    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", lambda command, *, env: _fake_mlp_process(calls, command, env=env, check=False))
     experiment = _runner_phase_experiment(tmp_path, output_root)
     manifest = run_experiment(experiment)
     manifest_path = output_root / "experiment_manifest.json"

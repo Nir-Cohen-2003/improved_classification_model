@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import math
 from pathlib import Path
 from typing import Sequence
@@ -352,6 +353,8 @@ def _publish_file(
     target_names: list[str],
     num_classes: int,
     batch_size: int,
+    predictor=None,
+    predicted_scores: pl.DataFrame | None = None,
 ) -> Path:
     generated = [
         "annotation_file", "annotation_row_index", "spectrum_id",
@@ -376,8 +379,13 @@ def _publish_file(
     )
 
     if eligible_ids:
-        predicted = _predict_scores(
-            canonical, model, device, data_cfg, training_cfg, target_names, num_classes, batch_size
+        predicted = predicted_scores if predicted_scores is not None else (
+            predictor.predict(canonical)
+            if predictor is not None
+            else _predict_scores(
+                canonical, model, device, data_cfg, training_cfg, target_names, num_classes, batch_size,
+                singleton_candidates=True,
+            )
         )
         observed = predicted["spectrum_id"].to_list()
         seen: set[int] = set()
@@ -455,6 +463,10 @@ def run_annotation_inference(
     classes: Sequence[str] | None = None,
     nce: float | None = None,
     ce: float | None = None,
+    checkpoint_dirs: Sequence[str | Path] | None = None,
+    ensemble: bool = False,
+    verify_replay: bool = False,
+    replay_atol: float | None = None,
 ) -> list[Path]:
     """Score positive MS-DIAL candidate rows, writing one output per input."""
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
@@ -463,26 +475,57 @@ def run_annotation_inference(
         raise TypeError(f"nce must be numeric or None, got {type(nce).__name__}.")
     if ce is not None and not isinstance(ce, (int, float)):
         raise TypeError(f"ce must be numeric or None, got {type(ce).__name__}.")
+    if verify_replay and (replay_atol is None or not math.isfinite(float(replay_atol)) or replay_atol < 0):
+        raise ValueError(f"--verify-replay requires a finite nonnegative --replay-atol, got {replay_atol!r}.")
+    if not verify_replay and replay_atol is not None:
+        raise ValueError(f"--replay-atol is valid only with --verify-replay, got {replay_atol!r}.")
     files = _resolve_inputs(inputs)
     output_path = Path(output_dir).expanduser()
+    supplied_members = [Path(checkpoint_dir).expanduser(), *(Path(value).expanduser() for value in (checkpoint_dirs or ()))]
+    member_paths = [path.resolve() for path in supplied_members]
+    if len(set(member_paths)) != len(member_paths):
+        raise ValueError(f"Duplicate classifier artifact paths are not allowed: supplied={[str(path) for path in member_paths]!r}.")
+    if len(member_paths) > 1 and not ensemble:
+        raise ValueError(f"Multiple classifier artifacts require --ensemble: count={len(member_paths)}, paths={[str(path) for path in member_paths]!r}.")
+    if ensemble and len(member_paths) < 2:
+        raise ValueError(f"--ensemble requires at least two distinct classifier artifacts, got {[str(path) for path in member_paths]!r}.")
+    if ensemble:
+        return _run_artifact_ensemble(files, member_paths, output_path, batch_size=batch_size, classes=classes, nce=nce, ce=ce, verify_replay=verify_replay, replay_atol=replay_atol)
     destinations = _preflight_outputs(files, output_path)
-
-    checkpoint_dir = Path(checkpoint_dir).expanduser().resolve()
-    checkpoint_path = _find_checkpoint_file(checkpoint_dir)
-    data_cfg, model_cfg, training_cfg, target_names, num_classes, resolved = _load_configs(
-        checkpoint_dir, checkpoint_path
-    )
-    if resolved.stage != "finetune":
+    checkpoint_dir = member_paths[0]
+    saved_config_path = checkpoint_dir / "configs_used.json"
+    if saved_config_path.exists():
+        with saved_config_path.open() as stream:
+            saved_config = json.load(stream)
+        saved_backend = saved_config["model_config"]["classifier"]["classifier_type"]
+    else:
+        saved_backend = "mlp"
+    predictor = None
+    artifact = None
+    if saved_backend == "mlp":
+        checkpoint_path = _find_checkpoint_file(checkpoint_dir)
+        data_cfg, model_cfg, training_cfg, target_names, num_classes, resolved = _load_configs(checkpoint_dir, checkpoint_path)
+        if resolved.stage != "finetune":
+            raise ValueError(f"Plasma annotation inference requires a Stage-3/finetune artifact: checkpoint={checkpoint_path!r}, source_stage={resolved.stage!r}.")
+        backend = model_cfg.classifier.classifier_type
+    else:
+        from .classifier_artifacts import load_classifier_artifact
+        artifact = load_classifier_artifact(checkpoint_dir)
+        backend = artifact.backend
+        checkpoint_path = artifact.source.checkpoint_path
+        target_names = list(artifact.target_names)
+        num_classes = artifact.num_classes
+        data_cfg = artifact.data_config
+        model_cfg = artifact.model_config
+        training_cfg = artifact.training_config
+        resolved = artifact.source
+    fidelity_fraction = model_cfg.classifier.ablation_ground_truth_embedding_fraction
+    if fidelity_fraction is not None and fidelity_fraction > 0:
+        fidelity = saved_config.get("artifact_metadata", {}).get("embedding_fidelity") if saved_config_path.exists() else None
+        target_name = model_cfg.classifier.cv_embedding_target or (None if fidelity is None else fidelity.get("target"))
         raise ValueError(
-            "Plasma annotation inference requires a Stage-3/finetune artifact: "
-            f"checkpoint={checkpoint_path!r}, source_stage={resolved.stage!r}."
-        )
-    backend = model_cfg.classifier.classifier_type
-    if backend != "mlp":
-        raise ValueError(
-            "Plasma annotation inference requires the MLP class-logit backend; "
-            f"checkpoint backend={backend!r}, source_stage={resolved.stage!r}. "
-            "Tree/tabular backends return embeddings and are not supported by this command."
+            f"Plasma annotation rows do not contain required ground-truth embedding target={target_name!r}; "
+            f"ablation_ground_truth_embedding_fraction={fidelity_fraction!r} cannot be evaluated."
         )
     architecture = model_cfg.encoder_architecture
     if architecture is None:
@@ -500,48 +543,164 @@ def run_annotation_inference(
     if training_cfg.target_classes is None and "all_classes" in data_cfg.annotations_to_generate:
         print("[plasma-inference] target order comes from current FLAT_CLASSES; no historical snapshot is persisted.")
     bounds = _load_bounds(checkpoint_dir)
-    model, device = _build_model(
-        checkpoint_dir, checkpoint_path, model_cfg, resolved, num_classes,
-        data_cfg=data_cfg, training_cfg=training_cfg,
-    )
-
-    output_path.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
+    prepared = []
     for file, destination in zip(files, destinations):
         source = pl.read_parquet(file)
         source_with_ids, canonical, eligible_ids = _canonicalize_source(
             source, file, model_cfg, bounds, nce=nce, ce=ce
         )
+        prepared.append((file, destination, source_with_ids, canonical, eligible_ids))
+    if backend != "mlp":
+        if verify_replay and backend not in {"tabpfn", "tabicl", "tabfm"}:
+            raise ValueError(f"Replay verification applies only to reconstructed foundation artifacts, backend={backend!r}.")
+        from .classifier_predictor import CandidateClassifierPredictor
+        predictor = CandidateClassifierPredictor(artifact, requested_classes=selected_classes, batch_size=batch_size, replay_atol=replay_atol if verify_replay else None)
+    elif verify_replay:
+        raise ValueError("--verify-replay applies only to reconstructed foundation classifier artifacts, not the persisted MLP model.")
+    if backend == "mlp":
+        model, device = _build_model(checkpoint_dir, checkpoint_path, model_cfg, resolved, num_classes, data_cfg=data_cfg, training_cfg=training_cfg)
+    else:
+        model, device = predictor.model, predictor.device
+
+    output_path.mkdir(parents=True, exist_ok=True)
+    predicted_frames = predictor.predict_many([entry[3] for entry in prepared]) if predictor is not None else [None] * len(prepared)
+    written: list[Path] = []
+    for (file, destination, source_with_ids, canonical, eligible_ids), predicted in zip(prepared, predicted_frames):
         written.append(
             _publish_file(
                 source_with_ids, canonical, eligible_ids, file, destination,
                 selected_classes, model, device, data_cfg, training_cfg,
                 list(target_names), num_classes, batch_size,
+                predicted_scores=predicted,
             )
         )
     return written
 
 
+def _run_artifact_ensemble(
+    files: Sequence[Path],
+    member_paths: Sequence[Path],
+    output_dir: Path,
+    *,
+    batch_size: int,
+    classes: Sequence[str] | None,
+    nce: float | None,
+    ce: float | None,
+    verify_replay: bool,
+    replay_atol: float | None,
+) -> list[Path]:
+    from tempfile import TemporaryDirectory
+    from .classifier_ensemble import aggregate_probability_frames, intersect_bounds
+
+    destinations = _preflight_outputs(files, output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    member_targets = []
+    for member_path in member_paths:
+        config_doc = json.loads((member_path / "configs_used.json").read_text())
+        if config_doc["model_config"]["classifier"]["classifier_type"] == "mlp":
+            checkpoint = _find_checkpoint_file(member_path)
+            data_cfg, model_cfg, training_cfg, targets, _, resolved = _load_configs(member_path, checkpoint)
+            if resolved.stage != "finetune":
+                raise ValueError(f"Ensemble member is not a finetune artifact: member={member_path}, stage={resolved.stage!r}.")
+        else:
+            from .classifier_artifacts import load_classifier_artifact
+            artifact = load_classifier_artifact(member_path)
+            data_cfg, model_cfg, training_cfg, targets = artifact.data_config, artifact.model_config, artifact.training_config, list(artifact.target_names)
+        if model_cfg.encoder_architecture is None or model_cfg.encoder_architecture.formula_length != 7 or data_cfg.formula_length != 7:
+            raise ValueError(f"Ensemble member has incompatible formula width: member={member_path}, data={data_cfg.formula_length}, model={None if model_cfg.encoder_architecture is None else model_cfg.encoder_architecture.formula_length}, expected=7.")
+        _validate_energy(model_cfg, nce=None if model_cfg.use_collision_energy == "never" else nce, ce=None if model_cfg.use_collision_energy == "never" else ce)
+        chosen = _validate_requested_classes(targets, classes)
+        bounds_meta = _load_bounds(member_path)
+        for source_file in files:
+            source_frame = pl.read_parquet(source_file)
+            _canonicalize_source(source_frame, source_file, model_cfg, bounds_meta,
+                                 nce=None if model_cfg.use_collision_energy == "never" else nce,
+                                 ce=None if model_cfg.use_collision_energy == "never" else ce)
+        member_targets.append(targets)
+    if classes is None and any(set(targets) != set(member_targets[0]) for targets in member_targets[1:]):
+        raise ValueError(f"Ensemble members have different class-name sets without explicit --classes: artifacts={[str(path) for path in member_paths]!r}, target_sets={member_targets!r}.")
+    with TemporaryDirectory(prefix=".plasma-ensemble-", dir=output_dir) as scratch:
+        member_frames = []
+        for index, member_path in enumerate(member_paths):
+            config_doc = json.loads((member_path / "configs_used.json").read_text())
+            if config_doc["model_config"]["classifier"]["classifier_type"] == "mlp":
+                checkpoint = _find_checkpoint_file(member_path)
+                _, member_model, _, _, _, _ = _load_configs(member_path, checkpoint)
+            else:
+                from .classifier_artifacts import load_classifier_artifact
+                member_model = load_classifier_artifact(member_path).model_config
+            mode = member_model.use_collision_energy
+            member_nce, member_ce = (None, None) if mode == "never" else (nce, ce)
+            member_output = Path(scratch) / f"member-{index}"
+            print(f"[plasma-inference] ensemble_member={member_path} backend={config_doc['model_config']['classifier']['classifier_type']} energy_mode={mode} classes={classes!r}")
+            member_backend = config_doc["model_config"]["classifier"]["classifier_type"]
+            member_verify = verify_replay and member_backend in {"tabpfn", "tabicl", "tabfm"}
+            member_frames.append(run_annotation_inference(
+                files, member_path, member_output, batch_size=batch_size,
+                classes=classes, nce=member_nce, ce=member_ce,
+                verify_replay=member_verify, replay_atol=replay_atol if member_verify else None,
+            ))
+        published: list[Path] = []
+        for file_index, (source_file, destination) in enumerate(zip(files, destinations)):
+            frames = [pl.read_parquet(paths[file_index]) for paths in member_frames]
+            # Use preflight-resolved artifact targets, never infer target names from
+            # arbitrary source columns that happen to share the score_ prefix.
+            selected = list(classes) if classes is not None else list(member_targets[0])
+            if classes is None and any(set(targets) != set(member_targets[0]) for targets in member_targets[1:]):
+                raise ValueError(f"Ensemble members have different class-name sets without explicit --classes: artifacts={[str(path) for path in member_paths]!r}, targets={member_targets!r}.")
+            score_frames = [frame.select("spectrum_id", *(f"score_{name}" for name in selected)) for frame in frames]
+            averaged = aggregate_probability_frames(score_frames, selected)
+            bounds = intersect_bounds(frames, selected)
+            eligible = np.logical_and.reduce([frame["inference_eligible"].to_numpy().astype(bool) for frame in frames])
+            source = frames[0].drop([f"score_{name}" for name in selected] + [f"pass_bounds_{name}" for name in selected])
+            source = source.with_columns(pl.Series("inference_eligible", eligible, dtype=pl.Boolean))
+            source = source.with_columns(
+                pl.when(pl.col("inference_eligible")).then(pl.lit("scored")).otherwise(pl.lit("filtered_preprocessing")).alias("inference_status")
+            )
+            source = source.join(averaged, on="spectrum_id", how="left").join(bounds, on="spectrum_id", how="left")
+            for name in selected:
+                source = source.with_columns(
+                    pl.when(pl.col("inference_eligible") & pl.col(f"pass_bounds_{name}").fill_null(False))
+                    .then(pl.col(f"score_{name}"))
+                    .otherwise(pl.lit(None, dtype=pl.Float32))
+                    .cast(pl.Float32).alias(f"score_{name}")
+                )
+                source = source.with_columns(
+                    pl.when(pl.col("inference_eligible")).then(pl.col(f"pass_bounds_{name}")).otherwise(pl.lit(None, dtype=pl.Boolean)).alias(f"pass_bounds_{name}")
+                )
+            if "annotation_row_index" in source.columns:
+                source = source.sort("annotation_row_index")
+            source.write_parquet(destination)
+            print(f"[plasma-inference] ensemble_members={len(member_paths)} aggregation=equal_probability_mean bounds=intersection file={source_file.name} output={destination}")
+            published.append(destination)
+        return published
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run a fine-tuned MLP classifier on positive MS-DIAL annotation Parquets."
+        description="Run a saved classifier backend on positive MS-DIAL annotation Parquets."
     )
     parser.add_argument("--input", nargs="+", required=True, metavar="PATH_OR_GLOB")
-    parser.add_argument("--checkpoint-dir", required=True, type=Path)
+    parser.add_argument("--checkpoint-dir", required=True, action="append", type=Path)
+    parser.add_argument("--ensemble", action="store_true", help="Average probabilities from two or more explicitly listed artifacts.")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--batch-size", required=True, type=int)
     parser.add_argument("--classes", nargs="+", default=None, metavar="CLASS")
     energy = parser.add_mutually_exclusive_group()
     energy.add_argument("--nce", type=float)
     energy.add_argument("--ce", type=float)
+    parser.add_argument("--verify-replay", action="store_true", help="Compare reconstructed foundation predictions with saved held-out outputs.")
+    parser.add_argument("--replay-atol", type=float, help="Explicit absolute tolerance required by --verify-replay (rtol=0).")
     return parser.parse_args()
 
 
 def main() -> None:
     args = _parse_args()
     run_annotation_inference(
-        args.input, args.checkpoint_dir, args.output_dir,
+        args.input, args.checkpoint_dir[0], args.output_dir,
         batch_size=args.batch_size, classes=args.classes, nce=args.nce, ce=args.ce,
+        checkpoint_dirs=args.checkpoint_dir[1:], ensemble=args.ensemble,
+        verify_replay=args.verify_replay, replay_atol=args.replay_atol,
     )
 
 

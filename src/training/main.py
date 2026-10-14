@@ -23,6 +23,13 @@ from ..configs.validation import (
 )
 
 
+def _run_cli_training(*args, **kwargs):
+    result = train_from_configs(*args, **kwargs)
+    if isinstance(result, tuple) and len(result) == 3 and result[2] is not None:
+        result[2].teardown(stage=None)
+    return result
+
+
 def validate_configs(data_cfg, model_cfg, training_cfg, stage: str):
     """
     Dynamically validate dataclass-based configs.
@@ -340,7 +347,7 @@ Examples:
     # Stage 2 (head_pretrain) doesn't require spectral_library
     if args.stage == "head_pretrain":
         assert data_cfg is not None and model_cfg is not None and training_cfg is not None  # type: narrow
-        train_from_configs(
+        _run_cli_training(
             data_cfg,
             model_cfg,
             training_cfg,
@@ -351,13 +358,13 @@ Examples:
             generate_data_only=args.generate_data_only,
         )
     elif args.stage == "reverse_ablation":
-        train_from_configs(
+        _run_cli_training(
             None, None, None,  # type: ignore[arg-type]
             stage=args.stage, reverse_config=reverse_config,
         )
     else:
         assert data_cfg is not None and model_cfg is not None and training_cfg is not None  # type: narrow
-        train_from_configs(
+        _run_cli_training(
             data_cfg,
             model_cfg,
             training_cfg,
