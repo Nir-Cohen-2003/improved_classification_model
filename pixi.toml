@@ -25,7 +25,7 @@ multiple-seeds-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_s
 multiple-seeds-embedding-accuracy = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_embedding_accuracy.py --config configs/multiple_seeds/predicted_embedding_class_accuracy.yaml" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple_seed_experiment.py" }
 multiple-seeds-class-report = { cmd = "PYTHONPATH=. python scripts/publish_multiple_seed_class_report.py --config configs/multiple_seeds/class_report_mlp_tabpfn_fraction_000.yaml" }
-multiple-seeds-class-fbeta-report = { cmd = "PYTHONPATH=. python scripts/publish_multiple_seed_class_fbeta_report.py --config configs/multiple_seeds/class_report_mlp_tabpfn_fraction_000.yaml" }
+multiple-seeds-class-fbeta-report = { cmd = "PYTHONPATH=. python scripts/publish_multiple_seed_class_fbeta_report.py" }
 plot-per-class-precision-recall = { cmd = "PYTHONPATH=. python scripts/plot_per_class_precision_recall.py" }
 predicted-embedding-cosine = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_cosine.py" }
 class-dispersion = { cmd = "PYTHONPATH=. python scripts/analyze_class_dispersion.py" }

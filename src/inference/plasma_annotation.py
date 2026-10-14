@@ -16,6 +16,7 @@ from typing import Sequence
 
 import numpy as np
 import polars as pl
+import yaml
 
 from ..configs import FinetuneDataConfig, FinetuneModelConfig, FinetuneTrainingConfig
 from ..data.data_preprocessing import apply_bounds_filter, prepare_chromatogram
@@ -170,6 +171,69 @@ def _resolve_inputs(inputs: Sequence[str | Path]) -> list[Path]:
             absolute = match.resolve()
             resolved[absolute] = text
     return sorted(resolved)
+
+
+def _resolve_manifest(manifest: str | Path) -> list[tuple[Path, float | None, float | None]]:
+    manifest_path = Path(manifest).expanduser().resolve()
+    with manifest_path.open() as stream:
+        document = yaml.safe_load(stream)
+    if not isinstance(document, dict) or set(document) != {"files"} or not isinstance(document["files"], list):
+        raise ValueError(
+            f"Energy manifest must contain exactly a 'files' list: manifest={str(manifest_path)!r}."
+        )
+    records: list[tuple[Path, float | None, float | None]] = []
+    seen: set[Path] = set()
+    for index, entry in enumerate(document["files"]):
+        if not isinstance(entry, dict) or set(entry) != {"path", "energy_type", "energy_value"}:
+            raise ValueError(
+                f"Malformed energy manifest entry: manifest={str(manifest_path)!r}, index={index}, "
+                "expected exactly path, energy_type, and energy_value fields."
+            )
+        path_value = entry["path"]
+        if not isinstance(path_value, str) or not path_value:
+            raise ValueError(
+                f"Manifest path must be a nonempty string: manifest={str(manifest_path)!r}, "
+                f"index={index}, path={path_value!r}."
+            )
+        candidate = Path(path_value).expanduser()
+        if not candidate.is_absolute():
+            candidate = manifest_path.parent / candidate
+        file = candidate.resolve()
+        if file in seen:
+            raise ValueError(
+                f"Duplicate resolved path in energy manifest: manifest={str(manifest_path)!r}, "
+                f"index={index}, path={str(file)!r}."
+            )
+        seen.add(file)
+        if not file.is_file() or file.suffix != ".parquet":
+            raise ValueError(
+                f"Manifest path must resolve to a regular .parquet file: manifest={str(manifest_path)!r}, "
+                f"index={index}, path={str(file)!r}."
+            )
+        energy_type, energy_value = entry["energy_type"], entry["energy_value"]
+        if energy_type is None and energy_value is None:
+            nce = ce = None
+        elif not isinstance(energy_type, str) or energy_type not in {"nce", "ce"}:
+            raise ValueError(
+                f"Manifest energy_type must be 'nce', 'ce', or null paired with null energy_value: "
+                f"manifest={str(manifest_path)!r}, index={index}, energy_type={energy_type!r}."
+            )
+        else:
+            if isinstance(energy_value, bool) or not isinstance(energy_value, (int, float)):
+                raise ValueError(
+                    f"Manifest energy_value must be a finite number for {energy_type!r}: "
+                    f"manifest={str(manifest_path)!r}, index={index}, energy_value={energy_value!r}."
+                )
+            if not math.isfinite(float(energy_value)):
+                raise ValueError(
+                    f"Manifest energy_value must be finite: manifest={str(manifest_path)!r}, "
+                    f"index={index}, energy_value={energy_value!r}."
+                )
+            nce, ce = (float(energy_value), None) if energy_type == "nce" else (None, float(energy_value))
+        records.append((file, nce, ce))
+    if not records:
+        raise ValueError(f"Energy manifest files list cannot be empty: manifest={str(manifest_path)!r}.")
+    return records
 
 
 def _validate_energy(
@@ -467,6 +531,8 @@ def run_annotation_inference(
     ensemble: bool = False,
     verify_replay: bool = False,
     replay_atol: float | None = None,
+    manifest: str | Path | None = None,
+    _resolved_records: Sequence[tuple[Path, float | None, float | None]] | None = None,
 ) -> list[Path]:
     """Score positive MS-DIAL candidate rows, writing one output per input."""
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
@@ -479,7 +545,18 @@ def run_annotation_inference(
         raise ValueError(f"--verify-replay requires a finite nonnegative --replay-atol, got {replay_atol!r}.")
     if not verify_replay and replay_atol is not None:
         raise ValueError(f"--replay-atol is valid only with --verify-replay, got {replay_atol!r}.")
-    files = _resolve_inputs(inputs)
+    if _resolved_records is not None:
+        records = list(_resolved_records)
+    elif manifest is not None:
+        if inputs:
+            raise ValueError("Specify either input paths or a manifest, not both.")
+        if nce is not None or ce is not None:
+            raise ValueError("Global --nce/--ce cannot be combined with --manifest; specify energy per manifest file.")
+        records = _resolve_manifest(manifest)
+    else:
+        files = _resolve_inputs(inputs)
+        records = [(file, nce, ce) for file in files]
+    files = [record[0] for record in records]
     output_path = Path(output_dir).expanduser()
     supplied_members = [Path(checkpoint_dir).expanduser(), *(Path(value).expanduser() for value in (checkpoint_dirs or ()))]
     member_paths = [path.resolve() for path in supplied_members]
@@ -490,7 +567,11 @@ def run_annotation_inference(
     if ensemble and len(member_paths) < 2:
         raise ValueError(f"--ensemble requires at least two distinct classifier artifacts, got {[str(path) for path in member_paths]!r}.")
     if ensemble:
-        return _run_artifact_ensemble(files, member_paths, output_path, batch_size=batch_size, classes=classes, nce=nce, ce=ce, verify_replay=verify_replay, replay_atol=replay_atol)
+        return _run_artifact_ensemble(
+            files, member_paths, output_path, batch_size=batch_size, classes=classes,
+            nce=nce, ce=ce, records=records,
+            verify_replay=verify_replay, replay_atol=replay_atol,
+        )
     destinations = _preflight_outputs(files, output_path)
     checkpoint_dir = member_paths[0]
     saved_config_path = checkpoint_dir / "configs_used.json"
@@ -539,15 +620,19 @@ def run_annotation_inference(
             f"model={architecture.formula_length!r}; expected=7."
         )
     selected_classes = _validate_requested_classes(target_names, classes)
-    _validate_energy(model_cfg, nce=nce, ce=ce)
+    for file, file_nce, file_ce in records:
+        try:
+            _validate_energy(model_cfg, nce=file_nce, ce=file_ce)
+        except ValueError as error:
+            raise ValueError(f"Invalid energy for file={str(file)!r}, model={str(checkpoint_dir)!r}: {error}") from error
     if training_cfg.target_classes is None and "all_classes" in data_cfg.annotations_to_generate:
         print("[plasma-inference] target order comes from current FLAT_CLASSES; no historical snapshot is persisted.")
     bounds = _load_bounds(checkpoint_dir)
     prepared = []
-    for file, destination in zip(files, destinations):
+    for (file, file_nce, file_ce), destination in zip(records, destinations):
         source = pl.read_parquet(file)
         source_with_ids, canonical, eligible_ids = _canonicalize_source(
-            source, file, model_cfg, bounds, nce=nce, ce=ce
+            source, file, model_cfg, bounds, nce=file_nce, ce=file_ce
         )
         prepared.append((file, destination, source_with_ids, canonical, eligible_ids))
     if backend != "mlp":
@@ -577,6 +662,16 @@ def run_annotation_inference(
     return written
 
 
+def _member_energy_records(
+    records: Sequence[tuple[Path, float | None, float | None]],
+    energy_mode: str,
+) -> list[tuple[Path, float | None, float | None]]:
+    return [
+        (file, None, None) if energy_mode == "never" else (file, nce, ce)
+        for file, nce, ce in records
+    ]
+
+
 def _run_artifact_ensemble(
     files: Sequence[Path],
     member_paths: Sequence[Path],
@@ -584,14 +679,18 @@ def _run_artifact_ensemble(
     *,
     batch_size: int,
     classes: Sequence[str] | None,
-    nce: float | None,
-    ce: float | None,
     verify_replay: bool,
     replay_atol: float | None,
+    nce: float | None = None,
+    ce: float | None = None,
+    records: Sequence[tuple[Path, float | None, float | None]] | None = None,
 ) -> list[Path]:
     from tempfile import TemporaryDirectory
     from .classifier_ensemble import aggregate_probability_frames, intersect_bounds
 
+    if records is None:
+        records = [(file, nce, ce) for file in files]
+    files = [record[0] for record in records]
     destinations = _preflight_outputs(files, output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     member_targets = []
@@ -608,14 +707,22 @@ def _run_artifact_ensemble(
             data_cfg, model_cfg, training_cfg, targets = artifact.data_config, artifact.model_config, artifact.training_config, list(artifact.target_names)
         if model_cfg.encoder_architecture is None or model_cfg.encoder_architecture.formula_length != 7 or data_cfg.formula_length != 7:
             raise ValueError(f"Ensemble member has incompatible formula width: member={member_path}, data={data_cfg.formula_length}, model={None if model_cfg.encoder_architecture is None else model_cfg.encoder_architecture.formula_length}, expected=7.")
-        _validate_energy(model_cfg, nce=None if model_cfg.use_collision_energy == "never" else nce, ce=None if model_cfg.use_collision_energy == "never" else ce)
+        for source_file, file_nce, file_ce in records:
+            try:
+                _validate_energy(
+                    model_cfg,
+                    nce=None if model_cfg.use_collision_energy == "never" else file_nce,
+                    ce=None if model_cfg.use_collision_energy == "never" else file_ce,
+                )
+            except ValueError as error:
+                raise ValueError(f"Invalid energy for file={str(source_file)!r}, model={str(member_path)!r}: {error}") from error
         chosen = _validate_requested_classes(targets, classes)
         bounds_meta = _load_bounds(member_path)
-        for source_file in files:
+        for source_file, file_nce, file_ce in records:
             source_frame = pl.read_parquet(source_file)
             _canonicalize_source(source_frame, source_file, model_cfg, bounds_meta,
-                                 nce=None if model_cfg.use_collision_energy == "never" else nce,
-                                 ce=None if model_cfg.use_collision_energy == "never" else ce)
+                                 nce=None if model_cfg.use_collision_energy == "never" else file_nce,
+                                 ce=None if model_cfg.use_collision_energy == "never" else file_ce)
         member_targets.append(targets)
     if classes is None and any(set(targets) != set(member_targets[0]) for targets in member_targets[1:]):
         raise ValueError(f"Ensemble members have different class-name sets without explicit --classes: artifacts={[str(path) for path in member_paths]!r}, target_sets={member_targets!r}.")
@@ -630,14 +737,14 @@ def _run_artifact_ensemble(
                 from .classifier_artifacts import load_classifier_artifact
                 member_model = load_classifier_artifact(member_path).model_config
             mode = member_model.use_collision_energy
-            member_nce, member_ce = (None, None) if mode == "never" else (nce, ce)
+            member_records = _member_energy_records(records, mode)
             member_output = Path(scratch) / f"member-{index}"
             print(f"[plasma-inference] ensemble_member={member_path} backend={config_doc['model_config']['classifier']['classifier_type']} energy_mode={mode} classes={classes!r}")
             member_backend = config_doc["model_config"]["classifier"]["classifier_type"]
             member_verify = verify_replay and member_backend in {"tabpfn", "tabicl", "tabfm"}
             member_frames.append(run_annotation_inference(
                 files, member_path, member_output, batch_size=batch_size,
-                classes=classes, nce=member_nce, ce=member_ce,
+                classes=classes, _resolved_records=member_records,
                 verify_replay=member_verify, replay_atol=replay_atol if member_verify else None,
             ))
         published: list[Path] = []
@@ -680,7 +787,9 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run a saved classifier backend on positive MS-DIAL annotation Parquets."
     )
-    parser.add_argument("--input", nargs="+", required=True, metavar="PATH_OR_GLOB")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", nargs="+", metavar="PATH_OR_GLOB")
+    source.add_argument("--manifest", type=Path, metavar="FILE", help="YAML per-file path and collision-energy manifest.")
     parser.add_argument("--checkpoint-dir", required=True, action="append", type=Path)
     parser.add_argument("--ensemble", action="store_true", help="Average probabilities from two or more explicitly listed artifacts.")
     parser.add_argument("--output-dir", required=True, type=Path)
@@ -697,8 +806,9 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     run_annotation_inference(
-        args.input, args.checkpoint_dir[0], args.output_dir,
+        args.input or [], args.checkpoint_dir[0], args.output_dir,
         batch_size=args.batch_size, classes=args.classes, nce=args.nce, ce=args.ce,
+        manifest=args.manifest,
         checkpoint_dirs=args.checkpoint_dir[1:], ensemble=args.ensemble,
         verify_replay=args.verify_replay, replay_atol=args.replay_atol,
     )

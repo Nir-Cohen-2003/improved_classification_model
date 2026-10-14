@@ -47,7 +47,6 @@ plans/
 analysis/
 # Keep analysis implementation modules trackable without unignoring generated analysis output.
 !src/analysis/
-src/analysis/*
 !src/analysis/*_correlation.py
 !src/analysis/*_data.py
 !src/analysis/multiple_seed_embedding_accuracy.py
