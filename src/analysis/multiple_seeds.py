@@ -14,7 +14,7 @@ from src.training.prediction_schema import (
 )
 from src.experiments.multiple_seeds import validate_attempt
 from src.threshold_calibration import calibrate_threshold
-from src.analysis.classwise_fbeta import FBETA_BETAS, FBETA_POLICY_ID, GLOBAL_METRIC_FIELDS, METRIC_FIELDS, apply_classwise_fbeta, classwise_rates
+from src.analysis.classwise_fbeta import FBETA_BETAS, FBETA_POLICY_ID, GLOBAL_METRIC_FIELDS, METRIC_FIELDS, apply_classwise_fbeta, classwise_rates, validate_beta
 from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import read_and_validate
 
@@ -1561,65 +1561,73 @@ def _manifest_evaluated_splits(manifest: Mapping[str, Any]) -> set[str] | None:
     return set(evaluated_splits)
 
 
+def load_prediction_record(
+    root: Path, record: Mapping[str, Any], *, evaluated_splits: set[str] | None = None
+) -> pl.DataFrame:
+    """Load one validated prediction record as canonical molecule-level rows."""
+    version = Path(record["version_path"])
+    record_root = Path(str(record.get("source_root", root)))
+    method = str(record.get("phase", ""))
+    if not method:
+        raise ValueError(f"Predictive attempt is missing phase/method identity: {record!r}.")
+    profile = str(record.get("artifact_profile", "default"))
+    if evaluated_splits is not None:
+        _validate_prediction_files(version, profile, evaluated_splits)
+    frames = []
+    for split_name, source in _prediction_files(version).items():
+        expected_split = "validation" if split_name == "validation" else split_name
+        if evaluated_splits is not None and split_name != "combined" and expected_split not in evaluated_splits:
+            continue
+        raw = _read_table(source)
+        # Partition combined artifacts before canonicalization: each split has
+        # its own captured ID mapping, which can collide with other splits.
+        if split_name == "combined":
+            split_col = _find_col(raw.columns, ("split", "dataset", "subset"))
+            if split_col is not None:
+                if evaluated_splits is not None:
+                    raw = raw.filter(pl.col(split_col).is_in(tuple((*evaluated_splits, "val"))))
+                split_values = raw.get_column(split_col).unique(maintain_order=True).to_list()
+                if any(not isinstance(value, str) or not value for value in split_values):
+                    raise ValueError(
+                        f"Prediction artifact has invalid split values={split_values!r}; "
+                        f"columns={raw.columns!r}."
+                    )
+                for split_value in split_values:
+                    if evaluated_splits is not None and ("validation" if split_value == "val" else split_value) not in evaluated_splits:
+                        continue
+                    annotation = (
+                        _annotation_path(record_root, record, split_value)
+                        if _requires_annotation_mapping(raw) else None
+                    )
+                    frames.append(_canonicalize(
+                        raw.filter(pl.col(split_col) == split_value),
+                        int(record["seed"]), method,
+                        annotation_path=annotation, split_hint=split_value,
+                    ))
+                continue
+        split_hint = None if split_name == "combined" else split_name
+        annotation = (
+            _annotation_path(record_root, record, split_hint or "test")
+            if _requires_annotation_mapping(raw) else None
+        )
+        frames.append(_canonicalize(
+            raw, int(record["seed"]), method,
+            annotation_path=annotation, split_hint=split_hint,
+        ))
+    if not frames:
+        raise ValueError(f"Prediction record version={version} has no requested evaluated prediction rows.")
+    return pl.concat(frames, how="vertical_relaxed")
+
+
 def normalize(manifest_or_root: str | Path, output: str | Path | None = None) -> Path:
     root = Path(manifest_or_root); root = root.parent if root.name == "experiment_manifest.json" else root
     out = Path(output) if output else root / "analysis" / "normalized"
     manifest = json.loads((root / "experiment_manifest.json").read_text())
     evaluated_splits = _manifest_evaluated_splits(manifest)
-    frames=[]
-    for record in _normalization_records(manifest, root):
-        version = Path(record["version_path"])
-        record_root = Path(str(record.get("source_root", root)))
-        method = str(record.get("phase", ""))
-        if not method:
-            raise ValueError(f"Predictive attempt is missing phase/method identity: {record!r}.")
-        profile = str(record.get("artifact_profile", "default"))
-        if evaluated_splits is not None:
-            _validate_prediction_files(version, profile, evaluated_splits)
-        for split_name, source in _prediction_files(version).items():
-            expected_split = "validation" if split_name == "validation" else split_name
-            if evaluated_splits is not None and split_name != "combined" and expected_split not in evaluated_splits:
-                continue
-            raw = _read_table(source)
-            # Combined artifacts can contain rows from multiple splits. Each
-            # split has its own mapping (and potentially colliding spectrum or
-            # molecule IDs), so partition before canonicalization for every
-            # artifact profile, not only reverse-ablation classifiers.
-            if split_name == "combined":
-                split_col = _find_col(raw.columns, ("split", "dataset", "subset"))
-                if split_col is not None:
-                    if evaluated_splits is not None:
-                        raw = raw.filter(pl.col(split_col).is_in(tuple((*evaluated_splits, "val"))))
-                    split_values = raw.get_column(split_col).unique(maintain_order=True).to_list()
-                    if any(not isinstance(value, str) or not value for value in split_values):
-                        raise ValueError(
-                            f"Prediction artifact has invalid split values={split_values!r}; "
-                            f"columns={raw.columns!r}."
-                        )
-                    for split_value in split_values:
-                        if evaluated_splits is not None and ("validation" if split_value == "val" else split_value) not in evaluated_splits:
-                            continue
-                        annotation = (
-                            _annotation_path(record_root, record, split_value)
-                            if _requires_annotation_mapping(raw)
-                            else None
-                        )
-                        frames.append(_canonicalize(
-                            raw.filter(pl.col(split_col) == split_value),
-                            int(record["seed"]), method,
-                            annotation_path=annotation, split_hint=split_value,
-                        ))
-                    continue
-            split_hint = None if split_name == "combined" else split_name
-            annotation = (
-                _annotation_path(record_root, record, split_hint or "test")
-                if _requires_annotation_mapping(raw)
-                else None
-            )
-            frames.append(_canonicalize(
-                raw, int(record["seed"]), method,
-                annotation_path=annotation, split_hint=split_hint,
-            ))
+    frames = [
+        load_prediction_record(root, record, evaluated_splits=evaluated_splits)
+        for record in _normalization_records(manifest, root)
+    ]
     if not frames: raise ValueError(f"Manifest {root/'experiment_manifest.json'} has no completed predictive artifacts.")
     all_rows = pl.concat(frames, how="vertical_relaxed")
     normalization = manifest.get("normalization", {})
@@ -2040,92 +2048,6 @@ def metrics(root: str | Path, output: str | Path | None = None) -> Path:
     _atomic_json(out / "metadata.json", {"policy_id": FBETA_POLICY_ID, "threshold_artifact":"fbeta_thresholds.json","threshold_policy":"independent per-class and per-beta calibration on valid validation cells; frozen on test","betas":{"global":{"f1":1.0},"per_class":FBETA_BETAS},"metrics":{"global":list(GLOBAL_METRIC_FIELDS),"per_class":list(METRIC_FIELDS)},"pr_auc":"average_precision_score from valid continuous score values; null with no valid rows, no positive labels, or non-finite scores","zero_denominator":{"precision_or_recall":"null when its denominator is zero","fbeta":"0.0 when denominator is zero with nonempty valid rows; null with no valid rows"},"global":"pooled valid class cells within each seed and split","schema_version":3})
     _analysis_event(root, "metrics", out); return out
 
-def _pairwise_f1_report(global_metrics: pl.DataFrame) -> str:
-    """Summarize paired global-F1 differences and wins for each method pair."""
-    key_counts = (
-        global_metrics.group_by(["seed", "method", "split"])
-        .len()
-        .filter(pl.col("len") > 1)
-    )
-    if not key_counts.is_empty():
-        raise ValueError(
-            "Pairwise F1 analysis requires one global metric row per seed/method/split; "
-            f"duplicate keys={key_counts.to_dicts()!r}."
-        )
-
-    methods = sorted(global_metrics.get_column("method").unique().to_list())
-    pairs: list[pl.DataFrame] = []
-    for method_a, method_b in itertools.combinations(methods, 2):
-        left = global_metrics.filter(pl.col("method") == method_a).select(
-            ["seed", "split", pl.col("f1").alias("f1_a")]
-        )
-        right = global_metrics.filter(pl.col("method") == method_b).select(
-            ["seed", "split", pl.col("f1").alias("f1_b")]
-        )
-        matched = (
-            left.join(right, on=["seed", "split"], how="inner")
-            .filter(pl.col("f1_a").is_not_null() & pl.col("f1_b").is_not_null())
-            .with_columns((pl.col("f1_a") - pl.col("f1_b")).alias("delta_f1"))
-            .select(["split", pl.lit(method_a).alias("method_a"), pl.lit(method_b).alias("method_b"), "delta_f1"])
-        )
-        if not matched.is_empty():
-            pairs.append(matched)
-
-    columns = [
-        "split", "method_a", "method_b", "mean_delta_f1", "sd_delta_f1",
-        "method_a_wins", "method_b_wins", "ties", "seed_count",
-    ]
-    if pairs:
-        differences = pl.concat(pairs).group_by(["split", "method_a", "method_b"]).agg(
-            pl.col("delta_f1").mean().alias("mean_delta_f1"),
-            pl.col("delta_f1").std(ddof=1).alias("sd_delta_f1"),
-            (pl.col("delta_f1") > 0).sum().alias("method_a_wins"),
-            (pl.col("delta_f1") < 0).sum().alias("method_b_wins"),
-            (pl.col("delta_f1") == 0).sum().alias("ties"),
-            pl.len().alias("seed_count"),
-        ).select(columns).sort(["split", "method_a", "method_b"])
-    else:
-        differences = pl.DataFrame({
-            "split": pl.Series([], dtype=global_metrics.schema["split"]),
-            "method_a": pl.Series([], dtype=global_metrics.schema["method"]),
-            "method_b": pl.Series([], dtype=global_metrics.schema["method"]),
-            "mean_delta_f1": pl.Series([], dtype=pl.Float64),
-            "sd_delta_f1": pl.Series([], dtype=pl.Float64),
-            "method_a_wins": pl.Series([], dtype=pl.UInt32),
-            "method_b_wins": pl.Series([], dtype=pl.UInt32),
-            "ties": pl.Series([], dtype=pl.UInt32),
-            "seed_count": pl.Series([], dtype=pl.UInt32),
-        })
-
-    def ascii_value(value: object) -> str:
-        return str(value).encode("ascii", "backslashreplace").decode("ascii")
-
-    rows = []
-    for row in differences.to_dicts():
-        sd = "NA" if row["sd_delta_f1"] is None else f"{float(row['sd_delta_f1']):.6g}"
-        rows.append([
-            ascii_value(row["split"]),
-            ascii_value(row["method_a"]),
-            ascii_value(row["method_b"]),
-            f"{float(row['mean_delta_f1']):.6g}",
-            sd,
-            str(row["method_a_wins"]),
-            str(row["method_b_wins"]),
-            str(row["ties"]),
-            str(row["seed_count"]),
-        ])
-    headers = columns
-    widths = [max([len(header), *(len(row[index]) for row in rows)]) for index, header in enumerate(headers)]
-    lines = [
-        "Pairwise global F1 differences (delta = F1(method_a) - F1(method_b), matched within the same seed)",
-        "",
-        " | ".join(header.ljust(widths[index]) for index, header in enumerate(headers)),
-        "-+-".join("-" * width for width in widths),
-    ]
-    lines.extend(" | ".join(value.ljust(widths[index]) for index, value in enumerate(row)) for row in rows)
-    return "\n".join(lines) + "\n"
-
-
 def _pairwise_metric_report(global_metrics: pl.DataFrame, metric: str, label: str) -> str:
     """Render paired global differences for a score-based metric."""
     required = {"seed", "method", "split", metric}
@@ -2156,35 +2078,6 @@ def _pairwise_metric_report(global_metrics: pl.DataFrame, metric: str, label: st
     lines.extend(" | ".join(value.ljust(widths[index]) for index, value in enumerate(row)) for row in rows)
     return "\n".join(lines) + "\n"
 
-
-def summary(root: str | Path, output: str | Path | None = None) -> Path:
-    root=Path(root); source=root / "analysis" / "metrics"; out=Path(output) if output else root / "analysis" / "summary"
-    global_path=source / "global_metrics.parquet"; class_path=source / "per_class_metrics.parquet"
-    global_df=pl.read_parquet(global_path); class_df=pl.read_parquet(class_path)
-    for path, frame, fields in ((global_path, global_df, GLOBAL_METRIC_FIELDS), (class_path, class_df, METRIC_FIELDS)):
-        missing = sorted(set(fields) - set(frame.columns))
-        if missing:
-            raise ValueError(f"Metrics artifact {path} has old/incomplete schema; missing columns={missing!r}, actual={frame.columns!r}; rerun metrics/analyze.")
-    def aggregate(frame: pl.DataFrame, keys: list[str], fields: tuple[str, ...]) -> pl.DataFrame:
-        expressions = [pl.col(metric).mean().alias(f"{metric}_mean") for metric in fields]
-        expressions += [pl.col(metric).std(ddof=1).alias(f"{metric}_std") for metric in fields]
-        expressions += [pl.col(metric).count().alias(f"{metric}_seed_count") for metric in fields]
-        expressions += [pl.len().alias("seed_count")]
-        return frame.group_by(keys).agg(expressions)
-    global_summary = aggregate(global_df,["method","split"], GLOBAL_METRIC_FIELDS).sort(["split", "method"])
-    per_class_summary = aggregate(class_df,["method","split","class"], METRIC_FIELDS).sort(["split", "method", "class"])
-    _atomic_frame(out / "global_summary.parquet", global_summary)
-    _atomic_frame(out / "per_class_summary.parquet", per_class_summary)
-    _atomic_json(out / "global_summary.json", global_summary.to_dicts())
-    _atomic_json(out / "per_class_summary.json", per_class_summary.to_dicts())
-    _atomic_text(out / "pairwise_f1_differences.txt", _pairwise_f1_report(global_df))
-    _atomic_text(out / "pairwise_pr_auc_differences.txt", _pairwise_metric_report(global_df, "pr_auc", "PR-AUC"))
-    obsolete = ("_summary.parquet", "_summary.json", "_correlations.parquet", "_correlations.json", "_plot_source.parquet", "_plot_source.json", "_report.md", ".png")
-    for prefix in ("class_size_f1", "class_size_pr_auc"):
-        for suffix in obsolete:
-            (out / f"{prefix}{suffix}").unlink(missing_ok=True)
-    _atomic_json(out / "metadata.json", {"schema_version":3,"policy_id":FBETA_POLICY_ID,"betas":{"global":{"f1":1.0},"per_class":FBETA_BETAS},"metrics":{"global":list(GLOBAL_METRIC_FIELDS),"per_class":list(METRIC_FIELDS)},"threshold_artifact":"../metrics/fbeta_thresholds.json","global":"pooled valid class cells within each seed and split","aggregation":"mean and sample SD (ddof=1) across defined seed values; metric-specific seed counts"})
-    _analysis_event(root, "summary", out); return out
 
 def _f1(frame: pl.DataFrame) -> float:
     return float(_rates(frame)["f1"] or 0.0)
@@ -2760,22 +2653,157 @@ def _print_discovery_summary(collection: Mapping[str, Any]) -> None:
             print(f"    {entry['name']}{reason}")
 
 
-def analyze(root: str | Path, subdirs: Iterable[str] | None = None, output: str | Path | None = None) -> Path:
+def _validate_persisted_base(root: Path, out: Path, subdirs: Iterable[str] | None):
+    from src.analysis.multiple_seed_fbeta_report import load_normalized
+
+    guidance = f"Existing analysis output={out} is not a valid persisted snapshot; use a new or deliberately cleared output for fresh analysis."
+    try:
+        analysis_path = out / "analysis_manifest.json"
+        experiment_path = out / "experiment_manifest.json"
+        metadata_path = out / "analysis" / "normalized" / "metadata.json"
+        for path in (analysis_path, experiment_path, metadata_path, out / "analysis" / "normalized" / "thresholds.json"):
+            if not path.is_file():
+                raise ValueError(f"required snapshot file is missing: {path}")
+        analysis_manifest = json.loads(analysis_path.read_text())
+        experiment_manifest = json.loads(experiment_path.read_text())
+        metadata = json.loads(metadata_path.read_text())
+        saved_root = Path(analysis_manifest["root"]).expanduser().resolve()
+        if saved_root != root:
+            raise ValueError(f"stored root={saved_root} does not match requested root={root}")
+        attempts = experiment_manifest["attempts"]
+        persisted_source_roots = {
+            Path(record["source_root"]).expanduser().resolve()
+            for record in attempts.values()
+            if record["status"] == "completed"
+            and record.get("artifact_profile", "default") in _SUPPORTED_PREDICTIVE_PROFILES
+        }
+        if subdirs is not None:
+            requested_source_roots = set()
+            for name in subdirs:
+                if name == ".":
+                    requested_source_roots.add(root)
+                elif _source_name(name):
+                    requested_source_roots.add((root / name).resolve())
+                else:
+                    requested_source_roots.add(("invalid-source-name", name))
+            # selected_source_roots was introduced to retain explicit request
+            # provenance before collect_sources deduplicates shared attempts.
+            # Snapshots predating it (and auto-discovered snapshots) compare
+            # against their actual persisted attempts instead.
+            if "selected_source_roots" in analysis_manifest and analysis_manifest["selected_source_roots"] is not None:
+                stored_roots = analysis_manifest["selected_source_roots"]
+                if not isinstance(stored_roots, list) or not all(isinstance(path, str) for path in stored_roots):
+                    raise ValueError(f"stored selected_source_roots must be a list of paths or null, got {stored_roots!r}")
+                comparison_source_roots = {Path(path).expanduser().resolve() for path in stored_roots}
+            else:
+                comparison_source_roots = persisted_source_roots
+            if requested_source_roots != comparison_source_roots:
+                raise ValueError(
+                    f"explicit source roots={sorted(map(str, requested_source_roots))!r} "
+                    f"do not match stored source roots={sorted(map(str, comparison_source_roots))!r}"
+                )
+        protected = [root, *persisted_source_roots]
+        if _path_overlap(out, root) or any(_path_overlap(out, path) for path in protected):
+            raise ValueError(f"analysis output overlaps persisted protected source paths={list(map(str, protected))!r}")
+        analysis_seeds = set(analysis_manifest["seeds"])
+        experiment_seeds = set(experiment_manifest["seeds"])
+        if not analysis_seeds or analysis_seeds != experiment_seeds:
+            raise ValueError(f"analysis seeds={sorted(analysis_seeds)!r} differ from experiment seeds={sorted(experiment_seeds)!r}")
+        expected_pairs = {(int(record["seed"]), str(record["phase"])) for record in attempts.values()
+                          if record["status"] == "completed" and record.get("artifact_profile", "default") in _SUPPORTED_PREDICTIVE_PROFILES}
+        if not expected_pairs:
+            raise ValueError(f"experiment manifest has no completed predictive seed/phase records: attempts={attempts!r}")
+        methods = set(analysis_manifest["methods"])
+        if methods != {method for _, method in expected_pairs}:
+            raise ValueError(f"analysis methods={sorted(methods)!r} differ from completed predictive methods={sorted({m for _, m in expected_pairs})!r}")
+        if set(metadata["policies"]) != methods or metadata["threshold_strategy"] != "validation_fbeta" or float(metadata["fbeta_beta"]) != 1.0 or metadata["molecule_pooling"] != "mean":
+            raise ValueError(f"normalized metadata policy={metadata!r} does not match beta-1 validation_fbeta/mean policy and methods={sorted(methods)!r}")
+        if metadata["threshold_scope"] not in {"global", "per_class"} or metadata["thresholds"] != "thresholds.json":
+            raise ValueError(f"normalized metadata threshold_scope/thresholds invalid: scope={metadata['threshold_scope']!r}, thresholds={metadata['thresholds']!r}")
+        for method, policy in metadata["policies"].items():
+            if policy["threshold_strategy"] != "validation_fbeta" or float(policy["fbeta_beta"]) != 1.0 or policy["molecule_pooling"] != "mean" or policy["threshold_scope"] not in {"global", "per_class"}:
+                raise ValueError(f"normalized policy for method={method!r} is incompatible: {policy!r}")
+        threshold_path = out / "analysis" / "normalized" / metadata["thresholds"]
+        thresholds = json.loads(threshold_path.read_text())
+        if thresholds["strategy"] != "validation_fbeta" or float(thresholds["beta"]) != 1.0 or thresholds["scope"] != metadata["threshold_scope"]:
+            raise ValueError(f"normalized threshold artifact={thresholds!r} conflicts with metadata={metadata!r}")
+        loaded, _ = load_normalized(out)
+        observed_pairs = set()
+        for seed, source, frame in loaded:
+            if seed not in analysis_seeds:
+                raise ValueError(f"normalized file={source} has unexpected seed={seed}; expected seeds={sorted(analysis_seeds)!r}")
+            for method_frame in frame.group_by("method"):
+                method_rows = method_frame[1]
+                method = str(method_rows["method"][0])
+                observed_pairs.add((seed, method))
+                splits = {"validation" if value == "val" else value for value in method_rows["split"].unique().to_list()}
+                if not {"validation", "test"}.issubset(splits):
+                    raise ValueError(f"normalized file={source}, seed={seed}, method={method!r} has splits={sorted(splits)!r}; expected validation and test")
+        if observed_pairs != expected_pairs:
+            raise ValueError(f"normalized seed/method inventory={sorted(observed_pairs)!r} differs from manifest completed pairs={sorted(expected_pairs)!r}")
+        if {seed for seed, _, _ in loaded} != analysis_seeds:
+            raise ValueError(f"normalized seed files={sorted(seed for seed, _, _ in loaded)!r} differ from manifest seeds={sorted(analysis_seeds)!r}")
+        return loaded
+    except (KeyError, TypeError, ValueError, OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{guidance} Details: {exc}") from exc
+
+
+def _complete_beta_summary(out: Path) -> None:
+    manifest_path = out / "analysis_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["stages"] = ["normalize", "metrics", "beta_summary"]
+    _atomic_json(manifest_path, manifest)
+    _analysis_event(out, "beta_summary", out / "analysis" / "summary")
+
+
+def _normalize_betas(beta: float | Iterable[float]) -> list[float]:
+    requested = list(beta) if isinstance(beta, Iterable) and not isinstance(beta, (str, bytes)) else [beta]
+    if not requested:
+        raise ValueError("At least one beta value is required.")
+    betas = list(dict.fromkeys(validate_beta(value) for value in requested))
+    tokens = [repr(value).replace(".", "p").replace("+", "plus").replace("-", "minus") for value in betas]
+    if len(tokens) != len(set(tokens)):
+        raise ValueError(f"Requested beta values produce colliding artifact filename tokens: {betas!r}.")
+    return betas
+
+
+def analyze(root: str | Path, subdirs: Iterable[str] | None = None, output: str | Path | None = None, *, beta: float | Iterable[float] = 1.0) -> Path:
+    betas = _normalize_betas(beta)
+    subdirs = list(subdirs) if subdirs is not None else None
     root = Path(root).expanduser().resolve()
     out = Path(output).expanduser().resolve() if output else root.parent / f"{root.name}_analysis"
+    if _path_overlap(out, root):
+        raise ValueError(f"Analysis output={out} overlaps protected aggregate/source path={root}.")
+    if out.exists() and any(out.iterdir()):
+        from src.analysis.multiple_seed_fbeta_report import publish_for_analysis
+        loaded = _validate_persisted_base(root, out, subdirs)
+        for requested_beta in betas:
+            publish_for_analysis(out, beta=requested_beta, loaded=loaded)
+        _complete_beta_summary(out)
+        print(f"Reused persisted normalized analysis snapshot at {out}.")
+        return out
     collection = collect_sources(root, subdirs, out)
-    if _path_overlap(out, root) or any(_path_overlap(out, source["root"]) for source in collection["sources"]):
+    if any(_path_overlap(out, source["root"]) for source in collection["sources"]):
         raise ValueError(f"Analysis output={out} overlaps a protected aggregate/source path.")
-    if out.exists():
-        import shutil; shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
     attempts = collection["attempts"]
     manifest = {"schema_version": 1, "seeds": list(collection["seeds"]), "phase_order": [r["phase"] for r in attempts.values()], "normalization": dict(collection["normalization"]), "attempts": attempts, "metadata": {"aggregate_root": str(root), "sources": [str(s["manifest_path"]) for s in collection["sources"]], "skipped_records": collection["skipped"], "skipped_sources": collection["skipped_sources"], "discovery_inventory": collection["discovery_inventory"]}}
     _atomic_json(out / "experiment_manifest.json", manifest)
     normalize(out)
     metrics(out)
-    summary(out)
-    _atomic_json(out / "analysis_manifest.json", {"root": str(root), "sources": [s["name"] for s in collection["sources"]], "seeds": list(collection["seeds"]), "methods": [r["phase"] for r in attempts.values()], "stages": ["normalize", "metrics", "summary"], "skipped_records": collection["skipped"], "skipped_sources": collection["skipped_sources"], "discovery_inventory": collection["discovery_inventory"]})
+    # This identity field preserves explicit selection provenance before
+    # collect_sources removes sources whose attempts duplicate an earlier source.
+    selected_source_roots = (
+        [str(root if name == "." else (root / name).resolve()) for name in subdirs]
+        if subdirs is not None else None
+    )
+    analysis_manifest = {"root": str(root), "sources": [s["name"] for s in collection["sources"]], "selected_source_roots": selected_source_roots, "seeds": list(collection["seeds"]), "methods": [r["phase"] for r in attempts.values()], "stages": ["normalize", "metrics"], "skipped_records": collection["skipped"], "skipped_sources": collection["skipped_sources"], "discovery_inventory": collection["discovery_inventory"]}
+    _atomic_json(out / "analysis_manifest.json", analysis_manifest)
+    from src.analysis.multiple_seed_fbeta_report import publish_for_analysis
+    loaded = _validate_persisted_base(root, out, subdirs)
+    for requested_beta in betas:
+        publish_for_analysis(out, beta=requested_beta, loaded=loaded)
+    _complete_beta_summary(out)
     _print_discovery_summary(collection)
     return out
 
@@ -2934,8 +2962,9 @@ def main(argv=None):
     parser.add_argument("--root", required=True)
     parser.add_argument("--subdirs", nargs="+")
     parser.add_argument("--output")
+    parser.add_argument("--beta", type=float, nargs="+", default=[1.0], help="Analysis-only validation-calibrated F-beta values; each writes separate summary files (default: 1.0).")
     args = parser.parse_args(argv)
-    analyze(args.root, args.subdirs, args.output)
+    analyze(args.root, args.subdirs, args.output, beta=args.beta)
     return 0
 
 

@@ -2,7 +2,7 @@ schema_version: 1
 model: fidelity_tabpfn_fraction_000
 split: test
 per_molecule_summary: logs/multiple_seeds_analysis/analysis/summary/per_molecule_summary.parquet
-per_class_summary: logs/multiple_seeds_analysis/analysis/summary/per_class_summary.parquet
+per_class_summary: logs/multiple_seeds_analysis/analysis/summary/per_class_summary_beta_1p0.parquet
 embedding_metrics: [mean_avg, p50_avg, p75_avg, p90_avg]
 performance_metric: pr_auc_mean
 output_directory: logs/multiple_seeds_analysis/analysis/summary/performance_predictors/embedding_accuracy

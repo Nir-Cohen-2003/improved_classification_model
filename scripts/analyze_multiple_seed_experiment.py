@@ -17,8 +17,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", required=True)
     parser.add_argument("--subdirs", nargs="+")
     parser.add_argument("--output")
+    parser.add_argument("--beta", type=float, nargs="+", default=[1.0], help="Analysis-only validation-calibrated F-beta values; each writes separate summary files (default: 1.0).")
     args = parser.parse_args(argv)
-    analysis_root = analyze(args.root, args.subdirs, args.output)
+    analysis_root = analyze(args.root, args.subdirs, args.output, beta=args.beta)
     config = _DEFAULT_EMBEDDING_ACCURACY_CONFIG.resolve()
     run_embedding_accuracy(config, analysis_root=analysis_root)
     return 0

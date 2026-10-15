@@ -22,7 +22,6 @@ from src.classification_reporting import report_identity
 from src.analysis.classwise_fbeta import BETA_REPORT_FIELDS, FBETA_BETAS, FBETA_POLICY_ID, GLOBAL_METRIC_FIELDS, METRIC_FIELDS, apply_classwise_fbeta, classwise_rates, validate_beta
 
 REPORT_CONFIG_FIELDS = ("root", "output_root", "comparison_methods")
-METHOD_LABELS = ("mlp_finetune_encoder", "fidelity_tabpfn_fraction_000", "ensemble")
 SPLITS = ("validation", "test")
 
 
@@ -80,7 +79,7 @@ def _summary(rows: list[dict[str, Any]], keys: tuple[str, ...], *, metrics: tupl
 
 
 def _ensemble_comparisons(
-    records: list[dict[str, Any]], *, seeds: list[int],
+    records: list[dict[str, Any]], *, seeds: list[int], member_labels: tuple[str, str],
     metrics: tuple[str, ...], per_class: bool = False,
 ) -> list[dict[str, Any]]:
     """Summarize ensemble-minus-member differences on matched, defined seeds."""
@@ -92,7 +91,7 @@ def _ensemble_comparisons(
     comparisons = []
     for split in SPLITS:
         for name in classes:
-            for member in METHOD_LABELS[:2]:
+            for member in member_labels:
                 for metric in metrics:
                     pairs = []
                     for seed in seeds:
@@ -155,6 +154,7 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError(f"Configured experiment seeds must be a non-empty unique list, got {seeds!r}.")
     methods = tuple(config["comparison_methods"])
+    method_labels = (*methods, "ensemble")
     inventory = set(experiment["attempts"])
     missing_inventory = [f"{seed}:{method}" for seed in seeds for method in methods if f"{seed}:{method}" not in inventory]
     if missing_inventory:
@@ -209,10 +209,10 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
             for split in SPLITS:
                 rows = evaluated.filter(pl.col("split") == split)
                 if beta is None:
-                    per_seed_global.append({"seed": seed, "method": METHOD_LABELS[methods.index(method)], "split": split, **classwise_rates(rows, betas=betas, precision_metric="f1")})
+                    per_seed_global.append({"seed": seed, "method": method, "split": split, **classwise_rates(rows, betas=betas, precision_metric="f1")})
                 for class_name in rows.get_column("class").unique().to_list():
                     class_rows = rows.filter(pl.col("class") == class_name)
-                    per_seed_class.append({"seed": seed, "method": METHOD_LABELS[methods.index(method)], "split": split, "class": class_name, **classwise_rates(class_rows, betas=betas, precision_metric="fbeta" if beta is not None else "f1")})
+                    per_seed_class.append({"seed": seed, "method": method, "split": split, "class": class_name, **classwise_rates(class_rows, betas=betas, precision_metric="fbeta" if beta is not None else "f1")})
         ensemble_frame = frame.with_columns(pl.col("_canonical_class").alias("class")).drop("_canonical_class")
         wide = _ensemble_wide_rows(ensemble_frame, methods)
         subset_rows = _wide_subset_rows(wide, methods, methods, seed)
@@ -230,22 +230,22 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
 
     class_metrics = BETA_REPORT_FIELDS if beta is not None else METRIC_FIELDS
     if beta is None:
-        global_rows = [_summary([r for r in per_seed_global if r["method"] == method and r["split"] == split], ("method", "split"), metrics=GLOBAL_METRIC_FIELDS) for method in METHOD_LABELS for split in SPLITS]
-    for method in METHOD_LABELS:
+        global_rows = [_summary([r for r in per_seed_global if r["method"] == method and r["split"] == split], ("method", "split"), metrics=GLOBAL_METRIC_FIELDS) for method in method_labels for split in SPLITS]
+    for method in method_labels:
         for split in SPLITS:
             represented = {r["class"] for r in per_seed_class if r["method"] == method and r["split"] == split}
             for name in sorted(all_classes - represented):
                 per_seed_class.extend({"seed": seed, "method": method, "split": split, "class": name, **{metric: None for metric in class_metrics}, "n": 0} for seed in seeds)
-    class_rows = [_summary([r for r in per_seed_class if r["method"] == method and r["split"] == split and r["class"] == name], ("method", "split", "class"), metrics=class_metrics, include_n=beta is not None) for method in METHOD_LABELS for split in SPLITS for name in sorted(all_classes)]
+    class_rows = [_summary([r for r in per_seed_class if r["method"] == method and r["split"] == split and r["class"] == name], ("method", "split", "class"), metrics=class_metrics, include_n=beta is not None) for method in method_labels for split in SPLITS for name in sorted(all_classes)]
     config_projection = {key: config[key] for key in REPORT_CONFIG_FIELDS}
     if beta is None:
-        identity_policy = {**config_projection, "report_semantics": "seed_class_metrics_v5_matched_comparisons", "schema_version": 5, "fbeta_policy": FBETA_POLICY_ID, "betas": FBETA_BETAS, "global_metrics": list(GLOBAL_METRIC_FIELDS), "per_class_metrics": list(METRIC_FIELDS)}
+        identity_policy = {**config_projection, "method_labels": list(method_labels), "report_semantics": "seed_class_metrics_v6_qualified_method_labels", "schema_version": 6, "fbeta_policy": FBETA_POLICY_ID, "betas": FBETA_BETAS, "global_metrics": list(GLOBAL_METRIC_FIELDS), "per_class_metrics": list(METRIC_FIELDS)}
     else:
-        identity_policy = {**config_projection, "report_semantics": "seed_class_fbeta_metrics_v1", "schema_version": 1, "mode": "single_beta_per_class", "beta": beta, "betas": {"fbeta": beta}, "precision_recall_metric": "fbeta", "metrics": list(BETA_REPORT_FIELDS), "fbeta_policy": FBETA_POLICY_ID}
+        identity_policy = {**config_projection, "method_labels": list(method_labels), "report_semantics": "seed_class_fbeta_metrics_v2_qualified_method_labels", "schema_version": 2, "mode": "single_beta_per_class", "beta": beta, "betas": {"fbeta": beta}, "precision_recall_metric": "fbeta", "metrics": list(BETA_REPORT_FIELDS), "fbeta_policy": FBETA_POLICY_ID}
     metadata = {
         "source_root": str(root), "source_config": str(config_path.resolve()), "config": config_projection,
         "report_identity": report_identity(identity_policy),
-        "method_sources": {METHOD_LABELS[0]: methods[0], METHOD_LABELS[1]: methods[1], "ensemble": list(methods)},
+        "method_sources": {methods[0]: methods[0], methods[1]: methods[1], "ensemble": list(methods)},
         "ensemble_members": list(methods), "ensemble_subset": subset, "seeds": seeds, "splits": list(SPLITS),
         "aggregation": "mean and sample SD across defined per-seed values; molecule-level rows are evaluated before seed aggregation",
         "global_aggregation": "pooled valid molecule/class cells within each seed and split",
@@ -260,7 +260,7 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
     if beta is not None:
         metadata.update({"beta": beta, "threshold_policy": "per-class validation-optimal F-beta threshold; frozen on test", "null_rules": {"zero_denominator_precision_or_recall": "null", "zero_denominator_fbeta": "0.0 with valid rows", "no_valid_rows": "null metrics"}})
         beta_rows = [{**{key: row[key] for key in ("seed", "method", "split", "class")}, **{metric: row[metric] for metric in BETA_REPORT_FIELDS}, "n": row["n"]} for row in per_seed_class]
-        payload = {"schema_version": 1, "beta": beta, "metadata": metadata, "rows": class_rows, "per_seed_rows": beta_rows}
+        payload = {"schema_version": 2, "beta": beta, "metadata": metadata, "rows": class_rows, "per_seed_rows": beta_rows}
         output = output_root / f"per_class_summary_beta_{_beta_token(beta)}.json"
         _atomic_strict_json(output, payload, source_files)
         return (output,)
@@ -272,13 +272,13 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
         paired = []
         excluded = []
         for name in sorted(all_classes):
-            left = next((row for row in class_rows if row["class"] == name and row["split"] == split and row["method"] == METHOD_LABELS[0]), None)
-            right = next((row for row in class_rows if row["class"] == name and row["split"] == split and row["method"] == METHOD_LABELS[1]), None)
+            left = next((row for row in class_rows if row["class"] == name and row["split"] == split and row["method"] == methods[0]), None)
+            right = next((row for row in class_rows if row["class"] == name and row["split"] == split and row["method"] == methods[1]), None)
             left_perf = left["pr_auc_mean"] if left is not None else None
             right_perf = right["pr_auc_mean"] if right is not None else None
             classes.append({"class": name, "left_perf": left_perf, "right_perf": right_perf})
             reasons = []
-            for label, row in ((METHOD_LABELS[0], left), (METHOD_LABELS[1], right)):
+            for label, row in ((methods[0], left), (methods[1], right)):
                 if row is None:
                     reasons.append(f"{label}: missing class row")
                 elif row["pr_auc_mean"] is None or not math.isfinite(row["pr_auc_mean"]):
@@ -306,23 +306,23 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
         })
     correlation_payload = {
         "schema_version": 2, "metadata": metadata, "metric": "pr_auc_mean",
-        "left_method": METHOD_LABELS[0], "right_method": METHOD_LABELS[1],
+        "left_method": methods[0], "right_method": methods[1],
         "aggregation": "per-class mean across defined seeds",
         "r_squared_definition": "squared Pearson correlation; not regression OLS R2",
         "results": results,
     }
     comparison_metadata = {
-        **metadata, "reference_method": "ensemble", "comparison_members": list(METHOD_LABELS[:2]),
+        **metadata, "reference_method": "ensemble", "comparison_members": list(methods),
         "difference_definition": "ensemble minus member on the same seed",
         "comparison_aggregation": "paired defined seeds only; sample SD of seed differences (ddof=1)",
     }
     matched_payload = {
         "schema_version": 1, "metadata": comparison_metadata,
-        "rows": _ensemble_comparisons(per_seed_global, seeds=seeds, metrics=("pr_auc", "f1")),
+        "rows": _ensemble_comparisons(per_seed_global, seeds=seeds, member_labels=methods, metrics=("pr_auc", "f1")),
     }
     ensemble_class_payload = {
         "schema_version": 1, "metadata": comparison_metadata,
-        "rows": _ensemble_comparisons(per_seed_class, seeds=seeds, metrics=("pr_auc",), per_class=True),
+        "rows": _ensemble_comparisons(per_seed_class, seeds=seeds, member_labels=methods, metrics=("pr_auc",), per_class=True),
     }
     outputs = tuple(output_root / name for name in (
         "global_summary.json", "per_class_summary.json", "class_pr_auc_correlations.json",

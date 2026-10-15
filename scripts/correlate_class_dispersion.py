@@ -29,7 +29,13 @@ _EXCLUDED_DISPERSION_FIELDS = {
     "n_pairs_total",
     "n_molecules_with_nearest_neighbor",
 }
-_MODEL_METRICS = ("precision_mean", "recall_mean", "f1_mean", "pr_auc_mean")
+_MODEL_METRICS = (
+    "precision_mean",
+    "recall_mean",
+    "fbeta_mean",
+    "f1_mean",
+    "pr_auc_mean",
+)
 _ALIAS_PATTERN = re.compile(r"_(\d+)_(\d+)$")
 _CorrelationKey = tuple[str, str, str, str, str]
 
@@ -163,15 +169,17 @@ def _select_dispersion(
     return selected, str(pairwise[0])
 
 
+def _available_model_metrics(frame: pl.DataFrame) -> list[str]:
+    return [metric for metric in _MODEL_METRICS if metric in frame.columns]
+
+
 def _validate_model_metrics(frame: pl.DataFrame, metrics: list[str]) -> None:
-    invalid = [metric for metric in metrics if metric not in _MODEL_METRICS]
-    missing = [metric for metric in metrics if metric not in frame.columns]
+    available_metrics = _available_model_metrics(frame)
+    invalid = [metric for metric in metrics if metric not in available_metrics]
     if invalid:
-        _fail(f"Unknown model metric(s) {invalid}; available model metrics: {list(_MODEL_METRICS)}")
-    if missing:
         _fail(
-            f"Model summary is missing selected model metric columns {missing}; "
-            f"available columns: {frame.columns}"
+            f"Unknown or unavailable model metric(s) {invalid}; "
+            f"available model metrics: {available_metrics}"
         )
 
 
@@ -408,7 +416,8 @@ def _interactive_selections(
     _validate_selector_values("dispersion metric", initial_metrics, available_metrics)
     _validate_selector_values("model method", initial_methods, methods)
     _validate_selector_values("split", initial_splits, splits)
-    _validate_selector_values("model metric", initial_model_metrics, list(_MODEL_METRICS))
+    available_model_metrics = _available_model_metrics(model)
+    _validate_selector_values("model metric", initial_model_metrics, available_model_metrics)
 
     representation = _select_with_x(
         "one representation", representations, initial_representation, exactly_one=True
@@ -417,7 +426,7 @@ def _interactive_selections(
     selected_methods = _select_with_x("model method(s)", methods, initial_methods or methods)
     selected_splits = _select_with_x("split(s)", splits, initial_splits or splits)
     selected_model_metrics = _select_with_x(
-        "model metric(s)", list(_MODEL_METRICS), initial_model_metrics
+        "model metric(s)", available_model_metrics, initial_model_metrics
     )
     return representation, metrics, selected_methods, selected_splits, selected_model_metrics
 
@@ -705,7 +714,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model-summary",
         type=Path,
-        default=Path("logs/multiple_seeds_analysis/analysis/summary/per_class_summary.parquet"),
+        default=Path("logs/multiple_seeds_analysis/analysis/summary/per_class_summary_beta_1p0.parquet"),
     )
     parser.add_argument(
         "--output-dir",
@@ -759,7 +768,10 @@ def main(argv: list[str] | None = None) -> int:
             if len(args.dispersion_metric) != 1:
                 _fail("Exactly one --dispersion-metric is allowed outside --interactive mode")
             if not args.model_metric:
-                _fail("No model metric was given; available model metrics: " + str(list(_MODEL_METRICS)))
+                _fail(
+                    "No model metric was given; available model metrics: "
+                    + str(_available_model_metrics(model))
+                )
             representation = args.representation
             dispersion_metrics = args.dispersion_metric
             methods = args.model or sorted(str(v) for v in model["method"].drop_nulls().unique().to_list())

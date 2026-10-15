@@ -3,7 +3,7 @@ model: fidelity_tabpfn_fraction_000
 ranking_split: validation
 evaluation_split: test
 ranking_metric: validation_loocv_r2
-per_class_summary: logs/multiple_seeds_analysis/analysis/summary/per_class_summary.parquet
+per_class_summary: logs/multiple_seeds_analysis/analysis/summary/per_class_summary_beta_1p0.parquet
 class_sizes: logs/multiple_seeds_analysis/analysis/metrics/class_sizes.parquet
 dispersion: reports/class_dispersion.csv
 dispersion_representation: morgan

@@ -22,14 +22,14 @@ test-e2e = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m e2e -v -s 
 test-e2e-fast = { cmd = "python -u -m pytest tests/test_e2e_pipeline.py -m 'e2e and fast' -v -s --log-cli-level=INFO" }
 multiple-seeds-run = { cmd = "PYTHONPATH=. python scripts/run_multiple_seed_experiment.py" }
 multiple-seeds-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_experiment.py" }
+multiple-seeds-fp-similarity = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_false_positive_similarity.py" }
 multiple-seeds-embedding-accuracy = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_embedding_accuracy.py --config configs/multiple_seeds/predicted_embedding_class_accuracy.yaml" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple_seed_experiment.py" }
 multiple-seeds-class-report = { cmd = "PYTHONPATH=. python scripts/publish_multiple_seed_class_report.py --config configs/multiple_seeds/class_report_mlp_tabpfn_fraction_000.yaml" }
-multiple-seeds-class-fbeta-report = { cmd = "PYTHONPATH=. python scripts/publish_multiple_seed_class_fbeta_report.py" }
 plot-per-class-precision-recall = { cmd = "PYTHONPATH=. python scripts/plot_per_class_precision_recall.py" }
 predicted-embedding-cosine = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_cosine.py" }
 class-dispersion = { cmd = "PYTHONPATH=. python scripts/analyze_class_dispersion.py" }
-class-dispersion-correlation = { cmd = "PYTHONPATH=. python scripts/correlate_class_dispersion.py --dispersion reports/class_dispersion.csv --model-summary logs/multiple_seeds_analysis/analysis/summary/per_class_summary.parquet --output-dir logs/multiple_seeds_analysis/analysis/summary/dispersion_correlations" }
+class-dispersion-correlation = { cmd = "PYTHONPATH=. python scripts/correlate_class_dispersion.py --dispersion reports/class_dispersion.csv --model-summary logs/multiple_seeds_analysis/analysis/summary/per_class_summary_beta_1p0.parquet --output-dir logs/multiple_seeds_analysis/analysis/summary/dispersion_correlations" }
 embedding-accuracy-performance = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_accuracy_performance.py --config configs/multiple_seeds/embedding_accuracy_performance.yaml" }
 class-performance-predictors = { cmd = "PYTHONPATH=. python scripts/analyze_class_performance_predictors.py --config configs/multiple_seeds/class_performance_predictors.yaml" }
 
