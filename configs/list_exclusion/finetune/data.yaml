@@ -1,0 +1,35 @@
+# Stage 3: Finetuning - Data Configuration
+# This config defines how to prepare and load data for finetuning
+
+data_config:
+  formula_length: 7
+  per_class_elemental_bounds:
+    amphetamine_common:
+      max_heavy_atoms: 20
+
+  # Per-class elemental bounds and precursor-m/z limits
+  per_class_max_mass:
+    cathinone: 400
+    piprazine_phenyl: 300
+    piprazine_benzyl: 300
+    "benzodiazepine_1,4": 400
+    tryptamine: 300
+    phenethylamine: 300
+  # What annotations to generate during data preparation
+  annotations_to_generate:
+    - all_classes
+    - chemberta-v3
+
+  # Data loading settings
+  filter_collision_energy: false
+
+  splitting_method: list_exclusion
+  exclusion_list_csv: data/plasma/exclusion.csv
+  splitting_seed: 0
+  test_fraction: 0.1
+  val_fraction: 0.1
+
+
+  spectral_library_path: data/processed_data/iibr_260708.parquet
+  embedding_batch_size: 4096
+  embedding_device: cuda

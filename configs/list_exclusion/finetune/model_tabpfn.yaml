@@ -1,0 +1,31 @@
+# Stage 3: Finetuning - Model Configuration for independent-binary TabPFN
+# This config trains one binary classifier per configured class on frozen embeddings.
+# Stage 1: Encoder Pretraining - Model Configuration
+# This config defines the GNN architecture and projection heads
+
+model_config:
+  classifier:
+    classifier_type: tabpfn
+    output_mode: independent_binary
+    predict_train_split: false
+    embedding_source: head
+    tabpfn_params: {}
+    local_checkpoint: models/tabpfn-v3.5-20260909.safetensors
+    # Molecule-level pooling: aggregate spectra of the same molecule into one
+    # embedding before the classifier. One of: mean, median, density, robust,
+    # cluster. Omit / null for per-spectrum (current behavior). For MLP, this
+    # auto-enables MoleculeGroupingBatchSampler (batch_size becomes max spectra
+    # per batch; no molecule is split across batches).
+    # IMPORTANT: when pooling is enabled, metrics are computed per-molecule,
+    # not per-spectrum. Pooled metrics are NOT directly comparable to unpooled
+    # metrics from prior runs.
+    pooling_strategy: mean
+    ablation_ground_truth_embedding_fraction: 0.0
+    # Ensemble parameters (specific to tabpfn / tabicl)
+    max_context_size: 500000
+    negatives_per_instance: 450000
+    predict_batch_size: 100000
+    ensemble_seed: 0
+    # Independent-binary TabPFN only: restrict negative contexts to rows
+    # allowed by the formula feasibility mask.
+    use_formula_filter_for_negatives: true
