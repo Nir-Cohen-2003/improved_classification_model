@@ -1,4 +1,4 @@
-"""Analysis-only per-class validation calibration and F-beta metrics."""
+"""Analysis-only shared validation macro calibration and per-class F-beta metrics."""
 from __future__ import annotations
 
 import math
@@ -14,10 +14,11 @@ FBETA_BETAS = {"f1": 1.0, "f0_5": 0.5, "f2": 2.0, "f3": 3.0}
 METRIC_FIELDS = ("precision", "recall", "f1", "f0_5", "f2", "f3", "pr_auc")
 GLOBAL_METRIC_FIELDS = ("precision", "recall", "f1", "pr_auc")
 BETA_REPORT_FIELDS = ("precision", "recall", "fbeta")
-FBETA_POLICY_ID = "per_class_validation_fbeta_v1"
+FBETA_POLICY_ID = "shared_validation_macro_fbeta_v1"
 CALIBRATION_SEMANTICS = (
-    "valid class validation cells; fixed 0.001 probability grid from 0 to 1 inclusive; "
-    "largest threshold on ties"
+    "one threshold maximizes unweighted validation macro F-beta across represented classes; "
+    "valid validation cells; fixed 0.001 probability grid from 0 to 1 inclusive; "
+    "largest threshold on ties; frozen on test"
 )
 
 
@@ -50,7 +51,7 @@ def apply_classwise_fbeta(
     frame: pl.DataFrame, *, seed: int, method: str,
     betas: Mapping[str, float] = FBETA_BETAS,
 ) -> tuple[pl.DataFrame, list[dict[str, Any]]]:
-    """Attach independent beta decisions to a seed/method's validation/test rows."""
+    """Attach shared beta-specific decisions fitted on validation rows."""
     beta_map = {str(field): validate_beta(beta, scope=f"seed={seed}, method={method}, metric={field}") for field, beta in betas.items()}
     required = {"split", "class", "score", "label", "valid"}
     missing = sorted(required - set(frame.columns))
@@ -59,49 +60,37 @@ def apply_classwise_fbeta(
     normalized = frame.with_columns(
         pl.when(pl.col("split") == "val").then(pl.lit("validation")).otherwise(pl.col("split")).alias("split")
     ).filter(pl.col("split").is_in(("validation", "test")))
-    parts: list[pl.DataFrame] = []
+    validation = normalized.filter(pl.col("split") == "validation")
+    valid_count = int(validation.get_column("valid").sum()) if validation.height else 0
+    if valid_count == 0 and beta_map:
+        raise ValueError(
+            f"Cannot calibrate shared F-beta: seed={seed}, method={method}, betas={beta_map!r}, "
+            f"validation_row_count={validation.height}, validation_valid_count={valid_count}; "
+            "at least one valid validation cell is required."
+        )
     records: list[dict[str, Any]] = []
-    for class_name in normalized.get_column("class").unique(maintain_order=True).to_list():
-        class_rows = normalized.filter(pl.col("class") == class_name)
-        validation = class_rows.filter((pl.col("split") == "validation") & pl.col("valid"))
-        test_valid_count = class_rows.filter((pl.col("split") == "test") & pl.col("valid")).height
-        if validation.height == 0 and test_valid_count:
-            raise ValueError(
-                f"Cannot calibrate classwise F-beta: seed={seed}, method={method}, class={class_name!r}, "
-                f"betas={beta_map!r}, validation_valid_count=0, test_valid_count={test_valid_count}; "
-                "at least one valid validation cell is required."
-            )
-        calibrated = class_rows
-        for field, beta in beta_map.items():
-            _validate_population(beta, validation.height, scope=f"seed={seed}, method={method}, class={class_name!r}, validation")
-            if validation.height:
-                result = calibrate_threshold(
-                    validation.get_column("label").to_numpy(),
-                    validation.get_column("score").to_numpy(),
-                    validation.get_column("valid").to_numpy(),
-                    beta=beta,
-                )
-                threshold: float | None = float(result["threshold"])
-                validation_fbeta: float | None = float(result["validation_fbeta"])
-                reason = None
-            else:
-                threshold = validation_fbeta = None
-                reason = "no_valid_evaluation_rows"
-            prediction_col = f"analysis_prediction_{field}"
-            calibrated = calibrated.with_columns(
-                ((pl.col("score") >= threshold) if threshold is not None else pl.lit(None, dtype=pl.Boolean)).alias(prediction_col)
-            )
-            records.append({
-                "seed": int(seed), "method": str(method), "class": str(class_name), "metric": field,
-                "beta": beta, "threshold": threshold, "validation_fbeta": validation_fbeta,
-                "validation_valid_count": validation.height,
-                "semantics": CALIBRATION_SEMANTICS if threshold is not None else None,
-                "reason": reason,
-            })
-        parts.append(calibrated)
-    if not parts:
-        return normalized, records
-    return pl.concat(parts, how="vertical_relaxed"), records
+    calibrated = normalized
+    for field, beta in beta_map.items():
+        _validate_population(beta, valid_count, scope=f"seed={seed}, method={method}, validation")
+        result = calibrate_threshold(
+            validation.get_column("label").to_numpy(),
+            validation.get_column("score").to_numpy(),
+            validation.get_column("valid").to_numpy(),
+            beta=beta,
+            class_ids=validation.get_column("class").to_numpy(),
+        )
+        threshold = float(result["threshold"])
+        calibrated = calibrated.with_columns(
+            (pl.col("score") >= threshold).alias(f"analysis_prediction_{field}")
+        )
+        records.append({
+            "seed": int(seed), "method": str(method), "metric": field,
+            "beta": beta, "threshold": threshold,
+            "validation_fbeta": float(result["validation_fbeta"]),
+            "validation_valid_count": int(result["count"]),
+            "semantics": CALIBRATION_SEMANTICS,
+        })
+    return calibrated, records
 
 
 def classwise_rates(

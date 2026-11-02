@@ -3,6 +3,7 @@ authors = ["Nir Cohen"]
 channels = [
   "https://prefix.dev/pixi-build-backends",
   "http://prefix.dev/conda-forge",
+  "https://prefix.dev/bioconda",
   "https://prefix.dev/nir-cohen",
   "file:///home/nirc/dev/local_channel"
 ]
@@ -153,6 +154,9 @@ cmd = "python -m src.inference.main --output inference_results"
 [tasks.infer-plasma-annotations]
 cmd = "python -m src.inference.plasma_annotation"
 
+[tasks.run-plasma]
+cmd = "python -m src.inference.plasma_pipeline --config data/plasma/run.yaml"
+
 # list_exclude_cv tasks read the spectral-library source from data_config and
 # use the normal configured/default LMDB resolution.
 [tasks.pretrain-encoder-cv]
@@ -226,7 +230,7 @@ flash-attn = "*"
 lightning = "*"
 nvmolkit = ">=0.4.0"
 chemprop= ">=2.2.0"
-hrms_utils = "==0.9.0"
+hrms_utils = "==0.10.3"
 mol-embed-service = "*"
 parallel_rdkit= ">=0.7.0"
 token_loader = { path = "rust/token_loader" }

@@ -8,6 +8,7 @@ row index (not ``Peak ID``) is the identity used for token construction.
 from __future__ import annotations
 
 import argparse
+import copy
 import glob
 import json
 import math
@@ -518,6 +519,24 @@ def _publish_file(
     return destination
 
 
+def _effective_inference_bounds(bounds, target_names, overrides, artifact):
+    if overrides is None:
+        return bounds
+    if not isinstance(overrides, dict):
+        raise ValueError(f"min_dbe_overrides must be a mapping, got {overrides!r}.")
+    effective = copy.deepcopy(bounds)
+    for name, minimum in overrides.items():
+        if not isinstance(name, str) or not name or isinstance(minimum, bool) or not isinstance(minimum, (int, float)) or not math.isfinite(minimum):
+            raise ValueError(f"Invalid min_dbe override: class={name!r}, minimum={minimum!r}, artifact={artifact}.")
+        if name not in target_names or name not in effective:
+            raise ValueError(f"Unknown min_dbe override class={name!r}, artifact={artifact}, requested={minimum!r}; expected class in targets and bounds.")
+        maximum = effective[name].get("max_dbe")
+        if isinstance(maximum, bool) or not isinstance(maximum, (int, float)) or not math.isfinite(maximum) or minimum > maximum:
+            raise ValueError(f"Invalid min_dbe override: class={name!r}, artifact={artifact}, requested={minimum!r}, retained maximum={maximum!r}; expected finite maximum >= minimum.")
+        effective[name]["min_dbe"] = minimum
+    return effective
+
+
 def run_annotation_inference(
     inputs: Sequence[str | Path],
     checkpoint_dir: Path,
@@ -532,6 +551,8 @@ def run_annotation_inference(
     verify_replay: bool = False,
     replay_atol: float | None = None,
     manifest: str | Path | None = None,
+    min_dbe_overrides: dict[str, float] | None = None,
+    tabpfn_training_cache: bool = False,
     _resolved_records: Sequence[tuple[Path, float | None, float | None]] | None = None,
 ) -> list[Path]:
     """Score positive MS-DIAL candidate rows, writing one output per input."""
@@ -569,8 +590,8 @@ def run_annotation_inference(
     if ensemble:
         return _run_artifact_ensemble(
             files, member_paths, output_path, batch_size=batch_size, classes=classes,
-            nce=nce, ce=ce, records=records,
-            verify_replay=verify_replay, replay_atol=replay_atol,
+            nce=nce, ce=ce, records=records, min_dbe_overrides=min_dbe_overrides,
+            verify_replay=verify_replay, replay_atol=replay_atol, tabpfn_training_cache=tabpfn_training_cache,
         )
     destinations = _preflight_outputs(files, output_path)
     checkpoint_dir = member_paths[0]
@@ -581,6 +602,8 @@ def run_annotation_inference(
         saved_backend = saved_config["model_config"]["classifier"]["classifier_type"]
     else:
         saved_backend = "mlp"
+    if tabpfn_training_cache and saved_backend != "tabpfn":
+        raise ValueError(f"TabPFN training cache requires a TabPFN artifact: backend={saved_backend!r}, artifact={checkpoint_dir}.")
     predictor = None
     artifact = None
     if saved_backend == "mlp":
@@ -627,7 +650,7 @@ def run_annotation_inference(
             raise ValueError(f"Invalid energy for file={str(file)!r}, model={str(checkpoint_dir)!r}: {error}") from error
     if training_cfg.target_classes is None and "all_classes" in data_cfg.annotations_to_generate:
         print("[plasma-inference] target order comes from current FLAT_CLASSES; no historical snapshot is persisted.")
-    bounds = _load_bounds(checkpoint_dir)
+    bounds = _effective_inference_bounds(_load_bounds(checkpoint_dir), target_names, min_dbe_overrides, checkpoint_dir)
     prepared = []
     for (file, file_nce, file_ce), destination in zip(records, destinations):
         source = pl.read_parquet(file)
@@ -639,7 +662,7 @@ def run_annotation_inference(
         if verify_replay and backend not in {"tabpfn", "tabicl", "tabfm"}:
             raise ValueError(f"Replay verification applies only to reconstructed foundation artifacts, backend={backend!r}.")
         from .classifier_predictor import CandidateClassifierPredictor
-        predictor = CandidateClassifierPredictor(artifact, requested_classes=selected_classes, batch_size=batch_size, replay_atol=replay_atol if verify_replay else None)
+        predictor = CandidateClassifierPredictor(artifact, requested_classes=selected_classes, batch_size=batch_size, replay_atol=replay_atol if verify_replay else None, tabpfn_training_cache=tabpfn_training_cache)
     elif verify_replay:
         raise ValueError("--verify-replay applies only to reconstructed foundation classifier artifacts, not the persisted MLP model.")
     if backend == "mlp":
@@ -684,6 +707,8 @@ def _run_artifact_ensemble(
     nce: float | None = None,
     ce: float | None = None,
     records: Sequence[tuple[Path, float | None, float | None]] | None = None,
+    min_dbe_overrides: dict[str, float] | None = None,
+    tabpfn_training_cache: bool = False,
 ) -> list[Path]:
     from tempfile import TemporaryDirectory
     from .classifier_ensemble import aggregate_probability_frames, intersect_bounds
@@ -717,7 +742,7 @@ def _run_artifact_ensemble(
             except ValueError as error:
                 raise ValueError(f"Invalid energy for file={str(source_file)!r}, model={str(member_path)!r}: {error}") from error
         chosen = _validate_requested_classes(targets, classes)
-        bounds_meta = _load_bounds(member_path)
+        bounds_meta = _effective_inference_bounds(_load_bounds(member_path), targets, min_dbe_overrides, member_path)
         for source_file, file_nce, file_ce in records:
             source_frame = pl.read_parquet(source_file)
             _canonicalize_source(source_frame, source_file, model_cfg, bounds_meta,
@@ -744,8 +769,8 @@ def _run_artifact_ensemble(
             member_verify = verify_replay and member_backend in {"tabpfn", "tabicl", "tabfm"}
             member_frames.append(run_annotation_inference(
                 files, member_path, member_output, batch_size=batch_size,
-                classes=classes, _resolved_records=member_records,
-                verify_replay=member_verify, replay_atol=replay_atol if member_verify else None,
+                classes=classes, _resolved_records=member_records, min_dbe_overrides=min_dbe_overrides,
+                verify_replay=member_verify, replay_atol=replay_atol if member_verify else None, tabpfn_training_cache=tabpfn_training_cache,
             ))
         published: list[Path] = []
         for file_index, (source_file, destination) in enumerate(zip(files, destinations)):

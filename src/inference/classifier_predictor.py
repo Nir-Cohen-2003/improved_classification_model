@@ -25,7 +25,9 @@ _TREE_BACKENDS = {
 class CandidateClassifierPredictor:
     """Score one artifact's candidates using its own frozen representation."""
 
-    def __init__(self, artifact: ClassifierArtifact, *, requested_classes: list[str], batch_size: int, replay_atol: float | None = None):
+    def __init__(self, artifact: ClassifierArtifact, *, requested_classes: list[str], batch_size: int, replay_atol: float | None = None, tabpfn_training_cache: bool = False):
+        if tabpfn_training_cache and artifact.backend != "tabpfn":
+            raise ValueError(f"TabPFN training cache requires a TabPFN artifact: backend={artifact.backend!r}, artifact={artifact.artifact_dir}.")
         self.artifact = artifact
         self.requested_classes = list(requested_classes)
         self.batch_size = batch_size
@@ -67,7 +69,7 @@ class CandidateClassifierPredictor:
         else:
             from .foundation_replay import ReplayedFoundation
 
-            self.foundation = ReplayedFoundation(artifact, self.requested_classes, replay_atol=replay_atol)
+            self.foundation = ReplayedFoundation(artifact, self.requested_classes, replay_atol=replay_atol, tabpfn_training_cache=tabpfn_training_cache)
             self.input_dim = self.foundation.input_dim
         if self.input_dim != self.model.classifier_input_dim:
             raise ValueError(f"Classifier artifact representation dimension mismatch: artifact={artifact.artifact_dir}, metadata={self.input_dim}, model={self.model.classifier_input_dim}.")

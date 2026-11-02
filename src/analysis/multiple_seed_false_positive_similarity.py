@@ -225,6 +225,7 @@ def run(root: str | Path, beta: float, models: Sequence[str], output: str | Path
             validated = _validate_data(canonical, version / "predictions", seed, root)
             validated = validated.filter(pl.col("method") == model)
             evaluated, calibrations = apply_classwise_fbeta(validated, seed=seed, method=model, betas={"fbeta": beta})
+            threshold = next(item["threshold"] for item in calibrations if item["metric"] == "fbeta")
             provenance = ms._validated_split_provenance(record_root, record)
             if provenance is None:
                 raise ValueError(f"Missing validated captured split provenance for seed={seed}, model={model}, version={version}.")
@@ -263,7 +264,6 @@ def run(root: str | Path, beta: float, models: Sequence[str], output: str | Path
                     raise ValueError(f"Contradictory/missing required TEST molecule identity or SMILES in seed={seed}, model={model}, class={class_name!r}, molecule IDs={malformed_queries[:10]!r}.")
                 query_smiles = [item["smiles"] for item in query_records]
                 distances = _distances(query_ids, query_smiles, reference_ids, reference_smiles, params=params, query_batch_size=query_batch_size, reference_batch_size=reference_batch_size, context=f"seed={seed}, model={model}, class={class_name!r}")
-                threshold = next((item["threshold"] for item in calibrations if item["class"] == class_name and item["metric"] == "fbeta"), None)
                 for row, annotation, (mean_distance, min_distance) in zip(fp.to_dicts(), query_records, distances):
                     entry = {
                         "model": model, "seed": seed, "split": "test", "class": str(class_name),

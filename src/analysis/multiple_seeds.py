@@ -19,6 +19,7 @@ from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import read_and_validate
 
 _SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost", "reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}
+_NORMALIZATION_POLICY_ID = "validation_macro_f1_v2"
 
 def _atomic_frame(path: Path, frame: pl.DataFrame) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1641,41 +1642,29 @@ def normalize(manifest_or_root: str | Path, output: str | Path | None = None) ->
         if policy.get("molecule_pooling") != "mean": raise ValueError(f"Normalization policy for method={method_name!r} requires molecule_pooling='mean', got {policy!r}.")
     strategy = "validation_fbeta"
     beta = 1.0
+    for method_name, policy in policies.items():
+        scope = policy.get("threshold_scope", "global")
+        if scope not in {"global", "per_class"}:
+            raise ValueError(f"Unsupported normalization threshold_scope={scope!r} for method={method_name!r}; expected 'global' or legacy alias 'per_class'.")
     threshold_scope = "global"
-    if len({str(policy.get("threshold_scope")) for policy in policies.values()}) == 1:
-        threshold_scope = str(next(iter(policies.values())).get("threshold_scope"))
-    if threshold_scope not in {"global", "per_class"}:
-        raise ValueError(f"Unsupported normalization threshold_scope={threshold_scope!r}.")
     threshold_records: list[dict[str, Any]] = []
     calibrated_parts: list[pl.DataFrame] = []
     for (seed, method), group in all_rows.group_by(["seed", "method"], maintain_order=True):
-        validation = group.filter((pl.col("split").is_in(["validation", "val"])) & pl.col("valid"))
-        if validation.is_empty():
-            raise ValueError(f"Cannot calibrate seed={seed}, method={method}: validation has zero valid validation cell rows.")
-        policy = policies.get(str(method), {})
-        method_scope = str(policy.get("threshold_scope", threshold_scope))
-        if method_scope == "global":
-            calibrations = {"__global__": calibrate_threshold(
-                validation.get_column("label").to_numpy(), validation.get_column("score").to_numpy(),
-                validation.get_column("valid").to_numpy(), beta=beta,
-            )}
-        else:
-            calibrations = {}
-            for class_name, class_validation in validation.group_by("class", maintain_order=True):
-                calibrations[str(class_name)] = calibrate_threshold(
-                    class_validation.get_column("label").to_numpy(), class_validation.get_column("score").to_numpy(),
-                    class_validation.get_column("valid").to_numpy(), beta=beta,
-                )
-        threshold_records.append({"seed": int(seed), "method": str(method), "scope": method_scope, "thresholds": {key: value for key, value in calibrations.items()}})
-        if method_scope == "global":
-            calibrated_parts.append(group.with_columns((pl.col("score") >= calibrations["__global__"]["threshold"]).alias("prediction")))
-        else:
-            thresholds = pl.DataFrame({"class": list(calibrations), "_threshold": [item["threshold"] for item in calibrations.values()]})
-            calibrated_parts.append(group.join(thresholds, on="class", how="left").with_columns((pl.col("score") >= pl.col("_threshold")).alias("prediction")).drop("_threshold"))
+        validation = group.filter(pl.col("split").is_in(["validation", "val"]))
+        valid_count = int(validation.get_column("valid").sum()) if validation.height else 0
+        if valid_count == 0:
+            raise ValueError(f"Cannot calibrate seed={seed}, method={method}: validation has {validation.height} rows and zero valid validation cell rows.")
+        calibration = calibrate_threshold(
+            validation.get_column("label").to_numpy(), validation.get_column("score").to_numpy(),
+            validation.get_column("valid").to_numpy(), beta=beta,
+            class_ids=validation.get_column("class").to_numpy(),
+        )
+        threshold_records.append({"seed": int(seed), "method": str(method), "scope": "global", "thresholds": {"__global__": calibration}})
+        calibrated_parts.append(group.with_columns((pl.col("score") >= calibration["threshold"]).alias("prediction")))
     all_rows = pl.concat(calibrated_parts, how="vertical_relaxed")
     for seed in all_rows.get_column("seed").unique().to_list(): _atomic_frame(out / f"seed_{seed}" / "predictions.parquet", all_rows.filter(pl.col("seed") == seed))
-    _atomic_json(out / "thresholds.json", {"strategy": strategy, "beta": beta, "policy_id": "validation_macro_f1_v1", "scope": threshold_scope, "records": threshold_records})
-    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold_strategy": strategy, "threshold_scope": threshold_scope, "fbeta_beta": beta, "policy_id": "validation_macro_f1_v1", "molecule_pooling": "mean", "policies": {k: dict(v) for k, v in policies.items()}, "thresholds": "thresholds.json"})
+    _atomic_json(out / "thresholds.json", {"strategy": strategy, "beta": beta, "policy_id": _NORMALIZATION_POLICY_ID, "scope": threshold_scope, "records": threshold_records})
+    _atomic_json(out / "metadata.json", {"columns": all_rows.columns, "threshold_strategy": strategy, "threshold_scope": threshold_scope, "fbeta_beta": beta, "policy_id": _NORMALIZATION_POLICY_ID, "molecule_pooling": "mean", "policies": {k: dict(v) for k, v in policies.items()}, "thresholds": "thresholds.json"})
     _analysis_event(root, "normalize", out); return out
 
 def _rates(rows: pl.DataFrame) -> dict[str, float | None]:
@@ -2043,9 +2032,9 @@ def metrics(root: str | Path, output: str | Path | None = None) -> Path:
     _atomic_json(out / "per_class_confusion_counts.json", confusion_rows)
     _atomic_frame(out / "global_metrics.parquet", global_frame)
     _atomic_frame(out / "per_class_metrics.parquet", class_frame)
-    threshold_payload = {"policy_id": FBETA_POLICY_ID, "betas": FBETA_BETAS, "records": sorted(threshold_records, key=lambda row: (row["seed"], row["method"], row["class"], row["beta"]))}
+    threshold_payload = {"policy_id": FBETA_POLICY_ID, "betas": FBETA_BETAS, "records": sorted(threshold_records, key=lambda row: (row["seed"], row["method"], row["beta"], row["metric"]))}
     _atomic_json(out / "fbeta_thresholds.json", threshold_payload)
-    _atomic_json(out / "metadata.json", {"policy_id": FBETA_POLICY_ID, "threshold_artifact":"fbeta_thresholds.json","threshold_policy":"independent per-class and per-beta calibration on valid validation cells; frozen on test","betas":{"global":{"f1":1.0},"per_class":FBETA_BETAS},"metrics":{"global":list(GLOBAL_METRIC_FIELDS),"per_class":list(METRIC_FIELDS)},"pr_auc":"average_precision_score from valid continuous score values; null with no valid rows, no positive labels, or non-finite scores","zero_denominator":{"precision_or_recall":"null when its denominator is zero","fbeta":"0.0 when denominator is zero with nonempty valid rows; null with no valid rows"},"global":"pooled valid class cells within each seed and split","schema_version":3})
+    _atomic_json(out / "metadata.json", {"policy_id": FBETA_POLICY_ID, "threshold_artifact":"fbeta_thresholds.json","threshold_policy":"one shared threshold per seed/method/beta maximizing unweighted validation macro F-beta; frozen on test","betas":{"global":{"f1":1.0},"per_class":FBETA_BETAS},"metrics":{"global":list(GLOBAL_METRIC_FIELDS),"per_class":list(METRIC_FIELDS)},"pr_auc":"average_precision_score from valid continuous score values; null with no valid rows, no positive labels, or non-finite scores","zero_denominator":{"precision_or_recall":"null when its denominator is zero","fbeta":"0.0 when denominator is zero with nonempty valid rows; null with no valid rows"},"global":"pooled valid class cells within each seed and split","schema_version":4})
     _analysis_event(root, "metrics", out); return out
 
 def _pairwise_metric_report(global_metrics: pl.DataFrame, metric: str, label: str) -> str:
@@ -2395,10 +2384,10 @@ def _ensemble_from_root(root: str | Path, output: str | Path | None = None) -> P
     )
     normalization = manifest.get("normalization")
     if not isinstance(normalization, Mapping) or "fbeta_beta" not in normalization:
-        raise ValueError("Ensemble manifest is missing required normalization.fbeta_beta; expected exactly 1.0 (validation_macro_f1_v1).")
+        raise ValueError("Ensemble manifest is missing required normalization.fbeta_beta; expected exactly 1.0 (validation_macro_f1_v2).")
     threshold_beta = float(normalization["fbeta_beta"])
     if threshold_beta != 1.0:
-        raise ValueError(f"Ensemble cannot consume fbeta_beta={threshold_beta!r}; expected exactly 1.0 (validation_macro_f1_v1).")
+        raise ValueError(f"Ensemble cannot consume fbeta_beta={threshold_beta!r}; expected exactly 1.0 (validation_macro_f1_v2).")
     per_seed=[]
     threshold_records: list[dict[str, Any]] = []
     for subset in subsets:
@@ -2716,17 +2705,26 @@ def _validate_persisted_base(root: Path, out: Path, subdirs: Iterable[str] | Non
         methods = set(analysis_manifest["methods"])
         if methods != {method for _, method in expected_pairs}:
             raise ValueError(f"analysis methods={sorted(methods)!r} differ from completed predictive methods={sorted({m for _, m in expected_pairs})!r}")
-        if set(metadata["policies"]) != methods or metadata["threshold_strategy"] != "validation_fbeta" or float(metadata["fbeta_beta"]) != 1.0 or metadata["molecule_pooling"] != "mean":
-            raise ValueError(f"normalized metadata policy={metadata!r} does not match beta-1 validation_fbeta/mean policy and methods={sorted(methods)!r}")
-        if metadata["threshold_scope"] not in {"global", "per_class"} or metadata["thresholds"] != "thresholds.json":
-            raise ValueError(f"normalized metadata threshold_scope/thresholds invalid: scope={metadata['threshold_scope']!r}, thresholds={metadata['thresholds']!r}")
+        if set(metadata["policies"]) != methods or metadata["threshold_strategy"] != "validation_fbeta" or float(metadata["fbeta_beta"]) != 1.0 or metadata["molecule_pooling"] != "mean" or metadata["policy_id"] != _NORMALIZATION_POLICY_ID:
+            raise ValueError(f"normalized metadata policy={metadata!r} does not match {_NORMALIZATION_POLICY_ID}/beta-1 validation_fbeta/mean policy and methods={sorted(methods)!r}")
+        if metadata["threshold_scope"] != "global" or metadata["thresholds"] != "thresholds.json":
+            raise ValueError(f"normalized metadata threshold_scope/thresholds invalid: expected scope='global', got scope={metadata['threshold_scope']!r}, thresholds={metadata['thresholds']!r}")
         for method, policy in metadata["policies"].items():
             if policy["threshold_strategy"] != "validation_fbeta" or float(policy["fbeta_beta"]) != 1.0 or policy["molecule_pooling"] != "mean" or policy["threshold_scope"] not in {"global", "per_class"}:
                 raise ValueError(f"normalized policy for method={method!r} is incompatible: {policy!r}")
         threshold_path = out / "analysis" / "normalized" / metadata["thresholds"]
         thresholds = json.loads(threshold_path.read_text())
-        if thresholds["strategy"] != "validation_fbeta" or float(thresholds["beta"]) != 1.0 or thresholds["scope"] != metadata["threshold_scope"]:
-            raise ValueError(f"normalized threshold artifact={thresholds!r} conflicts with metadata={metadata!r}")
+        if thresholds["strategy"] != "validation_fbeta" or float(thresholds["beta"]) != 1.0 or thresholds["scope"] != "global" or thresholds["policy_id"] != _NORMALIZATION_POLICY_ID:
+            raise ValueError(f"normalized threshold artifact policy/strategy/beta/scope={thresholds!r} does not match expected policy={_NORMALIZATION_POLICY_ID!r}, strategy='validation_fbeta', beta=1.0, scope='global'.")
+        records = thresholds["records"]
+        if not isinstance(records, list):
+            raise ValueError(f"normalized threshold records must be a list, got {records!r}")
+        record_pairs = [(int(record["seed"]), str(record["method"])) for record in records]
+        if len(record_pairs) != len(set(record_pairs)) or set(record_pairs) != expected_pairs:
+            raise ValueError(f"normalized threshold record seed/method pairs={record_pairs!r} do not match expected completed pairs={sorted(expected_pairs)!r}")
+        for record in records:
+            if record["scope"] != "global" or set(record["thresholds"]) != {"__global__"}:
+                raise ValueError(f"normalized threshold record={record!r} must contain scope='global' and exactly the '__global__' threshold.")
         loaded, _ = load_normalized(out)
         observed_pairs = set()
         for seed, source, frame in loaded:

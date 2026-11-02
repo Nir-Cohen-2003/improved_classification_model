@@ -239,9 +239,9 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
     class_rows = [_summary([r for r in per_seed_class if r["method"] == method and r["split"] == split and r["class"] == name], ("method", "split", "class"), metrics=class_metrics, include_n=beta is not None) for method in method_labels for split in SPLITS for name in sorted(all_classes)]
     config_projection = {key: config[key] for key in REPORT_CONFIG_FIELDS}
     if beta is None:
-        identity_policy = {**config_projection, "method_labels": list(method_labels), "report_semantics": "seed_class_metrics_v6_qualified_method_labels", "schema_version": 6, "fbeta_policy": FBETA_POLICY_ID, "betas": FBETA_BETAS, "global_metrics": list(GLOBAL_METRIC_FIELDS), "per_class_metrics": list(METRIC_FIELDS)}
+        identity_policy = {**config_projection, "method_labels": list(method_labels), "report_semantics": "seed_class_metrics_v7_shared_macro_thresholds_qualified_method_labels", "schema_version": 7, "fbeta_policy": FBETA_POLICY_ID, "betas": FBETA_BETAS, "global_metrics": list(GLOBAL_METRIC_FIELDS), "per_class_metrics": list(METRIC_FIELDS)}
     else:
-        identity_policy = {**config_projection, "method_labels": list(method_labels), "report_semantics": "seed_class_fbeta_metrics_v2_qualified_method_labels", "schema_version": 2, "mode": "single_beta_per_class", "beta": beta, "betas": {"fbeta": beta}, "precision_recall_metric": "fbeta", "metrics": list(BETA_REPORT_FIELDS), "fbeta_policy": FBETA_POLICY_ID}
+        identity_policy = {**config_projection, "method_labels": list(method_labels), "report_semantics": "seed_class_fbeta_metrics_v3_shared_macro_thresholds_qualified_method_labels", "schema_version": 3, "mode": "single_beta_shared_macro", "beta": beta, "betas": {"fbeta": beta}, "precision_recall_metric": "fbeta", "metrics": list(BETA_REPORT_FIELDS), "fbeta_policy": FBETA_POLICY_ID}
     metadata = {
         "source_root": str(root), "source_config": str(config_path.resolve()), "config": config_projection,
         "report_identity": report_identity(identity_policy),
@@ -252,20 +252,20 @@ def _publish(config_path: Path, *, beta: float | None = None) -> tuple[Path, ...
         "pr_auc": "average precision over continuous scores", "sd_ddof": 1,
         "fbeta_policy": FBETA_POLICY_ID, "betas": (FBETA_BETAS if beta is None else {"fbeta": beta}),
         "metrics": {"global": list(GLOBAL_METRIC_FIELDS), "per_class": list(METRIC_FIELDS)} if beta is None else list(BETA_REPORT_FIELDS),
-        "threshold_policy": "independent per-class and per-beta validation calibration; frozen on test",
-        "threshold_calibrations": sorted(threshold_records, key=lambda row: (row["seed"], row["method"], row["class"], row["beta"])),
+        "threshold_policy": "one shared threshold per seed/method/beta maximizing unweighted validation macro F-beta; frozen on test",
+        "threshold_calibrations": sorted(threshold_records, key=lambda row: (row["seed"], row["method"], row["beta"], row["metric"])),
         "calibration_source_validation_paths": sorted(set(calibration_sources)),
         "canonical_to_source_classes": {method: {name: sorted(names) for name, names in sorted(values.items())} for method, values in raw_names.items()},
     }
     if beta is not None:
-        metadata.update({"beta": beta, "threshold_policy": "per-class validation-optimal F-beta threshold; frozen on test", "null_rules": {"zero_denominator_precision_or_recall": "null", "zero_denominator_fbeta": "0.0 with valid rows", "no_valid_rows": "null metrics"}})
+        metadata.update({"beta": beta, "threshold_policy": "one shared threshold per seed/method/beta maximizing unweighted validation macro F-beta; frozen on test", "null_rules": {"zero_denominator_precision_or_recall": "null", "zero_denominator_fbeta": "0.0 with valid rows", "no_valid_rows": "null metrics"}})
         beta_rows = [{**{key: row[key] for key in ("seed", "method", "split", "class")}, **{metric: row[metric] for metric in BETA_REPORT_FIELDS}, "n": row["n"]} for row in per_seed_class]
-        payload = {"schema_version": 2, "beta": beta, "metadata": metadata, "rows": class_rows, "per_seed_rows": beta_rows}
+        payload = {"schema_version": 3, "beta": beta, "metadata": metadata, "rows": class_rows, "per_seed_rows": beta_rows}
         output = output_root / f"per_class_summary_beta_{_beta_token(beta)}.json"
         _atomic_strict_json(output, payload, source_files)
         return (output,)
-    global_payload = {"schema_version": 3, "metadata": metadata, "rows": global_rows, "per_seed_rows": [{**{key: row[key] for key in ("seed", "method", "split")}, **{metric: row[metric] for metric in GLOBAL_METRIC_FIELDS}, "n": row["n"]} for row in per_seed_global]}
-    class_payload = {"schema_version": 2, "metadata": metadata, "rows": class_rows, "per_seed_rows": per_seed_class}
+    global_payload = {"schema_version": 4, "metadata": metadata, "rows": global_rows, "per_seed_rows": [{**{key: row[key] for key in ("seed", "method", "split")}, **{metric: row[metric] for metric in GLOBAL_METRIC_FIELDS}, "n": row["n"]} for row in per_seed_global]}
+    class_payload = {"schema_version": 3, "metadata": metadata, "rows": class_rows, "per_seed_rows": per_seed_class}
     results = []
     for split in SPLITS:
         classes = []

@@ -1,4 +1,4 @@
-"""Read-only reconstruction of discarded in-context classifier estimators."""
+"""Reconstruct in-context classifiers from saved training evidence."""
 
 from __future__ import annotations
 
@@ -139,8 +139,11 @@ def _foundation_estimator_factory(backend: str, config, checkpoint: str | None, 
 class ReplayedFoundation:
     """Fit foundation contexts from attested train features and annotations once."""
 
-    def __init__(self, artifact, requested_classes: list[str], *, device: str = "auto", replay_atol: float | None = None):
+    def __init__(self, artifact, requested_classes: list[str], *, device: str = "auto", replay_atol: float | None = None, tabpfn_training_cache: bool = False):
         self.artifact = artifact
+        self.tabpfn_training_cache = tabpfn_training_cache
+        if tabpfn_training_cache and (artifact.backend != "tabpfn" or artifact.model_config.classifier.output_mode != "independent_binary"):
+            raise ValueError(f"TabPFN training cache requires independent-binary TabPFN: artifact={artifact.artifact_dir}, backend={artifact.backend!r}, output_mode={artifact.model_config.classifier.output_mode!r}.")
         if artifact.backend in {"tabpfn", "tabicl", "tabfm"}:
             print(
                 f"[plasma-inference] WARNING: reconstructing {artifact.backend} contexts from saved training evidence; "
@@ -158,6 +161,24 @@ class ReplayedFoundation:
         self.estimator_factory = _foundation_estimator_factory(
             artifact.backend, artifact.model_config.classifier, self.local_checkpoint, device
         )
+        if tabpfn_training_cache:
+            from tabpfn import TabPFNClassifier
+            from .tabpfn_fit_cache import checkpoint_identity, file_digest, runtime_identity
+            kwargs = _build_tabpfn_constructor_kwargs(device, self.local_checkpoint, artifact.model_config.classifier.tabpfn_params)
+            original_fit_mode = kwargs.get("fit_mode", "fit_preprocessors")
+            kwargs["fit_mode"] = "fit_with_cache"
+            self._cache_device = kwargs["device"]
+            self.estimator_factory = lambda: TabPFNClassifier(**kwargs)
+            probe = self.estimator_factory()
+            self._cache_identity = {
+                "schema": "tabpfn-training-kv-v1", "artifact": str(artifact.artifact_dir.resolve()),
+                "configs_sha256": file_digest(artifact.artifact_dir / "configs_used.json"),
+                "training_manifest_sha256": file_digest(artifact.artifact_dir / "tabpfn_manifest.json"),
+                "constructor": probe.get_params(deep=False), "checkpoint": checkpoint_identity(probe, kwargs),
+                "runtime": runtime_identity(),
+            }
+            del probe
+            print(f"[plasma-inference] TabPFN persistent training cache enabled: artifact={artifact.artifact_dir}, saved_fit_mode={original_fit_mode!r}, effective_fit_mode='fit_with_cache', device={self._cache_device!r}.")
         self._initialize(device)
         self._verification = self._prepare_test_replay() if replay_atol is not None else None
 
@@ -432,12 +453,23 @@ class ReplayedFoundation:
             test_sum = None if verification is None else np.zeros(len(verification[0]), dtype=np.float64)
             member_count = 0
             native_batch_size = self.artifact.model_config.classifier.predict_batch_size
-            for context in contexts:
+            for member_index, context in enumerate(contexts):
                 train_features = self._feature_source.load_rows(self._classifier_ids[context["indices"]])
                 if train_features.ndim != 2 or not np.isfinite(train_features).all():
                     raise ValueError(f"Invalid replay feature rows: class={name!r}, shape={train_features.shape}.")
-                model = self.estimator_factory()
-                model.fit(train_features, context["y"])
+                if self.tabpfn_training_cache:
+                    from .tabpfn_fit_cache import array_identity, load_or_fit
+                    payload = {**self._cache_identity, "class": name, "member": member_index,
+                               "training_ids": array_identity(self._classifier_ids[context["indices"]]),
+                               "training_labels": array_identity(context["y"]),
+                               "training_features": array_identity(train_features),
+                               "feature_column": self._feature_column, "feature_dim": self._feature_dim}
+                    model = load_or_fit(artifact_dir=self.artifact.artifact_dir, class_name=name,
+                        member=member_index, payload=payload, factory=self.estimator_factory,
+                        device=self._cache_device, train_features=train_features, train_labels=context["y"])
+                else:
+                    model = self.estimator_factory()
+                    model.fit(train_features, context["y"])
                 for index, candidates in enumerate(feature_sets):
                     for start in range(0, len(candidates), native_batch_size):
                         raw = np.asarray(model.predict_proba(candidates[start:start + native_batch_size]))

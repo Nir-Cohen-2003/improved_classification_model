@@ -145,6 +145,15 @@ def publish_for_analysis(analysis_root: str | Path, *, beta: float,
     global_path = output_dir / f"global_summary_beta_{token}.json"
     per_class_parquet_path = output_dir / f"per_class_summary_beta_{token}.parquet"
     metadata_path = output_dir / f"summary_metadata_beta_{token}.json"
+    pairwise_fbeta_path = output_dir / f"pairwise_fbeta_differences_beta_{token}.txt"
+    pairwise_pr_auc_path = output_dir / "pairwise_pr_auc_differences.txt"
+    from src.analysis.multiple_seeds import _atomic_text, _pairwise_metric_report
+
+    global_per_seed_frame = pl.DataFrame(
+        global_per_seed, schema_overrides={metric: pl.Float64 for metric in report_fields}
+    )
+    _atomic_text(pairwise_fbeta_path, _pairwise_metric_report(global_per_seed_frame, "fbeta", "F-beta"))
+    _atomic_text(pairwise_pr_auc_path, _pairwise_metric_report(global_per_seed_frame, "pr_auc", "PR-AUC"))
     publish_summary_json(per_class_path, per_class_frame.to_dicts(), protected_paths=consumed)
     publish_summary_json(global_path, global_frame.to_dicts(), protected_paths=consumed)
     publish_summary_parquet(per_class_parquet_path, per_class_frame, protected_paths=consumed)
@@ -156,6 +165,8 @@ def publish_for_analysis(analysis_root: str | Path, *, beta: float,
             "global_json": global_path.name,
             "per_class_parquet": per_class_parquet_path.name,
             "metadata_json": metadata_path.name,
+            "pairwise_fbeta_txt": pairwise_fbeta_path.name,
+            "pairwise_pr_auc_txt": pairwise_pr_auc_path.name,
         },
         "splits": list(SPLITS),
         "calibration": "requested-beta per-class threshold calibrated on valid validation cells using the fixed 0.001 probability grid from 0 to 1 inclusive, choosing the largest threshold on ties; frozen on test",
@@ -163,13 +174,14 @@ def publish_for_analysis(analysis_root: str | Path, *, beta: float,
         "global_pr_auc": "arithmetic mean of defined per-class sklearn average_precision_score values from continuous scores within each seed/method/split",
         "global_precision_recall": "pooled valid class cells within each seed/method/split",
         "seed_aggregation": "mean and sample SD (ddof=1) across defined seed values; metric-specific seed counts; null SD for fewer than two defined seeds",
+        "pairwise_comparisons": "methods are paired within the same seed and split using per-seed global class-macro F-beta at the requested beta and class-macro PR-AUC; reports include mean delta (method_a minus method_b), sample SD, wins, losses, ties, and matched seed count",
         "undefined_values": "No-positive or no-valid-cell classes have undefined AP and are excluded from the class AP mean; null class F-beta values are excluded, defined zero F-beta values are included; a seed macro is null when all class values for that metric are undefined.",
         "per_class_aggregation": "each observed class is aggregated across seeds; classes are observed classes, not an injected full label universe",
     }, protected_paths=consumed)
 
     obsolete = (
         "global_summary.json", "global_summary.parquet", "per_class_summary.json", "per_class_summary.parquet",
-        "pairwise_f1_differences.txt", "pairwise_pr_auc_differences.txt", "metadata.json",
+        "pairwise_f1_differences.txt", "metadata.json",
     )
     for name in obsolete:
         (output_dir / name).unlink(missing_ok=True)
