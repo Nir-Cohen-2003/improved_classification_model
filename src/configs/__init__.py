@@ -36,7 +36,6 @@ from .definitions import (
     FinetuneDataConfig,
     FinetuneModelConfig,
     FinetuneTrainingConfig,
-    ReverseAblationConfig,
 )
 
 # Shared configs
@@ -68,7 +67,6 @@ __all__ = [
     "FinetuneDataConfig",
     "FinetuneModelConfig",
     "FinetuneTrainingConfig",
-    "ReverseAblationConfig",
     # Shared
     "ClassifierConfig",
     "EncoderArchitectureConfig",

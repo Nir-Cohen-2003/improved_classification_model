@@ -26,16 +26,13 @@ multiple-seeds-analyze = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_s
 multiple-seeds-fp-similarity = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_false_positive_similarity.py" }
 multiple-seeds-embedding-accuracy = { cmd = "PYTHONPATH=. python scripts/analyze_multiple_seed_embedding_accuracy.py --config configs/multiple_seeds/predicted_embedding_class_accuracy.yaml" }
 multiple-seeds-ensemble = { cmd = "PYTHONPATH=. python scripts/ensemble_multiple_seed_experiment.py" }
-multiple-seeds-class-report = { cmd = "PYTHONPATH=. python scripts/publish_multiple_seed_class_report.py --config configs/multiple_seeds/class_report_mlp_tabpfn_fraction_000.yaml" }
 plot-per-class-precision-recall = { cmd = "PYTHONPATH=. python scripts/plot_per_class_precision_recall.py" }
 predicted-embedding-cosine = { cmd = "PYTHONPATH=. python scripts/analyze_predicted_embedding_cosine.py" }
 class-dispersion = { cmd = "PYTHONPATH=. python scripts/analyze_class_dispersion.py" }
-class-dispersion-correlation = { cmd = "PYTHONPATH=. python scripts/correlate_class_dispersion.py --dispersion reports/class_dispersion.csv --model-summary logs/multiple_seeds_analysis/analysis/summary/per_class_summary_beta_1p0.parquet --output-dir logs/multiple_seeds_analysis/analysis/summary/dispersion_correlations" }
 embedding-accuracy-performance = { cmd = "PYTHONPATH=. python scripts/analyze_embedding_accuracy_performance.py --config configs/multiple_seeds/embedding_accuracy_performance.yaml" }
 class-performance-predictors = { cmd = "PYTHONPATH=. python scripts/analyze_class_performance_predictors.py --config configs/multiple_seeds/class_performance_predictors.yaml" }
 
 data = {   cmd = "python -m src.data.main"}
-train = {   cmd = "python -m src.training.main --spectral-library data/processed_data/combined_library.parquet --lmdb-dir data/lmdb_splits --data-config configs/example_data.json --model-config configs/example_model.json --training-config configs/example_training.json"}
 compare-finetuned = "PYTHONPATH=. python scripts/compare_finetuned_models.py --config configs/ensemble/compare_finetuned_models.yaml"
 compare-finetuned-all = "PYTHONPATH=. python scripts/compare_all_finetuned_models.py --config configs/ensemble/compare_all_finetuned_models.yaml"
 score_ood = "python scripts/score_ood.py"
@@ -86,25 +83,6 @@ cmd = "python -m src.training.main --stage finetune --data-config configs/finetu
 
 [tasks.finetune-multitarget]
 cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model_mlp_multitarget.yaml --training-config configs/finetune/training_multitarget.yaml --load-mode from_scratch"
-
-[tasks.finetune-from-both]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_both.yaml --load-mode encoder_and_representation_head"
-
-
-[tasks.finetune-resume]
-args = [
-  { "arg" = "checkpoint_path", "default" = "logs/gnn_finetune/version_0/best_model.ckpt" },
-]
-cmd = "python -m src.training.main --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_resume.yaml --checkpoint-path {{ checkpoint_path }} --load-mode resume"
-
-
-[tasks.tune-finetune]
-cmd = "python -m src.training.hyperparam_tune  --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_scratch.yaml --tuning-config configs/finetune/tuning.yaml"
-
-
-[tasks.tune-finetune-from-encoder]
-cmd = "python -m src.training.hyperparam_tune --stage finetune --data-config configs/finetune/data.yaml --model-config configs/finetune/model.yaml --training-config configs/finetune/training_from_encoder.yaml --tuning-config configs/finetune/tuning.yaml --checkpoint-path PATH/TO/PRETRAIN_ENCODER/best_model.ckpt "
-
 
 # =============================================================================
 # Stage 3b: Finetune with Non-MLP Classifiers (XGBoost, RF, TabPFN, TabICL, TabFM)
@@ -183,41 +161,6 @@ args = [
 ]
 
 
-# =============================================================================
-# Ensemble: Finetuned GNN + Pre-computed TabICL/TabPFN Predictions
-# =============================================================================
-[tasks.tabpfn-finetuned-ensemble]
-cmd = "PYTHONPATH=. python scripts/tabpfn_finetuned_ensemble.py --finetuned-checkpoint {{ finetuned_checkpoint }} --tabpfn-checkpoint {{ tabpfn_checkpoint }} --tabpfn-results-dir {{ tabpfn_results_dir }} --data-config {{ data_config }} --output-dir {{ output_dir }} --backend {{ backend }} --negatives-per-instance {{ negatives_per_instance }} --force"
-args = [
-  { "arg" = "finetuned_checkpoint", "default" = "logs/gnn_finetune/version_56" },
-  { "arg" = "tabpfn_checkpoint",    "default" = "logs/gnn_pretrain/version_17" },
-  { "arg" = "tabpfn_results_dir",   "default" = "tabpfn_results_ensemble" },
-  { "arg" = "data_config",          "default" = "configs/finetune/data.yaml" },
-  { "arg" = "output_dir",           "default" = "ensemble_results" },
-  { "arg" = "backend",              "default" = "tabicl" },
-  { "arg" = "negatives_per_instance", "default" = "50000" },
-]
-
-
-# =============================================================================
-# PubChem Retrieval using Pretrained Encoder
-# =============================================================================
-[tasks.retrieval-from-pubchem]
-cmd = "PYTHONPATH=. python scripts/retrieval_from_pubchem.py --checkpoint-dir {{ checkpoint_dir }} --split {{ split }} --pubchem-path {{ pubchem_path }} --base-lmdb-dir {{ base_lmdb_dir }} --batch-size {{ batch_size }} --embedding-batch-size {{ embedding_batch_size }} --device {{ device }} --ppm-tolerance {{ ppm_tolerance }} --k-values {{ k_values }} --molecule-batch-size {{ molecule_batch_size }} --molecule-id-col {{ molecule_id_col }} --output {{ output }}"
-args = [
-  { "arg" = "checkpoint_dir",         "default" = "logs/gnn_pretrain/version_32" },
-  { "arg" = "split",                  "default" = "test" },
-  { "arg" = "pubchem_path",           "default" = "/home/analytit_admin/Data/chemical_libs/pubchem/pubchem_sorted.parquet" },
-  { "arg" = "base_lmdb_dir",          "default" = "data/lmdb_splits" },
-  { "arg" = "batch_size",             "default" = "64" },
-  { "arg" = "embedding_batch_size",   "default" = "256" },
-  { "arg" = "device",                 "default" = "cuda" },
-  { "arg" = "ppm_tolerance",          "default" = "5.0" },
-  { "arg" = "k_values",               "default" = "1,2,3,5,10,20,50" },
-  { "arg" = "molecule_batch_size",    "default" = "200" },
-  { "arg" = "molecule_id_col",        "default" = "base_inchikey" },
-  { "arg" = "output",                 "default" = "retrieval_results.json" },
-]
 
 
 [dependencies]

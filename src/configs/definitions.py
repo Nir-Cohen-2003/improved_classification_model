@@ -1369,93 +1369,6 @@ class FinetuneTrainingConfig:
             )
 
 
-@dataclass
-class ReverseAblationConfig:
-    """Strict configuration for the ground-truth molecular reverse ablation.
-
-    Unlike finetuning, this stage has no encoder or checkpoint inputs.  The
-    class labels and features are read from the production target parquets;
-    ``classifier`` only selects the downstream tabular backend.
-    """
-
-    data_config: FinetuneDataConfig
-    classifier: ClassifierConfig
-    training_config: FinetuneTrainingConfig
-    embedding_annotation: Literal["chemberta-v3"] = "chemberta-v3"
-    feature_source: Literal["ground_truth_molecular_embedding"] = (
-        "ground_truth_molecular_embedding"
-    )
-    output_dir: str = "logs/reverse_ablation"
-
-    def __post_init__(self):
-        if self.embedding_annotation != "chemberta-v3":
-            raise ValueError(
-                "ReverseAblationConfig.embedding_annotation must be exactly 'chemberta-v3'; "
-                f"got {self.embedding_annotation!r}."
-            )
-        if self.feature_source != "ground_truth_molecular_embedding":
-            raise ValueError(
-                "ReverseAblationConfig.feature_source must be exactly "
-                "'ground_truth_molecular_embedding'; "
-                f"got {self.feature_source!r}."
-            )
-        if not isinstance(self.output_dir, str) or not self.output_dir:
-            raise ValueError(
-                "ReverseAblationConfig.output_dir must be a non-empty string; "
-                f"got {self.output_dir!r}."
-            )
-        if self.classifier.embedding_source != "encoder":
-            raise ValueError(
-                "Reverse ablation does not accept classifier.embedding_source values "
-                "that imply predicted/checkpoint features; expected 'encoder' as the "
-                f"configuration sentinel, got {self.classifier.embedding_source!r}."
-            )
-        if self.training_config.load_mode != "from_scratch":
-            raise ValueError(
-                "Reverse ablation does not load checkpoints; training_config.load_mode "
-                f"must be 'from_scratch', got {self.training_config.load_mode!r}."
-            )
-        forbidden_checkpoint_fields = {
-            "checkpoint_path": self.training_config.checkpoint_path,
-            "encoder_checkpoint": self.training_config.encoder_checkpoint,
-            "head_checkpoint": self.training_config.head_checkpoint,
-            "precomputed_embeddings_path": self.training_config.precomputed_embeddings_path,
-        }
-        configured_checkpoints = {
-            name: value for name, value in forbidden_checkpoint_fields.items() if value is not None
-        }
-        if configured_checkpoints:
-            raise ValueError(
-                "Reverse ablation does not accept encoder/head/predicted embedding checkpoints; "
-                f"configured={configured_checkpoints}."
-            )
-        required_annotations = {"all_classes", "chemberta-v3"}
-        configured_annotations = set(self.data_config.annotations_to_generate)
-        if configured_annotations != required_annotations:
-            raise ValueError(
-                "Reverse ablation data_config.annotations_to_generate must contain "
-                "exactly ['all_classes', 'chemberta-v3'] so class targets/masks and "
-                f"ground-truth embeddings are sourced from target parquets; got "
-                f"{self.data_config.annotations_to_generate!r}."
-            )
-        if self.data_config.spectral_library_path is None:
-            raise ValueError(
-                "Reverse ablation requires data_config.spectral_library_path; got None."
-            )
-        if self.data_config.lmdb_dir is None:
-            raise ValueError(
-                "Reverse ablation requires data_config.lmdb_dir; got None."
-            )
-        if self.training_config.train_annotation != "all_classes":
-            raise ValueError(
-                "Reverse ablation targets must use train_annotation='all_classes'; "
-                f"got {self.training_config.train_annotation!r}."
-            )
-        if not self.training_config.target_classes:
-            raise ValueError(
-                "Reverse ablation requires an explicit non-empty training_config.target_classes list."
-            )
-
 
 # =============================================================================
 # Tuning Config (Shared)
@@ -1754,8 +1667,6 @@ def load_yaml_to_dataclass(
         FinetuneTrainingConfig: "training_config",
         # Shared
         TuningConfig: "tuning_config",
-        # Reverse ablation
-        ReverseAblationConfig: "reverse_ablation_config",
         # Sub-configs
         EncoderArchitectureConfig: "architecture",
         MLPHeadConfig: "head",

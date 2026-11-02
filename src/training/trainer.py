@@ -3562,7 +3562,6 @@ def _train_non_mlp_classifier(
     ckpt_dir: Path,
     device: str = "cuda",
     embedding_results: Optional[Dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Any]]] = None,
-    force_molecule_ids: bool = False,
     materialized_checkpoint: Any = None,
     split_identity: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -3638,7 +3637,7 @@ def _train_non_mlp_classifier(
     if ctype == "tabpfn" and classifier_cfg.output_mode == "independent_binary":
         from src.common_tabpfn import fit_independent_binary_tabpfn
 
-        use_molecule_ids = force_molecule_ids or classifier_cfg.pooling_strategy is not None
+        use_molecule_ids = classifier_cfg.pooling_strategy is not None
         ids_by_split = {"train": mol_labels_train if use_molecule_ids else ids_train,
                         "test": mol_labels_test if use_molecule_ids else ids_test}
         if not no_validation:
@@ -4163,14 +4162,7 @@ def _train_non_mlp_classifier(
     # Save predictions parquet
     # When pooling is enabled, save mol_label (per-molecule ID) instead of spectrum_id.
     pooling_strategy = classifier_cfg.pooling_strategy
-    if force_molecule_ids:
-        ids_per_split = {
-            "train": mol_labels_train,
-            "val": mol_labels_val,
-            "test": mol_labels_test,
-        }
-        id_col_name = "mol_label"
-    elif pooling_strategy is not None:
+    if pooling_strategy is not None:
         ids_per_split = {
             "train": mol_labels_train,
             "val": mol_labels_val,
@@ -4747,7 +4739,6 @@ def _train_from_configs_impl(
     pubchem: Optional[Path] = None,
     lmdb_dir: Optional[str] = None,
     generate_data_only: bool = False,
-    reverse_config=None,  # ReverseAblationConfig, for stage="reverse_ablation"
     _cv_heldout_fold: int | None = None,
     _cv_native_root: Optional[Path] = None,
     _cv_native_publication: Any | None = None,
@@ -4760,25 +4751,6 @@ def _train_from_configs_impl(
     """
     Programmatic training entrypoint. Preferred API: provide dataclass instances.
     """
-    # Reverse ablation is deliberately isolated from the encoder/token training
-    # branches. It consumes only published molecular target parquets.
-    if stage == "reverse_ablation":
-        from .reverse_ablation import run_reverse_ablation
-        if reverse_config is None:
-            raise ValueError("stage='reverse_ablation' requires reverse_config.")
-        reverse_training_cfg = cast(Any, reverse_config.training_config)
-        random_seed = reverse_training_cfg.random_seed
-        if random_seed is None or isinstance(random_seed, bool) or not isinstance(random_seed, int) or random_seed < 0:
-            raise ValueError(
-                "reverse_ablation training_config.random_seed must be a non-boolean integer >= 0; "
-                f"received {random_seed!r}."
-            )
-        # Seed before target preparation and backend construction, matching the
-        # normal training stages while keeping reverse ablation encoder-free.
-        ptl.seed_everything(random_seed, workers=True)
-        run_reverse_ablation(reverse_config)
-        return None, None, None
-
     if stage == "pretrain":
         if not isinstance(data_cfg, EncoderPretrainDataConfig):
             raise TypeError(

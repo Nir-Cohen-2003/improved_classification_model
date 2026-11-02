@@ -18,7 +18,7 @@ from src.analysis.classwise_fbeta import FBETA_BETAS, FBETA_POLICY_ID, GLOBAL_ME
 from src.data.mol_annotation import FLAT_CLASSES
 from src.data.split_manifest import read_and_validate
 
-_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost", "reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}
+_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost"}
 _NORMALIZATION_POLICY_ID = "validation_macro_f1_v2"
 
 def _atomic_frame(path: Path, frame: pl.DataFrame) -> None:
@@ -81,47 +81,6 @@ def _prediction_files(version: Path) -> dict[str, Path]:
     if found:
         return found
     return {"combined": _prediction_file(version)}
-
-
-def _reverse_provenance_source(root: Path, record: Mapping[str, Any]) -> Path | None:
-    version_value = record.get("version_path")
-    if not isinstance(version_value, str) or not version_value:
-        return None
-    provenance = Path(version_value) / "reverse_ablation_provenance.json"
-    candidates = (provenance,) if provenance.is_absolute() else (provenance, root / provenance)
-    return next((path for path in candidates if path.is_file()), None)
-
-
-def _reverse_provenance_payload(root: Path, record: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    source = _reverse_provenance_source(root, record)
-    if source is None:
-        return None
-    try:
-        payload = json.loads(source.read_text())
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Reverse-ablation provenance at {source} is unreadable or invalid JSON: {exc}.") from exc
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"Reverse-ablation provenance must be a mapping, got {payload!r} from {source}.")
-    return payload
-
-
-def _reverse_provenance_paths(root: Path, record: Mapping[str, Any]) -> list[str]:
-    """Read canonical split paths published by reverse-ablation training."""
-    source = _reverse_provenance_source(root, record)
-    payload = _reverse_provenance_payload(root, record)
-    if source is None or payload is None:
-        return []
-    paths = payload.get("annotation_paths", [])
-    if paths is None:
-        paths = []
-    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
-        raise ValueError(f"Reverse-ablation provenance annotation_paths must be a list of strings, got {paths!r} from {source}.")
-    # ``resolved_split_dir`` supports provenance emitted before annotation_paths
-    # was added, while new attempts publish the explicit field above.
-    resolved = payload.get("resolved_split_dir")
-    if isinstance(resolved, str):
-        paths = [*paths, resolved]
-    return paths
 
 
 def _configs_used_path(record: Mapping[str, Any]) -> Path | None:
@@ -213,34 +172,11 @@ def _annotation_path(root: Path, record: Mapping[str, Any], split: str) -> Path 
     Ordinary spectrum-ID artifacts must use ``configs_used.json``.  The raw
     spectral library and generated config files are not valid substitutes: a
     current library can have different molecule assignments from the split
-    used by the checkpoint.  Reverse-ablation artifacts are the one separate
-    path because they publish their canonical ``mol_label`` mapping in
-    ``reverse_ablation_provenance.json``.
+    used by the checkpoint.
     """
     captured = _provenance_annotation_path(root, record, split)
     if captured is not None:
         return captured
-
-    provenance_values = _reverse_provenance_paths(root, record)
-    if provenance_values:
-        split_names = ("val", "validation") if split == "validation" else (split,)
-        for raw in provenance_values:
-            candidate = Path(raw)
-            candidates = (
-                [candidate]
-                if candidate.suffix == ".parquet"
-                else [candidate / f"{name}.parquet" for name in split_names]
-                + [candidate / f"{name}_base.parquet" for name in split_names]
-            )
-            for path in candidates:
-                path_options = (path,) if path.is_absolute() else (path, root / path)
-                for resolved in path_options:
-                    if resolved.is_file():
-                        return resolved
-        raise ValueError(
-            "Reverse-ablation prediction provenance did not provide a usable split mapping: "
-            f"version_path={record.get('version_path')!r}, split={split!r}, paths={provenance_values!r}."
-        )
 
     raise _missing_configs_used_error(record, split)
 
@@ -1174,11 +1110,6 @@ def _direct_seed_source(root: Path, source: Path) -> dict[str, Any]:
         model = config.get("model_config")
         classifier = model.get("classifier") if isinstance(model, Mapping) else None
         profile = classifier.get("classifier_type") if isinstance(classifier, Mapping) else None
-        # Reverse artifacts carry their profile in artifact metadata.  Do not
-        # infer a classifier from the human-readable phase name.
-        if not isinstance(profile, str):
-            metadata = config.get("artifact_metadata")
-            profile = metadata.get("artifact_profile") if isinstance(metadata, Mapping) else None
         if profile == "pretraining" or not isinstance(profile, str):
             raise ValueError(
                 f"direct artifact is not a supported predictive classifier from captured config: "
@@ -1729,47 +1660,6 @@ def _validated_split_provenance(root: Path, record: Mapping[str, Any]) -> tuple[
             )
         return split_dir, payload
 
-    reverse_source = _reverse_provenance_source(root, record)
-    reverse_payload = _reverse_provenance_payload(root, record)
-    reverse_paths = _reverse_provenance_paths(root, record)
-    if reverse_source is not None and reverse_payload is not None:
-        captured = reverse_payload.get("split_manifest")
-        if not isinstance(captured, Mapping):
-            raise ValueError(
-                f"Reverse-ablation provenance at {reverse_source} is missing its training-time split_manifest; "
-                "the currently valid split manifest cannot establish the training split identity."
-            )
-        identity_fields = (
-            "schema", "publication_id", "manifest_id", "molecule_key",
-            "class_order_digest", "annotation_width", "assignment_digest",
-        )
-        missing = [field for field in identity_fields if field not in captured]
-        if missing:
-            raise ValueError(
-                f"Reverse-ablation provenance at {reverse_source} has incomplete training-time split_manifest; "
-                f"missing={missing!r}, captured={captured!r}."
-            )
-        for raw in reverse_paths:
-            candidate = Path(raw)
-            candidate = candidate if candidate.is_absolute() else root / candidate
-            if candidate.is_dir() and (candidate / "split_manifest.json").is_file():
-                current = read_and_validate(candidate)
-                mismatches = {
-                    field: {"captured": captured[field], "current": current[field]}
-                    for field in identity_fields
-                    if captured[field] != current[field]
-                }
-                if mismatches:
-                    raise ValueError(
-                        f"Reverse-ablation training-time split identity at {reverse_source} disagrees with "
-                        f"the current validated split manifest {candidate / 'split_manifest.json'}: "
-                        f"mismatches={mismatches!r}."
-                    )
-                return candidate, current
-        raise ValueError(
-            f"Reverse-ablation provenance at {reverse_source} does not identify a current split manifest; "
-            f"resolved_paths={reverse_paths!r}, captured_split_manifest={captured!r}."
-        )
     return None
 
 

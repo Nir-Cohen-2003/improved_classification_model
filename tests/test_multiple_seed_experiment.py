@@ -252,91 +252,6 @@ def test_phases_selection_is_nonforcing_and_validates_unknown_before_writes(tmp_
     assert not (tmp_path / "logs" / "missing").exists()
 
 
-def test_reverse_ablation_dry_run_does_not_persist_artifacts(tmp_path):
-    value = yaml.safe_load(Path("configs/multiple_seeds/reverse_ablation/experiment.yaml").read_text())
-    value["output_root"] = str(tmp_path / "reverse")
-    for phase in value["phases"]:
-        phase["reverse_config"] = str(Path(phase["reverse_config"]).resolve())
-    path = tmp_path / "reverse.yaml"
-    path.write_text(yaml.safe_dump(value))
-
-    run_experiment(path, dry_run=True)
-    assert not (tmp_path / "reverse").exists()
-
-
-def test_reverse_ablation_runner_wires_attempt_marker_and_orphan_resume(tmp_path, monkeypatch):
-    # Reverse configs are validated with the same strict loader as the
-    # production reverse-ablation CLI; use a complete production fixture so
-    # this test exercises runner marker/orphan handling rather than schema
-    # rejection.
-    reverse_config = Path("configs/reverse_ablation/chemberta-v3_mlp.yaml").resolve()
-    experiment = {
-        "schema_version": 1,
-        "output_root": str(tmp_path / "logs"),
-        "seeds": [7],
-        "split": {"method": "bitbirch_stratified"},
-        "normalization": {"threshold": 0.5, "threshold_scope": "global", "threshold_strategy": "validation_fbeta", "molecule_pooling": "mean", "fbeta_beta": 1.0},
-        "phases": [{
-            "name": "reverse_mlp",
-            "stage": "reverse_ablation",
-            "reverse_config": str(reverse_config),
-            "artifact_profile": "reverse_mlp",
-        }],
-    }
-    experiment_path = tmp_path / "experiment.yaml"
-    experiment_path.write_text(yaml.safe_dump(experiment))
-    calls = []
-
-    def fake_reverse_process(command, *, env):
-        calls.append((command, env.copy()))
-        version = Path(env["CUSTOM_LOG_DIR"]) / env["CUSTOM_LOG_NAME"] / "version_0"
-        version.mkdir(parents=True)
-        (version / "experiment_attempt.json").write_text(json.dumps({
-            "attempt_id": env["EXPERIMENT_ATTEMPT_ID"],
-            "phase": env["EXPERIMENT_PHASE"],
-            "phase_digest": env["EXPERIMENT_PHASE_DIGEST"],
-            "semantic_identity": env["EXPERIMENT_SEMANTIC_IDENTITY"],
-        }))
-        (version / "reverse_ablation_provenance.json").write_text(json.dumps({
-            "reverse_ablation": True,
-            "feature_source": "ground_truth_molecular_embedding",
-            "classifier_type": "mlp",
-        }))
-        (version / "predictions.parquet").write_bytes(b"mock parquet")
-        (version / "mlp_classifier.pt").write_bytes(b"mock classifier")
-        return subprocess.CompletedProcess(command, 1)
-
-    monkeypatch.setattr("src.experiments.multiple_seeds.run_managed", fake_reverse_process)
-    with pytest.raises(MultipleSeedExperimentError) as failure:
-        run_experiment(experiment_path)
-
-    assert len(failure.value.failures) == 1
-    assert failure.value.failures[0].seed == 7
-    assert failure.value.failures[0].phase == "reverse_mlp"
-    assert isinstance(failure.value.failures[0].exception, subprocess.CalledProcessError)
-    assert failure.value.failures[0].exception.returncode == 1
-    assert len(calls) == 1
-    command, env = calls[0]
-    assert command[command.index("--stage") + 1] == "reverse_ablation"
-    assert env["CUSTOM_LOG_DIR"] == str(tmp_path / "logs")
-    assert env["CUSTOM_LOG_NAME"] == "seed_7_reverse_mlp"
-    assert env["EXPERIMENT_ATTEMPT_ID"]
-    assert env["EXPERIMENT_PHASE"] == "reverse_mlp"
-    assert env["EXPERIMENT_PHASE_DIGEST"]
-    version = tmp_path / "logs" / "seed_7_reverse_mlp" / "version_0"
-    marker = json.loads((version / "experiment_attempt.json").read_text())
-    assert marker["attempt_id"] == env["EXPERIMENT_ATTEMPT_ID"]
-    assert (version / "reverse_ablation_provenance.json").is_file()
-
-    manifest = run_experiment(experiment_path)
-    assert len(calls) == 1
-    record = manifest["attempts"]["7:reverse_mlp"]
-    assert record["status"] == "completed"
-    assert record["version_path"] == str(version)
-    events = [json.loads(line) for line in (tmp_path / "logs" / "journal.jsonl").read_text().splitlines()]
-    assert any(event["event"] == "orphan_adopted" for event in events)
-
-
 def test_cli_does_not_expose_or_accept_resume_flag(tmp_path, capsys):
     with pytest.raises(SystemExit) as help_exit:
         main(["--help"])
@@ -347,20 +262,6 @@ def test_cli_does_not_expose_or_accept_resume_flag(tmp_path, capsys):
         main(["--config", str(tmp_path / "experiment.yaml"), "--resume"])
     assert parse_exit.value.code == 2
     assert "unrecognized arguments: --resume" in capsys.readouterr().err
-
-
-def test_reverse_ablation_rejects_dependencies(tmp_path):
-    value = yaml.safe_load((_config(tmp_path)).read_text())
-    value["phases"][0] = {
-        "name": "reverse",
-        "stage": "reverse_ablation",
-        "reverse_config": "reverse.yaml",
-        "dependencies": ["p"],
-    }
-    path = tmp_path / "reverse-dependency.yaml"
-    path.write_text(yaml.safe_dump(value))
-    with pytest.raises(ValueError, match="reverse_ablation phases are dependency-free"):
-        load_experiment(path)
 
 
 def test_legacy_attempt_without_attestation_remains_compatible(tmp_path):
@@ -374,19 +275,6 @@ def test_legacy_attempt_without_attestation_remains_compatible(tmp_path):
         "phase_digest": "digest",
         "artifact_profile": "default",
     }
-    assert validate_attempt(record)
-
-
-def test_validate_reverse_attempt_requires_provenance_predictions_and_mlp_artifact(tmp_path):
-    version = tmp_path / "version_0"
-    version.mkdir()
-    record = {"status": "completed", "version_path": str(version), "attempt_id": "attempt", "phase_digest": "digest", "artifact_profile": "reverse_mlp"}
-    (version / "experiment_attempt.json").write_text(json.dumps({"attempt_id": "attempt", "phase_digest": "digest"}))
-    assert not validate_attempt(record)
-    (version / "reverse_ablation_provenance.json").write_text("{}")
-    (version / "predictions.parquet").write_text("placeholder")
-    assert not validate_attempt(record)
-    (version / "mlp_classifier.pt").write_text("placeholder")
     assert validate_attempt(record)
 
 
@@ -1023,26 +911,13 @@ def test_semantic_identity_body_tampering_is_rejected_before_reuse(tmp_path, mon
     assert len(calls) == 1
 
 
-def test_reverse_unknown_field_fails_before_reuse(tmp_path):
-    source = Path("configs/reverse_ablation/chemberta-v3_mlp.yaml").resolve()
-    document = yaml.safe_load(source.read_text())
-    document["reverse_ablation_config"]["unexpected_runner_field"] = True
-    reverse = tmp_path / "reverse-unknown.yaml"
-    reverse.write_text(yaml.safe_dump(document))
-    value = yaml.safe_load(Path("configs/multiple_seeds/reverse_ablation/experiment.yaml").read_text())
-    value["output_root"] = str(tmp_path / "reverse-logs")
-    value["seeds"] = [0]
-    value["phases"] = [{
-        "name": "reverse_ablation_mlp",
-        "stage": "reverse_ablation",
-        "reverse_config": str(reverse),
-        "artifact_profile": "reverse_mlp",
-    }]
-    # Ensemble membership is now configured only by the standalone ensemble manifest.
-    experiment = tmp_path / "reverse-unknown-experiment.yaml"
-    experiment.write_text(yaml.safe_dump(value))
-    with pytest.raises(ValueError, match="Unknown field.*unexpected_runner_field"):
-        run_experiment(experiment, dry_run=True)
+def test_schema_rejects_removed_stage(tmp_path):
+    path = _config(tmp_path)
+    value = yaml.safe_load(path.read_text())
+    value["phases"][0]["stage"] = "reverse_ablation"
+    path.write_text(yaml.safe_dump(value))
+    with pytest.raises(ValueError, match=r"phases\[0\]\.stage.*reverse_ablation"):
+        load_experiment(path)
 
 
 def test_strict_schema_rejects_unknown_execution_key(tmp_path):

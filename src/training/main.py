@@ -13,7 +13,6 @@ from ..configs import (
     HeadPretrainDataConfig,
     PretrainHeadConfig,
     PretrainHeadTrainingConfig,
-    ReverseAblationConfig,
     load_yaml_to_dataclass,
 )
 from .trainer import train_from_configs
@@ -150,21 +149,14 @@ Examples:
         "--stage",
         type=str,
         required=True,
-    choices=["pretrain", "head_pretrain", "finetune", "reverse_ablation"],
-    help="Training stage: pretrain (encoder), head_pretrain (head), finetune, or reverse_ablation"
+    choices=["pretrain", "head_pretrain", "finetune"],
+    help="Training stage: pretrain (encoder), head_pretrain (head), or finetune"
     )
     
     # Config file paths (YAML format) — required for training stages
-    p.add_argument("--data-config", type=Path, default=None,
-                   help="Path to data config YAML file (required except for reverse_ablation)")
-    p.add_argument("--model-config", type=Path, default=None,
-                   help="Path to model config YAML file (required except for reverse_ablation)")
-    p.add_argument("--training-config", type=Path, default=None,
-                   help="Path to training config YAML file (required except for reverse_ablation)")
-    
-    # Reverse ablation uses a single stage-specific config.
-    p.add_argument("--config", type=Path, default=None,
-                   help="Path to reverse ablation config YAML file")
+    p.add_argument("--data-config", type=Path, default=None, help="Path to data config YAML file")
+    p.add_argument("--model-config", type=Path, default=None, help="Path to model config YAML file")
+    p.add_argument("--training-config", type=Path, default=None, help="Path to training config YAML file")
 
     # Pretraining may still use this legacy source argument. Stage 3
     # finetuning always reads spectral_library_path from FinetuneDataConfig.
@@ -219,8 +211,6 @@ Examples:
     )
 
     args = p.parse_args()
-
-    reverse_config = None
 
     # Load appropriate config classes based on stage
     if args.stage == "pretrain":
@@ -294,48 +284,32 @@ Examples:
         if args.head_checkpoint_dir is not None:
             model_cfg.head_checkpoint_dir = args.head_checkpoint_dir
 
-    elif args.stage == "reverse_ablation":
-        if args.config is None:
-            raise ValueError("--config is required for reverse_ablation stage")
-        reverse_config = load_yaml_to_dataclass(args.config, ReverseAblationConfig, strict=True)
-        data_cfg = model_cfg = training_cfg = None
-
     else:
         raise ValueError(f"Unknown stage: {args.stage}")
 
     # Encoder-owned finetune fields are validated after checkpoint resolution
     # in train_from_configs; architecture-free checkpoint-backed YAML must be
     # accepted by this CLI boundary.
-    # Common CLI overrides (not applicable to reverse ablation)
-    if args.stage != "reverse_ablation":
-        assert data_cfg is not None and training_cfg is not None  # type: narrow
-        if args.checkpoint_path is not None:
-            # Only set checkpoint_path if load_mode is not resume or if explicitly provided
-            if training_cfg.load_mode != "resume":
-                training_cfg.checkpoint_path = str(args.checkpoint_path)
+    # Common CLI overrides
+    if args.checkpoint_path is not None:
+        if training_cfg.load_mode != "resume":
+            training_cfg.checkpoint_path = str(args.checkpoint_path)
 
-        # Keep the configured spectral-library source immutable; Stage 3 uses
-        # only data_cfg.spectral_library_path.
-        if args.lmdb_dir is not None:
-            data_cfg.lmdb_dir = str(args.lmdb_dir)
+    # Keep the configured spectral-library source immutable; Stage 3 uses
+    # only data_cfg.spectral_library_path.
+    if args.lmdb_dir is not None:
+        data_cfg.lmdb_dir = str(args.lmdb_dir)
 
     # Validate configs
-    valid = True if args.stage == "reverse_ablation" else validate_configs(
-        data_cfg, model_cfg, training_cfg, args.stage,
-    )
+    valid = validate_configs(data_cfg, model_cfg, training_cfg, args.stage)
     if not valid:
         print("[error] Abort: please fix missing configuration fields before running.")
         raise SystemExit(2)
 
     print(f"[run] Starting training run for stage: {args.stage}")
-    if args.stage == "reverse_ablation":
-        assert reverse_config is not None
-        print("  reverse_ablation_config:", asdict(reverse_config))
-    elif args.stage != "reverse_ablation":
-        assert data_cfg is not None and model_cfg is not None and training_cfg is not None
-        print("  data_config:", asdict(data_cfg))
-        print("  model_config:", asdict(model_cfg))
-        print("  training_config:", asdict(training_cfg))
+    print("  data_config:", asdict(data_cfg))
+    print("  model_config:", asdict(model_cfg))
+    print("  training_config:", asdict(training_cfg))
 
     # Run the CV-only cross-stage contract after CLI overrides and before any
     # data/model construction.  Ordinary stages retain their existing checks.
@@ -356,11 +330,6 @@ Examples:
             lmdb_dir=None,
             pubchem=None,
             generate_data_only=args.generate_data_only,
-        )
-    elif args.stage == "reverse_ablation":
-        _run_cli_training(
-            None, None, None,  # type: ignore[arg-type]
-            stage=args.stage, reverse_config=reverse_config,
         )
     else:
         assert data_cfg is not None and model_cfg is not None and training_cfg is not None  # type: narrow

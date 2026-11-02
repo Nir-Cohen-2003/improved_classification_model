@@ -27,15 +27,15 @@ from typing import Any, Iterable, Mapping
 import yaml
 
 _ALLOWED_ROOT = {"schema_version", "output_root", "seeds", "split", "phases", "normalization", "metadata"}
-_ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "reverse_config", "dependencies", "overrides", "artifact_profile", "command"}
+_ALLOWED_PHASE = {"name", "stage", "data_config", "model_config", "training_config", "dependencies", "overrides", "artifact_profile", "command"}
 _ALLOWED_SPLIT = {"method"}
 _ALLOWED_SPLIT_METHODS = {"bitbirch_stratified", "list_exclude_cv", "list_exclusion"}
 _ALLOWED_NORMALIZATION = {"threshold", "threshold_scope", "molecule_pooling", "threshold_strategy", "fbeta_beta"}
 # Profiles whose prediction schemas are normalized by the independent
 # analysis pipeline. ``default`` is retained as the generic canonical schema
 # profile for custom predictive phases.
-_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost", "reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}
-_CONFIG_NAMES = ("data_config", "model_config", "training_config", "reverse_config")
+_SUPPORTED_PREDICTIVE_PROFILES = {"default", "mlp", "tabpfn", "xgboost"}
+_CONFIG_NAMES = ("data_config", "model_config", "training_config")
 # Fields added after the historical multi-seed artifacts were written.  Their
 # dataclass defaults are explicit and therefore safe to reconstruct only when
 # the immutable generated snapshot also omits them.
@@ -133,25 +133,15 @@ class PhaseSpec:
     overrides: Mapping[str, Any] = field(default_factory=dict)
     artifact_profile: str = "default"
     command: tuple[str, ...] = ()
-    reverse_config: str | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any], index: int) -> "PhaseSpec":
         path = f"phases[{index}]"
         _keys(value, _ALLOWED_PHASE, path)
         stage = _nonempty_str(value.get("stage"), f"{path}.stage")
-        if stage == "reverse_ablation":
-            if "reverse_config" not in value:
-                _fail(f"{path}.reverse_config", None, "required for reverse_ablation phases")
-            conflicting = [key for key in ("data_config", "model_config", "training_config") if key in value]
-            if conflicting:
-                _fail(f"{path}.{conflicting[0]}", value[conflicting[0]], "omitted; reverse_ablation phases use reverse_config only")
-            required_keys = ("name", "stage", "reverse_config")
-        else:
-            if "reverse_config" in value:
-                _fail(f"{path}.reverse_config", value["reverse_config"], "omitted except for reverse_ablation phases")
-            required_keys = ("name", "stage", "data_config", "model_config", "training_config")
-        for key in required_keys:
+        if stage not in {"pretrain", "head_pretrain", "finetune"}:
+            _fail(f"{path}.stage", stage, "one of pretrain, head_pretrain, finetune")
+        for key in ("name", "stage", "data_config", "model_config", "training_config"):
             if key not in value:
                 _fail(f"{path}.{key}", None, "required")
         name = _nonempty_str(value["name"], f"{path}.name")
@@ -171,19 +161,12 @@ class PhaseSpec:
         command = value.get("command", [])
         if not isinstance(command, list) or any(not isinstance(x, str) for x in command):
             _fail(f"{path}.command", command, "a list of strings")
-        if stage == "reverse_ablation" and deps:
-            _fail(f"{path}.dependencies", deps, "empty; reverse_ablation phases are dependency-free")
-        if stage == "reverse_ablation" and value.get("overrides", {}):
-            _fail(f"{path}.overrides", value["overrides"], "omitted; reverse configs are strict and seed-managed")
-        data_config = _nonempty_str(value["data_config"], f"{path}.data_config") if "data_config" in value else ""
-        model_config = _nonempty_str(value["model_config"], f"{path}.model_config") if "model_config" in value else ""
-        training_config = _nonempty_str(value["training_config"], f"{path}.training_config") if "training_config" in value else ""
-        reverse_config = _nonempty_str(value["reverse_config"], f"{path}.reverse_config") if "reverse_config" in value else None
+        data_config = _nonempty_str(value["data_config"], f"{path}.data_config")
+        model_config = _nonempty_str(value["model_config"], f"{path}.model_config")
+        training_config = _nonempty_str(value["training_config"], f"{path}.training_config")
         artifact_profile = _nonempty_str(value.get("artifact_profile", "default"), f"{path}.artifact_profile")
-        if stage == "reverse_ablation" and artifact_profile not in {"reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}:
-            _fail(f"{path}.artifact_profile", artifact_profile, "one of ['reverse_mlp', 'reverse_tabpfn', 'reverse_xgboost'] for reverse_ablation")
         return cls(name, stage, data_config, model_config, training_config,
-                   tuple(deps), dict(overrides), artifact_profile, tuple(command), reverse_config)
+                   tuple(deps), dict(overrides), artifact_profile, tuple(command))
 
 
 
@@ -351,7 +334,7 @@ class _Journal:
 def _phase_digest(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> str:
     """Legacy/raw identity retained for marker and snapshot compatibility."""
     files = {}
-    config_keys = ("reverse_config",) if phase.stage == "reverse_ablation" else ("data_config", "model_config", "training_config")
+    config_keys = _CONFIG_NAMES
     for key in config_keys:
         path = Path(getattr(phase, key))
         files[key] = {"path": str(path), "sha256": sha256(path) if path.is_file() else None}
@@ -369,7 +352,7 @@ def _runtime_dataclass_identity(document: Mapping[str, Any], key: str, phase: Ph
         EncoderPretrainDataConfig, FinetuneDataConfig, FinetuneModelConfig,
         FinetuneTrainingConfig, HeadPretrainDataConfig, PretrainHeadConfig,
         PretrainHeadTrainingConfig, PretrainEncoderConfig,
-        PretrainEncoderTrainingConfig, ReverseAblationConfig,
+        PretrainEncoderTrainingConfig,
         load_yaml_to_dataclass,
     )
     classes = {
@@ -389,33 +372,18 @@ def _runtime_dataclass_identity(document: Mapping[str, Any], key: str, phase: Ph
             "training_config": PretrainHeadTrainingConfig,
         },
     }
-    if phase.stage == "reverse_ablation":
-        cls = ReverseAblationConfig
-    else:
-        try:
-            cls = classes[phase.stage][key]
-        except KeyError as exc:
-            raise ValueError(f"Cannot materialize semantic identity for phase={phase.name!r}, stage={phase.stage!r}, config={key!r}.") from exc
+    try:
+        cls = classes[phase.stage][key]
+    except KeyError as exc:
+        raise ValueError(f"Cannot materialize semantic identity for phase={phase.name!r}, stage={phase.stage!r}, config={key!r}.") from exc
     with tempfile.TemporaryDirectory(prefix="semantic-config-") as directory:
         path = Path(directory) / f"{key}.yaml"
-        if phase.stage == "reverse_ablation":
-            path.write_text(yaml.safe_dump(document, sort_keys=False))
-        else:
-            path.write_text(yaml.safe_dump(document, sort_keys=False))
-        # Reverse-ablation execution uses the same strict loader as
-        # ``src.training.main``.  In particular, an unknown field must fail
-        # before a completed attempt can be considered for reuse.
-        if phase.stage == "reverse_ablation":
-            config = load_yaml_to_dataclass(path, cls, strict=True)
-        else:
-            try:
-                config = load_yaml_to_dataclass(path, cls)
-            except ValueError:
-                # Dry-run fixtures may intentionally omit fields that the
-                # training CLI validates later. Preserve their effective
-                # materialized mapping for planning, while valid execution
-                # configs always use the runtime dataclass/default semantics.
-                return _canonical(document)
+        path.write_text(yaml.safe_dump(document, sort_keys=False))
+        try:
+            config = load_yaml_to_dataclass(path, cls)
+        except ValueError:
+            # Dry-run fixtures may omit fields validated later by training.
+            return _canonical(document)
     if not is_dataclass(config):
         raise TypeError(f"Runtime config loader returned non-dataclass for phase={phase.name!r}, config={key!r}: {type(config)!r}.")
     return _canonical(asdict(config))
@@ -423,65 +391,43 @@ def _runtime_dataclass_identity(document: Mapping[str, Any], key: str, phase: Ph
 
 def _materialize_configs(spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
     """Build the exact documents used for both snapshots and semantic identity."""
-    if phase.stage == "reverse_ablation":
-        if binding is not None:
-            raise ValueError(f"Reverse-ablation phase {phase.name!r} cannot receive dependency binding {binding!r}.")
-        if phase.reverse_config is None:
-            raise ValueError(f"Reverse-ablation phase {phase.name!r} is missing reverse_config after schema validation.")
-        source = Path(phase.reverse_config)
-        raw = yaml.safe_load(source.read_text())
-        if not isinstance(raw, Mapping) or not isinstance(raw.get("reverse_ablation_config"), Mapping):
-            raise ValueError(f"Reverse config source {source} must contain a reverse_ablation_config mapping, got {raw!r}.")
-        payload = copy.deepcopy(dict(raw["reverse_ablation_config"]))
-        data_payload = payload.get("data_config"); training_payload = payload.get("training_config"); classifier_payload = payload.get("classifier")
-        if not isinstance(data_payload, Mapping) or not isinstance(training_payload, Mapping) or not isinstance(classifier_payload, Mapping):
-            raise ValueError(f"Reverse config source {source} must contain data_config, classifier, and training_config mappings; got keys={sorted(payload)!r}.")
-        payload["data_config"] = dict(data_payload); payload["data_config"]["splitting_method"] = spec.split["method"]; payload["data_config"]["splitting_seed"] = seed
-        payload["training_config"] = dict(training_payload); payload["training_config"]["random_seed"] = seed
-        classifier = dict(classifier_payload); classifier_type = classifier.get("classifier_type")
-        if classifier_type == "xgboost":
-            params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
-        elif classifier_type == "tabpfn": classifier["ensemble_seed"] = seed
-        payload["classifier"] = classifier; payload["output_dir"] = str(spec.output_root)
-        generated = {"reverse_config": {"reverse_ablation_config": payload}}
-    else:
-        generated = {}
-        for key, filename in (("data_config", "data.yaml"), ("model_config", "model.yaml"), ("training_config", "training.yaml")):
-            source = Path(getattr(phase, key)); raw = yaml.safe_load(source.read_text())
-            if not isinstance(raw, Mapping): raise ValueError(f"Generated config source {source} must contain a mapping, got {raw!r}.")
-            wrapper = key if key in raw else None; payload = copy.deepcopy(dict(raw[wrapper] if wrapper else raw))
-            if key == "data_config":
-                payload["splitting_method"] = spec.split["method"]; payload["splitting_seed"] = seed
-            if key == "model_config":
-                classifier = payload.get("classifier")
-                if isinstance(classifier, Mapping):
-                    classifier = dict(classifier); classifier_type = classifier.get("classifier_type")
-                    if classifier_type == "xgboost":
-                        params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
-                    elif classifier_type == "tabpfn": classifier["ensemble_seed"] = seed
-                    payload["classifier"] = classifier
-            if key == "model_config" and phase.dependencies:
-                parent = next(candidate for candidate in spec.phases if candidate.name == phase.dependencies[0])
-                parent_raw = yaml.safe_load(Path(parent.model_config).read_text()); parent_payload = parent_raw["model_config"] if isinstance(parent_raw, Mapping) and "model_config" in parent_raw else parent_raw
-                parent_arch = parent_payload.get("architecture") if isinstance(parent_payload, Mapping) else None
-                if isinstance(parent_arch, Mapping) and "encoder_architecture" in payload: payload["encoder_architecture"] = dict(parent_arch)
-            if key == "training_config":
-                payload["random_seed"] = seed
-                if binding:
-                    if "checkpoint_manifest" in binding:
-                        payload["cv_checkpoint_manifest"] = binding["checkpoint_manifest"]
-                        payload["cv_checkpoint_manifest_sha256"] = binding["checkpoint_manifest_sha256"]
-                        payload.pop("checkpoint_path", None)
-                        payload.pop("checkpoint_sha256", None)
-                    else:
-                        payload["checkpoint_path"] = binding["checkpoint_path"]; payload["checkpoint_sha256"] = binding["checkpoint_sha256"]
-                classifier_payload = None; model_document = yaml.safe_load(Path(phase.model_config).read_text()); model_payload = model_document.get("model_config", model_document) if isinstance(model_document, Mapping) else None
-                if isinstance(model_payload, Mapping) and isinstance(model_payload.get("classifier"), Mapping): classifier_payload = model_payload["classifier"]
-                embedding_source = classifier_payload.get("embedding_source", "encoder") if classifier_payload else "encoder"
-                if embedding_source in ("head", "last_hidden_layer"): payload["load_mode"] = "encoder_and_representation_head"
-                elif binding or phase.dependencies: payload["load_mode"] = "encoder_only"
-            document = {wrapper: payload} if wrapper else payload
-            generated[key] = _apply_overrides(document, phase.overrides, config_name=key, phase_name=phase.name, expected_seed=seed) if phase.overrides else document
+    generated = {}
+    for key in _CONFIG_NAMES:
+        source = Path(getattr(phase, key)); raw = yaml.safe_load(source.read_text())
+        if not isinstance(raw, Mapping): raise ValueError(f"Generated config source {source} must contain a mapping, got {raw!r}.")
+        wrapper = key if key in raw else None; payload = copy.deepcopy(dict(raw[wrapper] if wrapper else raw))
+        if key == "data_config":
+            payload["splitting_method"] = spec.split["method"]; payload["splitting_seed"] = seed
+        if key == "model_config":
+            classifier = payload.get("classifier")
+            if isinstance(classifier, Mapping):
+                classifier = dict(classifier); classifier_type = classifier.get("classifier_type")
+                if classifier_type == "xgboost":
+                    params = dict(classifier.get("xgboost_params", {})); params["random_state"] = seed; classifier["xgboost_params"] = params
+                elif classifier_type == "tabpfn": classifier["ensemble_seed"] = seed
+                payload["classifier"] = classifier
+        if key == "model_config" and phase.dependencies:
+            parent = next(candidate for candidate in spec.phases if candidate.name == phase.dependencies[0])
+            parent_raw = yaml.safe_load(Path(parent.model_config).read_text()); parent_payload = parent_raw["model_config"] if isinstance(parent_raw, Mapping) and "model_config" in parent_raw else parent_raw
+            parent_arch = parent_payload.get("architecture") if isinstance(parent_payload, Mapping) else None
+            if isinstance(parent_arch, Mapping) and "encoder_architecture" in payload: payload["encoder_architecture"] = dict(parent_arch)
+        if key == "training_config":
+            payload["random_seed"] = seed
+            if binding:
+                if "checkpoint_manifest" in binding:
+                    payload["cv_checkpoint_manifest"] = binding["checkpoint_manifest"]
+                    payload["cv_checkpoint_manifest_sha256"] = binding["checkpoint_manifest_sha256"]
+                    payload.pop("checkpoint_path", None)
+                    payload.pop("checkpoint_sha256", None)
+                else:
+                    payload["checkpoint_path"] = binding["checkpoint_path"]; payload["checkpoint_sha256"] = binding["checkpoint_sha256"]
+            classifier_payload = None; model_document = yaml.safe_load(Path(phase.model_config).read_text()); model_payload = model_document.get("model_config", model_document) if isinstance(model_document, Mapping) else None
+            if isinstance(model_payload, Mapping) and isinstance(model_payload.get("classifier"), Mapping): classifier_payload = model_payload["classifier"]
+            embedding_source = classifier_payload.get("embedding_source", "encoder") if classifier_payload else "encoder"
+            if embedding_source in ("head", "last_hidden_layer"): payload["load_mode"] = "encoder_and_representation_head"
+            elif binding or phase.dependencies: payload["load_mode"] = "encoder_only"
+        document = {wrapper: payload} if wrapper else payload
+        generated[key] = _apply_overrides(document, phase.overrides, config_name=key, phase_name=phase.name, expected_seed=seed) if phase.overrides else document
     for key, document in generated.items():
         _validate_generated_invariants(document, key, spec, phase, seed, binding)
     model_document = generated.get("model_config", {})
@@ -594,13 +540,12 @@ def _dry_run_config_paths(output_root: Path, phase: PhaseSpec, seed: int, phase_
         "data_config": "data.yaml",
         "model_config": "model.yaml",
         "training_config": "training.yaml",
-        "reverse_config": "config.yaml",
     }
     return {key: target / filenames[key] for key in phase_config_keys(phase)}
 
 
 def phase_config_keys(phase: PhaseSpec) -> tuple[str, ...]:
-    return ("reverse_config",) if phase.stage == "reverse_ablation" else ("data_config", "model_config", "training_config")
+    return _CONFIG_NAMES
 
 
 def _without_annotation_generation_identity(value: Any, *, section: str | None = None) -> Any:
@@ -1402,10 +1347,6 @@ def validate_attempt(record: Mapping[str, Any]) -> bool:
         return False
     if not _validate_list_exclusion_attempt_artifacts(version, str(profile), record):
         return False
-    if profile in {"reverse_mlp", "reverse_tabpfn", "reverse_xgboost"}:
-        if not (version / "reverse_ablation_provenance.json").is_file(): return False
-        if not (version / "predictions.parquet").is_file(): return False
-        if profile == "reverse_mlp" and not (version / "mlp_classifier.pt").is_file(): return False
     return True
 
 
@@ -1475,7 +1416,7 @@ def _mapping_subset_matches(expected: Any, observed: Any, path: str = "") -> Non
 
 def _legacy_snapshot_configs(record: Mapping[str, Any], phase: PhaseSpec) -> dict[str, dict[str, Any]]:
     generated = record.get("generated_configs")
-    expected_keys = {"reverse_config"} if phase.stage == "reverse_ablation" else {"data_config", "model_config", "training_config"}
+    expected_keys = set(_CONFIG_NAMES)
     if not isinstance(generated, Mapping) or set(generated) != expected_keys:
         raise _legacy_evidence_error("legacy_evidence_missing", expected_generated_config_keys=sorted(expected_keys), observed=generated)
     result: dict[str, dict[str, Any]] = {}
@@ -1581,12 +1522,7 @@ def _legacy_command_semantics(
         raise _legacy_evidence_error("marker_binding_command_mismatch", field="checkpoint_flag", expected=expects_checkpoint_flag, observed=has_checkpoint)
     if binding is not None and "checkpoint_manifest" not in binding and command[command.index("--checkpoint-path") + 1] != binding["checkpoint_path"]:
         raise _legacy_evidence_error("marker_binding_command_mismatch", field="checkpoint_path", expected=binding["checkpoint_path"], observed=command)
-    # Reverse CLI commands always execute from scratch, but reverse configs do
-    # not expose the normal training ``load_mode`` field in the semantic
-    # identity. Keep command validation strict while matching the current
-    # identity shape.
-    identity_load_mode = None if phase.stage == "reverse_ablation" else load_mode
-    return {"custom": list(phase.command), "stage": expected_stage, "load_mode": identity_load_mode, "uses_checkpoint": binding is not None}
+    return {"custom": list(phase.command), "stage": expected_stage, "load_mode": load_mode, "uses_checkpoint": binding is not None}
 
 
 def _legacy_semantic_identity(record: Mapping[str, Any], spec: ExperimentSpec, phase: PhaseSpec, seed: int, binding: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1594,24 +1530,19 @@ def _legacy_semantic_identity(record: Mapping[str, Any], spec: ExperimentSpec, p
     version = Path(str(record["version_path"]))
     runtime_configs: dict[str, Any] = {}
     for key, document in snapshots.items():
-        # Reverse-ablation attempts publish only one immutable, fully resolved
-        # config snapshot. They intentionally do not publish configs_used.json;
-        # loading that nonexistent normal-phase artifact would make valid
-        # historical reverse attempts impossible to reuse.
         runtime_configs[key] = _runtime_dataclass_identity(document, key, phase)
 
-    if phase.stage != "reverse_ablation":
-        configs_path = version / "configs_used.json"
-        if not configs_path.is_file():
-            raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, evidence="configs_used.json")
-        try:
-            resolved = json.loads(configs_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, error=str(exc)) from exc
-        if not isinstance(resolved, Mapping):
-            raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, observed=resolved)
-        for key, runtime in runtime_configs.items():
-            _mapping_subset_matches(runtime, resolved.get(key), key)
+    configs_path = version / "configs_used.json"
+    if not configs_path.is_file():
+        raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, evidence="configs_used.json")
+    try:
+        resolved = json.loads(configs_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, error=str(exc)) from exc
+    if not isinstance(resolved, Mapping):
+        raise _legacy_evidence_error("legacy_evidence_missing", path=configs_path, observed=resolved)
+    for key, runtime in runtime_configs.items():
+        _mapping_subset_matches(runtime, resolved.get(key), key)
 
     marker_path = version / "experiment_attempt.json"
     try:
@@ -1625,7 +1556,7 @@ def _legacy_semantic_identity(record: Mapping[str, Any], spec: ExperimentSpec, p
     marker_binding = {"attempt_id": marker.get("upstream_checkpoint", None), "checkpoint_sha256": marker.get("upstream_checkpoint_sha256", None)} if binding and "checkpoint_manifest" not in binding else None
     if binding and "checkpoint_manifest" not in binding and (marker.get("upstream_checkpoint") != binding["checkpoint_path"] or marker.get("upstream_checkpoint_sha256") != binding["checkpoint_sha256"]):
         raise _legacy_evidence_error("marker_binding_command_mismatch", field="upstream_checkpoint", expected=binding, observed=marker, path=marker_path)
-    command_document = snapshots["reverse_config"] if phase.stage == "reverse_ablation" else snapshots["model_config"]
+    command_document = snapshots["model_config"]
     command_semantics = _legacy_command_semantics(record, phase, binding, command_document)
     body = {"version": _IDENTITY_VERSION, "phase": phase.name, "stage": phase.stage, "artifact_profile": phase.artifact_profile, "seed": seed, "split": _canonical(spec.split), "configs": _project_identity_configs(runtime_configs), "command": command_semantics, "binding": _canonical(binding)}
     return _reuse_identity({"version": _IDENTITY_VERSION, "sha256": digest(body), "body": body})
@@ -1745,21 +1676,6 @@ def _topological(phases: tuple[PhaseSpec, ...]) -> list[PhaseSpec]:
 def _write_generated(spec: ExperimentSpec, phase: PhaseSpec, seed: int, phase_digest: str, binding: Mapping[str, Any] | None, materialized: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Path]:
     materialized = dict(materialized or _materialize_configs(spec, phase, seed, binding))
     target = spec.output_root / "generated_configs" / f"seed_{seed}" / phase.name / phase_digest
-    if phase.stage == "reverse_ablation":
-        expected = {"reverse_config": target / "config.yaml"}
-        if target.exists():
-            hashes_path = target / "config_hashes.json"
-            if not expected["reverse_config"].is_file() or not hashes_path.is_file():
-                raise ValueError(f"Immutable generated reverse config snapshot is incomplete at {target}.")
-            hashes = json.loads(hashes_path.read_text()); expected_hashes = {key: sha256(path) for key, path in expected.items()}
-            if hashes != expected_hashes:
-                raise ValueError(f"Immutable generated reverse config snapshot was modified at {target}; expected hashes={hashes!r}, actual hashes={expected_hashes!r}.")
-            return expected
-        target.mkdir(parents=True, exist_ok=False)
-        generated = target / "config.yaml"; generated.write_text(yaml.safe_dump(materialized["reverse_config"], sort_keys=False))
-        _atomic_json(target / "binding.json", {"status": "dependency_free"})
-        _atomic_json(target / "config_hashes.json", {"reverse_config": sha256(generated)})
-        return expected
     if target.exists():
         expected = {"data_config": target / "data.yaml", "model_config": target / "model.yaml", "training_config": target / "training.yaml"}
         hashes_path = target / "config_hashes.json"
@@ -1901,18 +1817,15 @@ def _validate_generated_invariants(data: Mapping[str, Any], key: str, spec: Expe
 
 def _command(spec: ExperimentSpec, phase: PhaseSpec, configs: Mapping[str, Path], binding: Mapping[str, Any] | None, *, model_document: Mapping[str, Any] | None = None) -> list[str]:
     checkpoint_path = str(binding["checkpoint_path"]) if binding and "checkpoint_path" in binding else ""
-    replacements = {"{data_config}": str(configs.get("data_config", "")), "{model_config}": str(configs.get("model_config", "")), "{training_config}": str(configs.get("training_config", "")), "{reverse_config}": str(configs.get("reverse_config", "")), "{checkpoint_path}": checkpoint_path}
+    replacements = {"{data_config}": str(configs.get("data_config", "")), "{model_config}": str(configs.get("model_config", "")), "{training_config}": str(configs.get("training_config", "")), "{checkpoint_path}": checkpoint_path}
     if phase.command:
         return [
             value.replace("{data_config}", replacements["{data_config}"])
             .replace("{model_config}", replacements["{model_config}"])
             .replace("{training_config}", replacements["{training_config}"])
-            .replace("{reverse_config}", replacements["{reverse_config}"])
             .replace("{checkpoint_path}", replacements["{checkpoint_path}"])
             for value in phase.command
         ]
-    if phase.stage == "reverse_ablation":
-        return [sys.executable, "-m", "src.training.main", "--stage", "reverse_ablation", "--config", str(configs["reverse_config"])]
     command = [sys.executable, "-m", "src.training.main", "--stage", phase.stage, "--data-config", str(configs["data_config"]), "--model-config", str(configs["model_config"]), "--training-config", str(configs["training_config"])]
     if binding and "checkpoint_manifest" not in binding:
         if model_document is None:

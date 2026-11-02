@@ -32,7 +32,6 @@ from ..model.checkpoint_metadata import (
     thaw_checkpoint_value,
 )
 from ..model.representation_checkpoint import build_representation_head
-from .fragmentation_rules import FRAGMENTATION_RULES, apply_fragmentation_rules
 
 
 @dataclass
@@ -697,7 +696,7 @@ def run_inference(
     checkpoint_dirs: list[Path],
     energy_cfg: InferenceEnergyConfig,
     batch_size: int = 256,
-) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
     Run an ensemble global inference ("all") across multiple checkpoints.
     """
@@ -751,19 +750,7 @@ def run_inference(
         
     ensembled_results = _ensemble_results(all_results, chromatogram)
 
-    # Heuristics
-    heuristic_results = apply_fragmentation_rules(chromatogram, active_targets)
-    if not heuristic_results.is_empty():
-        score_cols = [c for c in ensembled_results.columns if c.startswith("score_")]
-        heuristic_results = heuristic_results.join(
-            ensembled_results.select(["spectrum_id"] + score_cols), on="spectrum_id", how="left"
-        )
-        for cname in active_targets:
-            col_name = f"score_{cname}"
-            if cname not in FRAGMENTATION_RULES and col_name in heuristic_results.columns:
-                heuristic_results = heuristic_results.drop(col_name)
-
-    return ensembled_results, heuristic_results, chromatogram_all, chromatogram_filtered
+    return ensembled_results, chromatogram_all, chromatogram_filtered
 
 
 def _parse_args():
@@ -823,7 +810,7 @@ if __name__ == "__main__":
     # Ensure configs are matching
     _validate_ensemble_configs(checkpoint_dirs)
 
-    results, heuristic_results, chromatogram_all, chromatogram_filtered = run_inference(
+    results, chromatogram_all, chromatogram_filtered = run_inference(
         chromatogram_path=args.input,
         checkpoint_dirs=checkpoint_dirs,
         energy_cfg=energy_cfg,
@@ -833,17 +820,6 @@ if __name__ == "__main__":
     print(f"  -> Writing main predictions: {args.output}.parquet/xlsx")
     results.write_parquet(args.output + ".parquet")
     results.write_excel(args.output + ".xlsx")
-
-    if heuristic_results is not None and not heuristic_results.is_empty():
-        print(
-            f"  -> Writing heuristic predictions: {args.output}_heuristic.parquet/xlsx"
-        )
-        heuristic_results.write_parquet(args.output + "_heuristic.parquet")
-        heuristic_results.write_excel(args.output + "_heuristic.xlsx")
-    else:
-        print(
-            "  -> No spectra passed fragmentation rules for the active classes (heuristic files skipped)."
-        )
 
     if chromatogram_all is not None:
         print(

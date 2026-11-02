@@ -232,7 +232,7 @@ def _report_text(*, summary: pl.DataFrame, model: str, phase: str, version: str,
     lines.extend([
         "",
         f"- If the manifest primary representation differs from `{source}` / `{column}`, the persisted auxiliary `{column}` column is used for this report.",
-        "- **Accuracy:** cosine similarity between each predicted embedding and its target embedding (embedding-only; no classifier, reverse-ablation, or fidelity input).",
+        "- **Accuracy:** cosine similarity between each predicted embedding and its target embedding (embedding-only; no classifier or fidelity input).",
         "- **Seed pooling:** rows from all configured seeds are pooled within each split for the reported statistics and plots; seed-level observations remain available in the detailed parquet/CSV files.",
         "",
         "## Display ranges",
